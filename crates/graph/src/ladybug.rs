@@ -26,8 +26,18 @@ pub const DEFAULT_MAX_DB_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// The on-disk storage version the linked engine (lbug 0.23.0) writes into a
 /// store's header. Keep it in step with the `lbug` pin; the
-/// `ladybug_store_version` test fails if the two drift apart.
+/// `ladybug_store_version` test checks it against
+/// `lbug::get_storage_version()`.
 pub const LBUG_STORAGE_VERSION: u64 = 53;
+
+/// The storage version lbug 0.12 through 0.16 stamp, lbug 0.14.1 included:
+/// the cognee-rs releases before the lbug 0.23.0 upgrade wrote it.
+const STORAGE_VERSION_LBUG_0_14: u64 = 40;
+
+/// Where the upgrade notes for stores written by lbug 0.14 live. A web link,
+/// not a repository path, so wheel and npm users can follow it.
+const LBUG_014_STORES_DOC: &str = "https://github.com/topoteretes/cognee-rs/blob/main/\
+docs/build/lbug-rebuilds.md#stores-written-by-lbug-014";
 
 /// Read the storage version from the header of the Ladybug store at `path`.
 ///
@@ -48,35 +58,67 @@ pub fn read_store_storage_version(path: &std::path::Path) -> Option<u64> {
     Some(u64::from_le_bytes(version))
 }
 
-/// Turn an engine error from opening `db_path` into the adapter's error,
-/// naming the way out when the store was written by an older Ladybug.
+/// Turn an engine error from opening `db_path` into the adapter's error, and
+/// say what to do when the store's storage version explains it.
 ///
 /// lbug 0.23 accepts every storage version from 40 up, but it cannot read
 /// every store written by lbug 0.14: 0.14 and 0.15+ both stamp version 40,
 /// yet 0.15+ reads one more catalog section (`graphs`) that 0.14 never wrote,
 /// without gating it on the storage version. It parses whatever bytes follow
 /// the 0.14 catalog in its last page; 0.14 does not zero them, so a store
-/// whose writer left stale memory there fails, typically with
-/// `std::bad_alloc` (SDK-1694 O12). Nothing on disk is changed by the failed
-/// open. The engine's
-/// own message says nothing useful, so when the header carries an older
-/// storage version the error says what to do.
+/// whose writer left stale memory there fails while its catalog is read,
+/// before anything is written: typically `std::bad_alloc` or
+/// `basic_string::_M_replace_aux`, also "Reading past the end of the file" or
+/// an internal assertion (SDK-1694 O12).
+///
+/// The guidance is only added when the version can be the cause:
+/// - an engine `IO exception` (the file lock another process holds, a
+///   permission error, ...) is about the file, not its format, so it is
+///   passed through untouched whatever the version;
+/// - version 40 gets the 0.14 explanation and the rebuild advice; any other
+///   failure of such a store is a catalog-read failure, which leaves the store
+///   as it was;
+/// - another version below [`LBUG_STORAGE_VERSION`] gets the rebuild advice,
+///   without claims about the cause or the file;
+/// - a version above it was written by a newer Ladybug, which no rebuild of
+///   this build fixes.
 fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBError {
+    let engine_error = engine_error.to_string();
     let base = format!("Failed to create database: {engine_error}");
-    match read_store_storage_version(std::path::Path::new(db_path)) {
-        Some(version) if version != LBUG_STORAGE_VERSION => {
-            GraphDBError::InitializationError(format!(
-                "{base}. The graph store at {db_path} has storage version {version}, \
-                 written by an older Ladybug; this build links lbug 0.23.0 (storage \
-                 version {LBUG_STORAGE_VERSION}), which cannot read some stores written \
-                 by lbug 0.14 (cognee-rs releases before the lbug 0.23.0 upgrade), \
-                 this one included. The store was not modified. Rebuild the graph: delete {db_path} (and \
-                 {db_path}.wal if present) and run cognify again on its datasets. See \
-                 docs/build/lbug-rebuilds.md, \"Storage version\"."
-            ))
-        }
-        _ => GraphDBError::InitializationError(base),
+    if engine_error.contains("IO exception") {
+        return GraphDBError::InitializationError(base);
     }
+    let engine = lbug::VERSION;
+    let current = LBUG_STORAGE_VERSION;
+    let rebuild = format!(
+        "Rebuild the graph: delete {db_path} (and {db_path}.wal if present) and run \
+         cognify again on its datasets. See {LBUG_014_STORES_DOC}"
+    );
+    let message = match read_store_storage_version(std::path::Path::new(db_path)) {
+        Some(STORAGE_VERSION_LBUG_0_14) => format!(
+            "{base}. The graph store at {db_path} has storage version \
+             {STORAGE_VERSION_LBUG_0_14}: it was written by lbug 0.12-0.16, as cognee-rs \
+             releases before the lbug {engine} upgrade wrote it with lbug 0.14. This \
+             build links lbug {engine} (storage version {current}), which cannot read \
+             some stores written by lbug 0.14. The engine failed while reading the \
+             store's catalog, before writing anything, so the store was not modified. \
+             {rebuild}"
+        ),
+        Some(version) if version < current => format!(
+            "{base}. The graph store at {db_path} has storage version {version}, \
+             written by an older Ladybug than this build's lbug {engine} (storage \
+             version {current}). If cognee wrote it, {}",
+            rebuild.replacen("Rebuild", "rebuild", 1)
+        ),
+        Some(version) if version > current => format!(
+            "{base}. The graph store at {db_path} has storage version {version}, \
+             written by a newer Ladybug than this build's lbug {engine} (storage \
+             version {current}). Upgrade cognee, or open the store with a build that \
+             links a Ladybug that writes storage version {version}."
+        ),
+        _ => base,
+    };
+    GraphDBError::InitializationError(message)
 }
 
 cognee_config_core::config_section! {
@@ -2993,6 +3035,86 @@ mod tests {
     use serial_test::serial;
     use tempfile::TempDir;
     use tokio::task::JoinSet;
+
+    /// The message `open_error` builds for a store whose header carries
+    /// `version` (no header when `None`), given the engine's `engine_error`.
+    fn open_error_for(version: Option<u64>, engine_error: &str) -> String {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("graph");
+        if let Some(version) = version {
+            let mut header = b"LBUG".to_vec();
+            header.extend_from_slice(&version.to_le_bytes());
+            header.resize(4096, 0);
+            std::fs::write(&path, header).unwrap();
+        }
+        match open_error(path.to_str().unwrap(), engine_error) {
+            GraphDBError::InitializationError(message) => message,
+            other => panic!("expected InitializationError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_error_explains_a_0_14_store_that_fails_its_catalog_read() {
+        let message = open_error_for(Some(40), "std::bad_alloc");
+        assert!(message.starts_with("Failed to create database: std::bad_alloc. "));
+        for needle in [
+            "has storage version 40",
+            "some stores written by lbug 0.14",
+            "the store was not modified",
+            "run cognify again",
+            LBUG_014_STORES_DOC,
+            lbug::VERSION,
+        ] {
+            assert!(message.contains(needle), "missing {needle:?}: {message}");
+        }
+        assert!(!message.contains("this one included"), "{message}");
+    }
+
+    #[test]
+    fn open_error_passes_io_errors_through_whatever_the_version() {
+        let lock = "IO exception: Could not set lock on file : /x/graph (Lock is held by \
+                    PID 42) (Error: Resource temporarily unavailable)";
+        for version in [Some(40), Some(47), Some(54), None] {
+            assert_eq!(
+                open_error_for(version, lock),
+                format!("Failed to create database: {lock}"),
+                "version {version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_error_advises_a_rebuild_for_other_older_versions_without_claims() {
+        let message = open_error_for(Some(47), "Runtime exception: something");
+        assert!(message.contains("has storage version 47"), "{message}");
+        assert!(message.contains("older Ladybug"), "{message}");
+        assert!(message.contains("run cognify again"), "{message}");
+        assert!(!message.contains("not modified"), "{message}");
+        assert!(!message.contains("lbug 0.14"), "{message}");
+    }
+
+    #[test]
+    fn open_error_names_a_newer_engine_without_delete_advice() {
+        let message = open_error_for(
+            Some(LBUG_STORAGE_VERSION + 1),
+            "Runtime exception: Trying to read a database file with a different version.",
+        );
+        assert!(message.contains("newer Ladybug"), "{message}");
+        assert!(message.contains("Upgrade cognee"), "{message}");
+        assert!(!message.contains("older"), "{message}");
+        assert!(!message.contains("delete"), "{message}");
+    }
+
+    #[test]
+    fn open_error_adds_nothing_for_the_current_version_or_no_header() {
+        for version in [Some(LBUG_STORAGE_VERSION), None] {
+            assert_eq!(
+                open_error_for(version, "boom"),
+                "Failed to create database: boom",
+                "version {version:?}"
+            );
+        }
+    }
 
     /// Simple test node for testing batch operations
     #[derive(Debug, Clone, Serialize)]

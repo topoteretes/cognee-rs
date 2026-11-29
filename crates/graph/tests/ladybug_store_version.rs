@@ -60,6 +60,19 @@ async fn the_storage_version_constant_matches_what_the_linked_engine_writes() {
         Some(LBUG_STORAGE_VERSION),
         "bump LBUG_STORAGE_VERSION (and the docs) together with the lbug pin"
     );
+    assert_eq!(LBUG_STORAGE_VERSION, lbug::get_storage_version());
+}
+
+/// The engine version the error messages and docs name is the pinned one.
+#[test]
+fn the_linked_engine_is_the_pinned_lbug() {
+    let manifest = include_str!("../../../Cargo.toml");
+    assert!(
+        manifest.contains(&format!("lbug = {{ version = \"={}\"", lbug::VERSION))
+            || manifest.contains(&format!("lbug = \"={}\"", lbug::VERSION)),
+        "the workspace must pin lbug exactly to the linked {}",
+        lbug::VERSION
+    );
 }
 
 #[test]
@@ -156,4 +169,126 @@ async fn a_0_14_store_with_a_stale_catalog_tail_is_a_clean_actionable_error() {
     }
     let fresh = LadybugAdapter::new(path_str).await.unwrap();
     fresh.close().await.unwrap();
+}
+
+/// Env var naming the store the re-executed test binary holds open in
+/// `lock_holder_child` (a test-only process boundary, not a setting).
+const LOCK_HOLDER_PATH: &str = "COGNEE_TEST_LADYBUG_LOCK_HOLDER_PATH";
+
+/// Not a test of its own: the child process of
+/// `a_store_locked_by_another_process_gets_no_rebuild_advice`. It opens the
+/// store (taking lbug's POSIX file lock), says so, and holds it until its
+/// stdin closes.
+#[tokio::test]
+#[ignore = "child process of a_store_locked_by_another_process_gets_no_rebuild_advice"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn lock_holder_child() {
+    let Ok(path) = std::env::var(LOCK_HOLDER_PATH) else {
+        return;
+    };
+    let adapter = LadybugAdapter::new(&path).await.unwrap();
+    println!("LOCKED");
+    let mut sink = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut sink).unwrap();
+    adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    // A healthy version-40 store another process has open: the refusal is
+    // the file lock, and the store must not be called broken.
+    let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
+    let path_str = path.to_str().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_holder_child", "--ignored", "--nocapture"])
+        .env(LOCK_HOLDER_PATH, path_str)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut locked = false;
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 {
+        if line.contains("LOCKED") {
+            locked = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(locked, "the child process never opened the store");
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(STORAGE_VERSION_0_14),
+        "the store must still carry version 40 while the child holds it"
+    );
+
+    let result = LadybugAdapter::new(path_str).await;
+    drop(child.stdin.take());
+    // Keep reading, so the child's closing output never hits a closed pipe.
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "the child process failed: {rest}"
+    );
+
+    let err = match result {
+        Ok(_) => panic!("a store another process holds must not open"),
+        Err(e) => e,
+    };
+    let GraphDBError::InitializationError(message) = &err else {
+        panic!("expected InitializationError, got {err:?}");
+    };
+    eprintln!("open error: {message}");
+    assert!(message.contains("Could not set lock"), "{message}");
+    for wrong in ["delete", "cognify", "lbug 0.14", "storage version"] {
+        assert!(
+            !message.contains(wrong),
+            "a lock error must not carry {wrong:?}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_store_from_a_newer_engine_is_named_as_such_without_delete_advice() {
+    // A current store with its header bumped one storage version past this
+    // engine, as a newer Ladybug would leave it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    let path_str = path.to_str().unwrap();
+    let adapter = LadybugAdapter::new(path_str).await.unwrap();
+    adapter.initialize().await.unwrap();
+    adapter.close().await.unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4..12].copy_from_slice(&(LBUG_STORAGE_VERSION + 1).to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = match LadybugAdapter::new(path_str).await {
+        Ok(_) => panic!("lbug must refuse a storage version it does not know"),
+        Err(e) => e,
+    };
+    let GraphDBError::InitializationError(message) = &err else {
+        panic!("expected InitializationError, got {err:?}");
+    };
+    eprintln!("open error: {message}");
+    assert!(message.contains("newer Ladybug"), "{message}");
+    assert!(message.contains("Upgrade cognee"), "{message}");
+    for wrong in ["older", "delete", "lbug 0.14"] {
+        assert!(
+            !message.contains(wrong),
+            "must not say {wrong:?}: {message}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "the store must be untouched"
+    );
 }
