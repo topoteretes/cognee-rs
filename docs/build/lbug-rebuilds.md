@@ -322,27 +322,8 @@ header in place on its first checkpoint, after which older engines cannot open
 it. Bump `lbug` together with Python cognee's `ladybug` pin (and its
 `ladybug_version_mapping`), never alone.
 
-**Stores written by lbug 0.14 (SDK-1694 O12).** 0.23.0 accepts storage
-version 40, which lbug 0.12–0.16 all stamp, but it cannot read every store
-0.14 wrote. From 0.15 on, `Catalog::deserialize` reads one more catalog set,
-`graphs`, unconditionally (lbug 0.23.0 `src/catalog/catalog.cpp:970`); 0.14's
-`Catalog::serialize` ends at `internalFunctions`
-(lbug 0.14.1 `src/catalog/catalog.cpp:594-604`). 0.23 therefore parses the
-bytes after the 0.14 catalog as a `graphs` set. 0.14 does not zero the rest of
-the catalog page: a store written by a fresh process has zeros there, reads as
-an empty set and opens (and is upgraded); one written by a process that had
-used that memory before carries stale bytes, and the open throws, as a rule
-`std::bad_alloc` from `CatalogEntry::deserialize`. lbug 0.15.3 fails on the
-same stores, so this is not a 0.23 regression. The adapter cannot repair it
-without parsing the 0.14 catalog, so `LadybugAdapter::new` reports it: when
-the engine refuses a store whose header carries another storage version than
-`LBUG_STORAGE_VERSION`, the `InitializationError` names the version, says the
-store was not modified, and says to delete it and run `cognify` again. That is
-the supported upgrade path for any store an earlier release wrote, which the
-REL-property corruption of 0.14.1 already requires. The fixtures and tests are
-in `crates/graph/tests/ladybug_store_version.rs`; when `lbug` is bumped,
-re-check them (a fixed engine makes the stale-tail test fail on purpose) and
-`LBUG_STORAGE_VERSION`.
+Stores written by lbug 0.14 are a special case; see
+[Stores written by lbug 0.14](#stores-written-by-lbug-014).
 
 **Toolchain and runtime.** 0.23.0 needs a C++ standard library with
 `<format>`: libstdc++ 13 (GCC 13+) on Linux. That holds for the prebuilt too,
@@ -351,3 +332,57 @@ because the crate's own C++ bridge includes `lbug.hpp`, which includes
 `ladybug` feature. Unlike 0.14.1 the engine also links OpenSSL 3 (`libssl`,
 `libcrypto`) dynamically, and `libatomic` on Linux. A source build additionally
 needs OpenSSL 3 headers and a Python 3 interpreter.
+
+## Stores written by lbug 0.14
+
+(SDK-1694 O12.) lbug 0.23.0 accepts storage version 40, which lbug 0.12–0.16
+all stamp, but it cannot read every store 0.14 wrote. From 0.15 on,
+`Catalog::deserialize` reads one more catalog set, `graphs`, unconditionally
+(lbug 0.23.0 `src/catalog/catalog.cpp:970`); 0.14's `Catalog::serialize` ends
+at `internalFunctions` (lbug 0.14.1 `src/catalog/catalog.cpp:594-604`). 0.23
+therefore parses the bytes after the 0.14 catalog as a `graphs` set. 0.14 does
+not zero the rest of the catalog page:
+
+- **Zeros there** (a store written by a fresh process): the set reads as
+  empty, the store opens, and its header is rewritten to storage version 53 at
+  the first checkpoint.
+- **Stale bytes there** (a store written by a process that had used that
+  memory before): the open fails while the catalog is read, before anything is
+  written, and the store is left as it was. The engine error is typically
+  `std::bad_alloc` or `basic_string::_M_replace_aux`, also "Reading past the
+  end of the file" or an internal assertion (`UNREACHABLE_CODE`). Of 318 real
+  0.14 stores left by earlier C API smoke runs, 166 opened and 152 failed this
+  way. The engine message varies, so match on the adapter's text instead:
+  "has storage version 40".
+- **Rarer outcomes with stale bytes**: the bytes can also parse as a valid set,
+  and the store then opens silently with phantom catalog entries that persist
+  after the upgrade; or a length read from them makes the engine allocate
+  without bound until the process is killed for running out of memory (10 of
+  3,000 fuzzed tails between them). PLACEHOLDER (depends on whether
+  version-40 stores are refused up front): how cognee guards against these.
+
+lbug 0.15.3 fails on the same stores, so this is not a 0.23 regression, and
+the adapter cannot repair a store without parsing the 0.14 catalog. When the
+engine refuses a store, `LadybugAdapter::new` explains it by the header's
+storage version:
+
+- **40**: the `InitializationError` says the store was written by lbug
+  0.12–0.16 (cognee-rs wrote it with 0.14), that the engine failed reading its
+  catalog so the store was not modified, and to delete it and run `cognify`
+  again, linking here.
+- **41–52**: an older Ladybug wrote it; if cognee did, rebuild it the same way.
+- **above 53**: a newer Ladybug wrote it; upgrade cognee or use a build that
+  links a matching Ladybug. No delete advice.
+- An engine `IO exception` (for example the file lock another process holds)
+  is reported as is, whatever the version.
+
+**Upgrade path:** there is no in-place migration and no export from 0.14 here.
+Delete each Ladybug store an earlier release wrote (the graph file and its
+`.wal`) and run `cognify` again on its datasets, which the REL-property
+corruption of 0.14.1 already requires. Only the Ladybug graph provider is
+affected; Postgres graphs are not.
+
+The fixtures and tests are in `crates/graph/tests/ladybug_store_version.rs`.
+When `lbug` is bumped, re-check them (a fixed engine makes the stale-tail test
+fail on purpose), `LBUG_STORAGE_VERSION` (tested against
+`lbug::get_storage_version()`) and this section.
