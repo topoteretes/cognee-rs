@@ -124,9 +124,30 @@ echo "================================================================"
 
 echo ""
 echo "--- Running: sdk_config_smoke (set/get round-trip, error codes, rebuild-on-change) ---"
-MOCK_EMBEDDING=true \
+# The example puts its Ladybug graph in a fresh mkdtemp(3) dir under $TMPDIR
+# and removes it at exit; it used to share the fixed /tmp/smoke-graph with
+# every other run on the machine (SDK-1694 O12). Run it with a private TMPDIR
+# and check both halves: the store went there (the example asserts that), the
+# dir is empty again afterwards, and the old fixed path was not touched.
+CONFIG_SMOKE_TMP="$(mktemp -d)"
+LEGACY_GRAPH=/tmp/smoke-graph
+legacy_before="$(stat -c '%Y %s' "$LEGACY_GRAPH" 2>/dev/null || echo absent)"
+TMPDIR="$CONFIG_SMOKE_TMP" \
+    MOCK_EMBEDDING=true \
     COGNEE_TRACING_ENABLED="" \
     "$BUILD_DIR/examples/sdk_config_smoke"
+if [ -n "$(ls -A "$CONFIG_SMOKE_TMP")" ]; then
+    echo "FAIL: sdk_config_smoke left files behind in its TMPDIR:" >&2
+    ls -lA "$CONFIG_SMOKE_TMP" >&2
+    exit 1
+fi
+rmdir "$CONFIG_SMOKE_TMP"
+legacy_after="$(stat -c '%Y %s' "$LEGACY_GRAPH" 2>/dev/null || echo absent)"
+if [ "$legacy_before" != "$legacy_after" ]; then
+    echo "FAIL: sdk_config_smoke touched the old shared path $LEGACY_GRAPH" >&2
+    exit 1
+fi
+echo "sdk_config_smoke: per-run graph dir created and removed; $LEGACY_GRAPH untouched  OK"
 
 echo ""
 echo "================================================================"

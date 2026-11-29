@@ -2674,6 +2674,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The C API config smoke test uses a graph path of its own (SDK-1694, stage
+  O12).** `capi/examples/sdk_config_smoke.c` opened its Ladybug graph at the
+  fixed `/tmp/smoke-graph` and never removed it, so every run, branch and user
+  on a machine shared one store: a store an lbug 0.14 build had left there
+  made the warm fail under lbug 0.23 (`CG_ERR_COMPONENT`). It now opens the
+  graph in a fresh `mkdtemp(3)` directory under `$TMPDIR` and removes it at
+  exit, and `capi/scripts/check.sh` checks that the run left nothing behind
+  and did not touch `/tmp/smoke-graph`.
+
 - **Code graph: `-0` and quoted values read and print as in Python
   (SDK-1703).** A bare `-0` number in an enola snapshot (`facts.jsonl`,
   `receipt.json`, `insights.json`, `flows.json`) is now the integer `0`, as
