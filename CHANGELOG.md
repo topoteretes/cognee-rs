@@ -2688,14 +2688,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The C API config smoke test uses a graph path of its own (SDK-1694, stage
+- **The C API smoke tests use per-run state of their own (SDK-1694, stage
   O12).** `capi/examples/sdk_config_smoke.c` opened its Ladybug graph at the
   fixed `/tmp/smoke-graph` and never removed it, so every run, branch and user
   on a machine shared one store: a store an lbug 0.14 build had left there
-  made the warm fail under lbug 0.23 (`CG_ERR_COMPONENT`). It now opens the
-  graph in a fresh `mkdtemp(3)` directory under `$TMPDIR` and removes it at
-  exit, and `capi/scripts/check.sh` checks that the run left nothing behind
-  and did not touch `/tmp/smoke-graph`.
+  made the warm fail under lbug 0.23 (`CG_ERR_COMPONENT`). `example_sdk_add`,
+  `sdk_retrieval_smoke` and `sdk_handle_smoke` used pid-named
+  `/tmp/cg_smoke_*` dirs they never removed, which a recycled pid reuses, and
+  `capi/scripts/check.sh` kept the other smokes' runtime in
+  `capi/build/cognee-runtime` across runs. The examples now create their
+  stores in a fresh `mkdtemp(3)` directory under `$TMPDIR` and remove it at
+  exit (`capi/examples/smoke_tmpdir.h`, POSIX only), and `check.sh` runs them
+  with a private `TMPDIR` and runtime dir removed on exit, fails if an example
+  leaves anything behind or hard-codes a `/tmp` path, and checks that
+  `/tmp/smoke-graph` was not touched. Existing `/tmp/cg_smoke_*` dirs and
+  `/tmp/smoke-graph` from earlier runs are not removed; delete them by hand.
 
 - **Code graph: `-0` and quoted values read and print as in Python
   (SDK-1703).** A bare `-0` number in an enola snapshot (`facts.jsonl`,

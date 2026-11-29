@@ -41,17 +41,13 @@
  * Exit codes: 0 = all assertions passed, 1 = at least one failure.
  */
 
-/* mkdtemp(3) and nftw(3) are POSIX.1-2008 / XSI; ask for them explicitly so
- * a strict -std=c99 build still declares them. */
-#define _XOPEN_SOURCE 700
+/* First: it sets _XOPEN_SOURCE for the system headers. */
+#include "smoke_tmpdir.h"
 
-#include <errno.h>
-#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include "cognee_sdk.h"
 
@@ -111,59 +107,8 @@ static void assert_json_not_contains(const char* json,
     }
 }
 
-/* ── Per-run graph directory ──────────────────────────────────────────────── */
-
-/* The mkdtemp(3) directory this run's graph lives in; empty until created,
- * and again once removed, so cleanup_run_dir() is idempotent. */
-static char g_run_dir[512] = "";
-
-static int remove_entry(const char* path, const struct stat* sb, int flag,
-                        struct FTW* ftw)
-{
-    (void)sb;
-    (void)flag;
-    (void)ftw;
-    return remove(path);
-}
-
-/** Remove the per-run directory and everything in it. 0 on success. */
-static int cleanup_run_dir(void)
-{
-    if (g_run_dir[0] == '\0') return 0;
-    /* FTW_DEPTH visits a directory's entries before the directory itself;
-     * FTW_PHYS never follows a symlink out of the tree. */
-    int rc = nftw(g_run_dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
-    if (rc != 0) {
-        fprintf(stderr, "cleanup: could not remove %s: %s\n", g_run_dir,
-                strerror(errno));
-        return rc;
-    }
-    g_run_dir[0] = '\0';
-    return 0;
-}
-
-/** atexit(3) fallback, so an early return still removes the directory. */
-static void cleanup_run_dir_at_exit(void)
-{
-    (void)cleanup_run_dir();
-}
-
-/** Create this run's directory under $TMPDIR (or /tmp). 0 on success. */
-static int create_run_dir(void)
-{
-    const char* tmp = getenv("TMPDIR");
-    if (!tmp || tmp[0] == '\0') tmp = "/tmp";
-    int n = snprintf(g_run_dir, sizeof(g_run_dir), "%s/cg_smoke_config_XXXXXX",
-                     tmp);
-    if (n < 0 || (size_t)n >= sizeof(g_run_dir) || !mkdtemp(g_run_dir)) {
-        fprintf(stderr, "could not create a temp dir under %s: %s\n", tmp,
-                strerror(errno));
-        g_run_dir[0] = '\0';
-        return -1;
-    }
-    atexit(cleanup_run_dir_at_exit);
-    return 0;
-}
+/* The mkdtemp(3) directory this run's graph lives in (see smoke_tmpdir.h). */
+static char g_run_dir[SMOKE_TMPDIR_PATH_MAX] = "";
 
 /** Run cg_sdk_warm through the waiter, return the error code. */
 static CgErrorCode warm_sdk(CgSdk* sdk)
@@ -181,7 +126,7 @@ static CgErrorCode warm_sdk(CgSdk* sdk)
 int main(void)
 {
     /* ── Per-run graph directory (before anything can open a store) ─────── */
-    if (create_run_dir() != 0) return 1;
+    if (smoke_tmpdir_create("config", g_run_dir, sizeof(g_run_dir)) != 0) return 1;
     char graph_path[600];
     snprintf(graph_path, sizeof(graph_path), "%s/graph", g_run_dir);
     printf("graph_file_path = %s\n", graph_path);
@@ -317,7 +262,7 @@ int main(void)
     /* ── Test 7: cg_sdk_config_set_graph_db_config bulk setter ──────────── */
     printf("=== Test 7: cg_sdk_config_set_graph_db_config bulk setter ===\n");
 
-    /* The path is this run's own (see create_run_dir), never a fixed one. */
+    /* The path is this run's own (see smoke_tmpdir.h), never a fixed one. */
     char graph_cfg[1024];
     snprintf(graph_cfg, sizeof(graph_cfg),
              "{"
@@ -469,7 +414,8 @@ int main(void)
 
     /* Remove the per-run directory now, so a failure to do so is reported
      * (the atexit fallback cannot change the exit code). */
-    ASSERT(cleanup_run_dir() == 0, "the per-run graph directory must be removable");
+    ASSERT(smoke_tmpdir_remove(g_run_dir) == 0,
+           "the per-run graph directory must be removable");
 
     /* ── Result ──────────────────────────────────────────────────────────── */
     if (g_failures == 0) {

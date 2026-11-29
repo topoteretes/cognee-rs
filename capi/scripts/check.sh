@@ -81,13 +81,67 @@ for example in "${EXAMPLES[@]}"; do
     "$BUILD_DIR/examples/$example"
 done
 
-# Redirect SDK runtime artifacts into the build dir so that .cognee_system/,
-# .data_storage/, and cognee.db never appear as untracked files in the repo root.
-RUNTIME_DIR="$BUILD_DIR/cognee-runtime"
+# Every run of the SDK smoke tests starts from fresh state, removed again at
+# exit (on failure too, via the trap). Stores kept between runs -- the old
+# $BUILD_DIR/cognee-runtime, a fixed /tmp/smoke-graph, pid-named /tmp dirs --
+# outlive Ladybug upgrades and pid reuse, and a store an older Ladybug left
+# behind makes a warm fail (SDK-1694 O12).
+#
+#   $SMOKE_ROOT/cognee-runtime  the SDK runtime env below (this script's own;
+#                               also keeps .cognee_system/, .data_storage/ and
+#                               cognee.db out of the repo root);
+#   $SMOKE_ROOT/tmp             TMPDIR for the examples: the ones that open
+#                               stores make their own mkdtemp(3) dirs here
+#                               (examples/smoke_tmpdir.h) and must remove them,
+#                               which assert_smokes_left_nothing checks.
+rm -rf "$BUILD_DIR/cognee-runtime" # the pre-O12 shared runtime dir
+SMOKE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cg_capi_check.XXXXXX")"
+trap 'rm -rf "$SMOKE_ROOT"' EXIT
+SMOKE_TMPDIR="$SMOKE_ROOT/tmp"
+mkdir -p "$SMOKE_TMPDIR"
+ORIG_TMPDIR="${TMPDIR-}"
+export TMPDIR="$SMOKE_TMPDIR"
+RUNTIME_DIR="$SMOKE_ROOT/cognee-runtime"
 mkdir -p "$RUNTIME_DIR"
 export COGNEE_SYSTEM_ROOT_DIRECTORY="$RUNTIME_DIR/.cognee_system"
 export COGNEE_DATA_ROOT_DIRECTORY="$RUNTIME_DIR/.data_storage"
 export DATABASE_URL="sqlite:$RUNTIME_DIR/cognee.db?mode=rwc"
+
+# No example may name a fixed /tmp path any more; they take $TMPDIR through
+# smoke_tmpdir.h.
+if grep -n '"/tmp/' "$CAPI_DIR"/examples/*.c; then
+    echo "FAIL: a C example hard-codes a /tmp path (use smoke_tmpdir.h)" >&2
+    exit 1
+fi
+
+# The old shared graph path. A fingerprint that never fails: the file may be
+# absent, or another user's and unreadable, and that must not fail the check.
+LEGACY_GRAPH=/tmp/smoke-graph
+fingerprint() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        printf '%s | %s\n' \
+            "$(ls -ldn "$1" 2>/dev/null || echo unlisted)" \
+            "$( (cksum <"$1") 2>/dev/null || echo unreadable)"
+    else
+        echo absent
+    fi
+}
+LEGACY_BEFORE="$(fingerprint "$LEGACY_GRAPH")"
+
+# Run after the last smoke test that uses $TMPDIR: every example removed its
+# own mkdtemp(3) dir, and none touched the old shared graph path.
+assert_smokes_left_nothing() {
+    if [ -n "$(ls -A "$SMOKE_TMPDIR")" ]; then
+        echo "FAIL: the smoke tests left files behind in their TMPDIR:" >&2
+        ls -lA "$SMOKE_TMPDIR" >&2
+        exit 1
+    fi
+    if [ "$LEGACY_BEFORE" != "$(fingerprint "$LEGACY_GRAPH")" ]; then
+        echo "FAIL: a smoke test touched the old shared path $LEGACY_GRAPH" >&2
+        exit 1
+    fi
+    echo "smoke tests: every per-run dir removed; $LEGACY_GRAPH untouched  OK"
+}
 
 echo ""
 echo "================================================================"
@@ -124,30 +178,9 @@ echo "================================================================"
 
 echo ""
 echo "--- Running: sdk_config_smoke (set/get round-trip, error codes, rebuild-on-change) ---"
-# The example puts its Ladybug graph in a fresh mkdtemp(3) dir under $TMPDIR
-# and removes it at exit; it used to share the fixed /tmp/smoke-graph with
-# every other run on the machine (SDK-1694 O12). Run it with a private TMPDIR
-# and check both halves: the store went there (the example asserts that), the
-# dir is empty again afterwards, and the old fixed path was not touched.
-CONFIG_SMOKE_TMP="$(mktemp -d)"
-LEGACY_GRAPH=/tmp/smoke-graph
-legacy_before="$(stat -c '%Y %s' "$LEGACY_GRAPH" 2>/dev/null || echo absent)"
-TMPDIR="$CONFIG_SMOKE_TMP" \
-    MOCK_EMBEDDING=true \
+MOCK_EMBEDDING=true \
     COGNEE_TRACING_ENABLED="" \
     "$BUILD_DIR/examples/sdk_config_smoke"
-if [ -n "$(ls -A "$CONFIG_SMOKE_TMP")" ]; then
-    echo "FAIL: sdk_config_smoke left files behind in its TMPDIR:" >&2
-    ls -lA "$CONFIG_SMOKE_TMP" >&2
-    exit 1
-fi
-rmdir "$CONFIG_SMOKE_TMP"
-legacy_after="$(stat -c '%Y %s' "$LEGACY_GRAPH" 2>/dev/null || echo absent)"
-if [ "$legacy_before" != "$legacy_after" ]; then
-    echo "FAIL: sdk_config_smoke touched the old shared path $LEGACY_GRAPH" >&2
-    exit 1
-fi
-echo "sdk_config_smoke: per-run graph dir created and removed; $LEGACY_GRAPH untouched  OK"
 
 echo ""
 echo "================================================================"
@@ -248,6 +281,11 @@ if [ "$SUPPRESSED_OUT" != "not_armed" ]; then
     exit 1
 fi
 echo "  policy suppression OK"
+
+echo ""
+assert_smokes_left_nothing
+# The builds and the panic smoke below use the caller's TMPDIR again.
+if [ -n "$ORIG_TMPDIR" ]; then export TMPDIR="$ORIG_TMPDIR"; else unset TMPDIR; fi
 
 echo ""
 echo "================================================================"
