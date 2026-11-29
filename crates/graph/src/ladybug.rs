@@ -24,6 +24,61 @@ use tracing::{Span, instrument};
 /// graphs.
 pub const DEFAULT_MAX_DB_SIZE: u64 = 1024 * 1024 * 1024;
 
+/// The on-disk storage version the linked engine (lbug 0.23.0) writes into a
+/// store's header. Keep it in step with the `lbug` pin; the
+/// `ladybug_store_version` test fails if the two drift apart.
+pub const LBUG_STORAGE_VERSION: u64 = 53;
+
+/// Read the storage version from the header of the Ladybug store at `path`.
+///
+/// A store begins with the magic bytes `LBUG` and then its storage version as
+/// a little-endian `u64` (lbug `DatabaseHeader::serialize`). `None` when the
+/// path holds no such header: it does not exist yet, is not a regular file, is
+/// too short, or is not a Ladybug store.
+pub fn read_store_storage_version(path: &std::path::Path) -> Option<u64> {
+    use std::io::Read;
+    let mut header = [0u8; 12];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"LBUG" {
+        return None;
+    }
+    let mut version = [0u8; 8];
+    version.copy_from_slice(&header[4..12]);
+    Some(u64::from_le_bytes(version))
+}
+
+/// Turn an engine error from opening `db_path` into the adapter's error,
+/// naming the way out when the store was written by an older Ladybug.
+///
+/// lbug 0.23 accepts every storage version from 40 up, but it cannot read
+/// every store written by lbug 0.14: 0.14 and 0.15+ both stamp version 40,
+/// yet 0.15+ reads one more catalog section (`graphs`) that 0.14 never wrote,
+/// without gating it on the storage version. It parses whatever bytes follow
+/// the 0.14 catalog in its last page; 0.14 does not zero them, so a store
+/// whose writer left stale memory there fails, typically with
+/// `std::bad_alloc` (SDK-1694 O12). Nothing on disk is changed by the failed
+/// open. The engine's
+/// own message says nothing useful, so when the header carries an older
+/// storage version the error says what to do.
+fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBError {
+    let base = format!("Failed to create database: {engine_error}");
+    match read_store_storage_version(std::path::Path::new(db_path)) {
+        Some(version) if version != LBUG_STORAGE_VERSION => {
+            GraphDBError::InitializationError(format!(
+                "{base}. The graph store at {db_path} has storage version {version}, \
+                 written by an older Ladybug; this build links lbug 0.23.0 (storage \
+                 version {LBUG_STORAGE_VERSION}), which cannot read some stores written \
+                 by lbug 0.14 (cognee-rs releases before the lbug 0.23.0 upgrade), \
+                 this one included. The store was not modified. Rebuild the graph: delete {db_path} (and \
+                 {db_path}.wal if present) and run cognify again on its datasets. See \
+                 docs/build/lbug-rebuilds.md, \"Storage version\"."
+            ))
+        }
+        _ => GraphDBError::InitializationError(base),
+    }
+}
+
 cognee_config_core::config_section! {
     /// The embedded Ladybug (Kuzu) graph database. Registered by the Ladybug
     /// graph factory, so these settings exist only in builds with the
@@ -299,9 +354,7 @@ impl LadybugAdapter {
             )?)
         };
         let config = SystemConfig::default().max_db_size(max_db_size);
-        let db = Database::new(db_path, config).map_err(|e| {
-            GraphDBError::InitializationError(format!("Failed to create database: {e}"))
-        })?;
+        let db = Database::new(db_path, config).map_err(|e| open_error(db_path, e))?;
 
         Ok(Self {
             db_path: db_path.to_string(),

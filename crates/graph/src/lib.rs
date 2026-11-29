@@ -62,7 +62,10 @@ pub use traits::{
 pub use types::{EdgeData, GraphEdge, GraphNode, NodeData, parse_audit_timestamp};
 
 #[cfg(feature = "ladybug")]
-pub use ladybug::{DEFAULT_MAX_DB_SIZE, LadybugAdapter, LadybugConfig};
+pub use ladybug::{
+    DEFAULT_MAX_DB_SIZE, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugConfig,
+    read_store_storage_version,
+};
 
 #[cfg(feature = "postgres")]
 pub use pg_graph_adapter::PgGraphAdapter;

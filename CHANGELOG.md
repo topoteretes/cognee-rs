@@ -105,9 +105,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Stores written by 0.14 are not repaired.** Corrupted edge names stay
     wrong after the upgrade; rebuild (re-cognify) any Ladybug store that was
     written by an earlier release.
-  - **One-way storage upgrade.** 0.23.0 opens older stores in place and
-    rewrites their header to storage code 53 at the first checkpoint, after
-    which earlier releases (and any Ladybug before 0.23) cannot open them.
+  - **One-way storage upgrade, and not every 0.14 store opens.** 0.23.0
+    opens a store it can read in place and rewrites its header to storage
+    code 53 at the first checkpoint, after which earlier releases (and any
+    Ladybug before 0.23) cannot open it. It cannot read every store written
+    by 0.14 (SDK-1694, stage O12): 0.14 and 0.15+ both stamp storage version
+    40, but 0.15+ also reads a catalog section (`graphs`) that 0.14 never
+    wrote, and parses whatever bytes follow the 0.14 catalog. 0.14 did not
+    zero them: a process that had used that memory before (the C API smoke
+    test, which opens SQLite first, did) left stale bytes there, and 0.23
+    then fails to open the store (`std::bad_alloc`). Whether a given store opens depends on
+    those bytes, not on its size or contents. Such a store now fails with an
+    error naming its storage version and the fix instead of the bare engine
+    message, and is left unmodified. **Upgrade path:** there is no in-place
+    migration and no export from 0.14 here; delete each Ladybug store an
+    earlier release wrote (the graph file and its `.wal`) and run `cognify`
+    again on its datasets, which the corrupted edge names above call for
+    anyway. A store that opens is still upgraded in place.
     Python cognee moves to the same Ladybug, 0.23.0; until it does, a store
     written by this release cannot be opened by Python.
   - **Build requirements:** a C++ standard library with `<format>` (GCC 13+
