@@ -724,6 +724,13 @@ config_section! {
         pub abandon_after_seconds: u64 = 1800 => {
             env: ["SESSION_ABANDON_AFTER_SECONDS"], alias: ["session_abandon_after_seconds"], secret: false,
         },
+        /// How many newer sessions of the same user and dataset agent guidance
+        /// may go unused through before recall's `session_context` lane hides
+        /// it (and archives it, on a recall that records context usage). 0
+        /// counts as 1.
+        pub agent_context_unused_sessions: u64 = 20 => {
+            env: ["COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS"], alias: [], secret: false,
+        },
     }
 }
 

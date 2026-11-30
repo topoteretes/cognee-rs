@@ -124,9 +124,27 @@ explicit empty scope list runs no source and returns nothing, as Python's
 Python's message, both lists in Python `repr` form (`Unknown recall scope(s):
 ['foo']. Valid values: ['all', 'auto', ...]`).
 `session_context` returns the session's active guidance block (the lessons
-`improve()` stored) as one entry, `{content, context_profile}`, rendered
-read-only for the `context_profile` option (`qa`, the default, or `agent`);
-it is empty without a session id or stored guidance. `tools` is a valid name
+`improve()` stored) as one entry, `{content, context_profile,
+session_summary}`, rendered for the `context_profile` option (`qa`, the
+default, or `agent`). `session_summary` is the session's latest published
+structured summary (`goal`, `outcome`, `decisions`, `open_items`; see
+`improve` below), or `null`. The entry is returned when a guidance block or a
+summary exists (`content` is `""` with a summary alone), and is empty without
+a session id or either of them. It is read-only unless the
+`record_context_usage` option is set: then the rendered guidance is stamped as
+used (`last_served_at`), but only when the session cache read is the caller's
+own, so a read grant on someone else's session never writes to it.
+`agent` guidance that has gone unused through
+`session.agent_context_unused_sessions` (Python's
+`COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS`, default 20) newer sessions of the same
+user and dataset is hidden: its `last_served_at`, or its `created_at` when it
+was never served, is older than the start of the Nth newest other session in
+the session's dataset (from the session records). A read-only recall only
+hides it; a recording recall also archives it (`expired_at`), and archived
+guidance never renders again. A session without a session record or a
+dataset ages nothing. The caller resolves the cutoff with
+`resolve_unused_guidance_cutoff` into the `unused_guidance_cutoff` option;
+the CLI and the bindings do this themselves. `tools` is a valid name
 that fails with "not supported yet" before any source runs (SDK-1537). The
 `tools_trigger` option (`always` | `on_empty`) is validated, and has no effect
 until the `tools` source exists.
@@ -180,12 +198,13 @@ option is forwarded to the graph search, whose response then keeps its
 context and graph.
 
 The CLI and the bindings expose these options. `cognee-cli recall` takes
-`--scope` (repeatable), `--context-profile`, `--tools-trigger`, `--node-type`,
+`--scope` (repeatable), `--context-profile`, `--record-context-usage`,
+`--tools-trigger`, `--node-type`,
 `--node-name` (repeatable) and `--verbose` (which also prints the graph
 search's response after the items); with `-t CODE`, `--code-query`,
 `--diagram` and `--diagram-out` run the query in the `code` source, as
 Python's command does. The bindings' recall opts take `scope`,
-`contextProfile`, `toolsTrigger`, `nodeType`, `nodeName`,
+`contextProfile`, `recordContextUsage`, `toolsTrigger`, `nodeType`, `nodeName`,
 `nodeNameFilterOperator`, `verbose` and `codeQuery` (the Python binding also
 accepts the snake_case spellings); their `normalizedResults` list the graph
 and code entries in item order. An unknown scope or `tools_trigger`, a
@@ -243,6 +262,30 @@ on an existing dataset. It serialises as Python's `PipelineRunCompleted`
 has `run: null`. `persist_session_qa` that finds no Q&A in any session is
 `already_completed` with reason `no_new_entries` and no run, as Python's
 pre-check reports it.
+
+`distill_sessions` also publishes one structured summary per session
+(`session_summary_v1`, Python's `publish_session_summary`): one LLM call over
+the session's Q&A (the whole session up to 20 rows, else the first 5 and last
+15, each question and answer cut to 1200 characters) with Python's prompt,
+clamped to a 400-character `goal` and `outcome` and at most five `decisions`
+and five `open_items` of 240 characters. The document `# Session summary
+(<session_id>)` plus the summary paragraph is added under the node sets
+`session_summaries` and `session_learnings:<session_id>`, then cognified. Its
+state lives in the session-context row `session_summary:<dataset_id>` (kind
+`session_summary_state`) as `{input_hash, summary, data_id, updated_at}`,
+byte-compatible with Python's: an unchanged session (same sha256 of the
+evidence) is not summarized again; a changed one replaces its document in
+place with `update()`, so a session keeps one summary document (a forgotten
+one is written anew); the document id is stored before the cognify, so a
+retry after a failed cognify updates it instead of adding a second; and
+`summary` is written only after the document landed, so recall never loses
+the previous summary to a failed or running publication. The stage counts
+gain `summaries` (published) and `summaries_failed`; a failed summary errors
+the stage without counting as a failed distillation, and an exhausted LLM
+budget in either stops the loop. Rust gaps: the caps are clamped instead of
+being enforced by validation retries, the session's pinned node set is not
+added (Rust has no session node-set pin), and nothing is published while
+the dataset does not exist yet (Python's scope resolution raises).
 
 Known gaps against Python's stage `run` and status:
 

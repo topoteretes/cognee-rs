@@ -5,6 +5,7 @@ use cognee_llm::Llm;
 use cognee_llm::Message;
 use tracing::debug;
 
+use crate::capture::{CAPTURE_TRACE_FEEDBACK_TIMEOUT, CaptureError, CaptureStore, CaptureTrace};
 use crate::context_entry::SessionContextRow;
 use crate::error::SessionError;
 use crate::feedback;
@@ -29,7 +30,15 @@ pub struct SessionManager {
     /// Automatic feedback analysis (`auto_feedback`, Python's `AUTO_FEEDBACK`).
     /// Defaults to `true`, the setting's default.
     auto_feedback: bool,
+    /// Newer sessions agent guidance may go unused through before recall
+    /// hides it (`session.agent_context_unused_sessions`, Python's
+    /// `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS`).
+    agent_context_unused_sessions: u64,
 }
+
+/// Default of [`SessionManager::agent_context_unused_sessions`] (Python's
+/// `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS` default).
+pub const DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS: u64 = 20;
 
 impl SessionManager {
     /// Maximum Q&A pairs included in completion history.
@@ -44,13 +53,103 @@ impl SessionManager {
             llm: None,
             feedback_llm_timeout: feedback::DEFAULT_FEEDBACK_LLM_TIMEOUT,
             auto_feedback: true,
+            agent_context_unused_sessions: DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS,
         }
+    }
+
+    /// How many newer sessions of the same user and dataset agent guidance
+    /// may go unused through before recall's `session_context` lane hides it
+    /// (`session.agent_context_unused_sessions`; default 20, at least 1).
+    pub fn agent_context_unused_sessions(&self) -> u64 {
+        self.agent_context_unused_sessions.max(1)
+    }
+
+    /// Set [`Self::agent_context_unused_sessions`]; 0 counts as 1, as
+    /// Python's `max(1, …)`.
+    #[must_use]
+    pub fn with_agent_context_unused_sessions(mut self, sessions: u64) -> Self {
+        self.agent_context_unused_sessions = sessions;
+        self
     }
 
     /// Whether the store keeps anything (Python's `is_available`); `false`
     /// while session memory is switched off (`session.caching`).
     pub fn is_available(&self) -> bool {
         self.store.is_available()
+    }
+
+    /// The store's idempotent-capture side (`client_event_id` receipts), when
+    /// it has one — see [`SessionStore::capture_store`].
+    pub fn capture_store(&self) -> Option<&dyn CaptureStore> {
+        self.store.capture_store()
+    }
+
+    /// Whether idempotent typed capture is supported — the condition for the
+    /// `capture_idempotency_v1` `/health` capability (Python's
+    /// `cognee.infrastructure.session.capture.supported()`: caching on and a
+    /// SQL cache). True exactly when session memory is on (`session.caching`)
+    /// and the configured store is the relational store on a database that
+    /// can commit a receipt and an entry in one transaction (SQLite,
+    /// Postgres). Cheap: no I/O.
+    pub fn supports_capture(&self) -> bool {
+        self.store.is_available() && self.store.capture_store().is_some()
+    }
+
+    /// The `session_feedback` of a captured trace step, generated before the
+    /// capture transaction (Python's `remember_capture`): the LLM summary
+    /// when the entry asks for it and automatic feedback analysis is on and
+    /// an LLM is wired, else the deterministic line. The LLM call fails open
+    /// to the deterministic line after `session.feedback_llm_timeout_ms`, as
+    /// on the plain path; [`CAPTURE_TRACE_FEEDBACK_TIMEOUT`] bounds the whole
+    /// generation and answers [`CaptureError::FeedbackTimeout`] past it.
+    pub async fn capture_trace_feedback(
+        &self,
+        trace: &CaptureTrace,
+    ) -> Result<String, CaptureError> {
+        if trace.generate_feedback_with_llm
+            && self.auto_feedback_enabled()
+            && let Some(llm) = self.llm.as_ref()
+        {
+            return tokio::time::timeout(
+                CAPTURE_TRACE_FEEDBACK_TIMEOUT,
+                feedback::generate_session_feedback(
+                    llm.as_ref(),
+                    self.feedback_llm_timeout,
+                    &trace.origin_function,
+                    &trace.status,
+                    trace.method_return_value.as_ref(),
+                    &trace.error_message,
+                ),
+            )
+            .await
+            .map_err(|_| CaptureError::FeedbackTimeout);
+        }
+        Ok(feedback::fallback_feedback(
+            &trace.origin_function,
+            &trace.status,
+            &trace.error_message,
+        ))
+    }
+
+    /// What a plain trace write runs after storing a step — the agent-context
+    /// extraction — for a captured trace step, once, by the call that admitted
+    /// it (Python's `after_trace_stored` in `remember_capture`). Fail-open.
+    pub async fn after_capture_trace_admitted(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        trace_id: &str,
+        trace: &CaptureTrace,
+    ) {
+        self.maybe_extract_agent_context(
+            user_id,
+            session_id,
+            trace_id,
+            &trace.origin_function,
+            &trace.status,
+            &trace.error_message,
+        )
+        .await;
     }
 
     /// How long the LLM call that writes a trace step's feedback may take

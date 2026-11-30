@@ -172,7 +172,8 @@ Partial stages:
   (SDK-1047 / SDK-1049): the watermark rows exist (`cognee_session::SESSION_PERSIST_WATERMARK`,
   `distill_watermark`, on the session-context store) but no stage reads or advances them yet, so
   every run persists and distills the sessions' full Q&A, and
-  `distill_sessions` reports no `entries_uncurated` count.
+  `distill_sessions` reports no `entries_uncurated` count. (Its session summaries,
+  `session_summary_v1`, do keep their own watermark, `session_summary:<dataset_id>`.)
 
 ## Intentional divergences from Python (hybrid search and session turns)
 

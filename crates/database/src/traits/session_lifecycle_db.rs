@@ -197,6 +197,25 @@ pub trait SessionLifecycleDb: Send + Sync {
         permitted_dataset_ids: &[Uuid],
     ) -> Result<Option<Uuid>, DatabaseError>;
 
+    /// When agent guidance in `session_id` counts as unused: the
+    /// `started_at` of the `sessions`-th newest **other** session of
+    /// `user_id` in the same dataset (Python `filter_unused_entries`,
+    /// `context_quality.py`). Guidance last served (or, never served,
+    /// created) before it has gone unused through that many newer sessions.
+    ///
+    /// Only `user_id`'s own rows in `session_id`'s dataset count: a session
+    /// of another user or another dataset never ages this guidance. `None`
+    /// when `session_id` has no row for `user_id`, its row has no dataset
+    /// (missing attribution fails open), or fewer than `sessions` other
+    /// sessions exist. `sessions` below 1 counts as 1, as Python's
+    /// `max(1, …)`.
+    async fn unused_guidance_cutoff(
+        &self,
+        user_id: Uuid,
+        session_id: &str,
+        sessions: u64,
+    ) -> Result<Option<DateTime<Utc>>, DatabaseError>;
+
     /// Paginated list with `effective_status` filter support. Mirrors
     /// `metrics.py:365-438`.
     async fn list_session_rows(

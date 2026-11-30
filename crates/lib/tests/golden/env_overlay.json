@@ -1379,6 +1379,38 @@
   "CODE_GRAPH_CACHE_TTL_SECONDS=\"{\\\"a\\\":1}\"": {},
   "CODE_GRAPH_CACHE_TTL_SECONDS=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
   "CODE_GRAPH_CACHE_TTL_SECONDS=\"{\\\"ssl\\\":true}\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"  \"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"-1\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"0\"": {
+    "session.agent_context_unused_sessions": 0
+  },
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"1\"": {
+    "session.agent_context_unused_sessions": 1
+  },
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"1.5\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"42\"": {
+    "session.agent_context_unused_sessions": 42
+  },
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"5000000000\"": {
+    "session.agent_context_unused_sessions": 5000000000
+  },
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"70000\"": {
+    "session.agent_context_unused_sessions": 70000
+  },
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"TRUE\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"[1]\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"abc\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"false\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"no\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"on\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"require\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"true\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"v\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"yes\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"{\\\"a\\\":1}\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
+  "COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS=\"{\\\"ssl\\\":true}\"": {},
   "COGNEE_ALLOWED_LOCAL_FILE_ROOTS=\"  \"": {
     "allowed_local_file_roots": "  "
   },

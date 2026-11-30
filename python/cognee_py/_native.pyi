@@ -726,6 +726,7 @@ class Cognee:
         ``neighborhood_seed_top_k`` / ``neighborhoodSeedTopK``,
         ``include_references`` / ``includeReferences``,
         ``context_profile`` / ``contextProfile``,
+        ``record_context_usage`` / ``recordContextUsage``,
         ``tools_trigger`` / ``toolsTrigger``, ``node_type`` / ``nodeType``,
         ``node_name`` / ``nodeName``,
         ``node_name_filter_operator`` / ``nodeNameFilterOperator``,

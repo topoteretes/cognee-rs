@@ -2065,6 +2065,7 @@ store id is an error.
 | `CACHE_USERNAME` / `CACHE_PASSWORD` | `session.redis.username` / `.password` (`cache_*`; `session-redis` builds only) | _(empty)_ |
 | `COGNEE_FEEDBACK_LLM_TIMEOUT_MS` | `session.feedback_llm_timeout_ms` | `8000` (trace-step feedback LLM call) |
 | `SESSION_ABANDON_AFTER_SECONDS` | `session.abandon_after_seconds` (`session_abandon_after_seconds`) | `1800` (idle running session reads as `abandoned`) |
+| `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS` | `session.agent_context_unused_sessions` | `20` (newer sessions of the same user and dataset agent guidance may go unused through before recall's `session_context` hides it; `0` counts as `1`) |
 | `CACHE_BACKEND` | `session.cache_backend` (`cache_backend`): used only while `session.store` is empty; an id this build lacks falls back to `relational` with a warning | _(empty)_ |
 | `SESSION_TTL_SECONDS` | `session.ttl_seconds` (`session_ttl_seconds`) | `604800` (7d); `0` or a negative value never expires |
 | `CACHING` | `session.caching` (`enable_caching`, `caching`) | `true` |

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
+use crate::capture::CaptureStore;
 use crate::context_entry::SessionContextRow;
 use crate::error::SessionError;
 use crate::types::{SessionQAEntry, SessionTraceStep, UsedGraphElementIds};
@@ -43,6 +44,14 @@ pub trait SessionStore: Send + Sync {
     /// in a session check this first.
     fn is_available(&self) -> bool {
         true
+    }
+
+    /// The idempotent-capture side of this store, when it can commit a
+    /// capture receipt and the session entry in one transaction (Python's
+    /// SQL cache). `None` — the default — on every other store: a capture
+    /// request must then fail explicitly, never fall back to a plain write.
+    fn capture_store(&self) -> Option<&dyn CaptureStore> {
+        None
     }
 
     /// Store a Q&A entry in the session. Returns the generated `qa_id`.

@@ -4,6 +4,8 @@
 //! prior context. Trait-based so the store backend is pluggable.
 //!
 //! - `SessionStore` — async trait for session persistence
+//! - `CaptureStore` / `CaptureReceipt` — idempotent typed capture
+//!   (`client_event_id` receipts, the `capture_idempotency_v1` capability)
 //! - `SessionContextEntry` / `SessionContextRow` — session-context rows
 //!   (guidance entries and internal state rows), and `StateRowWatermark`,
 //!   the state-row watermark the improve stages share
@@ -12,6 +14,8 @@
 //!   `apply_candidate_updates` — the deterministic applier that stores
 //!   proposed guidance, and `extract_pending_agent_context`, the LLM pass
 //!   that turns agent trace steps into agent-profile lessons
+//! - `publish_session_summary` / `latest_session_summary` — the structured
+//!   per-session summary `improve()` publishes and recall surfaces
 //! - `FsSessionStore` (feature `fs`), `RedisSessionStore`, `RelationalSessionStore`
 //!   (feature `relational-store`, over any `cognee_database::SessionQaDb`)
 //!   — the backing implementations
@@ -20,6 +24,7 @@
 //!   events
 
 mod agent_context_extraction;
+mod capture;
 mod context_builder;
 mod context_entry;
 mod disabled_store;
@@ -30,6 +35,7 @@ mod improve_lock;
 mod session_events;
 mod session_manager;
 mod session_store;
+mod session_summary;
 mod turn_lock;
 mod types;
 mod watermark;
@@ -50,6 +56,13 @@ pub use agent_context_extraction::{
     build_trace_batch, extract_batch_agent_context, extract_live_agent_context,
     extract_pending_agent_context, sanitize_error_text, trace_window_size,
 };
+pub use capture::{
+    CAPTURE_CAPABILITY, CAPTURE_INDEX_LEASE, CAPTURE_INDEX_TIMEOUT, CAPTURE_INDEX_WAIT,
+    CAPTURE_RECEIPT_RETENTION_DAYS, CAPTURE_SWEEP_INTERVAL, CAPTURE_TRACE_FEEDBACK_TIMEOUT,
+    CaptureDataset, CaptureEntry, CaptureError, CaptureKey, CaptureLookup, CaptureOutcome,
+    CaptureQa, CaptureQaIndexer, CaptureReceipt, CaptureStore, CaptureTrace, StoredCapture,
+    capture_payload_hash, tenant_key,
+};
 pub use context_builder::{
     AGENT_SECTION_HEADINGS, ActiveContextSelection, BLOCK_TITLE, CONFLICT_INSTRUCTION,
     CandidateContextUpdate, ContextRanker, DEFAULT_PER_SECTION_CHAR_BUDGET,
@@ -57,8 +70,9 @@ pub use context_builder::{
     SECTION_HEADINGS, apply_candidate_updates, apply_candidate_updates_for_user,
     build_active_context_block, build_active_context_block_for_profile_safe,
     build_active_context_block_safe, build_active_context_selection,
-    build_active_context_selection_safe, clamped_net_helpfulness, fit_preference_lines,
-    headings_for_profile, render_preference_block, select_context_entries, stamp_served_entries,
+    build_active_context_selection_safe, clamped_net_helpfulness, filter_unused_entries,
+    fit_preference_lines, headings_for_profile, render_preference_block, select_context_entries,
+    stamp_served_entries, unused_entry,
 };
 pub use context_entry::{
     AGENT_CONTEXT_SECTIONS, CONTEXT_ENTRY_KIND, CONTEXT_PROFILE_AGENT, CONTEXT_PROFILE_QA,
@@ -74,8 +88,18 @@ pub use session_events::collect_session_events;
 pub use session_events::{
     MAX_SESSIONS_SCANNED, map_session_entries_to_events, sort_session_events,
 };
-pub use session_manager::SessionManager;
+pub use session_manager::{DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS, SessionManager};
 pub use session_store::{SessionQAUpdate, SessionStore};
+pub use session_summary::{
+    MAX_SUMMARY_EVIDENCE_CHARS, MAX_SUMMARY_ITEM_CHARS, MAX_SUMMARY_ITEMS, MAX_SUMMARY_TEXT_CHARS,
+    SESSION_SUMMARY_FIELD, SESSION_SUMMARY_NODE_SET, SESSION_SUMMARY_PROMPT,
+    SESSION_SUMMARY_STATE_ID_PREFIX, SESSION_SUMMARY_STATE_KIND, SUMMARY_EVIDENCE_HEAD_ROWS,
+    SUMMARY_EVIDENCE_MAX_ROWS, SUMMARY_EVIDENCE_TAIL_ROWS, SessionSummary, SessionSummaryError,
+    SessionSummaryPublisher, SummaryPublishError, SummaryReplace, latest_session_summary,
+    publish_session_summary, render_summary_document, session_summary_node_set,
+    session_summary_watermark, summary_evidence, summary_fingerprint, summary_from_rows,
+    truth_session_node_set,
+};
 pub use turn_lock::lock_session_turn;
 pub use types::{
     SessionContext, SessionQAEntry, SessionTraceStep, UsedGraphElementIds, qa_entry_uuid,

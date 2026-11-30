@@ -439,10 +439,50 @@ pub async fn build_active_context_selection(
     context_profile: &str,
     stamp_served: bool,
 ) -> Result<(ActiveContextSelection, Vec<String>), SessionError> {
+    build_selection(
+        manager,
+        session_id,
+        user_id,
+        query,
+        ranker,
+        per_section_char_budget,
+        total_char_budget,
+        context_profile,
+        stamp_served,
+        None,
+    )
+    .await
+}
+
+/// [`build_active_context_selection`], ageing out unused agent guidance
+/// first when `unused_cutoff` is set (see [`filter_unused_entries`]).
+#[allow(clippy::too_many_arguments)]
+async fn build_selection(
+    manager: &SessionManager,
+    session_id: &str,
+    user_id: Option<&str>,
+    query: &str,
+    ranker: &dyn ContextRanker,
+    per_section_char_budget: usize,
+    total_char_budget: usize,
+    context_profile: &str,
+    stamp_served: bool,
+    unused_cutoff: Option<DateTime<Utc>>,
+) -> Result<(ActiveContextSelection, Vec<String>), SessionError> {
     let rows = manager
         .get_session_context_entries(Some(session_id), user_id)
         .await?;
-    let entries = coerce_active_context_entries(&rows)?;
+    let mut entries = coerce_active_context_entries(&rows)?;
+    // Python `build_active_context_block`: only the agent profile ages its
+    // guidance, and only a stamping call archives what it hides.
+    if context_profile == CONTEXT_PROFILE_AGENT
+        && !entries.is_empty()
+        && let Some(cutoff) = unused_cutoff
+    {
+        entries =
+            filter_unused_entries(manager, session_id, user_id, entries, cutoff, stamp_served)
+                .await;
+    }
     let headings = headings_for_profile(context_profile);
     let selected = select_context_entries(
         &entries,
@@ -581,6 +621,7 @@ pub async fn build_active_context_block_safe<S: AsRef<str>>(
         query,
         CONTEXT_PROFILE_QA,
         stamp_served,
+        None,
         preference_lines,
     )
     .await
@@ -591,10 +632,16 @@ pub async fn build_active_context_block_safe<S: AsRef<str>>(
 /// `build_active_context_block` does (`session_context_builder.py:323-346`).
 ///
 /// Recall's `session_context` lane renders a caller-chosen profile with it,
-/// read-only (`stamp_served` false, `recall.py:409-416`). A profile other
+/// read-only unless the call records context usage (`stamp_served`,
+/// Python's `record_context_usage`, `recall.py:391-420`). A profile other
 /// than [`CONTEXT_PROFILE_AGENT`] uses the QA headings
 /// ([`headings_for_profile`]), but only entries stored under that exact
 /// profile are rendered, so an unknown one renders `""`, as in Python.
+///
+/// With `unused_cutoff`, an [`CONTEXT_PROFILE_AGENT`] block first hides
+/// guidance unused since that instant, and a stamping call also archives it
+/// (see [`filter_unused_entries`]). `None` ages nothing.
+#[allow(clippy::too_many_arguments)]
 pub async fn build_active_context_block_for_profile_safe<S: AsRef<str>>(
     manager: &SessionManager,
     session_id: &str,
@@ -602,9 +649,10 @@ pub async fn build_active_context_block_for_profile_safe<S: AsRef<str>>(
     query: &str,
     context_profile: &str,
     stamp_served: bool,
+    unused_cutoff: Option<DateTime<Utc>>,
     preference_lines: &[S],
 ) -> (String, Vec<String>) {
-    match build_active_context_block(
+    match build_selection(
         manager,
         session_id,
         user_id,
@@ -614,9 +662,10 @@ pub async fn build_active_context_block_for_profile_safe<S: AsRef<str>>(
         DEFAULT_TOTAL_CHAR_BUDGET,
         context_profile,
         stamp_served,
-        preference_lines,
+        unused_cutoff,
     )
     .await
+    .map(|(selection, served_ids)| (selection.render(preference_lines), served_ids))
     {
         Ok(built) => built,
         Err(error) => {
@@ -624,6 +673,62 @@ pub async fn build_active_context_block_for_profile_safe<S: AsRef<str>>(
             (String::new(), Vec::new())
         }
     }
+}
+
+/// Whether `entry` is agent guidance unused since `cutoff` (Python
+/// `unused_entry`, `context_quality.py`): its `last_served_at`, or its
+/// `created_at` when it was never served, is older than `cutoff`. Only
+/// [`CONTEXT_PROFILE_AGENT`] entries age; an unparseable stamp is kept.
+/// A naive stamp reads as UTC.
+pub fn unused_entry(entry: &SessionContextEntry, cutoff: DateTime<Utc>) -> bool {
+    if entry.context_profile != CONTEXT_PROFILE_AGENT {
+        return false;
+    }
+    let stamp = entry
+        .last_served_at
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&entry.created_at);
+    let cutoff_seconds =
+        cutoff.timestamp() as f64 + f64::from(cutoff.timestamp_subsec_nanos()) / 1.0e9;
+    parse_iso(stamp).is_some_and(|(_, seconds)| seconds < cutoff_seconds)
+}
+
+/// Drop the agent guidance unused since `cutoff` ([`unused_entry`]) from
+/// `entries` (Python `filter_unused_entries`, `context_quality.py`). With
+/// `persist`, each dropped entry is also archived: `expired_at` is written
+/// to it, best effort, so it stays out of every later context. Without it
+/// the call performs no writes (read-only recall).
+///
+/// `cutoff` is the start of the Nth newest other session of the session's
+/// owner in the session's dataset; the caller resolves it (e.g.
+/// `SessionLifecycleDb::unused_guidance_cutoff`) and, when attribution is
+/// missing, does not call this at all, so guidance fails open.
+pub async fn filter_unused_entries(
+    manager: &SessionManager,
+    session_id: &str,
+    user_id: Option<&str>,
+    entries: Vec<SessionContextEntry>,
+    cutoff: DateTime<Utc>,
+    persist: bool,
+) -> Vec<SessionContextEntry> {
+    let (expired, kept): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| unused_entry(entry, cutoff));
+    if persist && !expired.is_empty() {
+        let expired_at = Utc::now().to_rfc3339();
+        for entry in &expired {
+            let mut merge = SessionContextRow::new();
+            merge.insert("expired_at".to_string(), Value::String(expired_at.clone()));
+            if let Err(error) = manager
+                .update_session_context_entry(Some(session_id), user_id, &entry.id, merge)
+                .await
+            {
+                tracing::debug!(%error, "skipping an entry after an error archiving unused guidance");
+            }
+        }
+    }
+    kept
 }
 
 /// Best-effort `last_served_at` stamp on the entries rendered into a block.
@@ -817,6 +922,7 @@ async fn apply_single_candidate(
         harmful_count: 0,
         priority: 0,
         last_served_at: None,
+        expired_at: None,
         embedding: None,
         kind: CONTEXT_ENTRY_KIND.to_string(),
     };
@@ -938,6 +1044,7 @@ mod tests {
             harmful_count: 0,
             priority: 0,
             last_served_at: None,
+            expired_at: None,
             embedding: None,
             kind: CONTEXT_ENTRY_KIND.to_string(),
         }
@@ -1063,6 +1170,157 @@ mod tests {
         assert!(block.contains("Ship the MVP"));
         assert_eq!(served, ["g1"]);
         assert!(rows(&manager).await[0]["last_served_at"].is_null());
+    }
+
+    // ---- unused agent guidance (Python `test_context_quality.py`)
+
+    fn agent_entry(id: &str, content: &str, created_at: &str) -> SessionContextEntry {
+        SessionContextEntry {
+            context_profile: CONTEXT_PROFILE_AGENT.to_string(),
+            created_at: created_at.to_string(),
+            ..entry("environment_facts", content, id)
+        }
+    }
+
+    fn feb() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-02-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// Python `test_unused_sessions_cutoff_preserves_recently_recalled_and_qa_entries`.
+    #[test]
+    fn unused_entry_keeps_recently_served_qa_and_unparseable_guidance() {
+        let old = agent_entry("e", "fact", "2026-01-01T00:00:00+00:00");
+        assert!(unused_entry(&old, feb()));
+        let served = SessionContextEntry {
+            last_served_at: Some("2026-02-02T00:00:00+00:00".to_string()),
+            ..old.clone()
+        };
+        assert!(!unused_entry(&served, feb()));
+        // An empty `last_served_at` falls back to `created_at`.
+        let empty = SessionContextEntry {
+            last_served_at: Some(String::new()),
+            ..old.clone()
+        };
+        assert!(unused_entry(&empty, feb()));
+        let qa = SessionContextEntry {
+            context_profile: CONTEXT_PROFILE_QA.to_string(),
+            ..old.clone()
+        };
+        assert!(!unused_entry(&qa, feb()));
+        // A naive stamp reads as UTC; an unparseable one is kept.
+        assert!(unused_entry(
+            &agent_entry("n", "fact", "2026-01-31T23:59:59"),
+            feb()
+        ));
+        assert!(!unused_entry(&agent_entry("x", "fact", "yesterday"), feb()));
+    }
+
+    #[tokio::test]
+    async fn filter_unused_entries_archives_only_when_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir);
+        let old = agent_entry("old", "old fact", "2026-01-01T00:00:00+00:00");
+        let fresh = agent_entry("fresh", "fresh fact", "2026-02-03T00:00:00+00:00");
+        seed(&manager, &[old.clone(), fresh.clone()]).await;
+        let entries = vec![old, fresh];
+
+        let kept =
+            filter_unused_entries(&manager, "s", Some("u"), entries.clone(), feb(), false).await;
+        assert_eq!(
+            kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["fresh"]
+        );
+        assert!(
+            rows(&manager)
+                .await
+                .iter()
+                .all(|r| r["expired_at"].is_null())
+        );
+
+        let kept = filter_unused_entries(&manager, "s", Some("u"), entries, feb(), true).await;
+        assert_eq!(
+            kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["fresh"]
+        );
+        let rows = rows(&manager).await;
+        let expired: Vec<&str> = rows
+            .iter()
+            .filter(|r| r["expired_at"].is_string())
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(expired, ["old"]);
+        // The archived entry is no longer active.
+        let active = coerce_active_context_entries(&rows).unwrap();
+        assert_eq!(
+            active.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["fresh"]
+        );
+    }
+
+    /// The builder ages only the agent profile, and only with a cutoff.
+    #[tokio::test]
+    async fn the_profile_builder_hides_unused_agent_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(&dir);
+        seed(
+            &manager,
+            &[
+                SessionContextEntry {
+                    section: "tool_rules".to_string(),
+                    ..agent_entry("old", "use uv run", "2026-01-01T00:00:00+00:00")
+                },
+                entry("goals", "Ship the MVP", "g1"),
+            ],
+        )
+        .await;
+        let agent = |cutoff, stamp| {
+            let manager = &manager;
+            async move {
+                build_active_context_block_for_profile_safe(
+                    manager,
+                    "s",
+                    Some("u"),
+                    "q",
+                    CONTEXT_PROFILE_AGENT,
+                    stamp,
+                    cutoff,
+                    &[] as &[&str],
+                )
+                .await
+                .0
+            }
+        };
+        assert!(agent(None, false).await.contains("use uv run"));
+        assert_eq!(agent(Some(feb()), false).await, "");
+        assert!(
+            rows(&manager)
+                .await
+                .iter()
+                .all(|r| r["expired_at"].is_null())
+        );
+        let (qa, _) = build_active_context_block_for_profile_safe(
+            &manager,
+            "s",
+            Some("u"),
+            "q",
+            CONTEXT_PROFILE_QA,
+            false,
+            Some(feb() + chrono::Duration::days(36500)),
+            &[] as &[&str],
+        )
+        .await;
+        assert!(qa.contains("Ship the MVP"), "{qa}");
+        assert_eq!(agent(Some(feb()), true).await, "");
+        assert!(
+            rows(&manager)
+                .await
+                .iter()
+                .any(|r| r["id"] == "old" && r["expired_at"].is_string())
+        );
+        // Archived: gone even without a cutoff.
+        assert_eq!(agent(None, false).await, "");
     }
 
     #[tokio::test]
@@ -1296,6 +1554,7 @@ mod tests {
                 "q",
                 profile,
                 false,
+                None,
                 &[] as &[&str],
             )
             .await
@@ -1341,6 +1600,7 @@ mod tests {
             "q",
             CONTEXT_PROFILE_AGENT,
             false,
+            None,
             &[] as &[&str],
         )
         .await;

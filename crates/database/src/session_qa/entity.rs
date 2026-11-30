@@ -107,3 +107,44 @@ pub mod context_entry {
 
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+/// Entity for the `session_capture_receipts` table — the typed-capture
+/// receipts (Python's `cache_capture_receipts`). Holds a payload hash and the
+/// JSON-encoded response metadata, never the captured text.
+pub mod capture_receipt {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "session_capture_receipts")]
+    pub struct Model {
+        /// The caller's tenant; `""` for a tenant-less user.
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub tenant_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub user_id: String,
+        /// The resolved dataset UUID (hyphenated).
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub dataset_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub session_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub client_event_id: String,
+        /// The dataset name recorded at admission (a retry by name matches it).
+        pub dataset_name: String,
+        pub payload_hash: String,
+        /// JSON-encoded receipt object.
+        #[sea_orm(column_type = "Text")]
+        pub receipt: String,
+        pub indexed: bool,
+        pub index_owner: Option<String>,
+        /// Epoch seconds until which `index_owner` holds the indexing lease.
+        #[sea_orm(column_type = "Double")]
+        pub index_lease_until: f64,
+        pub created_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}

@@ -1677,6 +1677,7 @@ async fn seeded_manager(dir: &tempfile::TempDir) -> (Arc<SessionManager>, Uuid) 
         harmful_count: 0,
         priority: 0,
         last_served_at: None,
+        expired_at: None,
         embedding: None,
         kind: cognee_session::CONTEXT_ENTRY_KIND.to_string(),
     };

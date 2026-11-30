@@ -930,6 +930,7 @@ mod tests {
             harmful_count: 0,
             priority: 0,
             last_served_at: None,
+            expired_at: None,
             embedding: None,
             kind: CONTEXT_ENTRY_KIND.to_string(),
         };
