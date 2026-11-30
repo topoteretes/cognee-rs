@@ -54,14 +54,25 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   writes only changed facts and removes what left it. The result has one item per repository, `{kind:
   "code_repository", source, path, id, pipeline_run_id}`; with
   `raise_on_error = false` a failed repository is reported on its item
-  (`status: "errored"`, `error`) and the rest go on. No LLM or embedding engine
-  is built or validated on this path, and `node_set` is ignored, as in Python.
+  (`status: "errored"`, `error`) and the rest go on. No LLM is built or
+  validated on this path, nor an embedding engine without `index_vectors`,
+  and `node_set` is ignored, as in Python.
   `index_vectors = true` (CLI `--index-vectors`, bindings `indexVectors`)
   also embeds the code nodes the call writes (each node's `name` into
   `{type}_name`, its structural edges' texts into `EdgeType_relationship_name`)
   for the semantic and completion retrievers; it needs an embedding provider,
   and applies to the call's own repositories only: the dataset's other
-  repositories, rebuilt with them, stay graph-only.
+  repositories, rebuilt with them, stay graph-only. Before a repository's
+  item or graph is written, the embedding engine is probed with one tiny
+  embed (once per engine per process, on success); a failure fails that
+  repository with nothing stored. `skip_connection_test`
+  (`COGNEE_SKIP_CONNECTION_TEST`) skips the probe. The LLM is never probed,
+  unlike Python. Only the nodes a run rewrites are embedded, and an
+  unchanged repository is skipped, so turning `index_vectors` on after a
+  graph-only load, or retrying after a failed embed, leaves the unchanged
+  nodes without vectors (`edge-reindex` repairs edge vectors only): forget
+  the repository and remember it again with `index_vectors = true` to embed
+  all of it.
   `session_id`, `branch`, an unknown content type, and `index_vectors` or
   `repo_credentials` without code are refused as in Python. A remote git URL
   (`https://`, `http://`, `git@`, `ssh://`) is shallow-cloned under

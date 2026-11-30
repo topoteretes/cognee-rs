@@ -95,7 +95,10 @@ A load is incremental, as Python's is:
   relationship name) of the structural edges written with them into
   `EdgeType_relationship_name`, as Python's `add_data_points(...,
   graph_only=False)` does (`index_code_graph_vectors`). Unchanged nodes are not
-  re-embedded, and a skipped (unchanged) load embeds nothing. The typed
+  re-embedded, and a skipped (unchanged) load embeds nothing, as in Python:
+  nodes an earlier load wrote without vectors (a graph-only load, or one whose
+  embed failed) stay without them until the repository is forgotten and
+  remembered again with `index_vectors=true`. The typed
   relations below are never indexed, as in Python. Only
   `remember(content_type="code", index_vectors=true)` asks for this; the
   cognify routes are always graph-only.

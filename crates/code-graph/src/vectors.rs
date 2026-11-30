@@ -13,6 +13,12 @@
 //!
 //! The default load is graph-only and never reaches this module: no
 //! embedding call, no vector collection.
+//!
+//! Only the nodes a load writes are embedded, and an unchanged snapshot is
+//! skipped entirely, as in Python. Nodes an earlier load wrote without
+//! vectors (a graph-only load, or one whose embed failed) therefore stay
+//! without `{Type}_name` vectors; forgetting the repository and remembering
+//! it again with `index_vectors=true` embeds all of it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
