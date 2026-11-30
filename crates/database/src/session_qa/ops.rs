@@ -140,7 +140,17 @@ pub async fn delete_session(
         .await
         .map_err(map_db_err)?;
 
-    Ok(result.rows_affected + ctx_result.rows_affected)
+    // And the session's trace steps, as Python's `delete_session` deletes
+    // `cache_trace_entries` (`SqlCacheAdapter.py:829-838`). Scoped like the
+    // QA rows: by user only when one is given.
+    let mut trace_delete = entity::trace_step::Entity::delete_many()
+        .filter(entity::trace_step::Column::SessionId.eq(session_id));
+    if let Some(uid) = user_id {
+        trace_delete = trace_delete.filter(entity::trace_step::Column::UserId.eq(uid));
+    }
+    let trace_result = trace_delete.exec(db).await.map_err(map_db_err)?;
+
+    Ok(result.rows_affected + ctx_result.rows_affected + trace_result.rows_affected)
 }
 
 pub async fn delete_qa_entry(
@@ -161,18 +171,47 @@ pub async fn delete_qa_entry(
     Ok(result.rows_affected > 0)
 }
 
-/// Delete all rows from the session_qa_entries and session_context_entries
-/// tables (prune).
+/// Delete all rows from the session_capture_receipts, session_qa_entries,
+/// session_trace_steps and session_context_entries tables (prune), in one
+/// transaction as Python's `SqlCacheAdapter.prune` (`:1365-1381`). Clearing
+/// the receipts lets a retried event be admitted afresh; clearing the trace
+/// steps too keeps that retry from meeting its own leftover row. Receipts go
+/// first, so a capture interleaving with a prune can at worst keep a receipt
+/// for a removed entry (the state a forget leaves), never an entry without
+/// its receipt.
 pub async fn delete_all(db: &DatabaseConnection) -> Result<(), DatabaseError> {
+    let txn = db.begin().await.map_err(map_db_err)?;
+    super::capture_ops::delete_all(&txn).await?;
     entity::Entity::delete_many()
-        .exec(db)
+        .exec(&txn)
+        .await
+        .map_err(map_db_err)?;
+    entity::trace_step::Entity::delete_many()
+        .exec(&txn)
         .await
         .map_err(map_db_err)?;
     entity::context_entry::Entity::delete_many()
-        .exec(db)
+        .exec(&txn)
         .await
         .map_err(map_db_err)?;
+    txn.commit().await.map_err(map_db_err)?;
     Ok(())
+}
+
+/// One QA entry by id (simple-format UUID), if it exists.
+pub async fn get_qa_entry(
+    db: &DatabaseConnection,
+    session_id: &str,
+    user_id: Option<&str>,
+    qa_id: &str,
+) -> Result<Option<SessionQaRow>, DatabaseError> {
+    let mut query = entity::Entity::find()
+        .filter(entity::Column::Id.eq(qa_id))
+        .filter(entity::Column::SessionId.eq(session_id));
+    if let Some(uid) = user_id {
+        query = query.filter(entity::Column::UserId.eq(uid));
+    }
+    Ok(query.one(db).await.map_err(map_db_err)?.map(model_to_row))
 }
 
 /// Update fields on a QA entry. Returns true if the entry was found and updated.
@@ -237,6 +276,17 @@ pub async fn update_qa_entry(
 /// Append one agent-trace step. Returns the persisted `trace_id`.
 pub async fn save_trace_step(
     db: &DatabaseConnection,
+    user_id: &str,
+    session_id: &str,
+    step: SessionTraceRow,
+) -> Result<String, DatabaseError> {
+    insert_trace_step(db, user_id, session_id, step).await
+}
+
+/// [`save_trace_step`] on any connection, a transaction included (the
+/// capture admission writes the step in the receipt's transaction).
+pub(crate) async fn insert_trace_step<C: ConnectionTrait>(
+    db: &C,
     user_id: &str,
     session_id: &str,
     step: SessionTraceRow,

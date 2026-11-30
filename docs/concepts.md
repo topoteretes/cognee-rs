@@ -128,6 +128,19 @@ duplicate links its new source instead of a second entry); improve's
 `extract_agent_context` stage feeds it the `agent`-profile lessons it draws
 from the session's trace steps.
 
+**Idempotent capture** (`CaptureStore`, Python's `CAPTURE.md`) gives a QA or
+trace entry a client-chosen event id: the relational store commits the entry, a
+SHA-256 of the normalized payload and a stable receipt in one transaction
+(`session_capture_receipts`, scoped by tenant, user, dataset UUID, session and
+event id), so a retried event returns its original receipt instead of a second
+entry, and different content under the same id is a conflict. The entry id is
+Python's `uuid5` of the scope. QA indexing runs under a 120 s lease with a 60 s
+deadline per attempt; receipts keep no captured text, outlive the session, are
+swept 90 days after admission (throttled, at most every 15 minutes) and cleared
+by prune. Only the relational store on SQLite or Postgres supports it
+(`SessionManager::supports_capture`, the `capture_idempotency_v1` capability);
+`SessionStore::capture_store` is `None` on every other store.
+
 With **personalization** on (`personalization_enabled`), improve's
 `update_user_preferences` stage keeps one internal `UserPreference` node per
 user and dataset, with weighted `prefers` edges to the graph nodes the user's
