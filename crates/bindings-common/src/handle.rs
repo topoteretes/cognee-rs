@@ -207,10 +207,15 @@ impl HandleState {
         self.bootstrap.as_ref()
     }
 
-    /// Return the cached services, rebuilding if the cache is empty or the
-    /// config version advanced. On the (re)build path the resolved owner id is
-    /// written back into `owner_id`.
-    pub async fn services(&self) -> Result<Arc<CogneeServices>, SdkError> {
+    /// The cheap checks every op passes before it touches a store: the handle
+    /// is not closed, and strict mode finds no unknown configuration key.
+    /// [`services`](Self::services) runs them first; an op that acts on disk
+    /// before building services (prune's legacy graph removal) runs them too.
+    ///
+    /// # Errors
+    /// [`SdkError::Runtime`] for a closed handle, [`SdkError::Unsupported`] /
+    /// [`SdkError::Validation`] for a strict-mode configuration error.
+    pub fn preflight(&self) -> Result<(), SdkError> {
         // A handle closed through the explicit teardown must not silently reopen
         // the database on the next op. This is the single choke point every op
         // goes through, which is why the guard lives here and not in each binding.
@@ -225,7 +230,14 @@ impl HandleState {
         self.cm.config().check_strict().map_err(|e| match e {
             cognee::config::ConfigError::Unsupported { .. } => SdkError::Unsupported(e.to_string()),
             other => SdkError::Validation(other.to_string()),
-        })?;
+        })
+    }
+
+    /// Return the cached services, rebuilding if the cache is empty or the
+    /// config version advanced. On the (re)build path the resolved owner id is
+    /// written back into `owner_id`.
+    pub async fn services(&self) -> Result<Arc<CogneeServices>, SdkError> {
+        self.preflight()?;
         let current_ver = self.cm.config().version();
 
         // Fast path: cache hit at the current version.

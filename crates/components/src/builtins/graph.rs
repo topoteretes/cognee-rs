@@ -71,7 +71,10 @@ impl GraphDbFactory for LadybugGraphFactory {
         ctx: &BackendBuildContext,
     ) -> Result<Arc<dyn GraphDBTrait>, ComponentError> {
         let config: cognee_graph::LadybugConfig = ctx.section();
-        let graph_path = ladybug_graph_path(ctx);
+        // Expand a leading `~` here too, so the directory below is created
+        // where lbug will open the store, not as a literal `./~`.
+        let graph_path = cognee_graph::resolve_store_path(&ladybug_graph_path(ctx))
+            .map_err(|e| ComponentError::from_graph_db("initialization failed", e))?;
 
         if let Some(parent) = Path::new(&graph_path).parent() {
             std::fs::create_dir_all(parent).map_err(|e| {

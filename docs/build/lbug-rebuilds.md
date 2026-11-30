@@ -431,19 +431,45 @@ version:
 Delete each Ladybug store cognee-rs wrote before the 0.23 upgrade (the graph
 file and its `.wal`) and run `cognify` again on its datasets, which the
 REL-property corruption of 0.14.1 already requires. Or let **`prune_system`
-with the graph** do the deletion: a refused version-40 store cannot be opened
-to be wiped, so the bindings' `prune_system` (`pruneGraph`, on by default)
-first removes the shared store, if it is a refused 0.12–0.14 store, and its sidecars (`.wal`, `.wal.checkpoint`,
-`.shadow`, `.pinned.tmp`, `.tmp`) without opening it
+with the graph** do the deletion. An lbug 0.12–0.14 store is refused before
+opening, so it cannot be opened to be wiped; the bindings' `prune_system`
+(`pruneGraph`, on by default) therefore first removes the shared store and its
+sidecars (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.tmp`) without
+opening it, when it is an lbug 0.12–0.14 store no process has open (with or
+without the override), and the next warm creates a fresh store
 (`ComponentManager::remove_legacy_graph_store`, built on
-`cognee_graph::remove_legacy_store`), and the next warm creates a fresh store.
-That is the recovery path for an embedded or mobile app, which cannot reach a
-file in app-private storage. It only removes a refused 0.12–0.14 store nobody
-in the process holds, only the shared store (`graph.file_path` or
-`<system root>/graph`; per-dataset stores under
-`ENABLE_BACKEND_ACCESS_CONTROL` are not touched), and only for the `ladybug` /
-`kuzu` providers; a Rust caller of `cognee::prune_system` that builds its own
-engines calls `cognee_graph::remove_legacy_store` itself. Only the Ladybug
+`cognee_graph::remove_legacy_store`). That is the recovery path for an embedded
+or mobile app, which cannot reach a file in app-private storage. It runs only
+for a prune call that passes the handle's checks (not closed, strict config
+valid; under per-dataset storage, graph and vector together), so an invalid
+call deletes nothing.
+
+How it stays safe: it claims the path in this process first and leaves a store
+this process has open entirely alone, without opening a descriptor on it (POSIX
+drops every `fcntl` lock a process holds on a file when the process closes
+*any* descriptor to it, lbug's lock included, which would let a second process
+open the store); it then takes lbug's own lock (a non-blocking whole-file
+`F_WRLCK` via `fcntl(F_SETLK)`), so a store another process has open fails
+with "in use by another process" and nothing is deleted; and it reads the
+header and removes the files while holding that lock.
+
+Limitations:
+
+- Only the shared store (`graph.file_path` or `<system root>/graph`), only the
+  `ladybug` / `kuzu` providers; per-dataset stores under
+  `ENABLE_BACKEND_ACCESS_CONTROL` are not touched. A Rust caller of
+  `cognee::prune_system` that builds its own engines calls
+  `cognee_graph::remove_legacy_store` itself, before opening the store.
+- A 0.14 store whose uninitialised byte 44 happens to be 0x02 is not matched
+  (the residual risk above), so prune cannot reset it; delete it by hand.
+- A store path that is a symbolic link is refused with an error (removing the
+  link would leave the target and its `.wal`); delete the target by hand.
+- The removal is not atomic: an error partway can leave some files; run it
+  again. Sidecars go first, the store last.
+- POSIX only; on other platforms it removes nothing, so delete the store by
+  hand.
+
+Only the Ladybug
 graph provider is affected; Postgres graphs are not.
 
 The fixtures and tests are in `crates/graph/tests/ladybug_store_version.rs`.

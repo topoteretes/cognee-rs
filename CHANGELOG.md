@@ -145,10 +145,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     **Upgrade path:** there is no in-place migration and no export from 0.14
     here; delete each Ladybug store cognee-rs wrote before this release (the
     graph file and its `.wal`), or let `prune_system` with `pruneGraph` do
-    it (it removes a refused shared store without opening it, the way for an
-    embedded or mobile app to reach a file in app-private storage; new
+    it (it removes the shared store, when it is an lbug 0.12-0.14 store no
+    process has open, without opening it, under lbug's own file lock and
+    leaving a store this process has open untouched; the way for an embedded
+    or mobile app to reach a file in app-private storage; new
     `cognee_graph::remove_legacy_store`,
-    `ComponentManager::remove_legacy_graph_store`), and run `cognify` again
+    `ComponentManager::remove_legacy_graph_store`; limits in the docs: a
+    symbolic link is refused, a 0.14 store whose byte 44 is 0x02 by chance
+    is not matched, POSIX only), and run `cognify` again
     on its datasets, which the corrupted edge names above call for anyway.
     See
     [docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md#stores-written-by-lbug-014).

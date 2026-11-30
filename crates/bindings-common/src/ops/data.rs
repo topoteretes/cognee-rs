@@ -314,15 +314,23 @@ pub async fn prune_system(
             .unwrap_or(defaults.cache),
     };
 
-    // A storage-version-40 Ladybug store is refused before opening, so the
-    // engines below could not be built to wipe it. The graph is discarded
-    // anyway: remove such a store first (SDK-1694 O12).
+    // An lbug 0.12-0.14 Ladybug store is refused before opening (unless the
+    // override is on), so the engines below could not be built to wipe it.
+    // The graph is discarded anyway: remove such a store first, if nothing in
+    // this process or another has it open (SDK-1694 O12). Only for a call
+    // that is otherwise valid, so an invalid one deletes nothing: the handle
+    // passes the cheap checks, and under per-dataset storage graph and vector
+    // are pruned together (the library refuses the call otherwise).
     #[cfg(feature = "ladybug")]
     if target.graph {
-        state
-            .cm
-            .remove_legacy_graph_store()
-            .map_err(|e| SdkError::Runtime(format!("prune_system failed: {e}")))?;
+        state.preflight()?;
+        let per_dataset = state.cm.settings().enable_access_control;
+        if !per_dataset || target.vector {
+            state
+                .cm
+                .remove_legacy_graph_store()
+                .map_err(|e| SdkError::Runtime(format!("prune_system failed: {e}")))?;
+        }
     }
 
     let svc = state.services().await?;

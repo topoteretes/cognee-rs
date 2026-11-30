@@ -3,14 +3,15 @@
     clippy::expect_used,
     reason = "test code — panics are acceptable failures"
 )]
-//! `prune_system` resets a Ladybug store the adapter refuses to open
-//! (SDK-1694 O12).
+//! `prune_system` resets a Ladybug store lbug 0.12-0.14 wrote (SDK-1694 O12).
 //!
-//! A store with storage version 40 is refused before the engine opens it, so
-//! nothing that needs the engines can wipe it. Prune discards the graph
-//! anyway: it removes such a store first, and the next warm creates a fresh
-//! one. For an embedded or mobile app this is the only way to reach a file in
-//! app-private storage.
+//! Such a store (storage version 40 without the 0.15+ header marker) is
+//! refused before the engine opens it, so nothing that needs the engines can
+//! wipe it. Prune discards the graph anyway: it removes such a store first,
+//! when no process has it open, and the next warm creates a fresh one. For
+//! an embedded or mobile app this is the only way to reach a file in
+//! app-private storage. A store some process has open keeps lbug's file
+//! lock through a prune.
 #![cfg(feature = "ladybug")]
 
 use std::path::Path;
@@ -105,6 +106,90 @@ async fn prune_removes_a_refused_legacy_graph_store_and_the_next_warm_starts_fre
         cognee::cognee_graph::read_store_storage_version(&graph),
         Some(40),
         "left alone"
+    );
+    handle.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_prune_call_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("sys").join("graph");
+    std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+        &graph,
+    )
+    .unwrap();
+
+    // A closed handle fails its cheap checks before anything is removed.
+    let handle = handle_under(dir.path());
+    handle.close().await;
+    let err = prune_system(&handle, &serde_json::json!({ "pruneGraph": true }))
+        .await
+        .expect_err("a closed handle cannot prune");
+    assert!(err.to_string().contains("closed"), "{err}");
+    assert!(graph.exists(), "nothing deleted");
+}
+
+/// Env var naming the store `lock_probe_child` tries to open.
+const LOCK_PROBE_PATH: &str = "COGNEE_TEST_PRUNE_LOCK_PROBE_PATH";
+
+/// Not a test of its own: the child process of [`probe_from_another_process`].
+#[tokio::test]
+#[ignore = "child process of probe_from_another_process"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn lock_probe_child() {
+    let Ok(path) = std::env::var(LOCK_PROBE_PATH) else {
+        return;
+    };
+    match cognee::graph::LadybugAdapter::new(&path).await {
+        Ok(adapter) => {
+            println!("PROBE:OPENED");
+            cognee::graph::GraphDBTrait::close(&adapter).await.unwrap();
+        }
+        Err(e) if e.to_string().contains("Could not set lock") => println!("PROBE:LOCKED_OUT"),
+        Err(e) => println!("PROBE:OTHER {e}"),
+    }
+}
+
+/// Whether another process can open the store at `path`.
+fn probe_from_another_process(path: &Path) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_probe_child", "--ignored", "--nocapture"])
+        .env(LOCK_PROBE_PATH, path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find(|l| l.starts_with("PROBE:"))
+        .unwrap_or_else(|| panic!("the probe printed nothing: {stdout}"))
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prune_on_a_warm_handle_keeps_the_graph_lock() {
+    // The blocker this guards against: a header read on the open store
+    // closed a descriptor and POSIX dropped lbug's fcntl lock, so a second
+    // process could open the store after any prune.
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("sys").join("graph");
+    let handle = handle_under(dir.path());
+    handle.services().await.expect("warm");
+    assert_eq!(probe_from_another_process(&graph), "PROBE:LOCKED_OUT");
+
+    let result = prune_system(&handle, &serde_json::json!({ "pruneGraph": true }))
+        .await
+        .unwrap();
+    assert_eq!(result["graphPruned"], serde_json::json!(true), "{result}");
+    assert_eq!(
+        probe_from_another_process(&graph),
+        "PROBE:LOCKED_OUT",
+        "the store must stay locked after prune"
     );
     handle.close().await;
 }

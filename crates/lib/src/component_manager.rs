@@ -258,9 +258,11 @@ impl ComponentManager {
     }
 
     /// Delete the shared Ladybug graph store if it is an lbug 0.12-0.14 store
-    /// the adapter refuses to open (SDK-1694 O12), without opening it.
+    /// no process has open (SDK-1694 O12), without opening it; with or
+    /// without the override, since the prune discards it anyway.
     ///
-    /// A refused store cannot be opened to be wiped, so `prune_system` with
+    /// Such a store is refused before opening, so it cannot be opened to be
+    /// wiped; `prune_system` with
     /// `graph` calls this before it builds the engines: the prune discards
     /// the graph anyway, and an embedded or mobile app may have no other way
     /// to reach the file. Only for the `ladybug` / `kuzu` providers and the
@@ -268,8 +270,14 @@ impl ComponentManager {
     /// stores under `ENABLE_BACKEND_ACCESS_CONTROL` are not touched. Returns
     /// whether a store was removed; see [`cognee_graph::remove_legacy_store`].
     ///
+    /// A store this process has open is left untouched (no descriptor is
+    /// opened on it, which would drop lbug's file lock); one another process
+    /// has open is an error. See [`cognee_graph::remove_legacy_store`].
+    ///
     /// # Errors
-    /// When the path cannot be resolved or a file cannot be removed.
+    /// When the path cannot be resolved, another process holds the store, the
+    /// path is a symbolic link to an lbug 0.14 store, or a file cannot be
+    /// removed.
     #[cfg(feature = "ladybug")]
     pub fn remove_legacy_graph_store(&self) -> Result<bool, cognee_graph::GraphDBError> {
         let ctx = self.config.read().backend_context();
