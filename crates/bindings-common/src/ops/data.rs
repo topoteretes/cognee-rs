@@ -294,8 +294,6 @@ pub async fn prune_system(
     state: &HandleState,
     opts: &serde_json::Value,
 ) -> Result<serde_json::Value, SdkError> {
-    let svc = state.services().await?;
-
     let defaults = PruneTarget::default_system();
     let target = PruneTarget {
         graph: opts
@@ -315,6 +313,19 @@ pub async fn prune_system(
             .and_then(|v| v.as_bool())
             .unwrap_or(defaults.cache),
     };
+
+    // A storage-version-40 Ladybug store is refused before opening, so the
+    // engines below could not be built to wipe it. The graph is discarded
+    // anyway: remove such a store first (SDK-1694 O12).
+    #[cfg(feature = "ladybug")]
+    if target.graph {
+        state
+            .cm
+            .remove_legacy_graph_store()
+            .map_err(|e| SdkError::Runtime(format!("prune_system failed: {e}")))?;
+    }
+
+    let svc = state.services().await?;
 
     let dataset_storage = svc
         .component_manager

@@ -74,6 +74,11 @@ tracing-subscriber = { workspace = true }
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`
 # (see the `required-features` note in the OSS `.claude/CLAUDE.md`).
 [[test]]
+name = "prune_legacy_graph"
+path = "tests/prune_legacy_graph.rs"
+required-features = ["ladybug"]
+
+[[test]]
 name = "store_in_use"
 path = "tests/store_in_use.rs"
 required-features = ["ladybug"]

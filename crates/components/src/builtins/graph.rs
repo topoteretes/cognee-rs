@@ -39,6 +39,18 @@ impl LadybugGraphFactory {
     }
 }
 
+/// The shared Ladybug store the `ladybug` / `kuzu` factory opens for `ctx`:
+/// `graph.file_path`, or `<system root>/graph` when that is empty. A leading
+/// `~` is left for [`cognee_graph::resolve_store_path`].
+#[cfg(feature = "ladybug")]
+pub fn ladybug_graph_path(ctx: &BackendBuildContext) -> String {
+    if ctx.graph_file_path.is_empty() {
+        format!("{}/graph", ctx.system_root_directory.display())
+    } else {
+        ctx.graph_file_path.clone()
+    }
+}
+
 #[cfg(feature = "ladybug")]
 #[async_trait]
 impl GraphDbFactory for LadybugGraphFactory {
@@ -59,11 +71,7 @@ impl GraphDbFactory for LadybugGraphFactory {
         ctx: &BackendBuildContext,
     ) -> Result<Arc<dyn GraphDBTrait>, ComponentError> {
         let config: cognee_graph::LadybugConfig = ctx.section();
-        let graph_path = if ctx.graph_file_path.is_empty() {
-            format!("{}/graph", ctx.system_root_directory.display())
-        } else {
-            ctx.graph_file_path.clone()
-        };
+        let graph_path = ladybug_graph_path(ctx);
 
         if let Some(parent) = Path::new(&graph_path).parent() {
             std::fs::create_dir_all(parent).map_err(|e| {

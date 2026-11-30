@@ -42,6 +42,8 @@ pub use builtins::dataset_handlers::{
     LadybugDatasetHandler, LanceDbDatasetHandler, MemoryDatasetHandler,
 };
 pub use builtins::embedding::{OnnxAssetDefaults, onnx_asset_defaults};
+#[cfg(feature = "ladybug")]
+pub use builtins::graph::ladybug_graph_path;
 #[cfg(any(feature = "pgvector", feature = "pggraph"))]
 pub use builtins::pg_dataset_handlers::PostgresDatasetHandler;
 pub use builtins::{build_database, build_embedding_config, build_storage};
