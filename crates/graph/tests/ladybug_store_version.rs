@@ -351,10 +351,12 @@ async fn a_stale_tail_store_opened_with_the_override_is_a_clean_actionable_error
     fresh.close().await.unwrap();
 }
 
+#[cfg(unix)]
 /// Env var naming the store the re-executed test binary holds open in
 /// `lock_holder_child` (a test-only process boundary, not a setting).
 const LOCK_HOLDER_PATH: &str = "COGNEE_TEST_LADYBUG_LOCK_HOLDER_PATH";
 
+#[cfg(unix)]
 /// Not a test of its own: the child process of
 /// `a_store_locked_by_another_process_gets_no_rebuild_advice`. It opens the
 /// store (taking lbug's POSIX file lock), says so, and holds it until its
@@ -376,6 +378,7 @@ async fn lock_holder_child() {
     adapter.close().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
     use std::io::BufRead;
@@ -517,21 +520,24 @@ async fn remove_legacy_store_deletes_only_an_lbug_014_store_nobody_holds() {
     // its engine.
     let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
     let path_str = path.to_str().unwrap();
-    let held = LadybugAdapter::with_options(path_str, UNSAFE)
-        .await
-        .unwrap();
+    // The header is read before the open: never on a store open here.
     assert_eq!(
         read_store_storage_version(&path),
         Some(STORAGE_VERSION_0_14)
     );
+    let held = LadybugAdapter::with_options(path_str, UNSAFE)
+        .await
+        .unwrap();
     assert!(!remove_legacy_store(path_str).unwrap());
-    assert!(path.exists());
     held.close().await.unwrap();
+    assert!(path.exists(), "left to its engine");
 }
 
+#[cfg(unix)]
 /// Env var naming the store `lock_probe_child` tries to open.
 const LOCK_PROBE_PATH: &str = "COGNEE_TEST_LADYBUG_LOCK_PROBE_PATH";
 
+#[cfg(unix)]
 /// Not a test of its own: the child process of [`probe_from_another_process`].
 /// It tries to open the store and prints what happened.
 #[tokio::test]
@@ -554,6 +560,7 @@ async fn lock_probe_child() {
     }
 }
 
+#[cfg(unix)]
 /// Whether another process can open the store at `path`: `PROBE:OPENED`,
 /// `PROBE:LOCKED_OUT` (lbug's file lock is held), or `PROBE:OTHER …`.
 fn probe_from_another_process(path: &Path) -> String {
@@ -570,6 +577,7 @@ fn probe_from_another_process(path: &Path) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn remove_legacy_store_never_drops_the_lock_of_a_store_this_process_has_open() {
     // A healthy store this process has open: removal must not open and close
@@ -599,6 +607,7 @@ async fn remove_legacy_store_never_drops_the_lock_of_a_store_this_process_has_op
     held.close().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn remove_legacy_store_leaves_a_store_another_process_holds() {
     use std::io::BufRead;
@@ -622,6 +631,9 @@ async fn remove_legacy_store_leaves_a_store_another_process_holds() {
     let before = std::fs::read(&path).unwrap();
 
     let result = remove_legacy_store(path_str);
+    // Compared while the child still holds the store: on close its 0.23
+    // engine checkpoints and rewrites the header.
+    let after = std::fs::read(&path).unwrap();
 
     drop(child.stdin.take());
     let mut rest = String::new();
@@ -633,8 +645,8 @@ async fn remove_legacy_store_leaves_a_store_another_process_holds() {
         err.to_string().contains("in use by another process"),
         "{err}"
     );
-    assert!(path.exists(), "nothing deleted");
-    assert!(!before.is_empty());
+    assert_eq!(after, before, "nothing deleted or truncated");
+    assert!(path.exists());
 }
 
 #[cfg(unix)]
@@ -655,4 +667,19 @@ async fn remove_legacy_store_refuses_a_symlinked_0_14_store() {
     std::os::unix::fs::symlink(&fresh, &link53).unwrap();
     assert!(!remove_legacy_store(link53.to_str().unwrap()).unwrap());
     assert!(link53.exists() && fresh.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_leaves_a_read_only_0_14_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Not openable read-write (unless the test runs as root, which ignores
+    // the mode): nothing this can lock, so it is left for a manual delete.
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return;
+    }
+    assert!(!remove_legacy_store(path.to_str().unwrap()).unwrap());
+    assert!(path.exists());
 }

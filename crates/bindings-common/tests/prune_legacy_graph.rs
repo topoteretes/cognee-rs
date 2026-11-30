@@ -23,6 +23,11 @@ use cognee_bindings_common::ops::data::prune_system;
 
 /// A hermetic handle with every store under `dir` (see `store_in_use.rs`).
 fn handle_under(dir: &Path) -> Arc<HandleState> {
+    handle_under_with(dir, false)
+}
+
+/// [`handle_under`], with `ENABLE_BACKEND_ACCESS_CONTROL` set as given.
+fn handle_under_with(dir: &Path, access_control: bool) -> Arc<HandleState> {
     let settings = Settings {
         sections: [
             (
@@ -44,6 +49,7 @@ fn handle_under(dir: &Path) -> Arc<HandleState> {
         .into(),
         data_root_directory: dir.join("data").to_string_lossy().into_owned(),
         system_root_directory: dir.join("sys").to_string_lossy().into_owned(),
+        enable_access_control: access_control,
         ..Settings::default()
     };
     Arc::new(HandleState::from_settings(settings))
@@ -132,9 +138,11 @@ async fn an_invalid_prune_call_deletes_nothing() {
     assert!(graph.exists(), "nothing deleted");
 }
 
+#[cfg(unix)]
 /// Env var naming the store `lock_probe_child` tries to open.
 const LOCK_PROBE_PATH: &str = "COGNEE_TEST_PRUNE_LOCK_PROBE_PATH";
 
+#[cfg(unix)]
 /// Not a test of its own: the child process of [`probe_from_another_process`].
 #[tokio::test]
 #[ignore = "child process of probe_from_another_process"]
@@ -156,6 +164,7 @@ async fn lock_probe_child() {
     }
 }
 
+#[cfg(unix)]
 /// Whether another process can open the store at `path`.
 fn probe_from_another_process(path: &Path) -> String {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -171,6 +180,7 @@ fn probe_from_another_process(path: &Path) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn prune_on_a_warm_handle_keeps_the_graph_lock() {
     // The blocker this guards against: a header read on the open store
@@ -191,5 +201,32 @@ async fn prune_on_a_warm_handle_keeps_the_graph_lock() {
         "PROBE:LOCKED_OUT",
         "the store must stay locked after prune"
     );
+    handle.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn under_per_dataset_storage_a_graph_only_prune_deletes_nothing() {
+    // Per-dataset storage prunes a dataset's graph and vector together and
+    // refuses one without the other; that refused call must not remove the
+    // shared legacy store first.
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("sys").join("graph");
+    std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+        &graph,
+    )
+    .unwrap();
+    let before = std::fs::read(&graph).unwrap();
+
+    let handle = handle_under_with(dir.path(), true);
+    let result = prune_system(
+        &handle,
+        &serde_json::json!({ "pruneGraph": true, "pruneVector": false }),
+    )
+    .await;
+    assert!(result.is_err(), "the call is refused: {result:?}");
+    assert_eq!(std::fs::read(&graph).unwrap(), before, "nothing deleted");
     handle.close().await;
 }

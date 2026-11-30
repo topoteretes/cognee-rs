@@ -434,8 +434,7 @@ REL-property corruption of 0.14.1 already requires. Or let **`prune_system`
 with the graph** do the deletion. An lbug 0.12–0.14 store is refused before
 opening, so it cannot be opened to be wiped; the bindings' `prune_system`
 (`pruneGraph`, on by default) therefore first removes the shared store and its
-sidecars (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.tmp`) without
-opening it, when it is an lbug 0.12–0.14 store no process has open (with or
+sidecars without opening it, when it is an lbug 0.12–0.14 store no process has open (with or
 without the override), and the next warm creates a fresh store
 (`ComponentManager::remove_legacy_graph_store`, built on
 `cognee_graph::remove_legacy_store`). That is the recovery path for an embedded
@@ -464,8 +463,22 @@ Limitations:
   (the residual risk above), so prune cannot reset it; delete it by hand.
 - A store path that is a symbolic link is refused with an error (removing the
   link would leave the target and its `.wal`); delete the target by hand.
+- A store another process has open fails the prune with "in use by another
+  process"; close it there first.
+- A store the process cannot open read-write (for example mode 0444) is left
+  in place without an error; delete it by hand.
 - The removal is not atomic: an error partway can leave some files; run it
-  again. Sidecars go first, the store last.
+  again. The store is truncated to 0 bytes first (so a process that opened it
+  before the unlink and locks it afterwards finds an empty store), then the
+  sidecars go (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.tmp`, and
+  0.23's `.checkpoint.intent.lock` / `.checkpoint.apply.lock`, which a 0.23
+  checkpoint creates on demand, so they can only exist next to a 0.14 store an
+  override open left behind), then the store. A process that opened the file
+  before the truncation and reads through its own descriptor afterwards is an
+  accepted residual.
+- The in-process guard is keyed by the canonical path: it does not see a hard
+  link to the same file, a second copy of cognee's statics in one process, or
+  lbug used directly by other code in the process.
 - POSIX only; on other platforms it removes nothing, so delete the store by
   hand.
 
