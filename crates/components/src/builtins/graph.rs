@@ -71,10 +71,9 @@ impl GraphDbFactory for LadybugGraphFactory {
             })?;
         }
 
-        let graph_db =
-            cognee_graph::LadybugAdapter::with_max_db_size(&graph_path, config.max_db_size)
-                .await
-                .map_err(|e| ComponentError::from_graph_db("initialization failed", e))?;
+        let graph_db = cognee_graph::LadybugAdapter::with_options(&graph_path, (&config).into())
+            .await
+            .map_err(|e| ComponentError::from_graph_db("initialization failed", e))?;
         graph_db
             .initialize()
             .await
@@ -165,6 +164,45 @@ impl GraphDbFactory for MockGraphFactory {
 mod tests {
     use super::*;
     use crate::registry::tests::test_ctx;
+
+    /// The factory passes `graph.ladybug.allow_unsafe_legacy_store` through:
+    /// a storage-version-40 store is refused before opening by default and
+    /// opens with the override (SDK-1694 O12).
+    #[tokio::test]
+    async fn the_factory_refuses_a_version_40_store_unless_overridden() {
+        let root = tempfile::tempdir().unwrap();
+        let graph = root.path().join("graph");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+            &graph,
+        )
+        .unwrap();
+        let mut ctx = test_ctx();
+        ctx.system_root_directory = root.path().to_path_buf();
+        let factory = LadybugGraphFactory::new("ladybug");
+
+        let Err(err) = factory.build(&ctx).await else {
+            panic!("a version-40 store must be refused by default");
+        };
+        let message = err.to_string();
+        assert!(message.contains("refused before opening"), "{message}");
+        assert!(
+            message.contains("graph.ladybug.allow_unsafe_legacy_store"),
+            "{message}"
+        );
+
+        ctx.sections.insert(
+            "graph.ladybug.allow_unsafe_legacy_store".to_string(),
+            serde_json::json!(true),
+        );
+        let engine = factory.build(&ctx).await.unwrap();
+        engine.close().await.unwrap();
+        assert_eq!(
+            cognee_graph::read_store_storage_version(&graph),
+            Some(cognee_graph::LBUG_STORAGE_VERSION)
+        );
+    }
 
     /// A second live engine on one graph file is refused with the typed
     /// `StoreInUse` — not flattened into a `GraphDb` string — so the bindings

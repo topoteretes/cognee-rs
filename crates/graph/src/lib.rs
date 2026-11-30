@@ -63,7 +63,7 @@ pub use types::{EdgeData, GraphEdge, GraphNode, NodeData, parse_audit_timestamp}
 
 #[cfg(feature = "ladybug")]
 pub use ladybug::{
-    DEFAULT_MAX_DB_SIZE, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugConfig,
+    DEFAULT_MAX_DB_SIZE, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugConfig, LadybugOpenOptions,
     read_store_storage_version,
 };
 

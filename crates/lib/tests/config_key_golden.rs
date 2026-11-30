@@ -202,6 +202,7 @@ const ENV_VARS: &[&str] = &[
     "COGNEE_SKIP_CONNECTION_TEST",
     // Component config sections of a default build.
     "GRAPH_MAX_DB_SIZE",
+    "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE",
     // `code_graph.*` (cognee-code-graph, SDK-1053).
     "ENOLA_PATH",
     "COGNEE_REPOS_DIR",

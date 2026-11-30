@@ -4021,6 +4021,37 @@ mod tests {
         assert_eq!(section.max_db_size, 2048);
     }
 
+    /// `graph.ladybug.allow_unsafe_legacy_store` (SDK-1694 O12) is off by
+    /// default, read from its env var, settable by key, typed, and reaches the
+    /// build context the Ladybug factory reads.
+    #[cfg(feature = "ladybug")]
+    #[test]
+    fn the_unsafe_legacy_store_override_round_trips() {
+        const KEY: &str = "graph.ladybug.allow_unsafe_legacy_store";
+        let section = |cm: &ConfigManager| -> cognee_graph::LadybugConfig {
+            cm.read().backend_context().section()
+        };
+
+        let cm = ConfigManager::new(Settings::default());
+        assert!(!section(&cm).allow_unsafe_legacy_store, "off by default");
+
+        for (raw, want) in [("true", true), ("1", true), ("false", false)] {
+            let mut s = Settings::default();
+            s.overlay_from(&MapEnv::new().with("GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE", raw));
+            let cm = ConfigManager::new(s);
+            assert_eq!(cm.get(KEY), Some(serde_json::json!(want)), "{raw}");
+            assert_eq!(section(&cm).allow_unsafe_legacy_store, want, "{raw}");
+        }
+
+        let cm = ConfigManager::new(Settings::default());
+        cm.set(KEY, serde_json::json!(true)).unwrap();
+        assert!(section(&cm).allow_unsafe_legacy_store);
+        assert!(matches!(
+            cm.set(KEY, serde_json::json!("sometimes")),
+            Err(ConfigError::TypeMismatch { .. })
+        ));
+    }
+
     #[test]
     fn overlay_enable_backend_access_control() {
         for raw in ["true", "1"] {

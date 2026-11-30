@@ -73,6 +73,7 @@
     "graph.filename",
     "graph.host",
     "graph.key",
+    "graph.ladybug.allow_unsafe_legacy_store",
     "graph.ladybug.max_db_size",
     "graph.name",
     "graph.password",
@@ -365,6 +366,7 @@
     "vector.pgvector.maintenance_workers",
     "vector.pgvector.maintenance_work_mem_mb",
     "graph.ladybug.max_db_size",
+    "graph.ladybug.allow_unsafe_legacy_store",
     "llm.anthropic.base_url",
     "llm.openai_compatible.vision_model",
     "llm.openai_compatible.transcription_model",
@@ -6292,6 +6294,53 @@
     "err": true
   },
   "set graph.key <- {\"a\":1}": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- \"\"": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- \"1\"": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- \"s\"": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- \"true\"": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- -1": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- 0": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- 1": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- 1.5": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- 5000000000": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- 70000": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- [1]": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- false": {
+    "ok": {}
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- null": {
+    "err": true
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- true": {
+    "ok": {
+      "graph.ladybug.allow_unsafe_legacy_store": true
+    }
+  },
+  "set graph.ladybug.allow_unsafe_legacy_store <- {\"a\":1}": {
     "err": true
   },
   "set graph.ladybug.max_db_size <- \"\"": {
@@ -16789,6 +16838,13 @@
     }
   },
   "unset graph.key": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
+  "unset graph.ladybug.allow_unsafe_legacy_store": {
     "ok": {
       "chunk_size": 7,
       "llm.model": "changed",

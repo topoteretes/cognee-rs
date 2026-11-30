@@ -7193,6 +7193,66 @@
     "err": "TypeMismatch",
     "key": "graph.key"
   },
+  "graph.ladybug.allow_unsafe_legacy_store <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- -1": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- 0": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- 1": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- 70000": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- [1]": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- false": {
+    "ok": {}
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- null": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- true": {
+    "ok": {
+      "graph.ladybug.allow_unsafe_legacy_store": true
+    }
+  },
+  "graph.ladybug.allow_unsafe_legacy_store <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "graph.ladybug.allow_unsafe_legacy_store"
+  },
   "graph.ladybug.max_db_size <- \"\"": {
     "err": "TypeMismatch",
     "key": "graph.ladybug.max_db_size"

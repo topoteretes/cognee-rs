@@ -121,6 +121,33 @@ fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBErr
     GraphDBError::InitializationError(message)
 }
 
+/// The error for a storage-version-40 store refused before opening.
+///
+/// lbug 0.23 parses whatever bytes follow a 0.14 catalog as a catalog set
+/// 0.14 never wrote (see [`open_error`]). Most such stores fail cleanly, but
+/// some open silently with phantom catalog entries that persist after the
+/// upgrade, and some make the engine allocate until the process is killed
+/// for running out of memory. Whether a given store is safe cannot be told
+/// from outside the engine, so every version-40 store is refused unless
+/// [`LadybugConfig::allow_unsafe_legacy_store`] is set. Python cognee pins
+/// Ladybug 0.17+ (storage version 41 and up), so only lbug 0.12-0.16 builds,
+/// cognee-rs's own 0.14 among them, write version 40.
+fn refuse_legacy_store(db_path: &str) -> GraphDBError {
+    let engine = lbug::VERSION;
+    GraphDBError::InitializationError(format!(
+        "The graph store at {db_path} has storage version {STORAGE_VERSION_LBUG_0_14}: it \
+         was written by lbug 0.12-0.16, as cognee-rs releases before the lbug {engine} \
+         upgrade wrote it with lbug 0.14. This build links lbug {engine} (storage version \
+         {LBUG_STORAGE_VERSION}), which cannot read every such store, so it was refused \
+         before opening; the store was not modified. Rebuild the graph: delete {db_path} \
+         (and {db_path}.wal if present) and run cognify again on its datasets. See \
+         {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk (it may open \
+         with corrupted catalog entries or exhaust memory), set \
+         graph.ladybug.allow_unsafe_legacy_store (env \
+         GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE)."
+    ))
+}
+
 cognee_config_core::config_section! {
     /// The embedded Ladybug (Kuzu) graph database. Registered by the Ladybug
     /// graph factory, so these settings exist only in builds with the
@@ -133,6 +160,45 @@ cognee_config_core::config_section! {
             alias: ["graph_max_db_size"],
             secret: false,
         },
+        /// Open a store whose header carries storage version 40 (lbug
+        /// 0.12-0.16, which cognee-rs used as 0.14) instead of refusing it
+        /// before the engine reads it. lbug 0.23 cannot read every such store:
+        /// it may fail, open with corrupted catalog entries, or allocate until
+        /// the process runs out of memory. Only for stores known to be safe;
+        /// rebuild the others (SDK-1694 O12).
+        pub allow_unsafe_legacy_store: bool = false => {
+            env: ["GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE"],
+            alias: [],
+            secret: false,
+        },
+    }
+}
+
+/// How [`LadybugAdapter::with_options`] opens a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LadybugOpenOptions {
+    /// Maximum database size in bytes ([`LadybugConfig::max_db_size`]).
+    pub max_db_size: u64,
+    /// Open a storage-version-40 store anyway
+    /// ([`LadybugConfig::allow_unsafe_legacy_store`]).
+    pub allow_unsafe_legacy_store: bool,
+}
+
+impl Default for LadybugOpenOptions {
+    fn default() -> Self {
+        Self {
+            max_db_size: DEFAULT_MAX_DB_SIZE,
+            allow_unsafe_legacy_store: false,
+        }
+    }
+}
+
+impl From<&LadybugConfig> for LadybugOpenOptions {
+    fn from(config: &LadybugConfig) -> Self {
+        Self {
+            max_db_size: config.max_db_size,
+            allow_unsafe_legacy_store: config.allow_unsafe_legacy_store,
+        }
     }
 }
 
@@ -373,18 +439,42 @@ impl LadybugAdapter {
     /// Returns GraphDBError::InitializationError if database creation fails
     ///
     pub async fn new(db_path: &str) -> GraphDBResult<Self> {
-        Self::with_max_db_size(db_path, DEFAULT_MAX_DB_SIZE).await
+        Self::with_options(db_path, LadybugOpenOptions::default()).await
     }
 
     /// [`LadybugAdapter::new`] with an explicit maximum database size in bytes
-    /// (see [`LadybugConfig::max_db_size`]).
+    /// (see [`LadybugConfig::max_db_size`]); legacy stores are refused, as
+    /// [`LadybugOpenOptions::default`] does.
+    ///
+    /// # Errors
+    /// As [`LadybugAdapter::with_options`].
+    pub async fn with_max_db_size(db_path: &str, max_db_size: u64) -> GraphDBResult<Self> {
+        Self::with_options(
+            db_path,
+            LadybugOpenOptions {
+                max_db_size,
+                ..LadybugOpenOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Open the store at `db_path` with explicit [`LadybugOpenOptions`].
+    ///
+    /// A store whose header carries storage version 40 (lbug 0.12-0.16) is
+    /// refused before the engine opens it, unless
+    /// `options.allow_unsafe_legacy_store` is set: lbug 0.23 cannot read every
+    /// such store, and some it misreads silently or exhausts memory on (see
+    /// [`refuse_legacy_store`]).
     ///
     /// # Errors
     /// [`GraphDBError::StoreInUse`] if this process already has `db_path` open
     /// (an earlier adapter that is not closed yet, or a closed one whose last
     /// in-flight query has not finished); see [`OpenDatabase`].
-    /// [`GraphDBError::InitializationError`] if database creation fails.
-    pub async fn with_max_db_size(db_path: &str, max_db_size: u64) -> GraphDBResult<Self> {
+    /// [`GraphDBError::InitializationError`] if the store is a refused legacy
+    /// store, or if database creation fails.
+    pub async fn with_options(db_path: &str, options: LadybugOpenOptions) -> GraphDBResult<Self> {
+        let max_db_size = options.max_db_size;
         // lbug opens an in-memory database for an empty path or `:memory:`;
         // each is private to its instance, so there is nothing to claim.
         let claim = if db_path.is_empty() || db_path == ":memory:" {
@@ -395,6 +485,14 @@ impl LadybugAdapter {
                 "ladybug graph",
             )?)
         };
+        // After the claim (so a second live open is still `StoreInUse`) and
+        // before the engine touches the file.
+        if !options.allow_unsafe_legacy_store
+            && read_store_storage_version(std::path::Path::new(db_path))
+                == Some(STORAGE_VERSION_LBUG_0_14)
+        {
+            return Err(refuse_legacy_store(db_path));
+        }
         let config = SystemConfig::default().max_db_size(max_db_size);
         let db = Database::new(db_path, config).map_err(|e| open_error(db_path, e))?;
 

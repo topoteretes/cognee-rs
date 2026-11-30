@@ -3,32 +3,49 @@
     clippy::expect_used,
     reason = "test code — panics are acceptable failures"
 )]
-//! Opening Ladybug stores written by lbug 0.14.1 with the linked lbug 0.23.0
-//! (SDK-1694 O12).
+//! Ladybug stores with storage version 40 (lbug 0.12-0.16) under the linked
+//! lbug 0.23.0 (SDK-1694 O12).
 //!
-//! 0.23 accepts storage version 40, which 0.14 stamps, and upgrades such a
-//! store in place. But 0.15+ also reads a catalog section (`graphs`) that 0.14
-//! never wrote, without gating it on the storage version, so it parses
-//! whatever bytes follow the 0.14 catalog in its last page. 0.14 does not zero
-//! that tail: a store written by a fresh process has zeros there and opens; a
-//! store written by a process whose memory had been used for other things
-//! carries stale bytes and fails with `std::bad_alloc`. Both fixtures were
-//! written by lbug 0.14.1 with the pre-0.23 adapter schema:
+//! 0.23 accepts storage version 40, but 0.15+ also reads a catalog section
+//! (`graphs`) that 0.14 never wrote, without gating it on the storage
+//! version, so it parses whatever bytes follow a 0.14 catalog in its last
+//! page. 0.14 does not zero that tail: zeros read as an empty set and the
+//! store opens; stale bytes make the open fail (`std::bad_alloc` and others),
+//! or, rarely, open with phantom catalog entries or allocate without bound.
+//! The adapter therefore refuses every version-40 store before the engine
+//! opens it, unless `allow_unsafe_legacy_store` is set. Fixtures, 16 KiB each:
 //!
-//! - `lbug-0.14.1-clean.lbug`: written by a fresh process, tail zeroed.
-//! - `lbug-0.14.1-stale-catalog-tail.lbug`: left at `/tmp/smoke-graph` by the
-//!   C API config smoke test; its catalog page ends in stale SQLite schema
-//!   text from the same process.
+//! - `lbug-0.14.1-clean.lbug`: lbug 0.14.1, a fresh process, tail zeroed.
+//! - `lbug-0.14.1-stale-catalog-tail.lbug`: lbug 0.14.1, left at
+//!   `/tmp/smoke-graph` by the C API config smoke test; its catalog page ends
+//!   in stale SQLite schema text from the same process.
+//! - `lbug-0.15.3-clean.lbug`: the `ladybug==0.15.3` Python wheel; also
+//!   version 40, and a correct `graphs` set.
 //!
-//! No 0.14 writer is linked here (the workspace pins 0.23.0 exactly), so the
-//! stores are checked-in files rather than generated, 16 KiB each.
+//! All three carry the pre-0.23 adapter schema. No 0.14 or 0.15 writer can be
+//! linked here (the workspace pins lbug 0.23.0 exactly), so they are
+//! checked-in files rather than generated.
 #![cfg(feature = "ladybug")]
 
 use std::path::{Path, PathBuf};
 
 use cognee_graph::{
-    GraphDBError, GraphDBTrait, LBUG_STORAGE_VERSION, LadybugAdapter, read_store_storage_version,
+    GraphDBError, GraphDBTrait, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugOpenOptions,
+    read_store_storage_version,
 };
+
+/// Options that open a version-40 store instead of refusing it.
+const UNSAFE: LadybugOpenOptions = LadybugOpenOptions {
+    max_db_size: cognee_graph::DEFAULT_MAX_DB_SIZE,
+    allow_unsafe_legacy_store: true,
+};
+
+/// The fixtures that carry storage version 40.
+const V40_FIXTURES: [&str; 3] = [
+    "lbug-0.14.1-clean.lbug",
+    "lbug-0.14.1-stale-catalog-tail.lbug",
+    "lbug-0.15.3-clean.lbug",
+];
 
 /// Storage version lbug 0.12–0.16 stamp, 0.14.1 included.
 const STORAGE_VERSION_0_14: u64 = 40;
@@ -96,40 +113,103 @@ fn the_storage_version_reader_needs_a_ladybug_header() {
     );
 }
 
-#[tokio::test]
-async fn a_clean_0_14_store_opens_and_is_upgraded_in_place() {
-    let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
-    assert_eq!(
-        read_store_storage_version(&path),
-        Some(STORAGE_VERSION_0_14)
-    );
-
-    let adapter = LadybugAdapter::new(path.to_str().unwrap())
-        .await
-        .expect("0.23 opens a 0.14 store whose catalog page tail is zeroed");
-    adapter.initialize().await.unwrap();
-    assert!(
-        adapter.is_empty().await.unwrap(),
-        "the fixture holds no rows"
-    );
-    adapter.close().await.unwrap();
-
-    assert_eq!(
-        read_store_storage_version(&path),
-        Some(LBUG_STORAGE_VERSION),
-        "the first checkpoint rewrites the header, so earlier engines can no longer open it"
-    );
+/// Names of the entries in `dir`, sorted.
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test]
-async fn a_0_14_store_with_a_stale_catalog_tail_is_a_clean_actionable_error() {
+async fn every_version_40_store_is_refused_before_the_engine_opens_it() {
+    for name in V40_FIXTURES {
+        let (dir, path) = copy_fixture(name);
+        let before = std::fs::read(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(STORAGE_VERSION_0_14),
+            "{name}"
+        );
+
+        for open in [
+            LadybugAdapter::new(path_str).await,
+            LadybugAdapter::with_options(path_str, LadybugOpenOptions::default()).await,
+        ] {
+            let err = match open {
+                Ok(_) => panic!("{name}: a version-40 store must be refused by default"),
+                Err(e) => e,
+            };
+            let GraphDBError::InitializationError(message) = &err else {
+                panic!("{name}: expected InitializationError, got {err:?}");
+            };
+            for needle in [
+                "has storage version 40",
+                "refused before opening",
+                "the store was not modified",
+                "run cognify again",
+                "graph.ladybug.allow_unsafe_legacy_store",
+                "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE",
+                "at your own risk",
+                path_str,
+            ] {
+                assert!(
+                    message.contains(needle),
+                    "{name}: missing {needle:?}: {message}"
+                );
+            }
+            // The engine never ran, so there is no engine text.
+            assert!(!message.contains("Failed to create database"), "{message}");
+        }
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "{name}: store modified"
+        );
+        assert_eq!(
+            dir_entries(dir.path()),
+            vec!["graph".to_string()],
+            "{name}: the engine must not have created a .wal, .lock or other sidecar"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clean_version_40_stores_open_with_the_override_and_are_upgraded() {
+    for name in ["lbug-0.14.1-clean.lbug", "lbug-0.15.3-clean.lbug"] {
+        let (_dir, path) = copy_fixture(name);
+        let adapter = LadybugAdapter::with_options(path.to_str().unwrap(), UNSAFE)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the override must open it: {e}"));
+        adapter.initialize().await.unwrap();
+        assert!(adapter.is_empty().await.unwrap(), "{name}: holds no rows");
+        adapter.close().await.unwrap();
+
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION),
+            "{name}: the first checkpoint rewrites the header, so earlier engines can no \
+             longer open it"
+        );
+        // Upgraded, it opens without the override.
+        let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+        adapter.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_stale_tail_store_opened_with_the_override_is_a_clean_actionable_error() {
     let (_dir, path) = copy_fixture("lbug-0.14.1-stale-catalog-tail.lbug");
     let before = std::fs::read(&path).unwrap();
     let path_str = path.to_str().unwrap();
 
     // Reaching the assertions at all proves the failed open is an error and
     // not a crash of the test process.
-    let err = match LadybugAdapter::new(path_str).await {
+    let err = match LadybugAdapter::with_options(path_str, UNSAFE).await {
         Ok(_) => panic!(
             "lbug 0.23 opened the stale-tail 0.14 store; if a newer lbug fixed the \
              catalog read, update the 0.14 notes in CHANGELOG.md and \
@@ -142,6 +222,7 @@ async fn a_0_14_store_with_a_stale_catalog_tail_is_a_clean_actionable_error() {
     };
     eprintln!("open error: {message}");
     for needle in [
+        "Failed to create database",
         "storage version 40",
         "stores written by lbug 0.14",
         "not modified",
@@ -189,7 +270,7 @@ async fn lock_holder_child() {
     let Ok(path) = std::env::var(LOCK_HOLDER_PATH) else {
         return;
     };
-    let adapter = LadybugAdapter::new(&path).await.unwrap();
+    let adapter = LadybugAdapter::with_options(&path, UNSAFE).await.unwrap();
     println!("LOCKED");
     let mut sink = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut sink).unwrap();
@@ -229,7 +310,8 @@ async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
         "the store must still carry version 40 while the child holds it"
     );
 
-    let result = LadybugAdapter::new(path_str).await;
+    // With the override, so the open reaches the engine and its lock.
+    let result = LadybugAdapter::with_options(path_str, UNSAFE).await;
     drop(child.stdin.take());
     // Keep reading, so the child's closing output never hits a closed pipe.
     let mut rest = String::new();
