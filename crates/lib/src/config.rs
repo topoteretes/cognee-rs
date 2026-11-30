@@ -330,6 +330,9 @@ pub struct Settings {
 
     /// Same effect as [`Self::skip_preflight`]
     /// (`COGNEE_SKIP_CONNECTION_TEST`), kept as its own key as in Python.
+    /// It also skips the embedding connection test that
+    /// `remember(content_type="code", index_vectors=true)` runs before it
+    /// writes anything.
     pub skip_connection_test: bool,
 
     /// Values of the component-owned config sections (see

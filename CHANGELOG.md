@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`remember(content_type="code", index_vectors=true)` probes the embedding
   engine before it writes anything (SDK-1705, stage P1).** Python's `add()`
   runs `test_embedding_connection` before the repository's row is stored;
-  Rust wrote the graph first and failed at the first embed, and a failed
-  embed on a re-run left the updated nodes without vectors for good. Each
+  Rust wrote the graph first and failed at the first embed, and after a
+  failed embed on a re-run a retry never re-embedded the nodes it had
+  updated. Each
   repository now embeds `["test"]` (30 s timeout) before its `Data` row or
   graph is written, and a failure fails that repository with nothing stored
   (`ApiError::Ingestion`; with `raise_on_error = false`, an errored item).

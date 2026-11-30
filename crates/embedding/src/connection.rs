@@ -233,7 +233,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_probe_returns_the_vector_width() {
-        // py: test_embedding_connection returns len(embedding_vectors[0])
+        // py: test_embedding_connection_returns_detected_dimensions
         let engine = Probe::new(4, 4);
         let width = test_embedding_connection(&engine, CONNECTION_TEST_TIMEOUT)
             .await

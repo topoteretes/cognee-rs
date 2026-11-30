@@ -1943,7 +1943,8 @@ async fn skip_connection_test_skips_the_embedding_probe() {
     assert!(!cognee_embedding::EmbeddingConnectionCheck::global().is_checked(&engine_dyn));
 }
 
-// py: remember passes skip_connection_test=True without index_vectors.
+// py: test_each_repo_is_stored_as_a_data_row_in_the_dataset (remember passes
+// skip_connection_test=True without index_vectors).
 #[tokio::test(flavor = "multi_thread")]
 async fn without_index_vectors_the_embedder_is_never_probed() {
     let root = TempDir::new().unwrap();
