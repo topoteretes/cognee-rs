@@ -36,7 +36,8 @@ use uuid::Uuid;
 use cognee::api::{ApiError, RecallOptions, ScopeInput, normalize_scope, recall as cognee_recall};
 use cognee::config::CallSection;
 use cognee::search::recall_scope::{
-    RecallScope, has_dataset_filter, resolve_session_cache_user_id, resolve_sources,
+    RecallScope, has_dataset_filter, needs_unused_guidance_cutoff, resolve_session_cache_user_id,
+    resolve_sources, resolve_unused_guidance_cutoff,
 };
 use cognee::search::{
     EngineOverride, NormalizedResult, RecallItem, RecallSource, SearchOutput, SearchRequest,
@@ -194,6 +195,10 @@ pub struct RecallArgs {
     /// (Python's `context_profile`, `recall.py:453`). Not validated, as in
     /// Python; `None` is the `"qa"` default.
     pub context_profile: Option<String>,
+    /// `recordContextUsage`: stamp the guidance the `session_context` lane
+    /// returns as used (Python's `record_context_usage`, `recall.py:482`).
+    /// Anything but a JSON boolean is `false`, the read-only default.
+    pub record_context_usage: bool,
     /// `nodeType` / `nodeName` / `nodeNameFilterOperator`: the graph lane's
     /// node scope, parsed exactly as for search.
     pub node_scope: NodeScope,
@@ -224,6 +229,7 @@ impl RecallArgs {
             include_references: self.include_references,
             tools_trigger: self.tools_trigger,
             context_profile: self.context_profile.clone(),
+            record_context_usage: self.record_context_usage,
             node_type: self.node_scope.node_type.clone(),
             node_name: self.node_scope.node_name.clone(),
             node_name_filter_operator: self.node_scope.node_name_filter_operator.clone(),
@@ -338,6 +344,10 @@ pub fn build_recall_args(opts: &serde_json::Value) -> Result<RecallArgs, SdkErro
         .get("contextProfile")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let record_context_usage = opts
+        .get("recordContextUsage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let node_scope = parse_node_scope(opts)?;
     let verbose = parse_verbose(opts);
     let engine_configs = parse_engine_configs(opts)?;
@@ -357,6 +367,7 @@ pub fn build_recall_args(opts: &serde_json::Value) -> Result<RecallArgs, SdkErro
         include_references,
         tools_trigger,
         context_profile,
+        record_context_usage,
         node_scope,
         verbose,
         engine_configs,
@@ -720,6 +731,48 @@ async fn session_cache_user_id(
     resolve_session_cache_user_id(&*svc.database, session_id, Some(&caller), &permitted).await
 }
 
+/// Set [`RecallOptions::unused_guidance_cutoff`]: when recall's `agent`
+/// session context counts guidance as unused (Python
+/// `filter_unused_entries`), resolved under the session's owner, only when
+/// the `session_context` lane runs with the `agent` profile. Left `None`
+/// (any other recall, or missing attribution), nothing ages.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_guidance_cutoff(
+    svc: &crate::CogneeServices,
+    options: &mut RecallOptions,
+    caller: &str,
+    session_id: Option<&str>,
+    scope: Option<&[RecallScope]>,
+    datasets: Option<&[String]>,
+    dataset_ids: Option<&[Uuid]>,
+    query_type: Option<SearchType>,
+) {
+    let scope = scope.map_or_else(|| vec![RecallScope::Auto], <[RecallScope]>::to_vec);
+    let Ok(resolved) = resolve_sources(
+        scope,
+        session_id,
+        has_dataset_filter(datasets, dataset_ids),
+        query_type,
+    ) else {
+        return;
+    };
+    if !needs_unused_guidance_cutoff(
+        &resolved.sources,
+        RecallOptions::context_profile_or_default(Some(options)),
+    ) {
+        return;
+    }
+    let cache_user =
+        RecallOptions::session_cache_user_id_or(Some(options), Some(caller)).map(str::to_owned);
+    options.unused_guidance_cutoff = resolve_unused_guidance_cutoff(
+        &*svc.database,
+        session_id,
+        cache_user.as_deref(),
+        svc.session_manager.agent_context_unused_sessions(),
+    )
+    .await;
+}
+
 /// Run search and return the `SearchResponse` as a JSON value.
 ///
 /// `opts` may be `serde_json::Value::Null` when no options were provided.
@@ -819,6 +872,18 @@ pub async fn recall(
         &svc,
         owner_id,
         tenant_id,
+        session_id,
+        scope_opt.as_deref(),
+        datasets.as_deref(),
+        dataset_ids.as_deref(),
+        query_type,
+    )
+    .await;
+
+    resolve_guidance_cutoff(
+        &svc,
+        &mut options,
+        &owner_str,
         session_id,
         scope_opt.as_deref(),
         datasets.as_deref(),
@@ -1672,6 +1737,7 @@ mod tests {
         assert_eq!(args.scope, Some(vec![cognee::api::RecallScope::Auto]));
         assert_eq!(args.tools_trigger, ToolsTrigger::Always);
         assert_eq!(args.context_profile, None);
+        assert!(!args.record_context_usage);
         assert_eq!(args.node_scope, NodeScope::default());
         assert_eq!(args.verbose, None);
     }
@@ -1684,6 +1750,7 @@ mod tests {
         let opts = json!({
             "toolsTrigger": "on_empty",
             "contextProfile": "agent",
+            "recordContextUsage": true,
             "nodeType": "Entity",
             "nodeName": ["Alice", 7, "Bob"],
             "nodeNameFilterOperator": " and ",
@@ -1692,6 +1759,7 @@ mod tests {
         let options = build_recall_args(&opts).unwrap().recall_options();
         assert_eq!(options.tools_trigger, ToolsTrigger::OnEmpty);
         assert_eq!(options.context_profile.as_deref(), Some("agent"));
+        assert!(options.record_context_usage);
         assert_eq!(options.node_type.as_deref(), Some("Entity"));
         assert_eq!(
             options.node_name,
@@ -1703,6 +1771,7 @@ mod tests {
         let defaults = build_recall_args(&json!({})).unwrap().recall_options();
         assert_eq!(defaults.tools_trigger, ToolsTrigger::Always);
         assert_eq!(defaults.context_profile, None);
+        assert!(!defaults.record_context_usage);
         assert_eq!(defaults.node_type, None);
         assert_eq!(defaults.node_name, None);
         assert_eq!(defaults.verbose, None);

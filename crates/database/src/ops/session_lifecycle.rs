@@ -32,7 +32,7 @@ use chrono::{DateTime, Duration, Utc};
 use cognee_utils::tracing_keys::{COGNEE_DB_ROW_COUNT, COGNEE_DB_SYSTEM};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, QueryFilter, Statement, Value,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, Value,
 };
 use tracing::{Span, instrument};
 use uuid::Uuid;
@@ -472,6 +472,54 @@ fn pick_session_cache_owner<'a>(
         .find(|r| r.user_id != caller_hex)
         .or_else(|| pool.first())
         .copied()
+}
+
+// ---------------------------------------------------------------------------
+// unused_guidance_cutoff
+// ---------------------------------------------------------------------------
+
+#[instrument(
+    name = "cognee.db.relational.session_lifecycle.unused_guidance_cutoff",
+    level = "info",
+    skip_all,
+    fields(
+        cognee.db.system = tracing::field::Empty,
+        cognee.db.row_count = tracing::field::Empty,
+    ),
+    err,
+)]
+pub async fn unused_guidance_cutoff(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    session_id: &str,
+    sessions: u64,
+) -> Result<Option<DateTime<Utc>>, DatabaseError> {
+    Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
+    let user_hex = uuid_hex::to_hex(user_id);
+    let record = session_record::Entity::find()
+        .filter(session_record::Column::UserId.eq(user_hex.as_str()))
+        .filter(session_record::Column::SessionId.eq(session_id))
+        .one(db)
+        .await
+        .map_err(map_sea_err)?;
+    let Some(dataset_hex) = record.and_then(|record| record.dataset_id) else {
+        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
+        return Ok(None);
+    };
+    // Python's `max(1, count)` and `.offset(count - 1)`: the Nth newest.
+    let offset = sessions.max(1) - 1;
+    let cutoff = session_record::Entity::find()
+        .filter(session_record::Column::UserId.eq(user_hex.as_str()))
+        .filter(session_record::Column::DatasetId.eq(dataset_hex))
+        .filter(session_record::Column::SessionId.ne(session_id))
+        .order_by_desc(session_record::Column::StartedAt)
+        .offset(offset)
+        .limit(1)
+        .one(db)
+        .await
+        .map_err(map_sea_err)?;
+    Span::current().record(COGNEE_DB_ROW_COUNT, i64::from(cutoff.is_some()));
+    Ok(cutoff.map(|row| row.started_at))
 }
 
 /// Python `get_effective_status_sql` evaluated in Rust for a single row.
@@ -1089,6 +1137,15 @@ impl SessionLifecycleDb for DatabaseConnection {
         permitted_dataset_ids: &[Uuid],
     ) -> Result<Option<Uuid>, DatabaseError> {
         resolve_session_cache_owner(self, session_id, caller, permitted_dataset_ids).await
+    }
+
+    async fn unused_guidance_cutoff(
+        &self,
+        user_id: Uuid,
+        session_id: &str,
+        sessions: u64,
+    ) -> Result<Option<DateTime<Utc>>, DatabaseError> {
+        unused_guidance_cutoff(self, user_id, session_id, sessions).await
     }
 
     async fn list_session_rows(

@@ -84,6 +84,8 @@ pub fn run(args: RecallArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
             Arc::clone(&database).pipeline_runs(),
             cm.settings().recall_warmup_config(),
         ));
+        // Kept for the unused-guidance cutoff below.
+        let lifecycle_db = Arc::clone(&database);
         let orchestrator =
             SearchBuilder::new(vector_db, embedding_engine, graph_db, llm, database.clone())
                 .with_tuning(search_tuning)
@@ -101,6 +103,35 @@ pub fn run(args: RecallArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
         };
 
         let user_id_str = owner_id.to_string();
+        // `agent` session context ages unused guidance (Python
+        // `filter_unused_entries`); the cutoff is resolved only when that
+        // lane runs, and missing attribution leaves it `None`.
+        let unused_guidance_cutoff = match cognee::search::recall_scope::resolve_sources(
+            scope
+                .clone()
+                .unwrap_or_else(|| vec![cognee::api::RecallScope::Auto]),
+            args.session_id.as_deref(),
+            datasets.is_some(),
+            query_type,
+        ) {
+            Ok(resolved)
+                if cognee::search::recall_scope::needs_unused_guidance_cutoff(
+                    &resolved.sources,
+                    args.context_profile
+                        .as_deref()
+                        .unwrap_or(cognee::search::recall_scope::DEFAULT_CONTEXT_PROFILE),
+                ) =>
+            {
+                cognee::search::recall_scope::resolve_unused_guidance_cutoff(
+                    &*lifecycle_db,
+                    args.session_id.as_deref(),
+                    Some(user_id_str.as_str()),
+                    session_manager.agent_context_unused_sessions(),
+                )
+                .await
+            }
+            _ => None,
+        };
 
         let result = recall(
             &args.query,
@@ -124,6 +155,8 @@ pub fn run(args: RecallArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
                 neighborhood_seed_top_k: args.neighborhood_seed_top_k.map(usize::from),
                 tools_trigger: args.tools_trigger,
                 context_profile: args.context_profile,
+                record_context_usage: args.record_context_usage,
+                unused_guidance_cutoff,
                 node_type: args.node_type,
                 node_name: (!args.node_name.is_empty()).then_some(args.node_name),
                 verbose: args.verbose.then_some(true),

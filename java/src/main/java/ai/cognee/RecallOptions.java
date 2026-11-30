@@ -46,6 +46,12 @@ public final class RecallOptions extends Options {
      */
     public RecallOptions contextProfile(String profile) { put("contextProfile", profile); return this; }
     /**
+     * Stamp the guidance the "session_context" scope returns as used, and
+     * archive the unused agent guidance it hides. Default false: recall is
+     * read-only. Only the caller's own session is written.
+     */
+    public RecallOptions recordContextUsage(boolean enabled) { put("recordContextUsage", enabled); return this; }
+    /**
      * When the "tools" scope runs: "always" (default) or "on_empty". Validated
      * on every call; no effect until that scope exists.
      */

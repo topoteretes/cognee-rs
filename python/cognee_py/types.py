@@ -170,6 +170,10 @@ class RecallOpts(TypedDict, total=False):
     #: ``"agent"``. Not validated, as in Python: an unknown profile matches no
     #: entries and renders nothing.
     context_profile: str
+    #: Stamp the guidance the ``"session_context"`` scope returns as used and
+    #: archive the unused agent guidance it hides. Default ``False``: recall
+    #: is read-only. Only the caller's own session is written.
+    record_context_usage: bool
     #: ``"always"`` (default) or ``"on_empty"``: when the ``"tools"`` scope
     #: runs. Validated on every call; no effect until that scope exists.
     tools_trigger: str

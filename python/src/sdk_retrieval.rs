@@ -172,6 +172,10 @@ impl PyCognee {
     ///   (references land in each normalized result's ``metadata.evidence``)
     /// - ``context_profile`` / ``contextProfile`` — the profile the
     ///   ``"session_context"`` scope renders: ``"qa"`` (default) or ``"agent"``
+    /// - ``record_context_usage`` / ``recordContextUsage`` — bool (default
+    ///   ``False``): stamp the guidance ``"session_context"`` returns as used
+    ///   and archive the unused agent guidance it hides; only your own
+    ///   session is written
     /// - ``tools_trigger`` / ``toolsTrigger`` — ``"always"`` (default) or
     ///   ``"on_empty"``; anything else raises ``CogneeValidationError``. No
     ///   effect until the ``"tools"`` scope exists

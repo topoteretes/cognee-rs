@@ -721,3 +721,128 @@ async fn test_resolve_session_cache_owner_prefers_a_non_caller_owner() {
         .expect("resolve");
     assert_eq!(owner, Some(caller));
 }
+
+// ---------------------------------------------------------------------------
+// unused_guidance_cutoff (Python `filter_unused_entries`, `context_quality.py`)
+// ---------------------------------------------------------------------------
+
+/// One `session_records` row with an explicit `started_at`.
+async fn insert_session(
+    db: &DatabaseConnection,
+    session_id: &str,
+    user: Uuid,
+    dataset: Option<Uuid>,
+    started_at: chrono::DateTime<Utc>,
+) {
+    use cognee_database::entities::session_record;
+    use sea_orm::{ActiveModelTrait, Set};
+    session_record::ActiveModel {
+        session_id: Set(session_id.to_string()),
+        user_id: Set(hex(user)),
+        dataset_id: Set(dataset.map(hex)),
+        status: Set("running".to_string()),
+        started_at: Set(started_at),
+        last_activity_at: Set(started_at),
+        ended_at: Set(None),
+        tokens_in: Set(0),
+        tokens_out: Set(0),
+        cost_usd: Set(0.0),
+        error_count: Set(0),
+        last_model: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("insert session row");
+}
+
+/// Mirrors Python `test_decay_counts_only_same_user_and_dataset_sessions`:
+/// only the owner's other sessions in the same dataset count, and the cutoff
+/// is the Nth newest one's start.
+#[tokio::test]
+async fn test_unused_guidance_cutoff_counts_only_same_user_and_dataset() {
+    let db = make_db().await;
+    let (user, other, dataset, unrelated) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let jan = Utc::now() - Duration::days(60);
+    let feb = jan + Duration::days(31);
+    insert_session(&db, "old", user, Some(dataset), jan).await;
+    for (owner, ds) in [(other, dataset), (user, unrelated)] {
+        for i in 0..3 {
+            insert_session(&db, &format!("{owner}-{ds}-{i}"), owner, Some(ds), feb).await;
+        }
+    }
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "old", 2)
+            .await
+            .expect("cutoff"),
+        None,
+        "other users' and other datasets' sessions never age the guidance"
+    );
+
+    insert_session(&db, "newer-1", user, Some(dataset), feb).await;
+    insert_session(&db, "newer-2", user, Some(dataset), feb + Duration::days(1)).await;
+    let cutoff = db
+        .unused_guidance_cutoff(user, "old", 2)
+        .await
+        .expect("cutoff")
+        .expect("two newer sessions");
+    assert_eq!(cutoff.timestamp(), feb.timestamp(), "the 2nd newest start");
+    let newest = db
+        .unused_guidance_cutoff(user, "old", 1)
+        .await
+        .expect("cutoff")
+        .expect("one newer session");
+    assert_eq!(newest.timestamp(), (feb + Duration::days(1)).timestamp());
+    // 0 counts as 1 (Python's `max(1, …)`).
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "old", 0)
+            .await
+            .expect("cutoff"),
+        Some(newest)
+    );
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "old", 3)
+            .await
+            .expect("cutoff"),
+        None
+    );
+}
+
+/// Missing attribution fails open: no row, or a row without a dataset.
+#[tokio::test]
+async fn test_unused_guidance_cutoff_without_attribution_is_none() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let now = Utc::now();
+    insert_session(&db, "no-dataset", user, None, now - Duration::days(9)).await;
+    for i in 0..3 {
+        insert_session(&db, &format!("s{i}"), user, None, now).await;
+    }
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "no-dataset", 1)
+            .await
+            .expect("cutoff"),
+        None
+    );
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "missing", 1)
+            .await
+            .expect("cutoff"),
+        None
+    );
+    // Another user's row for the same session id is not the caller's.
+    let dataset = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    insert_session(&db, "theirs", other, Some(dataset), now).await;
+    insert_session(&db, "theirs-2", other, Some(dataset), now).await;
+    assert_eq!(
+        db.unused_guidance_cutoff(user, "theirs", 1)
+            .await
+            .expect("cutoff"),
+        None
+    );
+}

@@ -33,8 +33,9 @@ use tracing::{field, info};
 use super::error::ApiError;
 
 pub use cognee_search::recall_scope::{
-    RecallItem, RecallOptions, RecallScope, RecallSource, ScopeInput, ToolsTrigger,
-    normalize_scope, resolve_session_cache_user_id,
+    ContextUsage, RecallItem, RecallOptions, RecallScope, RecallSource, ScopeInput, ToolsTrigger,
+    needs_unused_guidance_cutoff, normalize_scope, resolve_session_cache_user_id,
+    resolve_unused_guidance_cutoff,
 };
 
 /// Full recall result.
@@ -86,6 +87,12 @@ pub struct RecallResult {
 ///    and session_context sources read the session cache under
 ///    [`RecallOptions::session_cache_user_id`] when set (the session's owner,
 ///    from [`resolve_session_cache_user_id`]), else under `user_id`. The
+///    session_context source is read-only unless
+///    [`RecallOptions::record_context_usage`] is set and the session is the
+///    caller's own; `agent` guidance unused since
+///    [`RecallOptions::unused_guidance_cutoff`] (resolve it with
+///    [`resolve_unused_guidance_cutoff`]) is hidden, and archived on a
+///    recording call. The
 ///    `code` source runs one CODE search ([`run_code`], Python `_run_code`,
 ///    `recall.py:1093-1157`): its facts are tagged [`RecallSource::Code`], a
 ///    seed the code graph cannot resolve contributes nothing, and an invalid
@@ -264,6 +271,7 @@ async fn recall_with_engines(
                 session_user_id,
                 RecallOptions::context_profile_or_default(options.as_ref()),
                 session_manager,
+                RecallOptions::context_usage(options.as_ref(), user_id, session_user_id),
             )
             .await
             .map_err(|e| ApiError::Search(e.to_string()))?,

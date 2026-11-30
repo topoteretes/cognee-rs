@@ -387,6 +387,12 @@ export interface CogneeRecallOptions {
    */
   contextProfile?: string;
   /**
+   * Stamp the guidance the "session_context" scope returns as used, and
+   * archive the unused agent guidance it hides. Default `false`: recall is
+   * read-only. Only the caller's own session is written.
+   */
+  recordContextUsage?: boolean;
+  /**
    * When the "tools" scope runs: "always" (default) or "on_empty". Validated
    * on every call (anything else is a `VALIDATION_ERROR`); no effect until
    * that scope exists.

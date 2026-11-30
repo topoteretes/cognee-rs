@@ -228,6 +228,7 @@ const result = await c.recall("What did we discuss?", {
   scope: "auto",   // "graph" | "session" | "session_first" | "session_context" | "trace" | "code" | "all"
                    // ("graph_context" = deprecated "graph"; "code" is never implied by "auto"/"all")
   contextProfile: "qa",   // profile the "session_context" scope renders ("qa" | "agent")
+  recordContextUsage: false, // stamp returned guidance as used (own session only); default read-only
   toolsTrigger: "always", // "always" | "on_empty"; validated, no effect until the tools scope exists
 });
 ```

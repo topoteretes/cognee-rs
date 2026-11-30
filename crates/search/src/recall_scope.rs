@@ -12,9 +12,11 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
 use cognee_database::SessionLifecycleDb;
 use cognee_session::{
-    CONTEXT_PROFILE_QA, SessionManager, SessionStore, build_active_context_block_for_profile_safe,
+    CONTEXT_PROFILE_AGENT, CONTEXT_PROFILE_QA, SessionManager, SessionStore,
+    build_active_context_block_for_profile_safe,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -107,6 +109,20 @@ pub struct RecallOptions {
     /// [`DEFAULT_CONTEXT_PROFILE`]. Not validated, as in Python: an unknown
     /// profile renders nothing. Other lanes ignore it.
     pub context_profile: Option<String>,
+    /// Stamp the guidance the `session_context` lane returns as used
+    /// (`last_served_at`) and archive the unused agent guidance it hides
+    /// (`expired_at`): Python's `record_context_usage` (`recall.py:482`,
+    /// `:391-420`). Default `false`, so recall stays read-only. Only the
+    /// session's owner writes: a caller reading someone else's session
+    /// ([`Self::session_cache_user_id`]) never stamps it. Other lanes ignore
+    /// it.
+    pub record_context_usage: bool,
+    /// When `agent` guidance counts as unused for the `session_context`
+    /// lane: resolve it with [`resolve_unused_guidance_cutoff`]. Guidance
+    /// last served (or created) before it is hidden. `None` ages nothing,
+    /// which is also what missing session attribution resolves to (fail
+    /// open, as Python's `filter_unused_entries`).
+    pub unused_guidance_cutoff: Option<DateTime<Utc>>,
     /// The id the session, trace and session_context lanes query the session
     /// cache under, when it is not the caller's. Session-cache entries are
     /// keyed by the session's owner, and a caller with a read grant on the
@@ -162,6 +178,22 @@ impl RecallOptions {
             (None, Some(names)) if !names.is_empty() => Some(NODE_SET_TYPE.to_string()),
             (None, _) => None,
         }
+    }
+
+    /// What the `session_context` lane may write for a recall by `caller`
+    /// that reads the session cache under `cache_user`: see
+    /// [`ContextUsage::new`].
+    pub fn context_usage(
+        options: Option<&Self>,
+        caller: Option<&str>,
+        cache_user: Option<&str>,
+    ) -> ContextUsage {
+        ContextUsage::new(
+            options.is_some_and(|o| o.record_context_usage),
+            caller,
+            cache_user,
+            options.and_then(|o| o.unused_guidance_cutoff),
+        )
     }
 
     /// The profile the `session_context` lane renders: the caller's, or
@@ -1024,16 +1056,86 @@ pub async fn search_trace(
         .collect())
 }
 
+/// What recall's `session_context` lane writes back and how it ages agent
+/// guidance (Python's `record_context_usage` and `filter_unused_entries`).
+/// The default is read-only and ages nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextUsage {
+    /// Stamp `last_served_at` on the returned guidance and `expired_at` on
+    /// the unused agent guidance hidden from it.
+    pub stamp: bool,
+    /// When agent guidance counts as unused
+    /// ([`RecallOptions::unused_guidance_cutoff`]); `None` ages nothing.
+    pub unused_cutoff: Option<DateTime<Utc>>,
+}
+
+impl ContextUsage {
+    /// Python `_fetch_session_context`'s gate (`recall.py:420`): stamp only
+    /// when the call records context usage **and** the session cache read is
+    /// the caller's own (`cache_user == caller`). A read grant on someone
+    /// else's session never writes to it.
+    pub fn new(
+        record_context_usage: bool,
+        caller: Option<&str>,
+        cache_user: Option<&str>,
+        unused_cutoff: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            stamp: record_context_usage && caller.is_some() && caller == cache_user,
+            unused_cutoff,
+        }
+    }
+}
+
+/// The unused-guidance cutoff for `session_id`'s `agent` session context,
+/// read under `cache_user_id` (the session's owner): the start of the
+/// `sessions`-th newest other session of that user in the session's dataset
+/// ([`SessionLifecycleDb::unused_guidance_cutoff`], Python
+/// `filter_unused_entries`). `sessions` is the session manager's
+/// [`SessionManager::agent_context_unused_sessions`]
+/// (`session.agent_context_unused_sessions`).
+///
+/// Fail-open like Python: no session id, no user, a user that is not a
+/// UUID, no attribution or a database error all answer `None`, which ages
+/// nothing.
+pub async fn resolve_unused_guidance_cutoff(
+    db: &dyn SessionLifecycleDb,
+    session_id: Option<&str>,
+    cache_user_id: Option<&str>,
+    sessions: u64,
+) -> Option<DateTime<Utc>> {
+    let sid = session_id.filter(|s| !s.is_empty())?;
+    let user = Uuid::parse_str(cache_user_id?).ok()?;
+    match db.unused_guidance_cutoff(user, sid, sessions).await {
+        Ok(cutoff) => cutoff,
+        Err(err) => {
+            debug!(error = %err, "Guidance retention could not resolve session attribution");
+            None
+        }
+    }
+}
+
+/// Whether a recall needs [`resolve_unused_guidance_cutoff`]: its sources
+/// include `session_context` and that lane renders the `agent` profile, the
+/// only one that ages.
+pub fn needs_unused_guidance_cutoff(sources: &[RecallScope], context_profile: &str) -> bool {
+    context_profile == CONTEXT_PROFILE_AGENT && sources.contains(&RecallScope::SessionContext)
+}
+
 /// Mirrors Python `_fetch_session_context` (`recall.py:384-424`): the
 /// session's active context block for `context_profile`, as one item.
 ///
-/// Read-only (`stamp_served` false, so no `last_served_at` is written) and
-/// fail-open: a store error renders nothing rather than failing the recall,
-/// as Python's builder does. Empty when the session id or the user is missing
-/// or empty (`recall.py:398-400`, `:712-714`), when no session manager is
-/// wired (`recall.py:405-406`), or when no entry of that profile renders and
-/// the session has no published summary (`recall.py:422-425`). Otherwise one
-/// item whose content is `{"content": <block>, "context_profile": <profile>,
+/// Read-only unless `usage` says to stamp ([`ContextUsage::new`], Python's
+/// `record_context_usage`): then `last_served_at` is written on the rendered
+/// entries. With [`ContextUsage::unused_cutoff`], an `agent` block first
+/// hides guidance unused since then, and a stamping call archives it
+/// (`expired_at`). Fail-open: a store error renders nothing rather than
+/// failing the recall, as Python's builder does. Empty when the session id
+/// or the user is missing or empty (`recall.py:398-400`, `:712-714`), when no
+/// session manager is wired (`recall.py:405-406`), or when no entry of that
+/// profile renders and the session has no published summary
+/// (`recall.py:422-425`). Otherwise one item whose content is
+/// `{"content": <block>, "context_profile": <profile>,
 /// "session_summary": <summary or null>}` (`ResponseSessionContextEntry`,
 /// `RecallResponse.py:17-21`); the wire `source` is added from
 /// [`RecallItem::source`]. The summary is the session's latest published
@@ -1045,6 +1147,7 @@ pub async fn search_session_context(
     user_id: Option<&str>,
     context_profile: &str,
     sm: Option<&SessionManager>,
+    usage: ContextUsage,
 ) -> Result<Vec<RecallItem>, SearchError> {
     let (Some(sid), Some(uid), Some(sm)) = (session_id, user_id, sm) else {
         return Ok(vec![]);
@@ -1058,7 +1161,8 @@ pub async fn search_session_context(
         Some(uid),
         query_text,
         context_profile,
-        false,
+        usage.stamp,
+        usage.unused_cutoff,
         &[] as &[&str],
     )
     .await;
@@ -3005,6 +3109,7 @@ mod tests {
             harmful_count: 0,
             priority: 0,
             last_served_at: None,
+            expired_at: None,
             embedding: None,
             kind: cognee_session::CONTEXT_ENTRY_KIND.to_string(),
         };
@@ -3027,9 +3132,10 @@ mod tests {
             (Some("s"), Some(""), sm),
             (Some("s"), Some("u"), None),
         ] {
-            let items = search_session_context("q", session_id, user_id, "qa", sm)
-                .await
-                .unwrap();
+            let items =
+                search_session_context("q", session_id, user_id, "qa", sm, ContextUsage::default())
+                    .await
+                    .unwrap();
             assert!(items.is_empty(), "{session_id:?} {user_id:?}: {items:?}");
         }
     }
@@ -3038,15 +3144,29 @@ mod tests {
     async fn session_context_is_empty_when_nothing_renders() {
         let dir = tempfile::tempdir().unwrap();
         let manager = context_manager(&dir);
-        let none = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
-            .await
-            .unwrap();
+        let none = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "qa",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
         assert!(none.is_empty());
         // Entries of another profile render nothing for this one.
         seed_context_entry(&manager, "agent", "tool_rules", "use uv run", "a1").await;
-        let none = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
-            .await
-            .unwrap();
+        let none = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "qa",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
         assert!(none.is_empty());
     }
 
@@ -3081,9 +3201,16 @@ mod tests {
         });
         seed_session_summary(&manager, summary.clone()).await;
 
-        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
-            .await
-            .unwrap();
+        let items = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "qa",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].source, RecallSource::SessionContext);
@@ -3098,9 +3225,16 @@ mod tests {
 
         // With a block too, the entry carries both.
         seed_context_entry(&manager, "qa", "rules", "be concise", "q1").await;
-        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
-            .await
-            .unwrap();
+        let items = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "qa",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(items.len(), 1);
         assert!(
             items[0].content["content"]
@@ -3132,9 +3266,16 @@ mod tests {
             .await
             .unwrap();
 
-        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
-            .await
-            .unwrap();
+        let items = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "qa",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
         assert!(items.is_empty(), "{items:?}");
     }
 
@@ -3145,9 +3286,16 @@ mod tests {
         seed_context_entry(&manager, "qa", "rules", "be concise", "q1").await;
         seed_context_entry(&manager, "agent", "tool_rules", "use uv run", "a1").await;
 
-        let items = search_session_context("q", Some("s"), Some("u"), "agent", Some(&manager))
-            .await
-            .unwrap();
+        let items = search_session_context(
+            "q",
+            Some("s"),
+            Some("u"),
+            "agent",
+            Some(&manager),
+            ContextUsage::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(items.len(), 1);
         let item = &items[0];
         assert_eq!(item.source, RecallSource::SessionContext);
@@ -3175,6 +3323,213 @@ mod tests {
         {
             assert!(row["last_served_at"].is_null(), "{row:?}");
         }
+    }
+
+    async fn context_rows(manager: &SessionManager) -> Vec<cognee_session::SessionContextRow> {
+        manager
+            .get_session_context_entries(Some("s"), Some("u"))
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn context_usage_stamps_only_the_callers_own_session_on_request() {
+        let cutoff = Some(Utc::now());
+        // Python `recall.py:420`: `record_context_usage and cache_user_id == caller_user_id`.
+        assert!(ContextUsage::new(true, Some("u"), Some("u"), None).stamp);
+        assert!(!ContextUsage::new(false, Some("u"), Some("u"), None).stamp);
+        assert!(!ContextUsage::new(true, Some("caller"), Some("owner"), None).stamp);
+        assert!(!ContextUsage::new(true, None, None, None).stamp);
+        assert_eq!(
+            ContextUsage::new(false, None, None, cutoff).unused_cutoff,
+            cutoff
+        );
+        assert_eq!(
+            RecallOptions::context_usage(None, Some("u"), Some("u")),
+            ContextUsage::default()
+        );
+        let options = RecallOptions {
+            record_context_usage: true,
+            unused_guidance_cutoff: cutoff,
+            ..Default::default()
+        };
+        assert_eq!(
+            RecallOptions::context_usage(Some(&options), Some("u"), Some("u")),
+            ContextUsage {
+                stamp: true,
+                unused_cutoff: cutoff
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_context_stamps_last_served_at_only_when_usage_is_recorded() {
+        for (usage, stamped) in [
+            (ContextUsage::new(true, Some("u"), Some("u"), None), true),
+            // A read grant on someone else's session never writes to it.
+            (
+                ContextUsage::new(true, Some("caller"), Some("u"), None),
+                false,
+            ),
+            (ContextUsage::default(), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = context_manager(&dir);
+            seed_context_entry(&manager, "agent", "tool_rules", "use uv run", "a1").await;
+            let items =
+                search_session_context("q", Some("s"), Some("u"), "agent", Some(&manager), usage)
+                    .await
+                    .unwrap();
+            assert_eq!(items.len(), 1, "{usage:?}");
+            let rows = context_rows(&manager).await;
+            assert_eq!(
+                rows[0]["last_served_at"].is_string(),
+                stamped,
+                "{usage:?}: {rows:?}"
+            );
+        }
+    }
+
+    /// Python `filter_unused_entries`: agent guidance last served (else
+    /// created) before the cutoff is hidden; only a stamping call archives
+    /// it, and an archived entry stays out of every later context.
+    #[tokio::test]
+    async fn session_context_hides_unused_agent_guidance_and_archives_it_when_stamping() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = context_manager(&dir);
+        // Created 2026-06-10 (see `seed_context_entry`).
+        seed_context_entry(&manager, "agent", "tool_rules", "use uv run", "old").await;
+        seed_context_entry(
+            &manager,
+            "agent",
+            "tool_rules",
+            "pin the toolchain",
+            "served",
+        )
+        .await;
+        let mut merge = cognee_session::SessionContextRow::new();
+        merge.insert(
+            "last_served_at".to_string(),
+            serde_json::json!("2026-07-02T00:00:00+00:00"),
+        );
+        manager
+            .update_session_context_entry(Some("s"), Some("u"), "served", merge)
+            .await
+            .unwrap();
+        seed_context_entry(&manager, "qa", "rules", "be concise", "qa").await;
+        let cutoff = DateTime::parse_from_rfc3339("2026-07-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let block = |items: Vec<RecallItem>| {
+            items
+                .first()
+                .and_then(|item| item.content["content"].as_str().map(str::to_string))
+                .unwrap_or_default()
+        };
+        let expired = |rows: &[cognee_session::SessionContextRow], id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .map(|row| row["expired_at"].is_string())
+                .unwrap()
+        };
+
+        // Read-only: hidden, nothing written.
+        let read_only = ContextUsage::new(false, Some("u"), Some("u"), Some(cutoff));
+        let text = block(
+            search_session_context(
+                "q",
+                Some("s"),
+                Some("u"),
+                "agent",
+                Some(&manager),
+                read_only,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!text.contains("use uv run"), "{text}");
+        assert!(text.contains("pin the toolchain"), "{text}");
+        assert!(!expired(&context_rows(&manager).await, "old"));
+        // The QA profile never ages.
+        let qa = block(
+            search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager), read_only)
+                .await
+                .unwrap(),
+        );
+        assert!(qa.contains("be concise"), "{qa}");
+
+        // Stamping: hidden and archived.
+        let stamping = ContextUsage::new(true, Some("u"), Some("u"), Some(cutoff));
+        search_session_context("q", Some("s"), Some("u"), "agent", Some(&manager), stamping)
+            .await
+            .unwrap();
+        let rows = context_rows(&manager).await;
+        assert!(expired(&rows, "old"), "{rows:?}");
+        assert!(!expired(&rows, "served"), "{rows:?}");
+        assert!(!expired(&rows, "qa"), "{rows:?}");
+
+        // Archived guidance stays out even with no cutoff.
+        let text = block(
+            search_session_context(
+                "q",
+                Some("s"),
+                Some("u"),
+                "agent",
+                Some(&manager),
+                ContextUsage::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!text.contains("use uv run"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unused_guidance_cutoff_resolves_from_session_records_and_fails_open() {
+        let db = cognee_database::connect("sqlite::memory:").await.unwrap();
+        cognee_database::initialize(&db).await.unwrap();
+        let user = Uuid::new_v4();
+        let dataset = Uuid::new_v4();
+        let user_str = user.to_string();
+        db.ensure_and_touch_session("s", user, Some(dataset))
+            .await
+            .unwrap();
+        // No other session yet.
+        assert_eq!(
+            resolve_unused_guidance_cutoff(&db, Some("s"), Some(&user_str), 1).await,
+            None
+        );
+        db.ensure_and_touch_session("newer", user, Some(dataset))
+            .await
+            .unwrap();
+        assert!(
+            resolve_unused_guidance_cutoff(&db, Some("s"), Some(&user_str), 1)
+                .await
+                .is_some()
+        );
+        for (session_id, cache_user) in [
+            (None, Some(user_str.as_str())),
+            (Some(""), Some(user_str.as_str())),
+            (Some("s"), None),
+            (Some("s"), Some("not-a-uuid")),
+        ] {
+            assert_eq!(
+                resolve_unused_guidance_cutoff(&db, session_id, cache_user, 1).await,
+                None,
+                "{session_id:?} {cache_user:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_agent_session_context_needs_the_cutoff() {
+        let sources = [RecallScope::Graph, RecallScope::SessionContext];
+        assert!(needs_unused_guidance_cutoff(&sources, "agent"));
+        assert!(!needs_unused_guidance_cutoff(&sources, "qa"));
+        assert!(!needs_unused_guidance_cutoff(
+            &[RecallScope::Graph],
+            "agent"
+        ));
     }
 
     #[test]

@@ -754,8 +754,10 @@ impl Settings {
     }
 
     /// A session manager over `store` configured from these settings: the
-    /// trace-feedback LLM timeout ([`Self::feedback_llm_timeout`]) and
-    /// automatic feedback analysis (`auto_feedback`, Python's `AUTO_FEEDBACK`).
+    /// trace-feedback LLM timeout ([`Self::feedback_llm_timeout`]), automatic
+    /// feedback analysis (`auto_feedback`, Python's `AUTO_FEEDBACK`) and the
+    /// unused agent-guidance window
+    /// (`session.agent_context_unused_sessions`).
     /// The LLM is attached by the caller (`with_llm`).
     pub fn session_manager(
         &self,
@@ -764,6 +766,10 @@ impl Settings {
         cognee_session::SessionManager::new(store)
             .with_feedback_llm_timeout(self.feedback_llm_timeout())
             .with_auto_feedback(self.auto_feedback)
+            .with_agent_context_unused_sessions(
+                self.section::<cognee_components::SessionConfig>()
+                    .agent_context_unused_sessions,
+            )
     }
 
     /// The relational kind section (`relational.*`): backend, URL and
@@ -3008,6 +3014,39 @@ mod tests {
         );
         cm.set("auto_feedback", serde_json::json!(false)).unwrap();
         assert!(!cm.read().session_manager(store).auto_feedback_enabled());
+    }
+
+    /// `session.agent_context_unused_sessions` binds Python's
+    /// `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS` (default 20) and reaches the
+    /// session manager (SDK-1820).
+    #[test]
+    fn session_manager_carries_the_unused_guidance_window() {
+        let store: Arc<dyn cognee_session::SessionStore> = Arc::new(
+            cognee_session::FsSessionStore::new(std::env::temp_dir().join("sdk-1820-unused")),
+        );
+        let cm = ConfigManager::new(Settings::default());
+        assert_eq!(
+            cm.read()
+                .session_manager(Arc::clone(&store))
+                .agent_context_unused_sessions(),
+            20
+        );
+        cm.set(
+            "session.agent_context_unused_sessions",
+            serde_json::json!(3),
+        )
+        .unwrap();
+        assert_eq!(
+            cm.read()
+                .session_manager(Arc::clone(&store))
+                .agent_context_unused_sessions(),
+            3
+        );
+
+        let mut s = Settings::default();
+        s.overlay_from(&MapEnv::new().with("COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS", "0"));
+        // 0 counts as 1, as Python's `max(1, …)`.
+        assert_eq!(s.session_manager(store).agent_context_unused_sessions(), 1);
     }
 
     /// The `recall` section's defaults are the warm-up defaults, and a cache
