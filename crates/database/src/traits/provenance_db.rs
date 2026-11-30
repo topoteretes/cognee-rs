@@ -274,7 +274,9 @@ impl ProvenanceDb for DatabaseConnection {
         dataset_id: Uuid,
         pipeline_names: &[&str],
     ) -> Result<(), DatabaseError> {
-        data::clear_pipeline_status_for_data(self, data_id, dataset_id, pipeline_names).await
+        data::clear_pipeline_status_for_data(self, data_id, dataset_id, pipeline_names)
+            .await
+            .map(|_| ())
     }
 
     async fn get_cognify_completed_data_ids(

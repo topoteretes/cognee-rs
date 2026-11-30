@@ -236,20 +236,34 @@ fn sibling_clones(clone: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The code-repository rows among a delete's detached pairs, read before the
+/// relational delete removes them.
+#[derive(Debug, Default)]
+pub(crate) struct DetachedCodeRepos {
+    /// The pairs whose row stamps a `repo_path`, for the working-copy
+    /// cleanup.
+    pub(crate) links: Vec<CodeRepoLink>,
+    /// The datasets a code-repository row (`source == "code_repo"`, Python's
+    /// `is_code_repo_sourced`) was detached from: their remaining
+    /// repositories are marked for rebuild when the dataset survives
+    /// (`crate::code_repo_rebuild`).
+    pub(crate) datasets: BTreeSet<Uuid>,
+}
+
 impl DeleteService {
     /// The code-repository rows among `links` (`(dataset_id, data_id)`), read
     /// before the relational delete removes them. Best effort: a read failure
-    /// is logged and yields fewer links (less cleanup, never a failed
-    /// delete).
+    /// is logged and yields fewer rows (less cleanup and no rebuild marking,
+    /// never a failed delete).
     pub(crate) async fn collect_code_repo_links(
         &self,
         links: &[(Uuid, Uuid)],
-    ) -> Vec<CodeRepoLink> {
+    ) -> DetachedCodeRepos {
         let mut by_dataset: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
         for (dataset_id, data_id) in links {
             by_dataset.entry(*dataset_id).or_default().insert(*data_id);
         }
-        let mut out = Vec::new();
+        let mut out = DetachedCodeRepos::default();
         for (dataset_id, data_ids) in by_dataset {
             // One query per dataset for a dataset delete; a point lookup for
             // a single item.
@@ -278,10 +292,13 @@ impl DeleteService {
                 rows
             };
             for row in rows {
+                if crate::code_repo_rebuild::is_code_repo_row(&row) {
+                    out.datasets.insert(dataset_id);
+                }
                 if let Some((repo_path, cloned)) =
                     parse_code_repo_stamp(row.system_metadata.as_deref())
                 {
-                    out.push(CodeRepoLink {
+                    out.links.push(CodeRepoLink {
                         dataset_id,
                         repo_path,
                         cloned,

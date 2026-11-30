@@ -150,6 +150,21 @@ impl DeleteDb for FailingDeleteDb {
             .await
     }
 
+    async fn reset_data_pipeline_status(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        pipeline_names: &[&str],
+    ) -> Result<bool, DatabaseError> {
+        DeleteDb::reset_data_pipeline_status(
+            self.inner.as_ref(),
+            data_id,
+            dataset_id,
+            pipeline_names,
+        )
+        .await
+    }
+
     async fn get_nodes_by_dataset(
         &self,
         dataset_id: Uuid,
