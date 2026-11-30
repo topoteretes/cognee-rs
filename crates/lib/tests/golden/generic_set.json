@@ -16485,6 +16485,70 @@
     "err": "TypeMismatch",
     "key": "session.abandon_after_seconds"
   },
+  "session.agent_context_unused_sessions <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- -1": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- 0": {
+    "ok": {
+      "session.agent_context_unused_sessions": 0
+    }
+  },
+  "session.agent_context_unused_sessions <- 1": {
+    "ok": {
+      "session.agent_context_unused_sessions": 1
+    }
+  },
+  "session.agent_context_unused_sessions <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- 5000000000": {
+    "ok": {
+      "session.agent_context_unused_sessions": 5000000000
+    }
+  },
+  "session.agent_context_unused_sessions <- 70000": {
+    "ok": {
+      "session.agent_context_unused_sessions": 70000
+    }
+  },
+  "session.agent_context_unused_sessions <- [1]": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- false": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- null": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- true": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
+  "session.agent_context_unused_sessions <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "session.agent_context_unused_sessions"
+  },
   "session.cache_backend <- \"\"": {
     "ok": {}
   },
