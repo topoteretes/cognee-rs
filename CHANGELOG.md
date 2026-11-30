@@ -144,7 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     lbug does), so the check, the claim and the engine see one file.
     **Upgrade path:** there is no in-place migration and no export from 0.14
     here; delete each Ladybug store cognee-rs wrote before this release (the
-    graph file and its `.wal`), or let `prune_system` with `pruneGraph` do
+    graph file and every `<graph>.*` sidecar next to it: `.wal`,
+    `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.tmp`,
+    `.checkpoint.intent.lock`, `.checkpoint.apply.lock`), or let `prune_system` with `pruneGraph` do
     it (it removes the shared store, when it is an lbug 0.12-0.14 store no
     process has open, without opening it, under lbug's own file lock and
     leaving a store this process has open untouched; the way for an embedded
@@ -2719,6 +2721,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `make_*_task_with_rank` builders let a custom pipeline supply its own values.
 
 ### Fixed
+
+- **Ladybug store cleanup follow-ups (SDK-1694).**
+  - `cognee_graph::remove_legacy_store` removes the sidecars before it
+    truncates and unlinks the store, still under the path claim and lbug's
+    lock. It used to truncate first (unreleased; O12), so a sidecar it could not remove
+    (permissions, `EBUSY`) left an empty store next to the old 0.14 `.wal`:
+    a rerun saw no 0.14 header and returned `Ok(false)`, and lbug 0.23 then
+    refused the path for good ("Database ID for temporary file … does not
+    match"). Now a failure leaves the 0.14 store whole and a rerun finishes
+    the job; an empty store that still has sidecars (what the old order
+    left) is removed too.
+  - New `cognee_graph::LADYBUG_SIDECAR_SUFFIXES`, the sidecars lbug 0.23 checks
+    at open or cognee can leave next to a store (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`,
+    `.tmp`, `.checkpoint.intent.lock`, `.checkpoint.apply.lock`), available
+    without the `ladybug` feature.
+  - The per-dataset Ladybug handler's `delete_dataset` (dataset delete and
+    `prune_system` under `ENABLE_BACKEND_ACCESS_CONTROL`) removed only
+    `.wal` and `.lock`; it now removes every sidecar in that list (plus
+    Python's `.lock`), before the store. Dataset ids are deterministic, so a
+    same-name recreate no longer lands next to a stale WAL lbug refuses.
+  - The bindings' `prune_system` no longer removes the shared
+    `<system root>/graph` legacy store under per-dataset storage, where the
+    prune otherwise never touches the shared store.
+  - The rebuild advice (the refusal of an lbug 0.14 store, the open-failure
+    advice, and docs/build/lbug-rebuilds.md) says to delete the graph file and
+    every `<graph>.*` sidecar next to it, not just its `.wal`.
 
 - **The C API smoke tests use per-run state of their own (SDK-1694, stage
   O12).** `capi/examples/sdk_config_smoke.c` opened its Ladybug graph at the

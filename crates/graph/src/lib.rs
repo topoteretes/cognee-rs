@@ -34,6 +34,7 @@ mod types;
 
 #[cfg(feature = "ladybug")]
 mod ladybug;
+mod ladybug_sidecars;
 
 #[cfg(feature = "postgres")]
 mod pg_graph_adapter;
@@ -51,6 +52,7 @@ pub use bounded::{
 pub use dataset_routed::{DatasetGraphResolver, DatasetRoutedGraphDB, NO_DATASET_SCOPE};
 pub use error::{GraphDBError, GraphDBResult};
 pub use formatted::get_formatted_graph_data;
+pub use ladybug_sidecars::LADYBUG_SIDECAR_SUFFIXES;
 pub use temporal::{
     LEGACY_TIMESTAMP_SPAN_MS, TemporalAnchors, WindowTimestamp, default_temporal_anchors,
     default_timestamps_in_range, timestamp_period,

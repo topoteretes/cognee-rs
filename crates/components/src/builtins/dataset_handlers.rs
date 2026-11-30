@@ -122,9 +122,12 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
         Ok(ctx)
     }
 
-    /// Removes the database file and the companions a crashed engine can
-    /// leave behind, so a same-name recreate cannot replay stale data (Python
-    /// removes `.lock` and `.wal` too).
+    /// Removes the database file and every sidecar lbug writes next to it
+    /// ([`cognee_graph::LADYBUG_SIDECAR_SUFFIXES`]), plus the `.lock` Python
+    /// removes too. Dataset ids are deterministic, so a same-name recreate
+    /// puts its new store at the same path, and lbug 0.23 refuses to open a
+    /// store next to a `.wal` another database wrote. The sidecars go first:
+    /// if one cannot be removed, the store is still there for a retry.
     async fn delete_dataset(
         &self,
         base: &BackendBuildContext,
@@ -132,13 +135,15 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
         owner_id: Uuid,
     ) -> Result<(), ComponentError> {
         let path = owner_databases_dir(base, owner_id).join(&record.database_name);
-        remove_path(&path).await?;
-        for suffix in ["wal", "lock"] {
+        for suffix in cognee_graph::LADYBUG_SIDECAR_SUFFIXES
+            .iter()
+            .chain(std::iter::once(&".lock"))
+        {
             let mut companion = path.clone().into_os_string();
-            companion.push(format!(".{suffix}"));
+            companion.push(suffix);
             remove_path(Path::new(&companion)).await?;
         }
-        Ok(())
+        remove_path(&path).await
     }
 
     async fn probe(
@@ -293,5 +298,122 @@ impl DatasetDatabaseHandler for MemoryDatasetHandler {
         _relational: &dyn RelationalDb,
     ) -> Result<String, ComponentError> {
         Ok("in-memory".to_string())
+    }
+}
+
+#[cfg(all(test, feature = "ladybug"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code — panics are acceptable failures"
+)]
+mod tests {
+    use cognee_graph::{GraphDBTrait, LADYBUG_SIDECAR_SUFFIXES, LadybugAdapter};
+
+    use super::*;
+    use crate::registry::tests::test_ctx;
+
+    /// A `.wal` another database wrote: un-checkpointed writes of a store at
+    /// another path.
+    async fn foreign_wal(dir: &Path) -> Vec<u8> {
+        let path = dir.join("other.lbug");
+        let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+        adapter.initialize().await.unwrap();
+        let nodes: Vec<_> = (0..200)
+            .map(|i| serde_json::json!({"id": format!("n{i}"), "name": "N", "type": "T"}))
+            .collect();
+        adapter.add_nodes_raw(nodes).await.unwrap();
+        let wal = std::fs::read(format!("{}.wal", path.display())).unwrap();
+        adapter.close().await.unwrap();
+        wal
+    }
+
+    /// `delete_dataset` removes the store and every sidecar lbug writes next
+    /// to it, so a same-name recreate (dataset ids are deterministic) starts
+    /// clean instead of next to a stale `.wal` lbug 0.23 refuses.
+    #[tokio::test]
+    async fn delete_dataset_removes_every_ladybug_sidecar_and_a_recreate_starts_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = test_ctx();
+        base.system_root_directory = root.path().join("system");
+        base.graph_provider = "ladybug".to_string();
+        let handler = LadybugDatasetHandler::new("ladybug");
+        let (owner, dataset) = (Uuid::new_v4(), Uuid::new_v4());
+        let owner_dir = owner_databases_dir(&base, owner);
+        std::fs::create_dir_all(&owner_dir).unwrap();
+
+        let record = handler.create_dataset(&base, dataset, owner).await.unwrap();
+        let path = handler
+            .dataset_context(&base, &record, owner)
+            .unwrap()
+            .graph_file_path;
+        let store = LadybugAdapter::new(&path).await.unwrap();
+        store.initialize().await.unwrap();
+        store.close().await.unwrap();
+        // What a crashed engine (or an older build) can leave: every sidecar,
+        // the `.wal` one another database wrote, and Python's `.lock`.
+        let wal = foreign_wal(root.path()).await;
+        for suffix in LADYBUG_SIDECAR_SUFFIXES.iter().chain([&".lock"]) {
+            let contents: &[u8] = if *suffix == ".wal" { &wal } else { b"stale" };
+            std::fs::write(format!("{path}{suffix}"), contents).unwrap();
+        }
+        let neighbour = owner_dir.join(format!("{}.lbug.wal", Uuid::new_v4()));
+        std::fs::write(&neighbour, b"another dataset's").unwrap();
+        let Err(wedged) = LadybugAdapter::new(&path).await else {
+            panic!("lbug must refuse the stale .wal");
+        };
+        assert!(wedged.to_string().contains("does not match"), "{wedged}");
+
+        handler.delete_dataset(&base, &record, owner).await.unwrap();
+        let left: Vec<_> = std::fs::read_dir(&owner_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            left,
+            std::slice::from_ref(&neighbour),
+            "only another dataset's file stays"
+        );
+
+        // The same name again: a fresh, empty store opens.
+        let again = handler.create_dataset(&base, dataset, owner).await.unwrap();
+        assert_eq!(again.database_name, record.database_name);
+        let fresh = LadybugAdapter::new(&path).await.unwrap();
+        fresh.initialize().await.unwrap();
+        let (nodes, _edges) = fresh.get_graph_data().await.unwrap();
+        assert!(nodes.is_empty());
+        fresh.close().await.unwrap();
+    }
+
+    /// A sidecar that cannot be removed fails the delete before the store
+    /// goes, so the dataset can be deleted again once the cause is fixed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_sidecar_removal_keeps_the_store_for_a_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = test_ctx();
+        base.system_root_directory = root.path().join("system");
+        let handler = LadybugDatasetHandler::new("ladybug");
+        let (owner, dataset) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::create_dir_all(owner_databases_dir(&base, owner)).unwrap();
+        let record = handler.create_dataset(&base, dataset, owner).await.unwrap();
+        let path = handler
+            .dataset_context(&base, &record, owner)
+            .unwrap()
+            .graph_file_path;
+        std::fs::write(&path, b"store").unwrap();
+        // A symlink to itself where `.wal` should be: inspecting it fails
+        // with ELOOP, for root too.
+        let wal = PathBuf::from(format!("{path}.wal"));
+        std::os::unix::fs::symlink(&wal, &wal).unwrap();
+        let result = handler.delete_dataset(&base, &record, owner).await;
+        assert!(result.is_err(), "the looping .wal cannot be removed");
+        assert!(Path::new(&path).exists(), "the store stays for a retry");
+
+        // Fix the cause and delete again.
+        std::fs::remove_file(&wal).unwrap();
+        handler.delete_dataset(&base, &record, owner).await.unwrap();
+        assert!(!Path::new(&path).exists());
+        assert!(std::fs::symlink_metadata(&wal).is_err());
     }
 }

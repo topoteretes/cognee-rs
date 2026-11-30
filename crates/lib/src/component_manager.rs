@@ -267,7 +267,8 @@ impl ComponentManager {
     /// the graph anyway, and an embedded or mobile app may have no other way
     /// to reach the file. Only for the `ladybug` / `kuzu` providers and the
     /// shared store (`graph.file_path`, or `<system root>/graph`); per-dataset
-    /// stores under `ENABLE_BACKEND_ACCESS_CONTROL` are not touched. Returns
+    /// stores under `ENABLE_BACKEND_ACCESS_CONTROL` are not touched, and
+    /// `prune_system` does not call this in that mode at all. Returns
     /// whether a store was removed; see [`cognee_graph::remove_legacy_store`].
     ///
     /// A store this process has open is left untouched (no descriptor is

@@ -38,8 +38,9 @@
 use std::path::{Path, PathBuf};
 
 use cognee_graph::{
-    GraphDBError, GraphDBTrait, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugOpenOptions,
-    is_lbug_014_store, read_store_header_format, read_store_storage_version, remove_legacy_store,
+    GraphDBError, GraphDBTrait, LADYBUG_SIDECAR_SUFFIXES, LBUG_STORAGE_VERSION, LadybugAdapter,
+    LadybugOpenOptions, is_lbug_014_store, read_store_header_format, read_store_storage_version,
+    remove_legacy_store,
 };
 
 /// Options that open an lbug 0.14 store instead of refusing it.
@@ -204,6 +205,7 @@ async fn every_lbug_014_store_is_refused_before_the_engine_opens_it() {
                 "without the lbug 0.15+ header marker",
                 "refused before opening",
                 "the store was not modified",
+                "sidecar next to it",
                 "run cognify again",
                 "graph.ladybug.allow_unsafe_legacy_store",
                 "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE",
@@ -269,6 +271,7 @@ async fn a_0_14_store_whose_junk_byte_is_0x02_falls_back_to_the_engine_error() {
         "Failed to create database",
         "has storage version 40",
         "not modified",
+        "sidecar next to it",
         "run cognify again",
     ] {
         assert!(message.contains(needle), "missing {needle:?}: {message}");
@@ -325,6 +328,7 @@ async fn a_stale_tail_store_opened_with_the_override_is_a_clean_actionable_error
         "storage version 40",
         "stores written by lbug 0.14",
         "not modified",
+        "sidecar next to it",
         "run cognify again",
         path_str,
     ] {
@@ -488,7 +492,7 @@ async fn remove_legacy_store_deletes_only_an_lbug_014_store_nobody_holds() {
     for name in LBUG_014_FIXTURES {
         let (dir, path) = copy_fixture(name);
         let path_str = path.to_str().unwrap();
-        for suffix in [".wal", ".shadow"] {
+        for suffix in LADYBUG_SIDECAR_SUFFIXES {
             std::fs::write(format!("{path_str}{suffix}"), b"x").unwrap();
         }
         assert!(
@@ -682,4 +686,129 @@ async fn remove_legacy_store_leaves_a_read_only_0_14_store() {
     }
     assert!(!remove_legacy_store(path.to_str().unwrap()).unwrap());
     assert!(path.exists());
+}
+
+#[cfg(unix)]
+/// A `.wal` another lbug 0.23 database wrote: the WAL of a store at a
+/// different path, copied while its writes were still un-checkpointed.
+async fn foreign_wal() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other");
+    let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+    adapter.initialize().await.unwrap();
+    let nodes: Vec<_> = (0..200)
+        .map(|i| serde_json::json!({"id": format!("n{i}"), "name": "N", "type": "T"}))
+        .collect();
+    adapter.add_nodes_raw(nodes).await.unwrap();
+    let wal = std::fs::read(format!("{}.wal", path.display())).unwrap();
+    adapter.close().await.unwrap();
+    assert!(!wal.is_empty(), "the writes must still be in the WAL");
+    wal
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_sidecar_removal_keeps_the_store_and_a_rerun_finishes() {
+    // The sidecars go before the store is touched: when one cannot be
+    // removed, the 0.14 store keeps its header, so the rerun recognises it
+    // again (an earlier, unreleased build truncated first, and a rerun saw an
+    // empty file, returned Ok(false) and left the 0.14 sidecars for good).
+    for name in LBUG_014_FIXTURES {
+        let (dir, path) = copy_fixture(name);
+        let path_str = path.to_str().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for suffix in LADYBUG_SIDECAR_SUFFIXES {
+            std::fs::write(format!("{path_str}{suffix}"), b"x").unwrap();
+        }
+        // A non-empty directory where `.shadow` should be: unlink fails.
+        let shadow = PathBuf::from(format!("{path_str}.shadow"));
+        std::fs::remove_file(&shadow).unwrap();
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::write(shadow.join("blocker"), b"x").unwrap();
+
+        let err = remove_legacy_store(path_str).expect_err("the sidecar cannot be removed");
+        assert!(err.to_string().contains(".shadow"), "{name}: {err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{name}: the store is untouched until every sidecar is gone"
+        );
+        assert!(is_lbug_014_store(&path), "{name}");
+
+        // Fix the cause and run it again: everything goes.
+        std::fs::remove_dir_all(&shadow).unwrap();
+        assert!(remove_legacy_store(path_str).unwrap(), "{name}: the rerun");
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "{name}: the store and every sidecar removed: {:?}",
+            dir_entries(dir.path())
+        );
+        let fresh = LadybugAdapter::new(path_str).await.unwrap();
+        fresh.close().await.unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION),
+            "{name}: the next open creates a current store"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_store_left_with_sidecars_is_removed() {
+    // What the earlier truncate-first order left when a sidecar removal
+    // failed: an empty store next to the old sidecars. lbug 0.23 cannot open
+    // it (it refuses a WAL another database wrote), so the removal treats it
+    // as what is left of an lbug 0.14 store.
+    let wal = foreign_wal().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    let path_str = path.to_str().unwrap();
+    std::fs::write(&path, b"").unwrap();
+    std::fs::write(format!("{path_str}.wal"), &wal).unwrap();
+    std::fs::write(format!("{path_str}.shadow"), b"x").unwrap();
+
+    assert!(remove_legacy_store(path_str).unwrap());
+    assert!(
+        dir_entries(dir.path()).is_empty(),
+        "{:?}",
+        dir_entries(dir.path())
+    );
+    let fresh = LadybugAdapter::new(path_str).await.unwrap();
+    fresh.close().await.unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(LBUG_STORAGE_VERSION)
+    );
+
+    // Without the cleanup, that foreign WAL is what wedges the path.
+    let wedged_dir = tempfile::tempdir().unwrap();
+    let wedged = wedged_dir.path().join("graph");
+    std::fs::write(format!("{}.wal", wedged.display()), &wal).unwrap();
+    let Err(err) = LadybugAdapter::new(wedged.to_str().unwrap()).await else {
+        panic!("lbug refuses a WAL another database wrote");
+    };
+    assert!(err.to_string().contains("does not match"), "{err}");
+
+    // An empty file with no sidecars is not ours to remove: lbug initialises
+    // it as a fresh store.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty = empty_dir.path().join("graph");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(!remove_legacy_store(empty.to_str().unwrap()).unwrap());
+    assert!(empty.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_symlinked_store_with_sidecars_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::fs::write(format!("{}.wal", link.display()), b"x").unwrap();
+    let err = remove_legacy_store(link.to_str().unwrap()).expect_err("a link is refused");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(dir_entries(dir.path()), ["link", "link.wal", "target"]);
 }

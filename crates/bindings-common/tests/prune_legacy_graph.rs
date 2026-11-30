@@ -230,3 +230,38 @@ async fn under_per_dataset_storage_a_graph_only_prune_deletes_nothing() {
     assert_eq!(std::fs::read(&graph).unwrap(), before, "nothing deleted");
     handle.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn under_per_dataset_storage_a_prune_leaves_the_shared_store_alone() {
+    // Per-dataset storage prunes each dataset's own stores; the shared
+    // `<system root>/graph` is not part of that, so a valid graph-and-vector
+    // prune must not delete it either.
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("sys").join("graph");
+    std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+        &graph,
+    )
+    .unwrap();
+    let wal = dir.path().join("sys").join("graph.wal");
+    std::fs::write(&wal, b"stale").unwrap();
+    let before = std::fs::read(&graph).unwrap();
+
+    let handle = handle_under_with(dir.path(), true);
+    let result = prune_system(
+        &handle,
+        &serde_json::json!({ "pruneGraph": true, "pruneVector": true }),
+    )
+    .await
+    .expect("a graph-and-vector prune is valid under per-dataset storage");
+    assert_eq!(result["graphPruned"], serde_json::json!(true), "{result}");
+    assert_eq!(
+        std::fs::read(&graph).unwrap(),
+        before,
+        "the shared store is not touched"
+    );
+    assert!(wal.exists(), "nor its sidecars");
+    handle.close().await;
+}
