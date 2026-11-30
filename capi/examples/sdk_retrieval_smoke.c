@@ -24,7 +24,8 @@
  *      call round-trips without crashing; the specific LLM-dispatching path
  *      ("auto", "graph") is covered by Tier-B only.
  *
- * Isolation: each run creates a fresh temporary directory per PID.
+ * Isolation: each run creates a fresh mkdtemp(3) directory under $TMPDIR
+ * (smoke_tmpdir.h) and removes it at exit.
  *
  * Environment:
  *   MOCK_EMBEDDING=true   — also redundantly set in the JSON settings overlay.
@@ -32,16 +33,13 @@
  * Exit codes: 0 = all assertions passed, 1 = at least one failure.
  */
 
+/* First: it sets _XOPEN_SOURCE for the system headers. */
+#include "smoke_tmpdir.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#  include <process.h>
-#  define getpid _getpid
-#else
-#  include <unistd.h>
-#endif
+#include <unistd.h>
 
 #include "cognee_sdk.h"
 
@@ -128,13 +126,15 @@ int main(void)
     if (rc != CG_OK) return 1;
 
     /* Build a handle with mock embedding and process-unique temp dirs. */
-    char sys_dir[256];
-    char data_dir[256];
-    char db_url[512];
-    snprintf(sys_dir,  sizeof(sys_dir),  "/tmp/cg_smoke_retrieval_%d_sys",  (int)getpid());
-    snprintf(data_dir, sizeof(data_dir), "/tmp/cg_smoke_retrieval_%d_data", (int)getpid());
-    snprintf(db_url, sizeof(db_url),
-             "sqlite:/tmp/cg_smoke_retrieval_%d_sys/cognee.db?mode=rwc", (int)getpid());
+    char run_dir[SMOKE_TMPDIR_PATH_MAX];
+    if (smoke_tmpdir_create("retrieval", run_dir, sizeof(run_dir)) != 0) return 1;
+    char sys_dir[SMOKE_TMPDIR_PATH_MAX + 16];
+    char data_dir[SMOKE_TMPDIR_PATH_MAX + 16];
+    char db_url[SMOKE_TMPDIR_PATH_MAX + 64];
+    snprintf(sys_dir,  sizeof(sys_dir),  "%s/sys",  run_dir);
+    snprintf(data_dir, sizeof(data_dir), "%s/data", run_dir);
+    /* SQLite URL must be absolute so it doesn't depend on CWD. */
+    snprintf(db_url, sizeof(db_url), "sqlite:%s/cognee.db?mode=rwc", sys_dir);
 
     char settings[2048];
     snprintf(settings, sizeof(settings),
@@ -354,6 +354,10 @@ int main(void)
     /* ── Cleanup ──────────────────────────────────────────────────────────── */
     cg_sdk_destroy(sdk);
     cg_shutdown();
+
+    /* Remove the per-run directory now, so a failure to do so is reported
+     * (the atexit fallback cannot change the exit code). */
+    ASSERT(smoke_tmpdir_remove(run_dir) == 0, "the per-run directory must be removable");
 
     /* ── Result ───────────────────────────────────────────────────────────── */
     if (g_failures == 0) {

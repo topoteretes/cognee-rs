@@ -5516,6 +5516,38 @@
   "GRAPH_FILE_PATH=\"{\\\"ssl\\\":true}\"": {
     "graph.file_path": "{\"ssl\":true}"
   },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"  \"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"-1\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"0\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"1\"": {
+    "graph.ladybug.allow_unsafe_legacy_store": true
+  },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"1.5\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"42\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"5000000000\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"70000\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"TRUE\"": {
+    "graph.ladybug.allow_unsafe_legacy_store": true
+  },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"[1]\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"abc\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"false\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"no\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"on\"": {
+    "graph.ladybug.allow_unsafe_legacy_store": true
+  },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"require\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"true\"": {
+    "graph.ladybug.allow_unsafe_legacy_store": true
+  },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"v\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"yes\"": {
+    "graph.ladybug.allow_unsafe_legacy_store": true
+  },
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"{\\\"a\\\":1}\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
+  "GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE=\"{\\\"ssl\\\":true}\"": {},
   "GRAPH_MAX_DB_SIZE=\"  \"": {},
   "GRAPH_MAX_DB_SIZE=\"\"": {},
   "GRAPH_MAX_DB_SIZE=\"-1\"": {},

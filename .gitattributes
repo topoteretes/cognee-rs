@@ -12,3 +12,7 @@
 # `xref` table. `-text` (rather than `binary`) disables that conversion while
 # keeping the file diffable, which is the whole reason it is uncompressed.
 *.pdf -text
+
+# Ladybug stores written by an older engine, the fixtures of
+# crates/graph/tests/ladybug_store_version.rs. Their exact bytes are the test.
+*.lbug binary

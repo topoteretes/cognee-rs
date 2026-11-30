@@ -28,15 +28,26 @@
  *
  *  12. Secret fields are redacted in cg_sdk_config_get output.
  *
+ * Isolation: the Ladybug graph that the warm in step 11 opens lives in a
+ * fresh mkdtemp(3) directory under $TMPDIR (default /tmp), removed again at
+ * exit — on the failure paths too, via atexit(3). It used to be the fixed
+ * path /tmp/smoke-graph, which every run, branch and user on a machine
+ * shared, so a store left there by an older Ladybug made the warm fail
+ * (SDK-1694 O12).
+ *
  * Environment:
  *   MOCK_EMBEDDING=true / embedding_provider = "mock" (set in test).
  *
  * Exit codes: 0 = all assertions passed, 1 = at least one failure.
  */
 
+/* First: it sets _XOPEN_SOURCE for the system headers. */
+#include "smoke_tmpdir.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "cognee_sdk.h"
 
@@ -96,6 +107,9 @@ static void assert_json_not_contains(const char* json,
     }
 }
 
+/* The mkdtemp(3) directory this run's graph lives in (see smoke_tmpdir.h). */
+static char g_run_dir[SMOKE_TMPDIR_PATH_MAX] = "";
+
 /** Run cg_sdk_warm through the waiter, return the error code. */
 static CgErrorCode warm_sdk(CgSdk* sdk)
 {
@@ -111,6 +125,12 @@ static CgErrorCode warm_sdk(CgSdk* sdk)
 
 int main(void)
 {
+    /* ── Per-run graph directory (before anything can open a store) ─────── */
+    if (smoke_tmpdir_create("config", g_run_dir, sizeof(g_run_dir)) != 0) return 1;
+    char graph_path[600];
+    snprintf(graph_path, sizeof(graph_path), "%s/graph", g_run_dir);
+    printf("graph_file_path = %s\n", graph_path);
+
     /* ── Runtime init ────────────────────────────────────────────────────── */
     CgErrorCode rc = cg_init();
     ASSERT_EQ(rc, CG_OK, "cg_init() must succeed");
@@ -242,11 +262,14 @@ int main(void)
     /* ── Test 7: cg_sdk_config_set_graph_db_config bulk setter ──────────── */
     printf("=== Test 7: cg_sdk_config_set_graph_db_config bulk setter ===\n");
 
-    const char* graph_cfg =
-        "{"
-        "  \"graph_database_provider\": \"ladybug\","
-        "  \"graph_file_path\": \"/tmp/smoke-graph\""
-        "}";
+    /* The path is this run's own (see smoke_tmpdir.h), never a fixed one. */
+    char graph_cfg[1024];
+    snprintf(graph_cfg, sizeof(graph_cfg),
+             "{"
+             "  \"graph_database_provider\": \"ladybug\","
+             "  \"graph_file_path\": \"%s\""
+             "}",
+             graph_path);
     rc = cg_sdk_config_set_graph_db_config(sdk, graph_cfg);
     ASSERT_EQ(rc, CG_OK, "cg_sdk_config_set_graph_db_config must return CG_OK");
 
@@ -254,6 +277,8 @@ int main(void)
     ASSERT_EQ(rc, CG_OK, "cg_sdk_config_get must return CG_OK after bulk graph set");
     assert_json_contains(cfg_json, "ladybug",
                          "config JSON must reflect bulk-set graph_database_provider");
+    assert_json_contains(cfg_json, g_run_dir,
+                         "config JSON must reflect the per-run graph_file_path");
     printf("  bulk graph DB config set + get  OK\n");
     cg_string_destroy(cfg_json);
     cfg_json = NULL;
@@ -337,7 +362,16 @@ int main(void)
      */
     rc = warm_sdk(sdk);
     ASSERT_EQ(rc, CG_OK, "first warm must succeed");
+    if (rc != CG_OK) {
+        fprintf(stderr, "  first warm last_error: %s\n",
+                cg_last_error_message() ? cg_last_error_message() : "(none)");
+    }
     printf("  first warm (V0)  OK\n");
+
+    /* The warm opened the graph at this run's own path, nowhere else. */
+    struct stat graph_st;
+    ASSERT(stat(graph_path, &graph_st) == 0,
+           "the warm must create the graph store at the per-run graph_file_path");
 
     /* Change a non-service-critical key to bump the version. */
     rc = cg_sdk_config_set_str(sdk, "monitoring_tool", "none");
@@ -346,6 +380,10 @@ int main(void)
     /* Second warm: must rebuild services (version advanced). */
     rc = warm_sdk(sdk);
     ASSERT_EQ(rc, CG_OK, "second warm after config change must succeed (rebuild path)");
+    if (rc != CG_OK) {
+        fprintf(stderr, "  second warm last_error: %s\n",
+                cg_last_error_message() ? cg_last_error_message() : "(none)");
+    }
     printf("  second warm after config change (V1 rebuild)  OK\n");
 
     /* ── Test 12: secret fields are redacted in cg_sdk_config_get ─────────── */
@@ -373,6 +411,11 @@ int main(void)
     /* ── Cleanup ─────────────────────────────────────────────────────────── */
     cg_sdk_destroy(sdk);
     cg_shutdown();
+
+    /* Remove the per-run directory now, so a failure to do so is reported
+     * (the atexit fallback cannot change the exit code). */
+    ASSERT(smoke_tmpdir_remove(g_run_dir) == 0,
+           "the per-run graph directory must be removable");
 
     /* ── Result ──────────────────────────────────────────────────────────── */
     if (g_failures == 0) {

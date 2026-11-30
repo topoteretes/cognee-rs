@@ -23,10 +23,12 @@
  * Exit codes: 0 = all assertions passed, 1 = at least one failure.
  */
 
+/* First: it sets _XOPEN_SOURCE for the system headers. */
+#include "smoke_tmpdir.h" /* per-run temp dirs for step 8 */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h> /* getpid, for the process-unique temp dirs in step 8 */
 
 #include "cognee_sdk.h"
 
@@ -197,12 +199,17 @@ int main(void)
     {
         int failures_before = g_failures;
         for (int use_close = 1; use_close >= 0; use_close--) {
-            char sys_dir[256];
-            char db_url[512];
-            char wal[512];
-            char shm[512];
-            snprintf(sys_dir, sizeof(sys_dir), "/tmp/cg_smoke_handle_%d_%d_sys",
-                     (int)getpid(), use_close);
+            char run_dir[SMOKE_TMPDIR_PATH_MAX];
+            if (smoke_tmpdir_create(use_close ? "handle_close" : "handle_destroy",
+                                    run_dir, sizeof(run_dir)) != 0) {
+                g_failures++;
+                continue;
+            }
+            char sys_dir[SMOKE_TMPDIR_PATH_MAX + 16];
+            char db_url[SMOKE_TMPDIR_PATH_MAX + 64];
+            char wal[SMOKE_TMPDIR_PATH_MAX + 64];
+            char shm[SMOKE_TMPDIR_PATH_MAX + 64];
+            snprintf(sys_dir, sizeof(sys_dir), "%s/sys", run_dir);
             snprintf(db_url, sizeof(db_url), "sqlite:%s/cognee.db?mode=rwc", sys_dir);
             snprintf(wal, sizeof(wal), "%s/cognee.db-wal", sys_dir);
             snprintf(shm, sizeof(shm), "%s/cognee.db-shm", sys_dir);
@@ -244,6 +251,8 @@ int main(void)
                 ASSERT(!file_exists(wal), "cg_sdk_destroy (last ref) must remove -wal");
                 ASSERT(!file_exists(shm), "cg_sdk_destroy (last ref) must remove -shm");
             }
+            ASSERT(smoke_tmpdir_remove(run_dir) == 0,
+                   "the per-run directory must be removable");
         }
         if (g_failures == failures_before) {
             printf("sdk sidecar release        OK  (cg_sdk_close + last-ref destroy)\n");

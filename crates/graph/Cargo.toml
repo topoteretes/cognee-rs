@@ -31,6 +31,8 @@ chrono.workspace = true
 
 # Ladybug database (feature-gated)
 lbug = { workspace = true, optional = true }
+# Expands a leading `~` in a Ladybug store path before lbug does (ladybug.rs).
+dirs = { workspace = true, optional = true }
 
 # PostgreSQL graph (feature-gated)
 sea-orm = { version = "1.1", features = [
@@ -53,7 +55,7 @@ cognee-models = { path = "../models", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 
 [features]
-ladybug = ["dep:lbug"]
+ladybug = ["dep:lbug", "dep:dirs", "dep:libc"]
 postgres = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures"]
 testing = []
 
@@ -97,6 +99,16 @@ path = "tests/ladybug_store_in_use.rs"
 required-features = ["ladybug"]
 
 [[test]]
+name = "ladybug_home_path"
+path = "tests/ladybug_home_path.rs"
+required-features = ["ladybug"]
+
+[[test]]
+name = "ladybug_store_version"
+path = "tests/ladybug_store_version.rs"
+required-features = ["ladybug"]
+
+[[test]]
 name = "ladybug_integration"
 path = "tests/ladybug_integration.rs"
 required-features = ["ladybug"]
@@ -115,6 +127,10 @@ required-features = ["postgres"]
 name = "pg_graph_integration"
 path = "tests/pg_graph_integration.rs"
 required-features = ["postgres"]
+
+# The `fcntl` lock `remove_legacy_store` takes, the one lbug takes (ladybug.rs).
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

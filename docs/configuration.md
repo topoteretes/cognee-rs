@@ -895,6 +895,7 @@ aliases.
 | `GRAPH_DATABASE_USERNAME` / `GRAPH_DATABASE_PASSWORD` | `graph.username` / `graph.password` (`graph_database_*`) | _(empty)_ |
 | `GRAPH_DATASET_DATABASE_HANDLER` | `graph.dataset_database_handler` (`graph_dataset_database_handler`) | _(empty — derived from the provider: `ladybug`, `kuzu`, `postgres_graph`, `memory` for `mock`)_; also `postgres_graph_shared` (a schema per dataset in the relational database). `postgres_graph` needs `CREATEDB` on the graph server, `postgres_graph_shared` `CREATE` on the relational database. Read only with `ENABLE_BACKEND_ACCESS_CONTROL` ([per-dataset storage](#per-dataset-storage)) |
 | `GRAPH_MAX_DB_SIZE` | section key `graph.ladybug.max_db_size` (alias `graph_max_db_size`; `ladybug` builds only) | `1073741824` (1 GiB) |
+| `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE` | section key `graph.ladybug.allow_unsafe_legacy_store` (no alias; `ladybug` builds only). Open a Ladybug store lbug 0.12–0.14 wrote (storage version 40 without the lbug 0.15+ header-format byte; cognee-rs's pre-0.23 releases) instead of refusing it before the engine reads it. lbug 0.23 cannot read every such store: it may fail, open with corrupted catalog entries, or exhaust memory. Only for stores known to be safe; rebuild the others ([Stores written by lbug 0.14](build/lbug-rebuilds.md#stores-written-by-lbug-014)). Version-40 stores from lbug 0.15/0.16 (Python cognee v1.0.4–v1.4.x) open without it | `false` |
 
 Supported providers: `ladybug`/`kuzu` (embedded), `postgres` (feature `pggraph`).
 
