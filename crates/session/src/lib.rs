@@ -14,6 +14,8 @@
 //!   `apply_candidate_updates` — the deterministic applier that stores
 //!   proposed guidance, and `extract_pending_agent_context`, the LLM pass
 //!   that turns agent trace steps into agent-profile lessons
+//! - `publish_session_summary` / `latest_session_summary` — the structured
+//!   per-session summary `improve()` publishes and recall surfaces
 //! - `FsSessionStore` (feature `fs`), `RedisSessionStore`, `RelationalSessionStore`
 //!   (feature `relational-store`, over any `cognee_database::SessionQaDb`)
 //!   — the backing implementations
@@ -33,6 +35,7 @@ mod improve_lock;
 mod session_events;
 mod session_manager;
 mod session_store;
+mod session_summary;
 mod turn_lock;
 mod types;
 mod watermark;
@@ -86,6 +89,16 @@ pub use session_events::{
 };
 pub use session_manager::SessionManager;
 pub use session_store::{SessionQAUpdate, SessionStore};
+pub use session_summary::{
+    MAX_SUMMARY_EVIDENCE_CHARS, MAX_SUMMARY_ITEM_CHARS, MAX_SUMMARY_ITEMS, MAX_SUMMARY_TEXT_CHARS,
+    SESSION_SUMMARY_FIELD, SESSION_SUMMARY_NODE_SET, SESSION_SUMMARY_PROMPT,
+    SESSION_SUMMARY_STATE_ID_PREFIX, SESSION_SUMMARY_STATE_KIND, SUMMARY_EVIDENCE_HEAD_ROWS,
+    SUMMARY_EVIDENCE_MAX_ROWS, SUMMARY_EVIDENCE_TAIL_ROWS, SessionSummary, SessionSummaryError,
+    SessionSummaryPublisher, SummaryPublishError, SummaryReplace, latest_session_summary,
+    publish_session_summary, render_summary_document, session_summary_node_set,
+    session_summary_watermark, summary_evidence, summary_fingerprint, summary_from_rows,
+    truth_session_node_set,
+};
 pub use turn_lock::lock_session_turn;
 pub use types::{
     SessionContext, SessionQAEntry, SessionTraceStep, UsedGraphElementIds, qa_entry_uuid,

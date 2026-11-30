@@ -30,6 +30,7 @@
 mod background;
 mod config;
 mod result;
+mod session_summary;
 mod stages;
 mod user_preferences;
 mod watermark;
@@ -475,6 +476,7 @@ async fn run_improve(
                 session_store,
                 session_manager,
                 add_pipeline,
+                dataset_locks: Arc::clone(&dataset_locks),
                 cognify_config,
             };
             let mut stamps = Vec::new();

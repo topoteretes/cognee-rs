@@ -1031,11 +1031,14 @@ pub async fn search_trace(
 /// fail-open: a store error renders nothing rather than failing the recall,
 /// as Python's builder does. Empty when the session id or the user is missing
 /// or empty (`recall.py:398-400`, `:712-714`), when no session manager is
-/// wired (`recall.py:405-406`), or when no entry of that profile renders
-/// (`recall.py:417-418`). Otherwise one item whose content is
-/// `{"content": <block>, "context_profile": <profile>}`
-/// (`ResponseSessionContextEntry`, `RecallResponse.py:17-20`); the wire
-/// `source` is added from [`RecallItem::source`].
+/// wired (`recall.py:405-406`), or when no entry of that profile renders and
+/// the session has no published summary (`recall.py:422-425`). Otherwise one
+/// item whose content is `{"content": <block>, "context_profile": <profile>,
+/// "session_summary": <summary or null>}` (`ResponseSessionContextEntry`,
+/// `RecallResponse.py:17-21`); the wire `source` is added from
+/// [`RecallItem::source`]. The summary is the session's latest published
+/// one ([`cognee_session::latest_session_summary`], `session_summary_v1`),
+/// read fail-open like the block.
 pub async fn search_session_context(
     query_text: &str,
     session_id: Option<&str>,
@@ -1059,12 +1062,19 @@ pub async fn search_session_context(
         &[] as &[&str],
     )
     .await;
-    if block.is_empty() {
+    let summary = cognee_session::latest_session_summary(sm, sid, uid)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "recall: session summary unreadable; returning none");
+            None
+        });
+    if block.is_empty() && summary.is_none() {
         return Ok(vec![]);
     }
     Ok(vec![RecallItem {
         source: RecallSource::SessionContext,
         content: crate::recall_normalize::SessionContextEntry::new(block, context_profile)
+            .with_session_summary(summary)
             .item_content(),
         score: 1.0,
     }])
@@ -3040,6 +3050,94 @@ mod tests {
         assert!(none.is_empty());
     }
 
+    async fn seed_session_summary(manager: &SessionManager, summary: serde_json::Value) {
+        let mut row = cognee_session::SessionContextRow::new();
+        row.insert("id".into(), serde_json::json!("session_summary:ds"));
+        row.insert(
+            "kind".into(),
+            serde_json::json!(cognee_session::SESSION_SUMMARY_STATE_KIND),
+        );
+        row.insert(
+            cognee_session::SESSION_SUMMARY_FIELD.into(),
+            serde_json::json!({"input_hash": "h", "data_id": "x", "summary": summary}),
+        );
+        manager
+            .create_session_context_entry(Some("s"), Some("u"), row)
+            .await
+            .unwrap();
+    }
+
+    /// Python `_fetch_session_context`: an entry is returned when a guidance
+    /// block OR a published summary exists, and carries the summary.
+    #[tokio::test]
+    async fn session_context_returns_the_summary_without_a_guidance_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = context_manager(&dir);
+        let summary = serde_json::json!({
+            "goal": "Safe delivery",
+            "outcome": "Atomic cursor update implemented",
+            "decisions": ["Use a shared transaction"],
+            "open_items": [],
+        });
+        seed_session_summary(&manager, summary.clone()).await;
+
+        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
+            .await
+            .unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, RecallSource::SessionContext);
+        assert_eq!(
+            items[0].content,
+            serde_json::json!({
+                "content": "",
+                "context_profile": "qa",
+                "session_summary": summary,
+            })
+        );
+
+        // With a block too, the entry carries both.
+        seed_context_entry(&manager, "qa", "rules", "be concise", "q1").await;
+        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].content["content"]
+                .as_str()
+                .unwrap()
+                .contains("be concise")
+        );
+        assert_eq!(items[0].content["session_summary"], summary);
+    }
+
+    /// A state row holding only a staged document id (a publication in
+    /// flight or failed) is no summary.
+    #[tokio::test]
+    async fn session_context_ignores_an_unpublished_summary_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = context_manager(&dir);
+        let mut row = cognee_session::SessionContextRow::new();
+        row.insert("id".into(), serde_json::json!("session_summary:ds"));
+        row.insert(
+            "kind".into(),
+            serde_json::json!(cognee_session::SESSION_SUMMARY_STATE_KIND),
+        );
+        row.insert(
+            cognee_session::SESSION_SUMMARY_FIELD.into(),
+            serde_json::json!({"data_id": "x"}),
+        );
+        manager
+            .create_session_context_entry(Some("s"), Some("u"), row)
+            .await
+            .unwrap();
+
+        let items = search_session_context("q", Some("s"), Some("u"), "qa", Some(&manager))
+            .await
+            .unwrap();
+        assert!(items.is_empty(), "{items:?}");
+    }
+
     #[tokio::test]
     async fn session_context_returns_one_item_with_the_block_and_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -3064,10 +3162,11 @@ mod tests {
         assert!(!block.contains("be concise"), "{block}");
         assert_eq!(
             item.content.as_object().map(|o| o.len()),
-            Some(2),
-            "only content and context_profile: {}",
+            Some(3),
+            "only content, context_profile and session_summary: {}",
             item.content
         );
+        assert!(item.content["session_summary"].is_null());
         // Read-only: no `last_served_at` stamp.
         for row in manager
             .get_session_context_entries(Some("s"), Some("u"))
