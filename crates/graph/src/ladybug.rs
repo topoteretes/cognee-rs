@@ -79,7 +79,8 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// if it was written by lbug 0.12-0.14 ([`is_lbug_014_store`]): the store
 /// [`LadybugAdapter::with_options`] refuses to open by default. The override
 /// does not matter here: an lbug 0.14 store nobody has open is removed either
-/// way.
+/// way. Also removes what an interrupted removal left: an empty (0-byte)
+/// store that still has sidecars next to it.
 ///
 /// For callers that are about to discard the graph anyway, such as
 /// `prune_system`: a refused store cannot be opened to be wiped, and an
@@ -96,16 +97,15 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 ///    `l_len` 0, `F_SETLK`). If another process holds it, fail with "in use by
 ///    another process" and delete nothing. Closing this descriptor later is
 ///    safe: after step 1 the store is not open anywhere in this process.
-/// 3. Read the header through that locked descriptor; anything but an lbug
-///    0.14 store is left alone (`Ok(false)`).
+/// 3. Read the header through that locked descriptor. Only an lbug 0.14
+///    store, or an empty file with at least one sidecar
+///    ([`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)) next to
+///    it, goes on; anything else is left alone (`Ok(false)`).
 /// 4. Refuse a symbolic link: removing it would leave the target and its
 ///    `.wal`, and the next open would create a fresh file in place of the
 ///    link. Delete the target by hand.
-/// 5. Truncate the store to 0 bytes through the locked descriptor, then
-///    remove the sidecars (`.wal`, `.wal.checkpoint`, `.shadow`,
-///    `.pinned.tmp`, `.tmp`, and lbug 0.23's `.checkpoint.intent.lock` /
-///    `.checkpoint.apply.lock`, which a 0.23 checkpoint creates on demand),
-///    then the store, still holding the lock.
+/// 5. Still holding the lock: remove every sidecar, then truncate the store
+///    to 0 bytes through the locked descriptor, then remove the store.
 ///
 /// The truncation is for a late locker: a process (an old lbug 0.14 app, or
 /// 0.23 with the override) that opened the file before the unlink and locks
@@ -113,9 +113,17 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// one. The remaining window, a process that opened the file before the
 /// truncation and reads through its own descriptor after it, is accepted.
 ///
-/// The removal is not atomic: an error partway (a sidecar that cannot be
-/// removed) can leave some of the files; run it again. The sidecars go
-/// before the store file.
+/// The removal is not atomic, but a failure partway (a sidecar that cannot be
+/// removed: permissions, `EBUSY`, a directory in its place) can be retried:
+/// the sidecars go first, so until they are all gone the store keeps its 0.14
+/// header; once they are, a failed truncation or unlink leaves either that
+/// store or an empty file with no sidecars, which lbug 0.23 initialises as a
+/// fresh store. Fix the cause and call it again. An empty store with sidecars
+/// (what an earlier version of this function left when a sidecar removal
+/// failed after the truncation) is removed too: lbug 0.23 cannot open it, as
+/// it refuses a WAL whose database id is not the (new) store's. Once lbug has
+/// tried, the file is no longer empty (it holds a fresh header) and is left
+/// alone here; lbug's own error then names the `.wal` to delete.
 ///
 /// The claim in step 1 is keyed by the store's canonical path, so it does
 /// not see a hard link to the same file, a second copy of this crate's
@@ -135,7 +143,8 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// # Errors
 /// [`GraphDBError::InitializationError`] for an unexpandable `~` path, and
 /// [`GraphDBError::DatabaseError`] when another process holds the store, the
-/// path is a symbolic link to an lbug 0.14 store, or a file cannot be removed.
+/// path is a symbolic link to an lbug 0.14 store (or to an empty one with
+/// sidecars), or a file cannot be removed.
 pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
     let resolved = resolve_store_path(db_path)?;
     if is_in_memory(&resolved) {
@@ -172,57 +181,71 @@ fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
              before removing the store"
         )));
     }
-    // 3. The header, through the locked descriptor.
+    // 3. The header, through the locked descriptor: an lbug 0.14 store, or
+    //    the empty leftover of one whose sidecars are still there.
     let header = read_header_prefix(&mut file).map_err(|e| {
         GraphDBError::DatabaseError(format!("could not read the graph store {resolved}: {e}"))
     })?;
-    if !header_is_lbug_014(&header) {
+    let leftover = if header_is_lbug_014(&header) {
+        false
+    } else if header.is_empty() && has_sidecar(resolved) {
+        true
+    } else {
         return Ok(false);
-    }
+    };
     // 4. A link would be removed and its target kept.
     let is_link = std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
     if is_link {
+        let what = if leftover {
+            "the empty graph store left by an interrupted lbug 0.14 store removal"
+        } else {
+            "the lbug 0.14 graph store"
+        };
         return Err(GraphDBError::DatabaseError(format!(
-            "the lbug 0.14 graph store at {resolved} is a symbolic link; not removing it \
-             (its target and .wal would stay). Delete the link target and its sidecars by \
-             hand"
+            "{what} at {resolved} is a symbolic link; not removing it (its target and .wal \
+             would stay). Delete the link target and its sidecars by hand"
         )));
     }
-    // 5. Empty the store first, then sidecars, then the store, under the lock.
+    // 5. Under the lock: sidecars first, so a failure here leaves the 0.14
+    //    store whole and a rerun finds it again; then empty the store for a
+    //    late locker, then remove it.
+    let remove = |p: &str| match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GraphDBError::DatabaseError(format!(
+            "could not remove the legacy graph store file {p}: {e}; fix that and run the \
+             removal again"
+        ))),
+    };
+    for suffix in crate::LADYBUG_SIDECAR_SUFFIXES {
+        remove(&format!("{resolved}{suffix}"))?;
+    }
     file.set_len(0).map_err(|e| {
         GraphDBError::DatabaseError(format!(
             "could not truncate the graph store {resolved}: {e}"
         ))
     })?;
-    let remove = |p: &str| match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(GraphDBError::DatabaseError(format!(
-            "could not remove the legacy graph store file {p}: {e}"
-        ))),
-    };
-    for suffix in [
-        ".wal",
-        ".wal.checkpoint",
-        ".shadow",
-        ".pinned.tmp",
-        ".tmp",
-        ".checkpoint.intent.lock",
-        ".checkpoint.apply.lock",
-    ] {
-        remove(&format!("{resolved}{suffix}"))?;
-    }
     remove(resolved)?;
     tracing::warn!(
         path = %resolved,
+        leftover,
         "removed an lbug 0.14 Ladybug store that this build refuses to open"
     );
     // `file` closes here, releasing the lock; the store is not open anywhere
     // else in this process (step 1), so no lock of ours is lost.
     drop(file);
     Ok(true)
+}
+
+/// Whether any of the [`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)
+/// exists next to the store at `resolved` (as anything, a link included).
+#[cfg(unix)]
+fn has_sidecar(resolved: &str) -> bool {
+    crate::LADYBUG_SIDECAR_SUFFIXES
+        .iter()
+        .any(|suffix| std::fs::symlink_metadata(format!("{resolved}{suffix}")).is_ok())
 }
 
 /// Not POSIX: lbug locks a single byte with `LockFileEx` there; this does not
@@ -400,8 +423,9 @@ fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBErr
     let engine = lbug::VERSION;
     let current = LBUG_STORAGE_VERSION;
     let rebuild = format!(
-        "Rebuild the graph: delete {db_path} (and {db_path}.wal if present) and run \
-         cognify again on its datasets. See {LBUG_014_STORES_DOC}"
+        "Rebuild the graph: delete {db_path} and every {db_path}.* sidecar next to it \
+         ({db_path}.wal, .wal.checkpoint, .shadow, ...) and run cognify again on its \
+         datasets. See {LBUG_014_STORES_DOC}"
     );
     let message = match read_store_storage_version(std::path::Path::new(db_path)) {
         Some(STORAGE_VERSION_LBUG_0_14) => format!(
@@ -452,9 +476,9 @@ fn refuse_legacy_store(db_path: &str) -> GraphDBError {
          cognee-rs releases before the lbug {engine} upgrade wrote it with lbug 0.14. \
          This build links lbug {engine} (storage version {LBUG_STORAGE_VERSION}), which \
          cannot read every such store, so it was refused before opening; the store was \
-         not modified. Rebuild the graph: delete {db_path} (and {db_path}.wal if \
-         present), or run prune_system with the graph, and run cognify again on its \
-         datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
+         not modified. Rebuild the graph: delete {db_path} and every {db_path}.* \
+         sidecar next to it ({db_path}.wal, .wal.checkpoint, .shadow, ...), or run \
+         prune_system with the graph, and run cognify again on its datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
          (it may open with corrupted catalog entries or exhaust memory), set \
          graph.ladybug.allow_unsafe_legacy_store (env \
          GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE)."
