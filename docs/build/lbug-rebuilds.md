@@ -345,7 +345,8 @@ not zero the rest of the catalog page:
 
 - **Zeros there** (a store written by a fresh process): the set reads as
   empty, the store opens, and its header is rewritten to storage version 53 at
-  the first checkpoint.
+  the first checkpoint. (cognee refuses it up front all the same, below; the
+  override opens it.)
 - **Stale bytes there** (a store written by a process that had used that
   memory before): the open fails while the catalog is read, before anything is
   written, and the store is left as it was. The engine error is typically
@@ -361,30 +362,63 @@ not zero the rest of the catalog page:
   3,000 fuzzed tails between them).
 
 Which of these a store gets cannot be told without letting the engine read
-it, so **every store with storage version 40 is refused before opening**:
+it, so **a store lbug 0.12–0.14 wrote is refused before opening**.
 `LadybugAdapter::with_options` reads the header after claiming the path and,
-for version 40, returns an `InitializationError` without the engine ever
-touching the file ("has storage version 40 … refused before opening; the store
-was not modified", plus the rebuild advice and the override). Python cognee
-pins Ladybug 0.17+ (storage version 41 and up), so version 40 comes only from
-lbug 0.12–0.16 builds, cognee-rs's own 0.14 above all.
+for storage version 40 *without* the header-format byte lbug 0.15+ writes,
+returns an `InitializationError` without the engine ever touching the file
+("has storage version 40 without the lbug 0.15+ header marker … refused before
+opening; the store was not modified", plus the rebuild advice and the
+override).
 
-**Override, for stores known to be safe** (a 0.15 or 0.16 store, which wrote
-the `graphs` set; a 0.14 store whose writer was a fresh process):
+The marker: lbug 0.15+ `DatabaseHeader::serialize` writes a header-format byte,
+`HEADER_FORMAT_VERSION_WITH_DATAFILE_NUM_PAGES = 2`, right after the database
+id, at offset 44 (magic 4, storage version 8, catalog and metadata page ranges
+4 + 4 each, database id 16), and `DatabaseHeader::deserialize` reads it back
+(lbug 0.23.0 `src/storage/database_header.cpp`). lbug 0.14.1's
+`DatabaseHeader::serialize` ends at the database id ("Old format (e.g.
+lbug-0.14.1) ends here", the 0.23 reader notes), so a 0.14 store has whatever
+the page held there, usually 0. Stores written by the `ladybug` 0.15.3 wheel
+carry 0x02 (`cognee_graph::read_store_header_format`,
+`cognee_graph::is_lbug_014_store`). A version-40 file too short to reach byte
+44 counts as having no marker.
+
+Version-40 stores lbug 0.15 and 0.16 wrote carry the marker and the `graphs`
+set and **open normally**: among them Python cognee v1.0.4–v1.4.x, which pinned
+ladybug 0.16 (`ladybug==0.16.0` from 2026-05-02, then `>=0.16.0,<0.18`).
+Current Python cognee (ladybug floor 0.17 since 2026-08-14) writes version 41
+and up.
+
+**Residual risk:** 0.14 leaves byte 44 uninitialised, so a 0.14 store can
+carry 0x02 there by chance. Of 318 real 0.14 stores measured, none did (314
+had 0, 4 other values). Such a store goes to the engine like any other; if the
+open fails, the post-open error below gives the rebuild advice; the rarer
+silent-open and memory outcomes are not excluded for it.
+
+The path is resolved once before any of this: lbug expands a leading `~` to the
+home directory itself (`StorageUtils::expandPath`, home plus the rest of the
+path verbatim), so the adapter expands it first, the same way
+(`cognee_graph::resolve_store_path`, home from `dirs::home_dir`), and hands the
+one resolved path to the store claim, the header check and the engine.
+
+**Override, for edge cases** (a 0.14 store known to be safe, for example one
+whose writer was a fresh process):
 `graph.ladybug.allow_unsafe_legacy_store = true` (env
 `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`; in Rust
 `LadybugOpenOptions { allow_unsafe_legacy_store: true, .. }`). The engine then
 opens the store and upgrades it in place, or fails as described above, and
 for a stale-tail 0.14 store it may also open with corrupted catalog entries or
 exhaust memory. Use it once, to upgrade a known-good store, and turn it off
-again: an upgraded store has version 53 and needs no override.
+again: after a clean close an upgraded store has version 53 and needs no
+override. An override open that dies before its first checkpoint keeps the old
+header, with 0.23 WAL records, and is refused again.
 
 lbug 0.15.3 fails on the same stores, so this is not a 0.23 regression, and
 the adapter cannot repair a store without parsing the 0.14 catalog. When the
-engine refuses a store it did open (any version other than 40, or 40 with the
-override), `LadybugAdapter::new` explains it by the header's storage version:
+engine refuses a store it did open (one not refused up front, or a 0.14 store
+with the override), `LadybugAdapter::new` explains it by the header's storage
+version:
 
-- **40** (override on): the store was written by lbug 0.12–0.16 (cognee-rs
+- **40**: the store was written by lbug 0.12–0.16 (cognee-rs
   wrote it with 0.14), the engine failed reading its catalog so the store was
   not modified, and delete it and run `cognify` again, linking here.
 - **41–52**: an older Ladybug wrote it; if cognee did, rebuild it the same way.
@@ -394,10 +428,23 @@ override), `LadybugAdapter::new` explains it by the header's storage version:
   is reported as is, whatever the version.
 
 **Upgrade path:** there is no in-place migration and no export from 0.14 here.
-Delete each Ladybug store an earlier release wrote (the graph file and its
-`.wal`) and run `cognify` again on its datasets, which the REL-property
-corruption of 0.14.1 already requires. Only the Ladybug graph provider is
-affected; Postgres graphs are not.
+Delete each Ladybug store cognee-rs wrote before the 0.23 upgrade (the graph
+file and its `.wal`) and run `cognify` again on its datasets, which the
+REL-property corruption of 0.14.1 already requires. Or let **`prune_system`
+with the graph** do the deletion: a refused version-40 store cannot be opened
+to be wiped, so the bindings' `prune_system` (`pruneGraph`, on by default)
+first removes the shared store, if it is a refused 0.12–0.14 store, and its sidecars (`.wal`, `.wal.checkpoint`,
+`.shadow`, `.pinned.tmp`, `.tmp`) without opening it
+(`ComponentManager::remove_legacy_graph_store`, built on
+`cognee_graph::remove_legacy_store`), and the next warm creates a fresh store.
+That is the recovery path for an embedded or mobile app, which cannot reach a
+file in app-private storage. It only removes a refused 0.12–0.14 store nobody
+in the process holds, only the shared store (`graph.file_path` or
+`<system root>/graph`; per-dataset stores under
+`ENABLE_BACKEND_ACCESS_CONTROL` are not touched), and only for the `ladybug` /
+`kuzu` providers; a Rust caller of `cognee::prune_system` that builds its own
+engines calls `cognee_graph::remove_legacy_store` itself. Only the Ladybug
+graph provider is affected; Postgres graphs are not.
 
 The fixtures and tests are in `crates/graph/tests/ladybug_store_version.rs`.
 When `lbug` is bumped, re-check them (a fixed engine makes the stale-tail test
