@@ -493,6 +493,7 @@ pub async fn refresh_dataset_code_graph(
 /// `_mark_rows_for_rebuild`. A row that cannot be marked is logged: it costs
 /// only a stale cross-repository edge until the dataset is cognified.
 ///
+/// A thin wrapper over
 /// [`cognee_delete::code_repo_rebuild::mark_code_repos_for_rebuild`], which
 /// the delete marks with too (this crate depends on `cognee-delete`, not the
 /// other way round).
