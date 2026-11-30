@@ -93,6 +93,14 @@ impl cognee_llm::Llm for SchemaDispatchLlm {
             Ok(serde_json::json!({
                 "lessons": [{"section": "tool_rules", "content": "Run the indexer before searching.", "confidence": 0.9}]
             }))
+        } else if schema.contains("open_items") {
+            // Session summary (`SessionSummary`, `session_summary_v1`).
+            Ok(serde_json::json!({
+                "goal": "Learn how TerraScout indexes data",
+                "outcome": "TerraScout indexes nightly",
+                "decisions": [],
+                "open_items": [],
+            }))
         } else if schema.contains("why_learned") {
             // Writer/rejecter (`WrittenLesson`) → accept + write.
             Ok(serde_json::json!({
@@ -701,6 +709,100 @@ async fn improve_reports_distilled_lessons() {
     assert_eq!(feedback.status, StageStatus::Completed, "{feedback:?}");
     assert!(feedback.run.is_none(), "{feedback:?}");
     assert_eq!(persist.run.as_ref().map(|run| run.dataset_id), r.dataset_id);
+}
+
+/// `session_summary_v1`: `distill_sessions` publishes one summary document
+/// per session (`summaries`), skips an unchanged session, and replaces the
+/// document in place through `update()` once the session grows; recall's
+/// `latest_session_summary` reads the published summary.
+#[tokio::test]
+async fn improve_publishes_and_refreshes_the_session_summary() {
+    let h = make_harness().await;
+    let config = CognifyConfig::default();
+    let session_id = "summary_session";
+    let p = params(
+        &h,
+        &config,
+        "ds_summary",
+        Some(vec![session_id.to_string()]),
+        schema_llm(false),
+    );
+    let owner = p.owner_id;
+    let run_again = |owner: Uuid| {
+        let mut p = params(
+            &h,
+            &config,
+            "ds_summary",
+            Some(vec![session_id.to_string()]),
+            schema_llm(false),
+        );
+        p.owner_id = owner;
+        p
+    };
+    seed_qa(&h, owner, session_id).await;
+    let r = improve(p).await.unwrap();
+
+    let distill = stage(&r, "distill_sessions");
+    assert_eq!(distill.status, StageStatus::Completed, "{distill:?}");
+    assert_eq!(distill.counts.get("summaries"), Some(&1), "{distill:?}");
+    assert_eq!(distill.counts.get("summaries_failed"), Some(&0));
+    let dataset_id = r.dataset_id.expect("the dataset exists");
+    let user = owner.to_string();
+    let summary = cognee_session::latest_session_summary(&h.session_manager, session_id, &user)
+        .await
+        .unwrap()
+        .expect("the summary is published");
+    assert_eq!(summary["outcome"], "TerraScout indexes nightly");
+    let state = cognee_session::session_summary_watermark(&dataset_id.to_string())
+        .read_value(&h.session_manager, Some(session_id), Some(&user))
+        .await
+        .unwrap()
+        .unwrap();
+    let data_id = state["data_id"].as_str().unwrap().to_string();
+    let data = cognee_database::DeleteDb::get_dataset_data(&*h.db, dataset_id)
+        .await
+        .unwrap();
+    let document = data
+        .iter()
+        .find(|d| d.id.to_string() == data_id)
+        .expect("the summary document is in the dataset");
+    let node_set = format!("{:?}", document.node_set);
+    assert!(node_set.contains("session_summaries"), "{node_set}");
+
+    // Unchanged session: no new summary.
+    let r = improve(run_again(owner)).await.unwrap();
+    assert_eq!(
+        stage(&r, "distill_sessions").counts.get("summaries"),
+        Some(&0)
+    );
+
+    // A new turn: the summary is republished into the same document.
+    h.session_store
+        .create_qa_entry(
+            session_id,
+            Some(&user),
+            "Does TerraScout index on weekends?",
+            "Yes, nightly includes weekends.",
+            None,
+        )
+        .await
+        .unwrap();
+    let r = improve(run_again(owner)).await.unwrap();
+    let distill = stage(&r, "distill_sessions");
+    assert_eq!(distill.counts.get("summaries"), Some(&1), "{distill:?}");
+    let state = cognee_session::session_summary_watermark(&dataset_id.to_string())
+        .read_value(&h.session_manager, Some(session_id), Some(&user))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state["data_id"].as_str(), Some(data_id.as_str()));
+    let summaries = cognee_database::DeleteDb::get_dataset_data(&*h.db, dataset_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| format!("{:?}", d.node_set).contains("session_summaries"))
+        .count();
+    assert_eq!(summaries, 1, "one summary document per session");
 }
 
 /// A stage that errors on an existing dataset reports no run, as Python's

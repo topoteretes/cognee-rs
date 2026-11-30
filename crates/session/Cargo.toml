@@ -86,6 +86,11 @@ path = "tests/agent_context_extraction.rs"
 required-features = ["fs"]
 
 [[test]]
+name = "session_summary"
+path = "tests/session_summary.rs"
+required-features = ["fs"]
+
+[[test]]
 name = "test_session_manager_trace"
 path = "tests/test_session_manager_trace.rs"
 required-features = ["fs"]

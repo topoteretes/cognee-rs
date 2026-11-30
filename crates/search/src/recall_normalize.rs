@@ -232,9 +232,9 @@ pub const SESSION_CONTEXT_SOURCE: &str = "session_context";
 /// context block for one profile.
 ///
 /// Mirrors Python's `ResponseSessionContextEntry`
-/// (`cognee/modules/recall/types/RecallResponse.py:17-20`), fields in its
-/// declaration order (`source`, `content`, `context_profile`), every key
-/// snake_case. The graph variant is [`NormalizedResult`]; session and trace
+/// (`cognee/modules/recall/types/RecallResponse.py:17-21`), fields in its
+/// declaration order (`source`, `content`, `context_profile`,
+/// `session_summary`), every key snake_case. The graph variant is [`NormalizedResult`]; session and trace
 /// entries are the session cache's own rows tagged with their `source`.
 ///
 /// Python's normalized search payload (`normalize_search_payload`) covers
@@ -248,6 +248,9 @@ pub struct SessionContextEntry {
     pub content: String,
     /// The context profile the block was rendered for.
     pub context_profile: String,
+    /// The session's latest published structured summary (`goal`,
+    /// `outcome`, `decisions`, `open_items`), or `null` (`session_summary_v1`).
+    pub session_summary: Option<Value>,
 }
 
 impl SessionContextEntry {
@@ -257,26 +260,44 @@ impl SessionContextEntry {
             source: SESSION_CONTEXT_SOURCE,
             content: content.into(),
             context_profile: context_profile.into(),
+            session_summary: None,
         }
     }
 
-    /// A `session_context` recall item's content: `{content, context_profile}`,
-    /// the entry without its `source` (the item carries that).
+    /// The entry carrying the session's latest published summary.
+    #[must_use]
+    pub fn with_session_summary(mut self, session_summary: Option<Value>) -> Self {
+        self.session_summary = session_summary;
+        self
+    }
+
+    /// A `session_context` recall item's content:
+    /// `{content, context_profile, session_summary}`, the entry without its
+    /// `source` (the item carries that).
     pub fn item_content(&self) -> Value {
         serde_json::json!({
             "content": self.content,
             "context_profile": self.context_profile,
+            "session_summary": self.session_summary,
         })
     }
 
     /// The entry back from a `session_context` recall item's content, or
-    /// `None` when it does not have [`Self::item_content`]'s shape.
+    /// `None` when it does not have [`Self::item_content`]'s shape. A
+    /// missing or `null` `session_summary` reads as none.
     pub fn from_item_content(content: &Value) -> Option<Self> {
         let object = content.as_object()?;
-        Some(Self::new(
-            object.get("content")?.as_str()?,
-            object.get("context_profile")?.as_str()?,
-        ))
+        let session_summary = object
+            .get("session_summary")
+            .filter(|summary| !summary.is_null())
+            .cloned();
+        Some(
+            Self::new(
+                object.get("content")?.as_str()?,
+                object.get("context_profile")?.as_str()?,
+            )
+            .with_session_summary(session_summary),
+        )
     }
 }
 
@@ -559,7 +580,7 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         assert_eq!(
             json,
-            r###"{"source":"session_context","content":"## Active session guidance","context_profile":"agent"}"###
+            r###"{"source":"session_context","content":"## Active session guidance","context_profile":"agent","session_summary":null}"###
         );
         assert_eq!(
             SessionContextEntry::from_item_content(&entry.item_content()),
@@ -567,6 +588,31 @@ mod tests {
         );
         assert_eq!(
             SessionContextEntry::from_item_content(&serde_json::json!({"content": "x"})),
+            None
+        );
+    }
+
+    /// `session_summary_v1`: the entry carries the latest published summary
+    /// verbatim and round-trips it.
+    #[test]
+    fn session_context_entry_carries_the_session_summary() {
+        let summary = serde_json::json!({
+            "goal": "g", "outcome": "o", "decisions": ["d"], "open_items": [],
+        });
+        let entry = SessionContextEntry::new("", "qa").with_session_summary(Some(summary.clone()));
+        let wire = serde_json::to_value(&entry).unwrap();
+        assert_eq!(wire["session_summary"], summary);
+        assert_eq!(wire["content"], "");
+        assert_eq!(
+            SessionContextEntry::from_item_content(&entry.item_content()),
+            Some(entry)
+        );
+        // An item written before the field existed reads as no summary.
+        let legacy = serde_json::json!({"content": "x", "context_profile": "qa"});
+        assert_eq!(
+            SessionContextEntry::from_item_content(&legacy)
+                .unwrap()
+                .session_summary,
             None
         );
     }

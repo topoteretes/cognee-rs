@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use cognee_cognify::{
-    CognifyConfig, apply_feedback_weights_pipeline, distill_sessions_in_knowledge_graph,
+    CognifyConfig, DistillationStatus, apply_feedback_weights_pipeline, distill_session,
     persist_sessions_in_knowledge_graph,
 };
-use cognee_core::CpuPool;
+use cognee_core::{CpuPool, DatasetLocks};
 use cognee_database::{PipelineRunRepository, RelationalDb};
 use cognee_embedding::EmbeddingEngine;
 use cognee_graph::GraphDBTrait;
@@ -269,6 +269,9 @@ pub(crate) struct ImproveStages<'a> {
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub session_manager: Option<Arc<SessionManager>>,
     pub add_pipeline: Option<&'a AddPipeline>,
+    /// The registry the run holds its dataset in (the session summary's
+    /// in-place update re-enters that hold).
+    pub dataset_locks: Arc<DatasetLocks>,
     pub cognify_config: &'a CognifyConfig,
 }
 
@@ -756,15 +759,24 @@ impl ImproveStages<'_> {
         }
     }
 
-    /// Stage 5: distill each session's Q&A into lessons (`session_learnings`).
+    /// Stage 5: distill each session's Q&A into lessons (`session_learnings`)
+    /// and publish its structured summary (`session_summary_v1`), as
+    /// Python's `DistillSessionsStage.run`.
     ///
-    /// Scoped-down port: only Q&A is consumed (no session-context entry
-    /// corpus yet), so Python's `entries_uncurated` count has no counterpart.
+    /// Per session: the distillation, then the summary
+    /// ([`cognee_session::publish_session_summary`]), whose failure is counted
+    /// on its own (`summaries_failed`), never as a failed distillation. One
+    /// failing session never blocks the others; an exhausted LLM budget in
+    /// either stops the loop there. Scoped-down distillation port: only Q&A is
+    /// consumed (no session-context entry corpus yet), so Python's
+    /// `entries_uncurated` count has no counterpart.
     async fn distill_sessions(&mut self) -> StageRun {
         const STAGE: &str = StageKind::DistillSessions.name();
-        let (Some(store), Some(pipeline), Some(database)) =
-            (&self.session_store, self.add_pipeline, &self.db)
-        else {
+        let (Some(store), Some(pipeline), Some(database)) = (
+            self.session_store.clone(),
+            self.add_pipeline,
+            self.db.clone(),
+        ) else {
             return StageResult::errored(
                 STAGE,
                 "session store, add pipeline and relational database are required",
@@ -775,44 +787,158 @@ impl ImproveStages<'_> {
             Ok(pool) => pool,
             Err(e) => return StageResult::errored(STAGE, e).into(),
         };
-        let r = distill_sessions_in_knowledge_graph(
-            &self.session_ids,
-            &self.dataset_name,
-            self.dataset_id,
-            self.owner_id,
-            self.tenant_id,
-            Arc::clone(store),
-            pipeline,
-            Arc::clone(&self.llm),
-            Arc::clone(&self.storage),
-            Arc::clone(&self.graph_db),
-            Arc::clone(&self.vector_db),
-            Arc::clone(&self.embedding_engine),
-            Arc::clone(database),
-            Arc::clone(database).pipeline_runs(),
-            thread_pool,
-            Arc::clone(&self.ontology_resolver),
-            self.cognify_config,
-        )
-        .await;
+        let user_id = self.owner_id.to_string();
+        let mut documents = 0usize;
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut summaries = 0usize;
+        let mut summaries_failed = 0usize;
+        let mut last_error: Option<String> = None;
+        let mut budget_exhausted = false;
+        let session_ids = self.session_ids.clone();
+        for session_id in &session_ids {
+            match distill_session(
+                session_id,
+                &self.dataset_name,
+                self.dataset_id,
+                self.owner_id,
+                self.tenant_id,
+                Arc::clone(&store),
+                pipeline,
+                Arc::clone(&self.llm),
+                Arc::clone(&self.storage),
+                Arc::clone(&self.graph_db),
+                Arc::clone(&self.vector_db),
+                Arc::clone(&self.embedding_engine),
+                Arc::clone(&database),
+                Arc::clone(&database).pipeline_runs(),
+                Arc::clone(&thread_pool),
+                Arc::clone(&self.ontology_resolver),
+                self.cognify_config,
+            )
+            .await
+            {
+                Ok(r) => {
+                    info!(
+                        session_id,
+                        status = ?r.status,
+                        documents = r.documents.len(),
+                        "improve: session distilled"
+                    );
+                    documents += r.documents.len();
+                    if r.status == DistillationStatus::Completed {
+                        completed += 1;
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        session_id,
+                        "improve: session distillation failed (non-fatal): {e}"
+                    );
+                    failed += 1;
+                    last_error = Some(e.to_string());
+                    if e.is_budget_exhausted() {
+                        // Every later session would fail the same way.
+                        budget_exhausted = true;
+                        break;
+                    }
+                }
+            }
+            match self
+                .publish_session_summary(session_id, &user_id, &database, &thread_pool)
+                .await
+            {
+                Ok(published) => summaries += usize::from(published),
+                Err(e) => {
+                    warn!(
+                        session_id,
+                        "improve: session summary failed (non-fatal): {e}"
+                    );
+                    summaries_failed += 1;
+                    last_error = Some(e.to_string());
+                    if e.is_budget_exhausted() {
+                        budget_exhausted = true;
+                        break;
+                    }
+                }
+            }
+        }
         info!(
-            sessions_distilled = r.sessions_distilled,
-            lessons_published = r.lessons_published,
-            sessions_failed = r.sessions_failed,
+            documents,
+            sessions_completed = completed,
+            sessions_failed = failed,
+            summaries,
+            summaries_failed,
             "improve: sessions distilled"
         );
         let counts = [
-            ("documents", count(r.lessons_published)),
-            ("sessions_completed", count(r.sessions_distilled)),
-            ("sessions_failed", count(r.sessions_failed)),
+            ("documents", count(documents)),
+            ("summaries", count(summaries)),
+            ("summaries_failed", count(summaries_failed)),
+            ("sessions_completed", count(completed)),
+            ("sessions_failed", count(failed)),
         ];
-        match r.last_error {
-            Some(error) if r.sessions_failed > 0 => StageRun::with_budget(
+        match last_error {
+            Some(error) if failed > 0 || summaries_failed > 0 => StageRun::with_budget(
                 StageResult::errored(STAGE, error).with_counts(counts),
-                r.budget_exhausted,
+                budget_exhausted,
             ),
             _ => StageResult::completed(STAGE).with_counts(counts).into(),
         }
+    }
+
+    /// Publish one session's structured summary into the run's dataset;
+    /// `true` when a new summary was published. Nothing to publish without a
+    /// session manager, or while the dataset does not exist: the stages
+    /// before this one create it from any session Q&A, so a missing dataset
+    /// means no session has Q&A to summarize.
+    async fn publish_session_summary(
+        &mut self,
+        session_id: &str,
+        user_id: &str,
+        database: &Arc<dyn RelationalDb>,
+        thread_pool: &Arc<dyn CpuPool>,
+    ) -> Result<bool, cognee_session::SessionSummaryError> {
+        let Some(manager) = self.session_manager.clone() else {
+            return Ok(false);
+        };
+        let Some(pipeline) = self.add_pipeline else {
+            return Ok(false);
+        };
+        let dataset_id = match self.dataset_id().await {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                return Err(cognee_session::SummaryPublishError::new(e).into());
+            }
+        };
+        let publisher = super::session_summary::DatasetSummaryPublisher {
+            dataset_id,
+            dataset_name: self.dataset_name.clone(),
+            owner_id: self.owner_id,
+            tenant_id: self.tenant_id,
+            add_pipeline: pipeline,
+            database: Arc::clone(database),
+            llm: Arc::clone(&self.llm),
+            storage: Arc::clone(&self.storage),
+            graph_db: Arc::clone(&self.graph_db),
+            vector_db: Arc::clone(&self.vector_db),
+            embedding_engine: Arc::clone(&self.embedding_engine),
+            ontology_resolver: Arc::clone(&self.ontology_resolver),
+            thread_pool: Arc::clone(thread_pool),
+            cognify_config: self.cognify_config,
+            dataset_locks: Arc::clone(&self.dataset_locks),
+            added: std::sync::Mutex::new(Vec::new()),
+        };
+        cognee_session::publish_session_summary(
+            &manager,
+            self.llm.as_ref(),
+            &publisher,
+            session_id,
+            user_id,
+            &dataset_id.to_string(),
+        )
+        .await
     }
 
     /// Stage 7: build the truth subspace from distilled learnings (opt-in).
