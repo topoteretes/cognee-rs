@@ -30,7 +30,15 @@ pub struct SessionManager {
     /// Automatic feedback analysis (`auto_feedback`, Python's `AUTO_FEEDBACK`).
     /// Defaults to `true`, the setting's default.
     auto_feedback: bool,
+    /// Newer sessions agent guidance may go unused through before recall
+    /// hides it (`session.agent_context_unused_sessions`, Python's
+    /// `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS`).
+    agent_context_unused_sessions: u64,
 }
+
+/// Default of [`SessionManager::agent_context_unused_sessions`] (Python's
+/// `COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS` default).
+pub const DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS: u64 = 20;
 
 impl SessionManager {
     /// Maximum Q&A pairs included in completion history.
@@ -45,7 +53,23 @@ impl SessionManager {
             llm: None,
             feedback_llm_timeout: feedback::DEFAULT_FEEDBACK_LLM_TIMEOUT,
             auto_feedback: true,
+            agent_context_unused_sessions: DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS,
         }
+    }
+
+    /// How many newer sessions of the same user and dataset agent guidance
+    /// may go unused through before recall's `session_context` lane hides it
+    /// (`session.agent_context_unused_sessions`; default 20, at least 1).
+    pub fn agent_context_unused_sessions(&self) -> u64 {
+        self.agent_context_unused_sessions.max(1)
+    }
+
+    /// Set [`Self::agent_context_unused_sessions`]; 0 counts as 1, as
+    /// Python's `max(1, …)`.
+    #[must_use]
+    pub fn with_agent_context_unused_sessions(mut self, sessions: u64) -> Self {
+        self.agent_context_unused_sessions = sessions;
+        self
     }
 
     /// Whether the store keeps anything (Python's `is_available`); `false`

@@ -86,6 +86,12 @@ pub struct SessionContextEntry {
     pub priority: i64,
     #[serde(default)]
     pub last_served_at: Option<String>,
+    /// When the entry was archived as unused guidance (Python's
+    /// `expired_at`, written by `filter_unused_entries`). An entry with a
+    /// non-empty value is no longer active: [`coerce_active_context_entries`]
+    /// skips it.
+    #[serde(default)]
+    pub expired_at: Option<String>,
     #[serde(default)]
     pub embedding: Option<Vec<f32>>,
     #[serde(default = "default_kind")]
@@ -105,6 +111,12 @@ fn invalid(msg: impl Into<String>) -> SessionError {
 }
 
 impl SessionContextEntry {
+    /// Whether the entry was archived (`expired_at` set and non-empty, as
+    /// Python's `if not entry.expired_at` reads it).
+    pub fn is_expired(&self) -> bool {
+        self.expired_at.as_deref().is_some_and(|at| !at.is_empty())
+    }
+
     /// Parse and validate a stored row, applying Python's field validators
     /// (see [`Self::validated`]).
     pub fn from_row(row: &SessionContextRow) -> Result<Self, SessionError> {
@@ -187,7 +199,8 @@ impl SessionContextEntry {
 /// counts as `"context"`) is skipped: feedback records and internal state
 /// rows such as improve watermarks never reach a rendered context. A
 /// `"context"` row that fails validation is an error, as in Python, so
-/// malformed stored data is noticed.
+/// malformed stored data is noticed. A valid entry archived as unused
+/// guidance ([`SessionContextEntry::is_expired`]) is skipped.
 pub fn coerce_active_context_entries(
     rows: &[SessionContextRow],
 ) -> Result<Vec<SessionContextEntry>, SessionError> {
@@ -198,6 +211,7 @@ pub fn coerce_active_context_entries(
             Some(_) => false,
         })
         .map(SessionContextEntry::from_row)
+        .filter(|entry| !entry.as_ref().is_ok_and(SessionContextEntry::is_expired))
         .collect()
 }
 
@@ -301,6 +315,21 @@ mod tests {
         let active = coerce_active_context_entries(&rows).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, "e1");
+    }
+
+    #[test]
+    fn expired_entries_are_not_active() {
+        let mut expired = minimal();
+        expired["id"] = json!("gone");
+        expired["expired_at"] = json!("2026-02-01T00:00:00+00:00");
+        // An empty stamp is not an expiry, as Python's `if not expired_at`.
+        let mut empty = minimal();
+        empty["id"] = json!("kept");
+        empty["expired_at"] = json!("");
+        let rows = vec![row(minimal()), row(expired), row(empty)];
+        let active = coerce_active_context_entries(&rows).unwrap();
+        let ids: Vec<&str> = active.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["e1", "kept"]);
     }
 
     #[test]

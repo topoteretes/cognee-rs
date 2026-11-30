@@ -605,6 +605,9 @@ void cg_sdk_search(const CgSdk*        sdk,
  *                  for cg_sdk_search
  *   "contextProfile" — string; the profile the "session_context" scope
  *                  renders: "qa" (default) or "agent"
+ *   "recordContextUsage" — bool (default false); stamp the guidance the
+ *                  "session_context" scope returns as used and archive the
+ *                  unused agent guidance it hides (own session only)
  *   "toolsTrigger" — "always" (default) or "on_empty"; validated on every
  *                  call, no effect until the "tools" scope exists
  *   "nodeType", "nodeName", "nodeNameFilterOperator", "verbose" — as for

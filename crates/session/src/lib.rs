@@ -70,8 +70,9 @@ pub use context_builder::{
     SECTION_HEADINGS, apply_candidate_updates, apply_candidate_updates_for_user,
     build_active_context_block, build_active_context_block_for_profile_safe,
     build_active_context_block_safe, build_active_context_selection,
-    build_active_context_selection_safe, clamped_net_helpfulness, fit_preference_lines,
-    headings_for_profile, render_preference_block, select_context_entries, stamp_served_entries,
+    build_active_context_selection_safe, clamped_net_helpfulness, filter_unused_entries,
+    fit_preference_lines, headings_for_profile, render_preference_block, select_context_entries,
+    stamp_served_entries, unused_entry,
 };
 pub use context_entry::{
     AGENT_CONTEXT_SECTIONS, CONTEXT_ENTRY_KIND, CONTEXT_PROFILE_AGENT, CONTEXT_PROFILE_QA,
@@ -87,7 +88,7 @@ pub use session_events::collect_session_events;
 pub use session_events::{
     MAX_SESSIONS_SCANNED, map_session_entries_to_events, sort_session_events,
 };
-pub use session_manager::SessionManager;
+pub use session_manager::{DEFAULT_AGENT_CONTEXT_UNUSED_SESSIONS, SessionManager};
 pub use session_store::{SessionQAUpdate, SessionStore};
 pub use session_summary::{
     MAX_SUMMARY_EVIDENCE_CHARS, MAX_SUMMARY_ITEM_CHARS, MAX_SUMMARY_ITEMS, MAX_SUMMARY_TEXT_CHARS,

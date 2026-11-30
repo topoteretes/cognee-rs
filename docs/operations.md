@@ -125,12 +125,26 @@ Python's message, both lists in Python `repr` form (`Unknown recall scope(s):
 ['foo']. Valid values: ['all', 'auto', ...]`).
 `session_context` returns the session's active guidance block (the lessons
 `improve()` stored) as one entry, `{content, context_profile,
-session_summary}`, rendered read-only for the `context_profile` option (`qa`,
-the default, or `agent`). `session_summary` is the session's latest published
+session_summary}`, rendered for the `context_profile` option (`qa`, the
+default, or `agent`). `session_summary` is the session's latest published
 structured summary (`goal`, `outcome`, `decisions`, `open_items`; see
 `improve` below), or `null`. The entry is returned when a guidance block or a
 summary exists (`content` is `""` with a summary alone), and is empty without
-a session id or either of them. `tools` is a valid name
+a session id or either of them. It is read-only unless the
+`record_context_usage` option is set: then the rendered guidance is stamped as
+used (`last_served_at`), but only when the session cache read is the caller's
+own, so a read grant on someone else's session never writes to it.
+`agent` guidance that has gone unused through
+`session.agent_context_unused_sessions` (Python's
+`COGNEE_AGENT_CONTEXT_UNUSED_SESSIONS`, default 20) newer sessions of the same
+user and dataset is hidden: its `last_served_at`, or its `created_at` when it
+was never served, is older than the start of the Nth newest other session in
+the session's dataset (from the session records). A read-only recall only
+hides it; a recording recall also archives it (`expired_at`), and archived
+guidance never renders again. A session without a session record or a
+dataset ages nothing. The caller resolves the cutoff with
+`resolve_unused_guidance_cutoff` into the `unused_guidance_cutoff` option;
+the CLI and the bindings do this themselves. `tools` is a valid name
 that fails with "not supported yet" before any source runs (SDK-1537). The
 `tools_trigger` option (`always` | `on_empty`) is validated, and has no effect
 until the `tools` source exists.
@@ -184,12 +198,13 @@ option is forwarded to the graph search, whose response then keeps its
 context and graph.
 
 The CLI and the bindings expose these options. `cognee-cli recall` takes
-`--scope` (repeatable), `--context-profile`, `--tools-trigger`, `--node-type`,
+`--scope` (repeatable), `--context-profile`, `--record-context-usage`,
+`--tools-trigger`, `--node-type`,
 `--node-name` (repeatable) and `--verbose` (which also prints the graph
 search's response after the items); with `-t CODE`, `--code-query`,
 `--diagram` and `--diagram-out` run the query in the `code` source, as
 Python's command does. The bindings' recall opts take `scope`,
-`contextProfile`, `toolsTrigger`, `nodeType`, `nodeName`,
+`contextProfile`, `recordContextUsage`, `toolsTrigger`, `nodeType`, `nodeName`,
 `nodeNameFilterOperator`, `verbose` and `codeQuery` (the Python binding also
 accepts the snake_case spellings); their `normalizedResults` list the graph
 and code entries in item order. An unknown scope or `tools_trigger`, a

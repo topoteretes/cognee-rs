@@ -800,6 +800,13 @@ pub struct RecallArgs {
     #[arg(long = "context-profile")]
     pub context_profile: Option<String>,
 
+    /// Stamp the guidance the `session_context` source returns as used, and
+    /// archive the unused agent guidance it hides (Python's
+    /// `record_context_usage`). Off by default: recall is read-only. Only
+    /// your own session is ever written.
+    #[arg(long = "record-context-usage", default_value_t = false)]
+    pub record_context_usage: bool,
+
     /// When the `tools` source runs (Python's `tools_trigger`): `always` (the
     /// default) or `on_empty`. Validated now; it has no effect until the
     /// `tools` source exists.
@@ -1225,12 +1232,14 @@ mod tests {
             "--node-name",
             "Bob",
             "--verbose",
+            "--record-context-usage",
         ])
         .command
         {
             Commands::Recall(args) => {
                 assert_eq!(args.scope, ["session_first", "session_context"]);
                 assert_eq!(args.context_profile.as_deref(), Some("agent"));
+                assert!(args.record_context_usage);
                 assert_eq!(args.tools_trigger, ToolsTrigger::OnEmpty);
                 assert_eq!(args.node_type.as_deref(), Some("Entity"));
                 assert_eq!(args.node_name, ["Alice", "Bob"]);
@@ -1242,6 +1251,7 @@ mod tests {
             Commands::Recall(args) => {
                 assert!(args.scope.is_empty());
                 assert_eq!(args.context_profile, None);
+                assert!(!args.record_context_usage);
                 assert_eq!(args.tools_trigger, ToolsTrigger::Always);
                 assert_eq!(args.node_type, None);
                 assert!(args.node_name.is_empty());
