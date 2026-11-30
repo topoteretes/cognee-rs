@@ -49,10 +49,12 @@ fn is_in_memory(db_path: &str) -> bool {
 /// lbug's `StorageUtils::expandPath` replaces a leading `~` with the home
 /// directory (`$HOME`, `%USERPROFILE%` on Windows) followed by the rest of the
 /// path verbatim, so `~/g` and also `~g` expand; nothing else is rewritten
-/// before it normalizes. The adapter expands it first, the same way, and hands
-/// the result to the store claim, the header check and the engine alike, so
-/// all three see one file and lbug has nothing left to expand. The home
-/// directory comes from `dirs::home_dir`, as elsewhere in cognee.
+/// before it normalizes. The adapter expands it first and hands the result to
+/// the store claim, the header check and the engine alike, so all three see
+/// one file and lbug has nothing left to expand. The home directory comes
+/// from `dirs::home_dir`, as elsewhere in cognee; it agrees with lbug's while
+/// `HOME` is set, and may differ when it is not (`dirs` then asks the
+/// password database). Either way the one resolved path is what all three use.
 ///
 /// # Errors
 /// [`GraphDBError::InitializationError`] when the path starts with `~` and no
@@ -75,33 +77,99 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 
 /// Delete the Ladybug store at `db_path`, and its sidecar files, if and only
 /// if it was written by lbug 0.12-0.14 ([`is_lbug_014_store`]): the store
-/// [`LadybugAdapter::with_options`] refuses to open by default.
+/// [`LadybugAdapter::with_options`] refuses to open by default. The override
+/// does not matter here: an lbug 0.14 store nobody has open is removed either
+/// way.
 ///
 /// For callers that are about to discard the graph anyway, such as
 /// `prune_system`: a refused store cannot be opened to be wiped, and an
-/// embedded or mobile app may have no other way to reach the file. Removes
-/// the file and any `.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp` and
-/// `.tmp` next to it. Returns `Ok(true)` when it removed a store, `Ok(false)`
-/// when there was none, it is not such a store, or this process has it open
-/// (an open store is pruned through its engine instead).
+/// embedded or mobile app may have no other way to reach the file.
+///
+/// The order matters, because lbug locks the store with a POSIX `fcntl`
+/// record lock, and POSIX drops every lock a process holds on a file as soon
+/// as the process closes *any* descriptor to it:
+/// 1. Claim the path ([`StoreClaim`]). If this process holds the store (a live
+///    adapter), return `Ok(false)` without opening the file at all.
+/// 2. Open the file read-write and take a non-blocking whole-file write lock,
+///    the lock lbug itself takes (lbug 0.23.0
+///    `src/common/file_system/local_file_system.cpp`: `F_WRLCK`, `l_start` 0,
+///    `l_len` 0, `F_SETLK`). If another process holds it, fail with "in use by
+///    another process" and delete nothing. Closing this descriptor later is
+///    safe: after step 1 the store is not open anywhere in this process.
+/// 3. Read the header through that locked descriptor; anything but an lbug
+///    0.14 store is left alone (`Ok(false)`).
+/// 4. Refuse a symbolic link: removing it would leave the target and its
+///    `.wal`, and the next open would create a fresh file in place of the
+///    link. Delete the target by hand.
+/// 5. Remove the sidecars (`.wal`, `.wal.checkpoint`, `.shadow`,
+///    `.pinned.tmp`, `.tmp`), then the store, still holding the lock.
+///
+/// The removal is not atomic: an error partway (a sidecar that cannot be
+/// removed) can leave some of the files; run it again. The sidecars go first,
+/// so the store file is never left without them being tried first.
+///
+/// POSIX only: on other platforms it does nothing and returns `Ok(false)`, so
+/// delete such a store by hand there.
 ///
 /// # Errors
 /// [`GraphDBError::InitializationError`] for an unexpandable `~` path, and
-/// [`GraphDBError::DatabaseError`] when a file cannot be removed.
+/// [`GraphDBError::DatabaseError`] when another process holds the store, the
+/// path is a symbolic link to an lbug 0.14 store, or a file cannot be removed.
 pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
     let resolved = resolve_store_path(db_path)?;
     if is_in_memory(&resolved) {
         return Ok(false);
     }
     let path = std::path::Path::new(&resolved);
-    if !is_lbug_014_store(path) {
-        return Ok(false);
-    }
-    // Held while deleting, so no open in this process races the removal; an
-    // open store (the override) is left to its engine.
+    // 1. Before anything touches the file: a store this process has open must
+    //    not see a descriptor opened and closed on it.
     let Ok(_claim) = StoreClaim::acquire(path, "ladybug graph") else {
         return Ok(false);
     };
+    remove_unclaimed_legacy_store(&resolved)
+}
+
+/// Steps 2-5 of [`remove_legacy_store`], for a path this process has claimed.
+#[cfg(unix)]
+fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
+    let path = std::path::Path::new(resolved);
+    // 2. Open (following a link, so a link to a healthy store is left alone
+    //    below) and lock as lbug does.
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    else {
+        // Absent, a directory, or unreadable: nothing this can decide on.
+        return Ok(false);
+    };
+    if !try_lock_whole_file(&file).map_err(|e| {
+        GraphDBError::DatabaseError(format!("could not lock the graph store {resolved}: {e}"))
+    })? {
+        return Err(GraphDBError::DatabaseError(format!(
+            "the graph store at {resolved} is in use by another process; close it there \
+             before removing the store"
+        )));
+    }
+    // 3. The header, through the locked descriptor.
+    let header = read_header_prefix(&mut file).map_err(|e| {
+        GraphDBError::DatabaseError(format!("could not read the graph store {resolved}: {e}"))
+    })?;
+    if !header_is_lbug_014(&header) {
+        return Ok(false);
+    }
+    // 4. A link would be removed and its target kept.
+    let is_link = std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link {
+        return Err(GraphDBError::DatabaseError(format!(
+            "the lbug 0.14 graph store at {resolved} is a symbolic link; not removing it \
+             (its target and .wal would stay). Delete the link target and its sidecars by \
+             hand"
+        )));
+    }
+    // 5. Sidecars first, then the store, under the lock.
     let remove = |p: &str| match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -112,18 +180,60 @@ pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
     for suffix in [".wal", ".wal.checkpoint", ".shadow", ".pinned.tmp", ".tmp"] {
         remove(&format!("{resolved}{suffix}"))?;
     }
-    remove(&resolved)?;
+    remove(resolved)?;
     tracing::warn!(
         path = %resolved,
         "removed an lbug 0.14 Ladybug store that this build refuses to open"
     );
+    // `file` closes here, releasing the lock; the store is not open anywhere
+    // else in this process (step 1), so no lock of ours is lost.
+    drop(file);
     Ok(true)
+}
+
+/// Not POSIX: lbug locks a single byte with `LockFileEx` there; this does not
+/// replicate that, so it removes nothing.
+#[cfg(not(unix))]
+fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
+    tracing::warn!(
+        path = %resolved,
+        "not removing a possible lbug 0.14 graph store: only supported on POSIX; delete it by \
+         hand"
+    );
+    Ok(false)
+}
+
+/// Take a non-blocking whole-file `fcntl` write lock on `file`, as lbug
+/// does. `Ok(false)` when another process holds a conflicting lock.
+#[cfg(unix)]
+fn try_lock_whole_file(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = 0;
+    lock.l_len = 0;
+    // SAFETY: the descriptor is open for the duration of the call (borrowed
+    // from `file`) and `lock` is a valid, initialised `flock`.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EACCES => Ok(false),
+        _ => Err(err),
+    }
 }
 
 /// Offset of the header-format byte in a Ladybug store's header: magic (4),
 /// storage version (8), catalog page range (4 + 4), metadata page range
 /// (4 + 4), database id (16).
 const HEADER_FORMAT_OFFSET: usize = 44;
+
+/// How many leading bytes the header checks read.
+const HEADER_PREFIX_LEN: usize = HEADER_FORMAT_OFFSET + 1;
 
 /// The header-format value lbug 0.15 and later write at
 /// [`HEADER_FORMAT_OFFSET`]: lbug 0.23.0 `src/storage/database_header.cpp`,
@@ -135,35 +245,75 @@ const HEADER_FORMAT_OFFSET: usize = 44;
 /// written by the `ladybug` 0.15.3 wheel carry it.
 const HEADER_FORMAT_LBUG_0_15: u8 = 2;
 
+/// Up to [`HEADER_PREFIX_LEN`] bytes from the start of `file`.
+fn read_header_prefix(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut prefix = Vec::with_capacity(HEADER_PREFIX_LEN);
+    file.take(HEADER_PREFIX_LEN as u64)
+        .read_to_end(&mut prefix)?;
+    Ok(prefix)
+}
+
+/// [`read_header_prefix`] of the file at `path`; `None` if it cannot be
+/// opened or read. Opens and closes a descriptor: see the hazard on
+/// [`read_store_storage_version`].
+fn read_header_prefix_at(path: &std::path::Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    read_header_prefix(&mut file).ok()
+}
+
+/// The storage version in a header prefix, if it is a Ladybug header.
+fn header_storage_version(prefix: &[u8]) -> Option<u64> {
+    if prefix.len() < 12 || &prefix[..4] != b"LBUG" {
+        return None;
+    }
+    let mut version = [0u8; 8];
+    version.copy_from_slice(&prefix[4..12]);
+    Some(u64::from_le_bytes(version))
+}
+
+/// The header-format byte in a header prefix, if it reaches that far.
+fn header_format(prefix: &[u8]) -> Option<u8> {
+    if prefix.len() < HEADER_PREFIX_LEN || &prefix[..4] != b"LBUG" {
+        return None;
+    }
+    Some(prefix[HEADER_FORMAT_OFFSET])
+}
+
+/// [`is_lbug_014_store`] on a header prefix.
+fn header_is_lbug_014(prefix: &[u8]) -> bool {
+    header_storage_version(prefix) == Some(STORAGE_VERSION_LBUG_0_14)
+        && header_format(prefix) != Some(HEADER_FORMAT_LBUG_0_15)
+}
+
 /// Read the header-format byte (offset 44) of the Ladybug store at `path`,
 /// written by lbug 0.15 and later (see `HEADER_FORMAT_LBUG_0_15`). `None`
 /// when the file cannot be read that far or is not a Ladybug store. A store
 /// written by lbug 0.12-0.14 has no such field: the byte is uninitialised,
 /// usually 0.
+///
+/// Never call it on a store this process has open: see
+/// [`read_store_storage_version`].
 pub fn read_store_header_format(path: &std::path::Path) -> Option<u8> {
-    use std::io::Read;
-    let mut header = [0u8; HEADER_FORMAT_OFFSET + 1];
-    let mut file = std::fs::File::open(path).ok()?;
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"LBUG" {
-        return None;
-    }
-    Some(header[HEADER_FORMAT_OFFSET])
+    header_format(&read_header_prefix_at(path)?)
 }
 
 /// Whether the store at `path` was written by lbug 0.12-0.14: storage
 /// version 40 without the 0.15+ header-format byte. These are the stores lbug
-/// 0.23 cannot always read (see [`refuse_legacy_store`]). A version-40 store
+/// 0.23 cannot always read (see the `refuse_legacy_store` notes). A version-40 store
 /// too short to have byte 44 counts as one. 0.15 and 0.16 also stamp 40 but
 /// write the marker, and the `graphs` catalog set 0.23 needs.
 ///
 /// Accepted residual risk: the 0.14 byte is uninitialised, so a 0.14 store
 /// can carry 0x02 there by chance (0 of 318 real 0.14 stores measured; 4
 /// carried other junk values). Such a store is passed to the engine, and a
-/// failure is reported by [`open_error`].
+/// failure is reported by the post-open error (`open_error`).
+///
+/// Never call it on a store this process has open: see
+/// [`read_store_storage_version`].
 pub fn is_lbug_014_store(path: &std::path::Path) -> bool {
-    read_store_storage_version(path) == Some(STORAGE_VERSION_LBUG_0_14)
-        && read_store_header_format(path) != Some(HEADER_FORMAT_LBUG_0_15)
+    read_header_prefix_at(path).is_some_and(|prefix| header_is_lbug_014(&prefix))
 }
 
 /// Read the storage version from the header of the Ladybug store at `path`.
@@ -172,17 +322,15 @@ pub fn is_lbug_014_store(path: &std::path::Path) -> bool {
 /// a little-endian `u64` (lbug `DatabaseHeader::serialize`). `None` when the
 /// path holds no such header: it does not exist yet, is not a regular file, is
 /// too short, or is not a Ladybug store.
+///
+/// **Never call it on a store this process has open** (a live
+/// [`LadybugAdapter`]): it opens and closes a descriptor on the file, and
+/// POSIX then drops every `fcntl` lock this process holds on it, including
+/// lbug's, so another process could open the store next to ours. The adapter
+/// only reads a header while it holds the path's [`StoreClaim`] and before
+/// (or after a failed) `Database::new`, when the store is not open here.
 pub fn read_store_storage_version(path: &std::path::Path) -> Option<u64> {
-    use std::io::Read;
-    let mut header = [0u8; 12];
-    let mut file = std::fs::File::open(path).ok()?;
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"LBUG" {
-        return None;
-    }
-    let mut version = [0u8; 8];
-    version.copy_from_slice(&header[4..12]);
-    Some(u64::from_le_bytes(version))
+    header_storage_version(&read_header_prefix_at(path)?)
 }
 
 /// Turn an engine error from opening `db_path` into the adapter's error, and
@@ -597,7 +745,7 @@ impl LadybugAdapter {
     /// 0.15+ header-format byte, [`is_lbug_014_store`]) is refused before the
     /// engine opens it, unless `options.allow_unsafe_legacy_store` is set:
     /// lbug 0.23 cannot read every such store, and some it misreads silently
-    /// or exhausts memory on (see [`refuse_legacy_store`]). Version-40 stores
+    /// or exhausts memory on (see the `refuse_legacy_store` notes). Version-40 stores
     /// from lbug 0.15 and 0.16 open normally.
     ///
     /// # Errors

@@ -528,3 +528,131 @@ async fn remove_legacy_store_deletes_only_an_lbug_014_store_nobody_holds() {
     assert!(path.exists());
     held.close().await.unwrap();
 }
+
+/// Env var naming the store `lock_probe_child` tries to open.
+const LOCK_PROBE_PATH: &str = "COGNEE_TEST_LADYBUG_LOCK_PROBE_PATH";
+
+/// Not a test of its own: the child process of [`probe_from_another_process`].
+/// It tries to open the store and prints what happened.
+#[tokio::test]
+#[ignore = "child process of probe_from_another_process"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn lock_probe_child() {
+    let Ok(path) = std::env::var(LOCK_PROBE_PATH) else {
+        return;
+    };
+    match LadybugAdapter::with_options(&path, UNSAFE).await {
+        Ok(adapter) => {
+            println!("PROBE:OPENED");
+            adapter.close().await.unwrap();
+        }
+        Err(e) if e.to_string().contains("Could not set lock") => println!("PROBE:LOCKED_OUT"),
+        Err(e) => println!("PROBE:OTHER {e}"),
+    }
+}
+
+/// Whether another process can open the store at `path`: `PROBE:OPENED`,
+/// `PROBE:LOCKED_OUT` (lbug's file lock is held), or `PROBE:OTHER …`.
+fn probe_from_another_process(path: &Path) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_probe_child", "--ignored", "--nocapture"])
+        .env(LOCK_PROBE_PATH, path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find(|l| l.starts_with("PROBE:"))
+        .unwrap_or_else(|| panic!("the probe printed nothing: {stdout}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn remove_legacy_store_never_drops_the_lock_of_a_store_this_process_has_open() {
+    // A healthy store this process has open: removal must not open and close
+    // a descriptor on it, or POSIX drops lbug's fcntl lock and a second
+    // process could open the store next to ours.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+    adapter.initialize().await.unwrap();
+    assert_eq!(probe_from_another_process(&path), "PROBE:LOCKED_OUT");
+
+    assert!(!remove_legacy_store(path.to_str().unwrap()).unwrap());
+    assert_eq!(
+        probe_from_another_process(&path),
+        "PROBE:LOCKED_OUT",
+        "the lock must survive remove_legacy_store"
+    );
+
+    // The same for an lbug 0.14 store opened here with the override.
+    adapter.close().await.unwrap();
+    let (_d, path14) = copy_fixture("lbug-0.14.1-clean.lbug");
+    let held = LadybugAdapter::with_options(path14.to_str().unwrap(), UNSAFE)
+        .await
+        .unwrap();
+    assert!(!remove_legacy_store(path14.to_str().unwrap()).unwrap());
+    assert_eq!(probe_from_another_process(&path14), "PROBE:LOCKED_OUT");
+    held.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_legacy_store_leaves_a_store_another_process_holds() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
+    let path_str = path.to_str().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_holder_child", "--ignored", "--nocapture"])
+        .env(LOCK_HOLDER_PATH, path_str)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 && !line.contains("LOCKED") {
+        line.clear();
+    }
+    assert!(line.contains("LOCKED"), "the child never opened the store");
+    let before = std::fs::read(&path).unwrap();
+
+    let result = remove_legacy_store(path_str);
+
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "child failed: {rest}");
+
+    let err = result.expect_err("a store another process holds must not be removed");
+    assert!(
+        err.to_string().contains("in use by another process"),
+        "{err}"
+    );
+    assert!(path.exists(), "nothing deleted");
+    assert!(!before.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_refuses_a_symlinked_0_14_store() {
+    let (dir, target) = copy_fixture("lbug-0.14.1-clean.lbug");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let err = remove_legacy_store(link.to_str().unwrap()).expect_err("a link is refused");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert!(link.exists() && target.exists(), "nothing deleted");
+
+    // A link to a current store is simply not an lbug 0.14 store.
+    let fresh = dir.path().join("fresh");
+    let adapter = LadybugAdapter::new(fresh.to_str().unwrap()).await.unwrap();
+    adapter.close().await.unwrap();
+    let link53 = dir.path().join("link53");
+    std::os::unix::fs::symlink(&fresh, &link53).unwrap();
+    assert!(!remove_legacy_store(link53.to_str().unwrap()).unwrap());
+    assert!(link53.exists() && fresh.exists());
+}
