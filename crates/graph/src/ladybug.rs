@@ -39,6 +39,133 @@ const STORAGE_VERSION_LBUG_0_14: u64 = 40;
 const LBUG_014_STORES_DOC: &str = "https://github.com/topoteretes/cognee-rs/blob/main/\
 docs/build/lbug-rebuilds.md#stores-written-by-lbug-014";
 
+/// Whether lbug treats `db_path` as an in-memory database (nothing on disk).
+fn is_in_memory(db_path: &str) -> bool {
+    db_path.is_empty() || db_path == ":memory:"
+}
+
+/// The path lbug will open for `db_path`, with a leading `~` expanded.
+///
+/// lbug's `StorageUtils::expandPath` replaces a leading `~` with the home
+/// directory (`$HOME`, `%USERPROFILE%` on Windows) followed by the rest of the
+/// path verbatim, so `~/g` and also `~g` expand; nothing else is rewritten
+/// before it normalizes. The adapter expands it first, the same way, and hands
+/// the result to the store claim, the header check and the engine alike, so
+/// all three see one file and lbug has nothing left to expand. The home
+/// directory comes from `dirs::home_dir`, as elsewhere in cognee.
+///
+/// # Errors
+/// [`GraphDBError::InitializationError`] when the path starts with `~` and no
+/// home directory is known.
+pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
+    if is_in_memory(db_path) {
+        return Ok(db_path.to_string());
+    }
+    let Some(rest) = db_path.strip_prefix('~') else {
+        return Ok(db_path.to_string());
+    };
+    let home = dirs::home_dir().ok_or_else(|| {
+        GraphDBError::InitializationError(format!(
+            "cannot expand `~` in the graph store path {db_path}: no home directory is \
+             known; use an absolute path"
+        ))
+    })?;
+    Ok(format!("{}{rest}", home.display()))
+}
+
+/// Delete the Ladybug store at `db_path`, and its sidecar files, if and only
+/// if it was written by lbug 0.12-0.14 ([`is_lbug_014_store`]): the store
+/// [`LadybugAdapter::with_options`] refuses to open by default.
+///
+/// For callers that are about to discard the graph anyway, such as
+/// `prune_system`: a refused store cannot be opened to be wiped, and an
+/// embedded or mobile app may have no other way to reach the file. Removes
+/// the file and any `.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp` and
+/// `.tmp` next to it. Returns `Ok(true)` when it removed a store, `Ok(false)`
+/// when there was none, it is not such a store, or this process has it open
+/// (an open store is pruned through its engine instead).
+///
+/// # Errors
+/// [`GraphDBError::InitializationError`] for an unexpandable `~` path, and
+/// [`GraphDBError::DatabaseError`] when a file cannot be removed.
+pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
+    let resolved = resolve_store_path(db_path)?;
+    if is_in_memory(&resolved) {
+        return Ok(false);
+    }
+    let path = std::path::Path::new(&resolved);
+    if !is_lbug_014_store(path) {
+        return Ok(false);
+    }
+    // Held while deleting, so no open in this process races the removal; an
+    // open store (the override) is left to its engine.
+    let Ok(_claim) = StoreClaim::acquire(path, "ladybug graph") else {
+        return Ok(false);
+    };
+    let remove = |p: &str| match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GraphDBError::DatabaseError(format!(
+            "could not remove the legacy graph store file {p}: {e}"
+        ))),
+    };
+    for suffix in [".wal", ".wal.checkpoint", ".shadow", ".pinned.tmp", ".tmp"] {
+        remove(&format!("{resolved}{suffix}"))?;
+    }
+    remove(&resolved)?;
+    tracing::warn!(
+        path = %resolved,
+        "removed an lbug 0.14 Ladybug store that this build refuses to open"
+    );
+    Ok(true)
+}
+
+/// Offset of the header-format byte in a Ladybug store's header: magic (4),
+/// storage version (8), catalog page range (4 + 4), metadata page range
+/// (4 + 4), database id (16).
+const HEADER_FORMAT_OFFSET: usize = 44;
+
+/// The header-format value lbug 0.15 and later write at
+/// [`HEADER_FORMAT_OFFSET`]: lbug 0.23.0 `src/storage/database_header.cpp`,
+/// `HEADER_FORMAT_VERSION_WITH_DATAFILE_NUM_PAGES = 2`, written by
+/// `DatabaseHeader::serialize` after the database id and read back by
+/// `DatabaseHeader::deserialize`. lbug 0.14.1's `DatabaseHeader::serialize`
+/// ends at the database id ("Old format (e.g. lbug-0.14.1) ends here", the
+/// 0.23 reader notes), so the byte there is whatever the page held. Stores
+/// written by the `ladybug` 0.15.3 wheel carry it.
+const HEADER_FORMAT_LBUG_0_15: u8 = 2;
+
+/// Read the header-format byte (offset 44) of the Ladybug store at `path`,
+/// written by lbug 0.15 and later (see `HEADER_FORMAT_LBUG_0_15`). `None`
+/// when the file cannot be read that far or is not a Ladybug store. A store
+/// written by lbug 0.12-0.14 has no such field: the byte is uninitialised,
+/// usually 0.
+pub fn read_store_header_format(path: &std::path::Path) -> Option<u8> {
+    use std::io::Read;
+    let mut header = [0u8; HEADER_FORMAT_OFFSET + 1];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"LBUG" {
+        return None;
+    }
+    Some(header[HEADER_FORMAT_OFFSET])
+}
+
+/// Whether the store at `path` was written by lbug 0.12-0.14: storage
+/// version 40 without the 0.15+ header-format byte. These are the stores lbug
+/// 0.23 cannot always read (see [`refuse_legacy_store`]). A version-40 store
+/// too short to have byte 44 counts as one. 0.15 and 0.16 also stamp 40 but
+/// write the marker, and the `graphs` catalog set 0.23 needs.
+///
+/// Accepted residual risk: the 0.14 byte is uninitialised, so a 0.14 store
+/// can carry 0x02 there by chance (0 of 318 real 0.14 stores measured; 4
+/// carried other junk values). Such a store is passed to the engine, and a
+/// failure is reported by [`open_error`].
+pub fn is_lbug_014_store(path: &std::path::Path) -> bool {
+    read_store_storage_version(path) == Some(STORAGE_VERSION_LBUG_0_14)
+        && read_store_header_format(path) != Some(HEADER_FORMAT_LBUG_0_15)
+}
+
 /// Read the storage version from the header of the Ladybug store at `path`.
 ///
 /// A store begins with the magic bytes `LBUG` and then its storage version as
@@ -121,28 +248,32 @@ fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBErr
     GraphDBError::InitializationError(message)
 }
 
-/// The error for a storage-version-40 store refused before opening.
+/// The error for an lbug 0.12-0.14 store ([`is_lbug_014_store`]) refused
+/// before opening.
 ///
 /// lbug 0.23 parses whatever bytes follow a 0.14 catalog as a catalog set
 /// 0.14 never wrote (see [`open_error`]). Most such stores fail cleanly, but
 /// some open silently with phantom catalog entries that persist after the
 /// upgrade, and some make the engine allocate until the process is killed
 /// for running out of memory. Whether a given store is safe cannot be told
-/// from outside the engine, so every version-40 store is refused unless
-/// [`LadybugConfig::allow_unsafe_legacy_store`] is set. Python cognee pins
-/// Ladybug 0.17+ (storage version 41 and up), so only lbug 0.12-0.16 builds,
-/// cognee-rs's own 0.14 among them, write version 40.
+/// from outside the engine, so every such store is refused unless
+/// [`LadybugConfig::allow_unsafe_legacy_store`] is set. Stores lbug 0.15 and
+/// 0.16 wrote are also version 40, but carry the 0.15+ header-format byte
+/// and the `graphs` set, and open normally: among them Python cognee
+/// v1.0.4-v1.4.x (ladybug 0.16). Current Python cognee (ladybug floor 0.17
+/// since 2026-08-14) writes 41 and up.
 fn refuse_legacy_store(db_path: &str) -> GraphDBError {
     let engine = lbug::VERSION;
     GraphDBError::InitializationError(format!(
-        "The graph store at {db_path} has storage version {STORAGE_VERSION_LBUG_0_14}: it \
-         was written by lbug 0.12-0.16, as cognee-rs releases before the lbug {engine} \
-         upgrade wrote it with lbug 0.14. This build links lbug {engine} (storage version \
-         {LBUG_STORAGE_VERSION}), which cannot read every such store, so it was refused \
-         before opening; the store was not modified. Rebuild the graph: delete {db_path} \
-         (and {db_path}.wal if present) and run cognify again on its datasets. See \
-         {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk (it may open \
-         with corrupted catalog entries or exhaust memory), set \
+        "The graph store at {db_path} has storage version {STORAGE_VERSION_LBUG_0_14} \
+         without the lbug 0.15+ header marker: it was written by lbug 0.12-0.14, as \
+         cognee-rs releases before the lbug {engine} upgrade wrote it with lbug 0.14. \
+         This build links lbug {engine} (storage version {LBUG_STORAGE_VERSION}), which \
+         cannot read every such store, so it was refused before opening; the store was \
+         not modified. Rebuild the graph: delete {db_path} (and {db_path}.wal if \
+         present), or run prune_system with the graph, and run cognify again on its \
+         datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
+         (it may open with corrupted catalog entries or exhaust memory), set \
          graph.ladybug.allow_unsafe_legacy_store (env \
          GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE)."
     ))
@@ -160,12 +291,13 @@ cognee_config_core::config_section! {
             alias: ["graph_max_db_size"],
             secret: false,
         },
-        /// Open a store whose header carries storage version 40 (lbug
-        /// 0.12-0.16, which cognee-rs used as 0.14) instead of refusing it
-        /// before the engine reads it. lbug 0.23 cannot read every such store:
-        /// it may fail, open with corrupted catalog entries, or allocate until
-        /// the process runs out of memory. Only for stores known to be safe;
-        /// rebuild the others (SDK-1694 O12).
+        /// Open a store written by lbug 0.12-0.14 (storage version 40 without
+        /// the 0.15+ header-format byte; cognee-rs used 0.14) instead of
+        /// refusing it before the engine reads it. lbug 0.23 cannot read every
+        /// such store: it may fail, open with corrupted catalog entries, or
+        /// allocate until the process runs out of memory. Only for stores known
+        /// to be safe; rebuild the others (SDK-1694 O12). Version-40 stores
+        /// from lbug 0.15 and 0.16 need no override.
         pub allow_unsafe_legacy_store: bool = false => {
             env: ["GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE"],
             alias: [],
@@ -179,7 +311,7 @@ cognee_config_core::config_section! {
 pub struct LadybugOpenOptions {
     /// Maximum database size in bytes ([`LadybugConfig::max_db_size`]).
     pub max_db_size: u64,
-    /// Open a storage-version-40 store anyway
+    /// Open an lbug 0.12-0.14 store anyway
     /// ([`LadybugConfig::allow_unsafe_legacy_store`]).
     pub allow_unsafe_legacy_store: bool,
 }
@@ -461,11 +593,12 @@ impl LadybugAdapter {
 
     /// Open the store at `db_path` with explicit [`LadybugOpenOptions`].
     ///
-    /// A store whose header carries storage version 40 (lbug 0.12-0.16) is
-    /// refused before the engine opens it, unless
-    /// `options.allow_unsafe_legacy_store` is set: lbug 0.23 cannot read every
-    /// such store, and some it misreads silently or exhausts memory on (see
-    /// [`refuse_legacy_store`]).
+    /// A store written by lbug 0.12-0.14 (storage version 40 without the
+    /// 0.15+ header-format byte, [`is_lbug_014_store`]) is refused before the
+    /// engine opens it, unless `options.allow_unsafe_legacy_store` is set:
+    /// lbug 0.23 cannot read every such store, and some it misreads silently
+    /// or exhausts memory on (see [`refuse_legacy_store`]). Version-40 stores
+    /// from lbug 0.15 and 0.16 open normally.
     ///
     /// # Errors
     /// [`GraphDBError::StoreInUse`] if this process already has `db_path` open
@@ -475,9 +608,14 @@ impl LadybugAdapter {
     /// store, or if database creation fails.
     pub async fn with_options(db_path: &str, options: LadybugOpenOptions) -> GraphDBResult<Self> {
         let max_db_size = options.max_db_size;
+        // One resolved path for the claim, the header check and the engine:
+        // lbug expands a leading `~` itself, so the literal path would claim
+        // and check a file the engine never opens.
+        let resolved = resolve_store_path(db_path)?;
+        let db_path = resolved.as_str();
         // lbug opens an in-memory database for an empty path or `:memory:`;
         // each is private to its instance, so there is nothing to claim.
-        let claim = if db_path.is_empty() || db_path == ":memory:" {
+        let claim = if is_in_memory(db_path) {
             None
         } else {
             Some(StoreClaim::acquire(
@@ -487,10 +625,7 @@ impl LadybugAdapter {
         };
         // After the claim (so a second live open is still `StoreInUse`) and
         // before the engine touches the file.
-        if !options.allow_unsafe_legacy_store
-            && read_store_storage_version(std::path::Path::new(db_path))
-                == Some(STORAGE_VERSION_LBUG_0_14)
-        {
+        if !options.allow_unsafe_legacy_store && is_lbug_014_store(std::path::Path::new(db_path)) {
             return Err(refuse_legacy_store(db_path));
         }
         let config = SystemConfig::default().max_db_size(max_db_size);

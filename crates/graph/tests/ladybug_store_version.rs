@@ -12,8 +12,11 @@
 //! page. 0.14 does not zero that tail: zeros read as an empty set and the
 //! store opens; stale bytes make the open fail (`std::bad_alloc` and others),
 //! or, rarely, open with phantom catalog entries or allocate without bound.
-//! The adapter therefore refuses every version-40 store before the engine
-//! opens it, unless `allow_unsafe_legacy_store` is set. Fixtures, 16 KiB each:
+//! The adapter therefore refuses a store lbug 0.12-0.14 wrote before the
+//! engine opens it, unless `allow_unsafe_legacy_store` is set: storage version
+//! 40 without the header-format byte 0x02 lbug 0.15+ writes at offset 44.
+//! Stores lbug 0.15 and 0.16 wrote are version 40 too, carry the byte and the
+//! `graphs` set, and open normally. Fixtures, 16 KiB each:
 //!
 //! - `lbug-0.14.1-clean.lbug`: lbug 0.14.1, a fresh process, tail zeroed.
 //! - `lbug-0.14.1-stale-catalog-tail.lbug`: lbug 0.14.1, left at
@@ -21,6 +24,11 @@
 //!   in stale SQLite schema text from the same process.
 //! - `lbug-0.15.3-clean.lbug`: the `ladybug==0.15.3` Python wheel; also
 //!   version 40, and a correct `graphs` set.
+//!
+//! "clean" refers to the catalog tail only (what decides whether 0.23 can
+//! read the store). The 0.15.3 file also carries about 1 KiB of stale writer
+//! memory on page 0, heap pointers and hashes with no paths or names, which
+//! no reader looks at.
 //!
 //! All three carry the pre-0.23 adapter schema. No 0.14 or 0.15 writer can be
 //! linked here (the workspace pins lbug 0.23.0 exactly), so they are
@@ -31,21 +39,23 @@ use std::path::{Path, PathBuf};
 
 use cognee_graph::{
     GraphDBError, GraphDBTrait, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugOpenOptions,
-    read_store_storage_version,
+    is_lbug_014_store, read_store_header_format, read_store_storage_version, remove_legacy_store,
 };
 
-/// Options that open a version-40 store instead of refusing it.
+/// Options that open an lbug 0.14 store instead of refusing it.
 const UNSAFE: LadybugOpenOptions = LadybugOpenOptions {
     max_db_size: cognee_graph::DEFAULT_MAX_DB_SIZE,
     allow_unsafe_legacy_store: true,
 };
 
-/// The fixtures that carry storage version 40.
-const V40_FIXTURES: [&str; 3] = [
+/// The fixtures lbug 0.14.1 wrote: version 40 without the 0.15+ marker.
+const LBUG_014_FIXTURES: [&str; 2] = [
     "lbug-0.14.1-clean.lbug",
     "lbug-0.14.1-stale-catalog-tail.lbug",
-    "lbug-0.15.3-clean.lbug",
 ];
+
+/// Offset of the header-format byte lbug 0.15+ writes (0x02).
+const HEADER_FORMAT_OFFSET: usize = 44;
 
 /// Storage version lbug 0.12–0.16 stamp, 0.14.1 included.
 const STORAGE_VERSION_0_14: u64 = 40;
@@ -57,6 +67,15 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Copy a fixture into a fresh temp dir, so a test never writes the original.
+/// [`copy_fixture`] with the header-format byte at offset 44 set to `byte`.
+fn copy_fixture_with_header_format(name: &str, byte: u8) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = copy_fixture(name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[HEADER_FORMAT_OFFSET] = byte;
+    std::fs::write(&path, bytes).unwrap();
+    (dir, path)
+}
+
 fn copy_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("graph");
@@ -111,6 +130,29 @@ fn the_storage_version_reader_needs_a_ladybug_header() {
         None,
         "a truncated header"
     );
+
+    // The header-format byte: written by 0.15+, absent (usually 0) in 0.14.
+    assert_eq!(
+        read_store_header_format(&fixture("lbug-0.15.3-clean.lbug")),
+        Some(2)
+    );
+    for name in LBUG_014_FIXTURES {
+        assert_eq!(read_store_header_format(&fixture(name)), Some(0), "{name}");
+        assert!(is_lbug_014_store(&fixture(name)), "{name}");
+    }
+    assert!(!is_lbug_014_store(&fixture("lbug-0.15.3-clean.lbug")));
+    assert_eq!(
+        read_store_header_format(&other),
+        None,
+        "not a Ladybug store"
+    );
+    // A version-40 header too short to reach byte 44 counts as missing it.
+    let short40 = dir.path().join("short40");
+    let mut header = b"LBUG".to_vec();
+    header.extend_from_slice(&40u64.to_le_bytes());
+    std::fs::write(&short40, &header).unwrap();
+    assert_eq!(read_store_header_format(&short40), None);
+    assert!(is_lbug_014_store(&short40));
 }
 
 /// Names of the entries in `dir`, sorted.
@@ -124,9 +166,20 @@ fn dir_entries(dir: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn every_version_40_store_is_refused_before_the_engine_opens_it() {
-    for name in V40_FIXTURES {
-        let (dir, path) = copy_fixture(name);
+async fn every_lbug_014_store_is_refused_before_the_engine_opens_it() {
+    // The two 0.14.1 fixtures, and the clean one with a junk byte other than
+    // 0x02 at offset 44, as 4 of 318 real 0.14 stores carried.
+    let cases = [
+        (LBUG_014_FIXTURES[0], None),
+        (LBUG_014_FIXTURES[1], None),
+        (LBUG_014_FIXTURES[0], Some(0x23)),
+    ];
+    for (name, patch) in cases {
+        let (dir, path) = match patch {
+            None => copy_fixture(name),
+            Some(byte) => copy_fixture_with_header_format(name, byte),
+        };
+        let name = format!("{name} (byte 44 = {patch:?})");
         let before = std::fs::read(&path).unwrap();
         let path_str = path.to_str().unwrap();
         assert_eq!(
@@ -140,7 +193,7 @@ async fn every_version_40_store_is_refused_before_the_engine_opens_it() {
             LadybugAdapter::with_options(path_str, LadybugOpenOptions::default()).await,
         ] {
             let err = match open {
-                Ok(_) => panic!("{name}: a version-40 store must be refused by default"),
+                Ok(_) => panic!("{name}: an lbug 0.14 store must be refused by default"),
                 Err(e) => e,
             };
             let GraphDBError::InitializationError(message) = &err else {
@@ -148,6 +201,7 @@ async fn every_version_40_store_is_refused_before_the_engine_opens_it() {
             };
             for needle in [
                 "has storage version 40",
+                "without the lbug 0.15+ header marker",
                 "refused before opening",
                 "the store was not modified",
                 "run cognify again",
@@ -176,6 +230,51 @@ async fn every_version_40_store_is_refused_before_the_engine_opens_it() {
             "{name}: the engine must not have created a .wal, .lock or other sidecar"
         );
     }
+}
+
+#[tokio::test]
+async fn a_0_15_store_opens_without_the_override_and_is_upgraded() {
+    // Version 40 too, but lbug 0.15+ wrote it: the header marker and the
+    // `graphs` set are there (so are Python cognee v1.0.4-v1.4.x stores).
+    let (_dir, path) = copy_fixture("lbug-0.15.3-clean.lbug");
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(STORAGE_VERSION_0_14)
+    );
+    let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+    adapter.initialize().await.unwrap();
+    assert!(adapter.is_empty().await.unwrap());
+    adapter.close().await.unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(LBUG_STORAGE_VERSION)
+    );
+}
+
+#[tokio::test]
+async fn a_0_14_store_whose_junk_byte_is_0x02_falls_back_to_the_engine_error() {
+    // The accepted residual risk: 0.14 leaves byte 44 uninitialised, so it can
+    // be 0x02 by chance (0 of 318 real 0.14 stores). The pre-check then lets
+    // the store through, and a stale-tail store fails in the engine with the
+    // round-1 error, the store untouched.
+    let (_dir, path) = copy_fixture_with_header_format("lbug-0.14.1-stale-catalog-tail.lbug", 0x02);
+    let before = std::fs::read(&path).unwrap();
+    assert!(!is_lbug_014_store(&path));
+    let err = match LadybugAdapter::new(path.to_str().unwrap()).await {
+        Ok(_) => panic!("lbug 0.23 cannot read the stale-tail store"),
+        Err(e) => e,
+    };
+    let message = err.to_string();
+    for needle in [
+        "Failed to create database",
+        "has storage version 40",
+        "not modified",
+        "run cognify again",
+    ] {
+        assert!(message.contains(needle), "missing {needle:?}: {message}");
+    }
+    assert!(!message.contains("refused before opening"), "{message}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[tokio::test]
@@ -373,4 +472,59 @@ async fn a_store_from_a_newer_engine_is_named_as_such_without_delete_advice() {
         bytes,
         "the store must be untouched"
     );
+}
+
+#[tokio::test]
+async fn remove_legacy_store_deletes_only_an_lbug_014_store_nobody_holds() {
+    // A 0.15 store is not removed.
+    let (_d, path15) = copy_fixture("lbug-0.15.3-clean.lbug");
+    assert!(!remove_legacy_store(path15.to_str().unwrap()).unwrap());
+    assert!(path15.exists());
+
+    // A refused store and its sidecars go; the path then opens fresh at 53.
+    for name in LBUG_014_FIXTURES {
+        let (dir, path) = copy_fixture(name);
+        let path_str = path.to_str().unwrap();
+        for suffix in [".wal", ".shadow"] {
+            std::fs::write(format!("{path_str}{suffix}"), b"x").unwrap();
+        }
+        assert!(
+            LadybugAdapter::new(path_str).await.is_err(),
+            "{name}: refused"
+        );
+        assert!(remove_legacy_store(path_str).unwrap(), "{name}");
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "{name}: everything removed"
+        );
+        let fresh = LadybugAdapter::new(path_str).await.unwrap();
+        fresh.close().await.unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION)
+        );
+
+        // A current store is never removed.
+        assert!(!remove_legacy_store(path_str).unwrap(), "{name}: v53 kept");
+        assert!(path.exists());
+    }
+
+    // Nothing there: nothing to do.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!remove_legacy_store(dir.path().join("none").to_str().unwrap()).unwrap());
+
+    // A version-40 store this process holds open (the override) is left to
+    // its engine.
+    let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
+    let path_str = path.to_str().unwrap();
+    let held = LadybugAdapter::with_options(path_str, UNSAFE)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(STORAGE_VERSION_0_14)
+    );
+    assert!(!remove_legacy_store(path_str).unwrap());
+    assert!(path.exists());
+    held.close().await.unwrap();
 }
