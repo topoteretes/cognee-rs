@@ -122,7 +122,7 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
         Ok(ctx)
     }
 
-    /// Removes the database file and every file lbug writes next to it
+    /// Removes the database file and every sidecar lbug writes next to it
     /// ([`cognee_graph::LADYBUG_SIDECAR_SUFFIXES`]), plus the `.lock` Python
     /// removes too. Dataset ids are deterministic, so a same-name recreate
     /// puts its new store at the same path, and lbug 0.23 refuses to open a
@@ -402,20 +402,18 @@ mod tests {
             .unwrap()
             .graph_file_path;
         std::fs::write(&path, b"store").unwrap();
+        // A symlink to itself where `.wal` should be: inspecting it fails
+        // with ELOOP, for root too.
         let wal = PathBuf::from(format!("{path}.wal"));
-        std::fs::create_dir(&wal).unwrap();
-        std::fs::write(wal.join("x"), b"x").unwrap();
-        // Read-only directory: its entry cannot be removed.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&wal, &wal).unwrap();
         let result = handler.delete_dataset(&base, &record, owner).await;
-        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if result.is_ok() {
-            // Root ignores the mode; nothing to check.
-            return;
-        }
+        assert!(result.is_err(), "the looping .wal cannot be removed");
         assert!(Path::new(&path).exists(), "the store stays for a retry");
+
+        // Fix the cause and delete again.
+        std::fs::remove_file(&wal).unwrap();
         handler.delete_dataset(&base, &record, owner).await.unwrap();
-        assert!(!Path::new(&path).exists() && !wal.exists());
+        assert!(!Path::new(&path).exists());
+        assert!(std::fs::symlink_metadata(&wal).is_err());
     }
 }
