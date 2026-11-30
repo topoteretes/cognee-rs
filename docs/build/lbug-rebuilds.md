@@ -429,7 +429,10 @@ version:
 
 **Upgrade path:** there is no in-place migration and no export from 0.14 here.
 Delete each Ladybug store cognee-rs wrote before the 0.23 upgrade (the graph
-file and its `.wal`) and run `cognify` again on its datasets, which the
+file and every `<graph>.*` sidecar next to it: `.wal`, `.wal.checkpoint`,
+`.shadow`, `.pinned.tmp`, `.tmp`, `.checkpoint.intent.lock`,
+`.checkpoint.apply.lock`; see [Sidecar files](#sidecar-files)) and run
+`cognify` again on its datasets, which the
 REL-property corruption of 0.14.1 already requires. Or let **`prune_system`
 with the graph** do the deletion. An lbug 0.12–0.14 store is refused before
 opening, so it cannot be opened to be wiped; the bindings' `prune_system`
@@ -440,8 +443,8 @@ without the override), and the next warm creates a fresh store
 `cognee_graph::remove_legacy_store`). That is the recovery path for an embedded
 or mobile app, which cannot reach a file in app-private storage. It runs only
 for a prune call that passes the handle's checks (not closed, strict config
-valid; under per-dataset storage, graph and vector together), so an invalid
-call deletes nothing.
+valid), so an invalid call deletes nothing, and not under per-dataset storage
+(`ENABLE_BACKEND_ACCESS_CONTROL`), whose prune never touches the shared store.
 
 How it stays safe: it claims the path in this process first and leaves a store
 this process has open entirely alone, without opening a descriptor on it (POSIX
@@ -455,8 +458,8 @@ header and removes the files while holding that lock.
 Limitations:
 
 - Only the shared store (`graph.file_path` or `<system root>/graph`), only the
-  `ladybug` / `kuzu` providers; per-dataset stores under
-  `ENABLE_BACKEND_ACCESS_CONTROL` are not touched. A Rust caller of
+  `ladybug` / `kuzu` providers, and not under `ENABLE_BACKEND_ACCESS_CONTROL`:
+  neither per-dataset stores nor the shared store are touched in that mode. A Rust caller of
   `cognee::prune_system` that builds its own engines calls
   `cognee_graph::remove_legacy_store` itself, before opening the store.
 - A 0.14 store whose uninitialised byte 44 happens to be 0x02 is not matched
@@ -467,20 +470,43 @@ Limitations:
   process"; close it there first.
 - A store the process cannot open read-write (for example mode 0444) is left
   in place without an error; delete it by hand.
-- The removal is not atomic: an error partway can leave some files; run it
-  again. The store is truncated to 0 bytes first (so a process that opened it
-  before the unlink and locks it afterwards finds an empty store), then the
-  sidecars go (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.tmp`, and
-  0.23's `.checkpoint.intent.lock` / `.checkpoint.apply.lock`, which a 0.23
-  checkpoint creates on demand, so they can only exist next to a 0.14 store an
-  override open left behind), then the store. A process that opened the file
-  before the truncation and reads through its own descriptor afterwards is an
+- The removal is not atomic, but it can be retried: under the lock, every
+  sidecar goes first ([Sidecar files](#sidecar-files)), then the store is
+  truncated to 0 bytes (so a process that opened it before the unlink and
+  locks it afterwards finds an empty store), then the store goes. When a
+  sidecar cannot be removed (permissions, `EBUSY`, a directory in its place),
+  the call fails with the store still whole; fix the cause and run it again.
+  An empty store with sidecars still next to it, which earlier releases (that
+  truncated first) left after such a failure, is removed as well, under the
+  same claim, lock and symlink rules. A process that opened the file before
+  the truncation and reads through its own descriptor afterwards is an
   accepted residual.
 - The in-process guard is keyed by the canonical path: it does not see a hard
   link to the same file, a second copy of cognee's statics in one process, or
   lbug used directly by other code in the process.
 - POSIX only; on other platforms it removes nothing, so delete the store by
   hand.
+
+#### Sidecar files
+
+lbug 0.23 writes these next to a store at `<graph>` (lbug 0.23.0
+`src/include/storage/storage_utils.h`), listed in
+`cognee_graph::LADYBUG_SIDECAR_SUFFIXES`: `<graph>.wal` (the write-ahead
+log), `<graph>.wal.checkpoint` (the WAL a checkpoint froze),
+`<graph>.shadow` (pages a checkpoint stages), `<graph>.pinned.tmp` (the
+pinned-checkpoint marker), `<graph>.tmp`, and the checkpoint lock files
+`<graph>.checkpoint.intent.lock` / `<graph>.checkpoint.apply.lock`. Delete
+them with the store, whether by hand, by `remove_legacy_store`, or by the
+per-dataset handler's `delete_dataset`.
+
+A stale one is not harmless: lbug 0.23 checks a `.wal` whose header it can
+read against the store's database id, and refuses to open a store (a fresh
+one at the same path included) next to a WAL another database wrote
+("Database ID for temporary file '<graph>.wal' does not match the current
+database"), until that file is deleted. A torn WAL with no readable header is
+dropped; a `.shadow` with no WAL is deleted at the open (unless it is a 0.23
+checkpoint bundle naming another database, which is refused too); the `.tmp`
+and lock files do not survive an open and close.
 
 Only the Ladybug
 graph provider is affected; Postgres graphs are not.
