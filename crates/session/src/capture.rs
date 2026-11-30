@@ -19,8 +19,13 @@
 //! is the predicate behind the `capture_idempotency_v1` capability.
 //!
 //! This module holds the backend-neutral part: the receipt, the error, the
-//! normalized payload hash and the stable entry id, all byte-compatible with
-//! Python's.
+//! normalized payload hash and the stable entry id, byte-compatible with
+//! Python's for every payload whose JSON numbers are floats or integers in
+//! the i64/u64 range. Two limits, pinned by `number_parity_limits_are_pinned`:
+//! serde_json reads `-0` as the float `-0.0` (Python: the int `0`), and an
+//! integer beyond 64 bits as the nearest float (Python keeps it exact). Only
+//! the trace fields `method_params` / `method_return_value` can carry such
+//! numbers, and a client that re-sends the same bytes still hashes the same.
 
 use std::time::Duration;
 
@@ -509,6 +514,21 @@ mod tests {
         ] {
             assert_eq!(python_float_repr(f), py, "{f}");
         }
+    }
+
+    /// The two places the hash knowingly differs from Python's (see the
+    /// module doc): changing them would change every stored receipt's hash.
+    #[test]
+    fn number_parity_limits_are_pinned() {
+        let parsed = |s: &str| dumps(serde_json::from_str(s).unwrap());
+        // Python: json.loads("-0") == 0, dumped as "0".
+        assert_eq!(parsed("-0"), "-0.0");
+        // Python keeps 2**64 + 1 exact; serde_json rounds it to a float.
+        assert_eq!(parsed("18446744073709551617"), "1.8446744073709552e+19");
+        assert_eq!(parsed("-9223372036854775809"), "-9.223372036854776e+18");
+        // The 64-bit range itself is exact, as in Python.
+        assert_eq!(parsed("18446744073709551615"), "18446744073709551615");
+        assert_eq!(parsed("-9223372036854775808"), "-9223372036854775808");
     }
 
     #[test]

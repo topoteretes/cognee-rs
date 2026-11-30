@@ -141,8 +141,23 @@ pub async fn admit(
             feedback_score,
             used_graph_element_ids,
         } => {
+            // The entry id is derived from the capture scope, so a row with it
+            // is this event's own entry, left behind after its receipt was
+            // swept or pruned while the session row stayed (Rust session rows
+            // have no TTL). Count it as stored rather than failing every retry
+            // on the primary key.
+            let id = id.simple().to_string();
+            if entity::Entity::find_by_id(id.clone())
+                .one(&txn)
+                .await
+                .map_err(map_db_err)?
+                .is_some()
+            {
+                txn.commit().await.map_err(map_db_err)?;
+                return Ok(CaptureAdmission::Admitted);
+            }
             entity::ActiveModel {
-                id: Set(id.simple().to_string()),
+                id: Set(id),
                 session_id: Set(scope.session_id.clone()),
                 user_id: Set(Some(scope.user_id.clone())),
                 question: Set(question),
@@ -160,7 +175,17 @@ pub async fn admit(
             .map_err(map_db_err)?;
         }
         CaptureEntryRow::Trace(step) => {
-            super::ops::insert_trace_step(&txn, &scope.user_id, &scope.session_id, step).await?;
+            // As for QA above: an existing step with the scope-derived id is
+            // this event's own.
+            if entity::trace_step::Entity::find_by_id(step.trace_id.clone())
+                .one(&txn)
+                .await
+                .map_err(map_db_err)?
+                .is_none()
+            {
+                super::ops::insert_trace_step(&txn, &scope.user_id, &scope.session_id, step)
+                    .await?;
+            }
         }
     }
     txn.commit().await.map_err(map_db_err)?;

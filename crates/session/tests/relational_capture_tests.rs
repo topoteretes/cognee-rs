@@ -443,6 +443,100 @@ async fn indexing_does_not_block_an_independent_writer() {
     assert_eq!(count(&conn, "session_qa_entries").await, 2);
 }
 
+/// A captured trace step's id is derived from the capture scope, so a prune
+/// that kept trace steps made every retry of that event fail on the primary
+/// key. Prune now clears them, as Python's prune clears its trace entries.
+#[tokio::test]
+async fn prune_clears_trace_steps_and_allows_fresh_trace_admission() {
+    let db = Db::new();
+    let (store, conn) = db.store().await;
+    let event = Uuid::new_v4();
+    store
+        .store_capture(&key(event), "name", &trace(), None, None)
+        .await
+        .unwrap();
+    store.prune().await.unwrap();
+    assert_eq!(count(&conn, "session_capture_receipts").await, 0);
+    assert_eq!(count(&conn, "session_trace_steps").await, 0);
+    let again = store
+        .store_capture(&key(event), "name", &trace(), None, None)
+        .await
+        .unwrap();
+    assert!(again.newly_admitted);
+    assert_eq!(count(&conn, "session_trace_steps").await, 1);
+}
+
+/// Forget removes the session's trace steps too (Python's `delete_session`).
+#[tokio::test]
+async fn forget_removes_captured_trace_steps() {
+    let db = Db::new();
+    let (store, conn) = db.store().await;
+    store
+        .store_capture(&key(Uuid::new_v4()), "name", &trace(), None, None)
+        .await
+        .unwrap();
+    store
+        .delete_session("session", Some(&USER.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(count(&conn, "session_trace_steps").await, 0);
+}
+
+/// Rust session rows have no TTL, so after the 90-day sweep removes a
+/// receipt the event's own entry can still be there. A late retry counts it
+/// as stored instead of failing on the primary key, for QA and trace alike.
+#[tokio::test]
+async fn a_retry_after_the_sweep_finds_its_own_entry() {
+    for entry in [qa("answer"), trace()] {
+        let db = Db::new();
+        let (store, conn) = db.store().await;
+        let event = Uuid::new_v4();
+        store
+            .store_capture(&key(event), "name", &entry, None, None)
+            .await
+            .unwrap();
+        exec(&conn, "DELETE FROM session_capture_receipts").await;
+        let again = store
+            .store_capture(&key(event), "name", &entry, None, None)
+            .await
+            .unwrap();
+        assert!(again.newly_admitted);
+        assert_eq!(count(&conn, "session_capture_receipts").await, 1);
+        assert_eq!(
+            count(&conn, "session_qa_entries").await + count(&conn, "session_trace_steps").await,
+            1
+        );
+    }
+}
+
+/// The receipt INSERT and the entry INSERT commit together: a failure after
+/// the receipt is written leaves no receipt. Forced with a SQLite trigger
+/// that aborts the event's trace-step INSERT, which runs after the receipt
+/// INSERT inside the same transaction.
+#[tokio::test]
+async fn a_failed_entry_insert_rolls_the_receipt_back() {
+    let db = Db::new();
+    let (store, conn) = db.store().await;
+    let event = Uuid::new_v4();
+    let entry_id = key(event).entry_id().unwrap();
+    exec(
+        &conn,
+        &format!(
+            "CREATE TRIGGER fail_trace BEFORE INSERT ON session_trace_steps \
+             WHEN NEW.trace_id = '{entry_id}' \
+             BEGIN SELECT RAISE(ABORT, 'forced'); END"
+        ),
+    )
+    .await;
+    let err = store
+        .store_capture(&key(event), "name", &trace(), None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CaptureError::Store(_)), "{err:?}");
+    assert_eq!(count(&conn, "session_capture_receipts").await, 0);
+    assert_eq!(count(&conn, "session_trace_steps").await, 0);
+}
+
 #[tokio::test]
 async fn prune_clears_receipts_and_allows_fresh_admission() {
     let db = Db::new();

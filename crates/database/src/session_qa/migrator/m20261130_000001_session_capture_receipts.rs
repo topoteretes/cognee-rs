@@ -9,8 +9,11 @@
 //! response metadata), never the captured text. `dataset_name` is promoted
 //! from the receipt so a retry by name finds the receipt without a JSON path
 //! query. `indexed` / `index_owner` / `index_lease_until` (epoch seconds) are
-//! the QA indexing lease. Receipts outlive the session rows; the throttled
-//! sweep removes them 90 days after `created_at`.
+//! the QA indexing lease. The throttled sweep removes receipts 90 days after
+//! `created_at`. Unlike Python, whose session rows expire with the session
+//! TTL, Rust session rows have no TTL and can outlive their receipt; a later
+//! retry of the same event then finds its own entry (same scope-derived id)
+//! and counts it as stored instead of failing on the primary key.
 //!
 //! The tenant column is never NULL — a tenant-less user is `""`, as in Python —
 //! because SQL treats NULLs as distinct and a NULL key would escape the key.
