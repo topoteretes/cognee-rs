@@ -1,9 +1,10 @@
-//! The files lbug writes next to a Ladybug store. Not behind the `ladybug`
+//! The sidecar files lbug writes next to a Ladybug store. Not behind the `ladybug`
 //! feature: a crate that only deletes store files (the per-dataset handler in
 //! `cognee-components`) needs the list without linking the engine.
 
-/// Suffixes of every file lbug 0.23.0 writes next to a store at `<path>`,
-/// each appended to the store's path as is (`<path>.wal`, ...). Delete the
+/// Suffixes of every sidecar lbug 0.23.0 checks at open, or that cognee's use
+/// of it can leave, next to a store at `<path>`, each appended to the store's
+/// path as is (`<path>.wal`, ...). Delete the
 /// store and all of these together: `remove_legacy_store` (with the `ladybug`
 /// feature) and the per-dataset `LadybugDatasetHandler::delete_dataset` in
 /// `cognee-components` both use this list.
@@ -30,6 +31,12 @@
 /// database, which is refused too), and the `.tmp` and lock files are
 /// removed by the engine (measured against lbug 0.23.0: none of those
 /// survived an open and close of a fresh store next to them).
+///
+/// Not listed: `<path>.pk_validator.<N>.tmp`, the spill file of a
+/// primary-key check during a `COPY` into a table without an index
+/// (`src/processor/operator/persistent/node_batch_insert.cpp`). cognee never
+/// runs such a `COPY`, and lbug never reads one back at open; a deletion by
+/// hand covers it with the `<path>.*` glob.
 ///
 /// lbug's named subgraphs (`<stem>.<graph><ext>`, `getGraphPath`) are whole
 /// stores of their own, not sidecars, and cognee does not create them.

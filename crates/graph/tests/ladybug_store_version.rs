@@ -271,6 +271,7 @@ async fn a_0_14_store_whose_junk_byte_is_0x02_falls_back_to_the_engine_error() {
         "Failed to create database",
         "has storage version 40",
         "not modified",
+        "sidecar next to it",
         "run cognify again",
     ] {
         assert!(message.contains(needle), "missing {needle:?}: {message}");
@@ -327,6 +328,7 @@ async fn a_stale_tail_store_opened_with_the_override_is_a_clean_actionable_error
         "storage version 40",
         "stores written by lbug 0.14",
         "not modified",
+        "sidecar next to it",
         "run cognify again",
         path_str,
     ] {
@@ -686,6 +688,7 @@ async fn remove_legacy_store_leaves_a_read_only_0_14_store() {
     assert!(path.exists());
 }
 
+#[cfg(unix)]
 /// A `.wal` another lbug 0.23 database wrote: the WAL of a store at a
 /// different path, copied while its writes were still un-checkpointed.
 async fn foreign_wal() -> Vec<u8> {
@@ -708,8 +711,8 @@ async fn foreign_wal() -> Vec<u8> {
 async fn a_failed_sidecar_removal_keeps_the_store_and_a_rerun_finishes() {
     // The sidecars go before the store is touched: when one cannot be
     // removed, the 0.14 store keeps its header, so the rerun recognises it
-    // again (it used to be truncated first, and a rerun then saw an empty
-    // file, returned Ok(false) and left the 0.14 sidecars for good).
+    // again (an earlier, unreleased build truncated first, and a rerun saw an
+    // empty file, returned Ok(false) and left the 0.14 sidecars for good).
     for name in LBUG_014_FIXTURES {
         let (dir, path) = copy_fixture(name);
         let path_str = path.to_str().unwrap();

@@ -119,11 +119,15 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// header; once they are, a failed truncation or unlink leaves either that
 /// store or an empty file with no sidecars, which lbug 0.23 initialises as a
 /// fresh store. Fix the cause and call it again. An empty store with sidecars
-/// (what an earlier version of this function left when a sidecar removal
-/// failed after the truncation) is removed too: lbug 0.23 cannot open it, as
+/// (what earlier, unreleased builds of this function left when a sidecar
+/// removal failed after the truncation) is removed too: lbug 0.23 cannot open it, as
 /// it refuses a WAL whose database id is not the (new) store's. Once lbug has
 /// tried, the file is no longer empty (it holds a fresh header) and is left
-/// alone here; lbug's own error then names the `.wal` to delete.
+/// alone here; lbug's own error then names the `.wal` to delete. Residual,
+/// of the same class as the late locker below: a process that has created
+/// the file (`open(O_CREAT)`) but not yet taken lbug's lock (`F_SETLK`)
+/// while a stale sidecar such as `.shadow` or `.tmp` sits next to it sees
+/// this function remove the file it is creating, and loses that new store.
 ///
 /// The claim in step 1 is keyed by the store's canonical path, so it does
 /// not see a hard link to the same file, a second copy of this crate's
@@ -478,7 +482,8 @@ fn refuse_legacy_store(db_path: &str) -> GraphDBError {
          cannot read every such store, so it was refused before opening; the store was \
          not modified. Rebuild the graph: delete {db_path} and every {db_path}.* \
          sidecar next to it ({db_path}.wal, .wal.checkpoint, .shadow, ...), or run \
-         prune_system with the graph, and run cognify again on its datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
+         prune_system with the graph (and the vector, under per-dataset storage), and \
+         run cognify again on its datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
          (it may open with corrupted catalog entries or exhaust memory), set \
          graph.ladybug.allow_unsafe_legacy_store (env \
          GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE)."
