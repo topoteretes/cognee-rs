@@ -101,12 +101,33 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// 4. Refuse a symbolic link: removing it would leave the target and its
 ///    `.wal`, and the next open would create a fresh file in place of the
 ///    link. Delete the target by hand.
-/// 5. Remove the sidecars (`.wal`, `.wal.checkpoint`, `.shadow`,
-///    `.pinned.tmp`, `.tmp`), then the store, still holding the lock.
+/// 5. Truncate the store to 0 bytes through the locked descriptor, then
+///    remove the sidecars (`.wal`, `.wal.checkpoint`, `.shadow`,
+///    `.pinned.tmp`, `.tmp`, and lbug 0.23's `.checkpoint.intent.lock` /
+///    `.checkpoint.apply.lock`, which a 0.23 checkpoint creates on demand),
+///    then the store, still holding the lock.
+///
+/// The truncation is for a late locker: a process (an old lbug 0.14 app, or
+/// 0.23 with the override) that opened the file before the unlink and locks
+/// it after our descriptor closes then finds an empty store, not the 0.14
+/// one. The remaining window, a process that opened the file before the
+/// truncation and reads through its own descriptor after it, is accepted.
 ///
 /// The removal is not atomic: an error partway (a sidecar that cannot be
-/// removed) can leave some of the files; run it again. The sidecars go first,
-/// so the store file is never left without them being tried first.
+/// removed) can leave some of the files; run it again. The sidecars go
+/// before the store file.
+///
+/// The claim in step 1 is keyed by the store's canonical path, so it does
+/// not see a hard link to the same file, a second copy of this crate's
+/// statics in one process, or lbug used directly by other code in this
+/// process; a store open in any of those ways is not protected by step 1
+/// (step 2 cannot see it either: POSIX record locks never conflict within one
+/// process).
+///
+/// Cases that leave the store in place: another process holds it (an error,
+/// "in use by another process"); the file cannot be opened read-write, for
+/// example a read-only (0444) store (`Ok(false)`: delete it by hand); a 0.14
+/// store whose uninitialised byte 44 happens to be 0x02 (not matched).
 ///
 /// POSIX only: on other platforms it does nothing and returns `Ok(false)`, so
 /// delete such a store by hand there.
@@ -169,7 +190,12 @@ fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
              hand"
         )));
     }
-    // 5. Sidecars first, then the store, under the lock.
+    // 5. Empty the store first, then sidecars, then the store, under the lock.
+    file.set_len(0).map_err(|e| {
+        GraphDBError::DatabaseError(format!(
+            "could not truncate the graph store {resolved}: {e}"
+        ))
+    })?;
     let remove = |p: &str| match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -177,7 +203,15 @@ fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
             "could not remove the legacy graph store file {p}: {e}"
         ))),
     };
-    for suffix in [".wal", ".wal.checkpoint", ".shadow", ".pinned.tmp", ".tmp"] {
+    for suffix in [
+        ".wal",
+        ".wal.checkpoint",
+        ".shadow",
+        ".pinned.tmp",
+        ".tmp",
+        ".checkpoint.intent.lock",
+        ".checkpoint.apply.lock",
+    ] {
         remove(&format!("{resolved}{suffix}"))?;
     }
     remove(resolved)?;

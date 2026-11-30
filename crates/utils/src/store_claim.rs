@@ -100,7 +100,10 @@ impl StoreClaim {
     ///
     /// `path` need not exist yet (a store created on first open); it is keyed
     /// by its canonical form, so two spellings of one path (relative and
-    /// absolute, through a symlinked parent) are the same store.
+    /// absolute, through a symlinked parent) are the same store. It does not
+    /// see a hard link to the same file, a second copy of this crate's statics
+    /// in one process, or code in this process that opens the store without
+    /// claiming it (lbug used directly).
     ///
     /// # Errors
     /// [`StoreInUse`] while another claim on the same store is alive.
