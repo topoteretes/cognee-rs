@@ -105,30 +105,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Stores written by 0.14 are not repaired.** Corrupted edge names stay
     wrong after the upgrade; rebuild (re-cognify) any Ladybug store that was
     written by an earlier release.
-  - **One-way storage upgrade, and not every 0.14 store opens.** 0.23.0
-    opens a store it can read in place and rewrites its header to storage
-    code 53 at the first checkpoint, after which earlier releases (and any
-    Ladybug before 0.23) cannot open it. It cannot read every store written
-    by 0.14 (SDK-1694, stage O12): 0.14 and 0.15+ both stamp storage version
-    40, but 0.15+ also reads a catalog section (`graphs`) that 0.14 never
-    wrote, and parses whatever bytes follow the 0.14 catalog. 0.14 did not
-    zero them: a process that had used that memory before (the C API smoke
-    tests, which open SQLite first, did) left stale bytes there, and 0.23
-    then fails to open the store, typically with `std::bad_alloc` or
-    `basic_string::_M_replace_aux` (also "Reading past the end of the file"
-    or an internal assertion). Whether a given store opens depends on those
-    bytes, not on its size or contents. Such a store is left unmodified and
-    now fails with an error that says "has storage version 40" and how to
-    rebuild it; match on that text, not on the engine message. Rarer stale
-    bytes open the store silently with phantom catalog entries, or make the
-    engine allocate until the process is killed for running out of memory.
-    PLACEHOLDER (depends on whether version-40 stores are refused up front):
-    how cognee guards against these. An engine IO error (such as another
-    process's file lock) and a store written by a newer Ladybug get no
-    rebuild advice. **Upgrade path:** there is no in-place migration and no
-    export from 0.14 here; delete each Ladybug store an earlier release
-    wrote (the graph file and its `.wal`) and run `cognify` again on its
-    datasets, which the corrupted edge names above call for anyway. See
+  - **Breaking: Ladybug stores with storage version 40 are refused before
+    opening** (SDK-1694, stage O12). That is every store lbug 0.12-0.16
+    wrote: cognee-rs releases before this upgrade (lbug 0.14), and 0.15 or
+    0.16 builds. Python cognee pins Ladybug 0.17+ and writes version 41 and
+    up, so its stores are not affected. `LadybugAdapter::new`,
+    `with_max_db_size` and the Ladybug graph factory now fail with an
+    `InitializationError` that says "has storage version 40", "refused before
+    opening; the store was not modified", and how to rebuild; the engine
+    never reads the file. Match on that text. The reason: 0.23 cannot read
+    every 0.14 store. 0.14 and 0.15+ both stamp version 40, but 0.15+ also
+    reads a catalog section (`graphs`) that 0.14 never wrote, and parses
+    whatever bytes follow the 0.14 catalog. 0.14 did not zero them; where a
+    process had used that memory before (the C API smoke tests, which open
+    SQLite first, did), the open fails (`std::bad_alloc`,
+    `basic_string::_M_replace_aux`, "Reading past the end of the file" or an
+    internal assertion), and rarely it succeeds silently with phantom
+    catalog entries that persist after the upgrade, or allocates until the
+    process is killed for running out of memory. Which one a store gets
+    cannot be told without opening it. **Override:**
+    `graph.ladybug.allow_unsafe_legacy_store` (env
+    `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`, default `false`;
+    `LadybugOpenOptions` in Rust via `LadybugAdapter::with_options`) opens
+    such a store anyway, for stores known to be safe, such as a 0.15/0.16
+    store, at the risks above. A store that then opens is upgraded in place
+    to storage code 53 at the first checkpoint, after which earlier releases
+    (and any Ladybug before 0.23) cannot open it; one whose open fails is
+    left unmodified and gets the same rebuild advice. An engine IO error
+    (such as another process's file lock) and a store written by a newer
+    Ladybug get no rebuild advice. **Upgrade path:** there is no in-place
+    migration and no export from 0.14 here; delete each Ladybug store an
+    earlier release wrote (the graph file and its `.wal`) and run `cognify`
+    again on its datasets, which the corrupted edge names above call for
+    anyway. See
     [docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md#stores-written-by-lbug-014).
   - **Build requirements:** a C++ standard library with `<format>` (GCC 13+
     on Linux), and network access at build time: the engine is the official

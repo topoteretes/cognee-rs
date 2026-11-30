@@ -358,18 +358,35 @@ not zero the rest of the catalog page:
   and the store then opens silently with phantom catalog entries that persist
   after the upgrade; or a length read from them makes the engine allocate
   without bound until the process is killed for running out of memory (10 of
-  3,000 fuzzed tails between them). PLACEHOLDER (depends on whether
-  version-40 stores are refused up front): how cognee guards against these.
+  3,000 fuzzed tails between them).
+
+Which of these a store gets cannot be told without letting the engine read
+it, so **every store with storage version 40 is refused before opening**:
+`LadybugAdapter::with_options` reads the header after claiming the path and,
+for version 40, returns an `InitializationError` without the engine ever
+touching the file ("has storage version 40 … refused before opening; the store
+was not modified", plus the rebuild advice and the override). Python cognee
+pins Ladybug 0.17+ (storage version 41 and up), so version 40 comes only from
+lbug 0.12–0.16 builds, cognee-rs's own 0.14 above all.
+
+**Override, for stores known to be safe** (a 0.15 or 0.16 store, which wrote
+the `graphs` set; a 0.14 store whose writer was a fresh process):
+`graph.ladybug.allow_unsafe_legacy_store = true` (env
+`GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`; in Rust
+`LadybugOpenOptions { allow_unsafe_legacy_store: true, .. }`). The engine then
+opens the store and upgrades it in place, or fails as described above, and
+for a stale-tail 0.14 store it may also open with corrupted catalog entries or
+exhaust memory. Use it once, to upgrade a known-good store, and turn it off
+again: an upgraded store has version 53 and needs no override.
 
 lbug 0.15.3 fails on the same stores, so this is not a 0.23 regression, and
 the adapter cannot repair a store without parsing the 0.14 catalog. When the
-engine refuses a store, `LadybugAdapter::new` explains it by the header's
-storage version:
+engine refuses a store it did open (any version other than 40, or 40 with the
+override), `LadybugAdapter::new` explains it by the header's storage version:
 
-- **40**: the `InitializationError` says the store was written by lbug
-  0.12–0.16 (cognee-rs wrote it with 0.14), that the engine failed reading its
-  catalog so the store was not modified, and to delete it and run `cognify`
-  again, linking here.
+- **40** (override on): the store was written by lbug 0.12–0.16 (cognee-rs
+  wrote it with 0.14), the engine failed reading its catalog so the store was
+  not modified, and delete it and run `cognify` again, linking here.
 - **41–52**: an older Ladybug wrote it; if cognee did, rebuild it the same way.
 - **above 53**: a newer Ladybug wrote it; upgrade cognee or use a build that
   links a matching Ladybug. No delete advice.
