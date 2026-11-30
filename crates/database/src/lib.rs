@@ -50,7 +50,10 @@ pub use pipelines::{
     PipelineRunVisibility, PipelineRunWithAttributionRow, StampedRun,
 };
 pub use sea_orm::DatabaseConnection;
-pub use session_qa::{SessionQaPatch, SessionQaRow, SessionTraceRow};
+pub use session_qa::{
+    CaptureAdmission, CaptureDatasetSelector, CaptureEntryRow, CaptureIndexClaim,
+    CaptureReceiptRow, CaptureScope, SessionQaPatch, SessionQaRow, SessionTraceRow,
+};
 pub use sync::{
     SeaOrmSyncOperationRepository, SyncOperationRepository, SyncOperationRow, SyncOperationStatus,
 };

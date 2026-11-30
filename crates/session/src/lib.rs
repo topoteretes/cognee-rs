@@ -4,6 +4,8 @@
 //! prior context. Trait-based so the store backend is pluggable.
 //!
 //! - `SessionStore` — async trait for session persistence
+//! - `CaptureStore` / `CaptureReceipt` — idempotent typed capture
+//!   (`client_event_id` receipts, the `capture_idempotency_v1` capability)
 //! - `SessionContextEntry` / `SessionContextRow` — session-context rows
 //!   (guidance entries and internal state rows), and `StateRowWatermark`,
 //!   the state-row watermark the improve stages share
@@ -20,6 +22,7 @@
 //!   events
 
 mod agent_context_extraction;
+mod capture;
 mod context_builder;
 mod context_entry;
 mod disabled_store;
@@ -49,6 +52,13 @@ pub use agent_context_extraction::{
     TRACE_EXTRACTION_OVERLAP, build_extraction_input, build_live_agent_candidates,
     build_trace_batch, extract_batch_agent_context, extract_live_agent_context,
     extract_pending_agent_context, sanitize_error_text, trace_window_size,
+};
+pub use capture::{
+    CAPTURE_CAPABILITY, CAPTURE_INDEX_LEASE, CAPTURE_INDEX_TIMEOUT, CAPTURE_INDEX_WAIT,
+    CAPTURE_RECEIPT_RETENTION_DAYS, CAPTURE_SWEEP_INTERVAL, CAPTURE_TRACE_FEEDBACK_TIMEOUT,
+    CaptureDataset, CaptureEntry, CaptureError, CaptureKey, CaptureLookup, CaptureOutcome,
+    CaptureQa, CaptureQaIndexer, CaptureReceipt, CaptureStore, CaptureTrace, StoredCapture,
+    capture_payload_hash, tenant_key,
 };
 pub use context_builder::{
     AGENT_SECTION_HEADINGS, ActiveContextSelection, BLOCK_TITLE, CONFLICT_INSTRUCTION,

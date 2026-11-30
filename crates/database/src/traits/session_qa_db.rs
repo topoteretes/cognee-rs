@@ -3,8 +3,14 @@ use sea_orm::DatabaseConnection;
 use sea_orm_migration::MigratorTrait;
 use uuid::Uuid;
 
+use chrono::{DateTime, Utc};
+
 use crate::session_qa::migrator::SessionMigrator;
-use crate::session_qa::{SessionQaPatch, SessionQaRow, SessionTraceRow, ops};
+use crate::session_qa::{
+    CaptureAdmission, CaptureDatasetSelector, CaptureEntryRow, CaptureIndexClaim,
+    CaptureReceiptRow, CaptureScope, SessionQaPatch, SessionQaRow, SessionTraceRow, capture_ops,
+    ops,
+};
 use crate::types::DatabaseError;
 
 /// Session Q&A entries, agent trace steps and session-context rows kept in
@@ -138,6 +144,98 @@ pub trait SessionQaDb: Send + Sync {
         entry_id: &str,
         merge: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<bool, DatabaseError>;
+
+    /// One Q&A entry by id, if it exists. The default scans the session.
+    async fn session_qa_entry(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        qa_id: &str,
+    ) -> Result<Option<SessionQaRow>, DatabaseError> {
+        Ok(self
+            .all_session_qa_entries(session_id, user_id)
+            .await?
+            .into_iter()
+            .find(|row| row.id == qa_id))
+    }
+
+    // ── idempotent typed capture (`session_capture_receipts`) ──────────────
+
+    /// Whether this backend implements the capture-receipt methods below
+    /// (transactional admission, receipt lookup, indexing lease). `false` by
+    /// default; the built-in SeaORM connection (SQLite, Postgres) says `true`.
+    fn supports_capture(&self) -> bool {
+        false
+    }
+
+    /// The caller's receipts for `(tenant, user, session, event)` under the
+    /// dataset `selector` names (Python `find_capture`).
+    async fn find_capture_receipts(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        session_id: &str,
+        client_event_id: &str,
+        selector: &CaptureDatasetSelector,
+    ) -> Result<Vec<CaptureReceiptRow>, DatabaseError> {
+        let _ = (tenant_id, user_id, session_id, client_event_id, selector);
+        Err(capture_unsupported())
+    }
+
+    /// Commit `receipt` and the session `entry` in one transaction, or return
+    /// the receipt already stored under `receipt.scope` without writing
+    /// (Python `store_capture`'s transaction).
+    async fn admit_capture(
+        &self,
+        receipt: CaptureReceiptRow,
+        entry: CaptureEntryRow,
+    ) -> Result<CaptureAdmission, DatabaseError> {
+        let _ = (receipt, entry);
+        Err(capture_unsupported())
+    }
+
+    /// Try to take the receipt's QA indexing lease for `owner` until
+    /// `lease_until` (epoch seconds); only an unindexed receipt whose lease
+    /// expired at `now` can be claimed.
+    async fn claim_capture_index(
+        &self,
+        scope: &CaptureScope,
+        owner: &str,
+        now: f64,
+        lease_until: f64,
+    ) -> Result<CaptureIndexClaim, DatabaseError> {
+        let _ = (scope, owner, now, lease_until);
+        Err(capture_unsupported())
+    }
+
+    /// End `owner`'s indexing lease, marking the receipt indexed when
+    /// `indexed`.
+    async fn finish_capture_index(
+        &self,
+        scope: &CaptureScope,
+        owner: &str,
+        indexed: bool,
+    ) -> Result<(), DatabaseError> {
+        let _ = (scope, owner, indexed);
+        Err(capture_unsupported())
+    }
+
+    /// Delete receipts admitted before `created_before` whose indexing lease
+    /// is not active at `now` (epoch seconds); returns how many.
+    async fn sweep_capture_receipts(
+        &self,
+        created_before: DateTime<Utc>,
+        now: f64,
+    ) -> Result<u64, DatabaseError> {
+        let _ = (created_before, now);
+        Err(capture_unsupported())
+    }
+
+    /// Delete every receipt of `user_id` (account deletion); returns how many.
+    async fn delete_capture_receipts_for_user(&self, user_id: &str) -> Result<u64, DatabaseError> {
+        let _ = user_id;
+        Err(capture_unsupported())
+    }
 }
 
 #[async_trait]
@@ -269,4 +367,80 @@ impl SessionQaDb for DatabaseConnection {
     ) -> Result<bool, DatabaseError> {
         ops::update_context_entry(self, session_id, user_id, entry_id, merge).await
     }
+    async fn session_qa_entry(
+        &self,
+        session_id: &str,
+        user_id: Option<&str>,
+        qa_id: &str,
+    ) -> Result<Option<SessionQaRow>, DatabaseError> {
+        ops::get_qa_entry(self, session_id, user_id, qa_id).await
+    }
+
+    fn supports_capture(&self) -> bool {
+        true
+    }
+
+    async fn find_capture_receipts(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        session_id: &str,
+        client_event_id: &str,
+        selector: &CaptureDatasetSelector,
+    ) -> Result<Vec<CaptureReceiptRow>, DatabaseError> {
+        capture_ops::find_receipts(
+            self,
+            tenant_id,
+            user_id,
+            session_id,
+            client_event_id,
+            selector,
+        )
+        .await
+    }
+
+    async fn admit_capture(
+        &self,
+        receipt: CaptureReceiptRow,
+        entry: CaptureEntryRow,
+    ) -> Result<CaptureAdmission, DatabaseError> {
+        capture_ops::admit(self, receipt, entry).await
+    }
+
+    async fn claim_capture_index(
+        &self,
+        scope: &CaptureScope,
+        owner: &str,
+        now: f64,
+        lease_until: f64,
+    ) -> Result<CaptureIndexClaim, DatabaseError> {
+        capture_ops::claim_index(self, scope, owner, now, lease_until).await
+    }
+
+    async fn finish_capture_index(
+        &self,
+        scope: &CaptureScope,
+        owner: &str,
+        indexed: bool,
+    ) -> Result<(), DatabaseError> {
+        capture_ops::finish_index(self, scope, owner, indexed).await
+    }
+
+    async fn sweep_capture_receipts(
+        &self,
+        created_before: DateTime<Utc>,
+        now: f64,
+    ) -> Result<u64, DatabaseError> {
+        capture_ops::sweep(self, created_before, now).await
+    }
+
+    async fn delete_capture_receipts_for_user(&self, user_id: &str) -> Result<u64, DatabaseError> {
+        capture_ops::delete_for_user(self, user_id).await
+    }
+}
+
+fn capture_unsupported() -> DatabaseError {
+    DatabaseError::QueryError(
+        "idempotent capture is not supported by this session database".to_string(),
+    )
 }

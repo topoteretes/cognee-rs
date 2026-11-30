@@ -161,9 +161,11 @@ pub async fn delete_qa_entry(
     Ok(result.rows_affected > 0)
 }
 
-/// Delete all rows from the session_qa_entries and session_context_entries
-/// tables (prune).
+/// Delete all rows from the session_qa_entries, session_context_entries and
+/// session_capture_receipts tables (prune). Clearing the receipts lets a
+/// retried event be admitted afresh, as Python's `SqlCacheAdapter.prune`.
 pub async fn delete_all(db: &DatabaseConnection) -> Result<(), DatabaseError> {
+    super::capture_ops::delete_all(db).await?;
     entity::Entity::delete_many()
         .exec(db)
         .await
@@ -173,6 +175,22 @@ pub async fn delete_all(db: &DatabaseConnection) -> Result<(), DatabaseError> {
         .await
         .map_err(map_db_err)?;
     Ok(())
+}
+
+/// One QA entry by id (simple-format UUID), if it exists.
+pub async fn get_qa_entry(
+    db: &DatabaseConnection,
+    session_id: &str,
+    user_id: Option<&str>,
+    qa_id: &str,
+) -> Result<Option<SessionQaRow>, DatabaseError> {
+    let mut query = entity::Entity::find()
+        .filter(entity::Column::Id.eq(qa_id))
+        .filter(entity::Column::SessionId.eq(session_id));
+    if let Some(uid) = user_id {
+        query = query.filter(entity::Column::UserId.eq(uid));
+    }
+    Ok(query.one(db).await.map_err(map_db_err)?.map(model_to_row))
 }
 
 /// Update fields on a QA entry. Returns true if the entry was found and updated.
@@ -237,6 +255,17 @@ pub async fn update_qa_entry(
 /// Append one agent-trace step. Returns the persisted `trace_id`.
 pub async fn save_trace_step(
     db: &DatabaseConnection,
+    user_id: &str,
+    session_id: &str,
+    step: SessionTraceRow,
+) -> Result<String, DatabaseError> {
+    insert_trace_step(db, user_id, session_id, step).await
+}
+
+/// [`save_trace_step`] on any connection, a transaction included (the
+/// capture admission writes the step in the receipt's transaction).
+pub(crate) async fn insert_trace_step<C: ConnectionTrait>(
+    db: &C,
     user_id: &str,
     session_id: &str,
     step: SessionTraceRow,

@@ -2,9 +2,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cognee_database::{DatabaseError, SessionQaDb, SessionQaPatch, SessionQaRow, SessionTraceRow};
+use cognee_database::{
+    CaptureAdmission, CaptureDatasetSelector, CaptureEntryRow, CaptureReceiptRow, CaptureScope,
+    DatabaseError, SessionQaDb, SessionQaPatch, SessionQaRow, SessionTraceRow,
+};
 use uuid::Uuid;
 
+use crate::capture::{
+    CAPTURE_INDEX_LEASE, CAPTURE_INDEX_TIMEOUT, CAPTURE_INDEX_WAIT, CAPTURE_RECEIPT_RETENTION_DAYS,
+    CAPTURE_SWEEP_INTERVAL, CaptureDataset, CaptureEntry, CaptureError, CaptureKey, CaptureLookup,
+    CaptureOutcome, CaptureQaIndexer, CaptureReceipt, CaptureStore, StoredCapture, tenant_key,
+};
 use crate::context_entry::SessionContextRow;
 use crate::error::SessionError;
 use crate::session_store::{SessionQAUpdate, SessionStore};
@@ -19,6 +27,8 @@ use crate::types::{SessionQAEntry, SessionTraceStep, UsedGraphElementIds};
 /// store is actually used (not as part of the generic database init).
 pub struct RelationalSessionStore {
     db: Arc<dyn SessionQaDb>,
+    /// When this store last ran the capture-receipt retention sweep.
+    last_capture_sweep: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Former name of [`RelationalSessionStore`].
@@ -29,7 +39,10 @@ impl RelationalSessionStore {
     /// Create a new store and ensure the session schema exists.
     pub async fn new(db: Arc<dyn SessionQaDb>) -> Result<Self, SessionError> {
         db.ensure_session_schema().await.map_err(store_err)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            last_capture_sweep: std::sync::Mutex::new(None),
+        })
     }
 }
 
@@ -128,6 +141,14 @@ fn row_to_step(m: SessionTraceRow) -> Result<SessionTraceStep, SessionError> {
 
 #[async_trait]
 impl SessionStore for RelationalSessionStore {
+    fn capture_store(&self) -> Option<&dyn CaptureStore> {
+        if self.db.supports_capture() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     async fn create_qa_entry(
         &self,
         session_id: &str,
@@ -317,6 +338,325 @@ impl SessionStore for RelationalSessionStore {
             .update_session_context_entry(session_id, user_id, entry_id, &merge)
             .await
             .map_err(store_err)
+    }
+}
+
+// ── idempotent typed capture ───────────────────────────────────────────────
+
+fn capture_store_err(e: DatabaseError) -> CaptureError {
+    CaptureError::Store(e.to_string())
+}
+
+fn key_scope(key: &CaptureKey) -> CaptureScope {
+    CaptureScope {
+        tenant_id: tenant_key(key.tenant_id),
+        user_id: key.user_id.to_string(),
+        dataset_id: key.dataset_id.to_string(),
+        session_id: key.session_id.clone(),
+        client_event_id: key.client_event_id.to_string(),
+    }
+}
+
+fn parse_receipt(row: &CaptureReceiptRow) -> Result<StoredCapture, CaptureError> {
+    let receipt: CaptureReceipt = serde_json::from_str(&row.receipt)
+        .map_err(|e| CaptureError::Store(format!("stored capture receipt is invalid: {e}")))?;
+    let parse = |raw: &str, what: &str| {
+        Uuid::parse_str(raw)
+            .map_err(|e| CaptureError::Store(format!("stored capture {what} is invalid: {e}")))
+    };
+    let tenant_id = if row.scope.tenant_id.is_empty() {
+        None
+    } else {
+        Some(parse(&row.scope.tenant_id, "tenant_id")?)
+    };
+    Ok(StoredCapture {
+        receipt,
+        indexed: row.indexed,
+        key: CaptureKey {
+            tenant_id,
+            user_id: parse(&row.scope.user_id, "user_id")?,
+            dataset_id: parse(&row.scope.dataset_id, "dataset_id")?,
+            session_id: row.scope.session_id.clone(),
+            client_event_id: parse(&row.scope.client_event_id, "client_event_id")?,
+        },
+    })
+}
+
+fn epoch_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+impl RelationalSessionStore {
+    /// Finish a QA receipt's indexing under the lease (Python
+    /// `_finish_index`). No database transaction spans the indexer call:
+    /// the lease serializes concurrent retries instead, a crashed worker's
+    /// lease expires after [`CAPTURE_INDEX_LEASE`], and a failed attempt
+    /// releases it at once.
+    async fn finish_capture_index(
+        &self,
+        key: &CaptureKey,
+        entry_id: &str,
+        indexer: Option<&dyn CaptureQaIndexer>,
+    ) -> Result<(), CaptureError> {
+        let scope = key_scope(key);
+        let owner = Uuid::new_v4().to_string();
+        let deadline = tokio::time::Instant::now() + CAPTURE_INDEX_WAIT;
+        loop {
+            let now = epoch_seconds();
+            let claim = self
+                .db
+                .claim_capture_index(&scope, &owner, now, now + CAPTURE_INDEX_LEASE.as_secs_f64())
+                .await
+                .map_err(capture_store_err)?;
+            if claim.done {
+                return Ok(());
+            }
+            if claim.acquired {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CaptureError::IndexingInProgress);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let attempt = self.index_captured_qa(key, entry_id, indexer).await;
+        let indexed = attempt.is_ok();
+        if let Err(e) = self.db.finish_capture_index(&scope, &owner, indexed).await {
+            if indexed {
+                return Err(capture_store_err(e));
+            }
+            // The lease expires on its own; report the indexing failure.
+            tracing::warn!(error = %e, "capture: releasing the indexing lease failed");
+        }
+        attempt
+    }
+
+    /// Index the stored QA entry, if it still exists: forget / prune wins
+    /// over a delayed replay, and the receipt keeps no text to rebuild it.
+    async fn index_captured_qa(
+        &self,
+        key: &CaptureKey,
+        entry_id: &str,
+        indexer: Option<&dyn CaptureQaIndexer>,
+    ) -> Result<(), CaptureError> {
+        let Some(indexer) = indexer else {
+            return Ok(());
+        };
+        let qa_id = Uuid::parse_str(entry_id)
+            .map(|id| id.simple().to_string())
+            .unwrap_or_else(|_| entry_id.to_string());
+        let user_id = key.user_id.to_string();
+        let cached = self
+            .db
+            .session_qa_entry(&key.session_id, Some(&user_id), &qa_id)
+            .await
+            .map_err(capture_store_err)?;
+        let Some(row) = cached else {
+            return Ok(());
+        };
+        match tokio::time::timeout(
+            CAPTURE_INDEX_TIMEOUT,
+            indexer.index_qa(
+                &user_id,
+                &key.session_id,
+                entry_id,
+                &row.question,
+                &row.answer,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(CaptureError::Index),
+            Err(_) => Err(CaptureError::Index(format!(
+                "indexing exceeded {} s",
+                CAPTURE_INDEX_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    /// The retention sweep, at most once per [`CAPTURE_SWEEP_INTERVAL`];
+    /// failures are logged, never returned (correctness never depends on it).
+    async fn maybe_sweep_capture_receipts(&self) {
+        {
+            // lock poison is unrecoverable
+            let mut last = self
+                .last_capture_sweep
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < CAPTURE_SWEEP_INTERVAL) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        if let Err(e) = self.sweep_capture_receipts().await {
+            tracing::debug!(error = %e, "capture receipt sweep failed (will retry next interval)");
+        }
+    }
+}
+
+#[async_trait]
+impl CaptureStore for RelationalSessionStore {
+    async fn find_capture(
+        &self,
+        lookup: &CaptureLookup,
+        entry: &CaptureEntry,
+    ) -> Result<Option<StoredCapture>, CaptureError> {
+        let selector = match &lookup.dataset {
+            CaptureDataset::Id(id) => CaptureDatasetSelector::Id(id.to_string()),
+            CaptureDataset::Name(name) => CaptureDatasetSelector::Name(name.clone()),
+        };
+        let rows = self
+            .db
+            .find_capture_receipts(
+                &tenant_key(lookup.tenant_id),
+                &lookup.user_id.to_string(),
+                &lookup.session_id,
+                &lookup.client_event_id.to_string(),
+                &selector,
+            )
+            .await
+            .map_err(capture_store_err)?;
+        let row = match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row,
+            _ => return Err(CaptureError::AmbiguousDatasetName),
+        };
+        if row.payload_hash != entry.payload_hash()? {
+            return Err(CaptureError::PayloadConflict);
+        }
+        parse_receipt(row).map(Some)
+    }
+
+    async fn store_capture(
+        &self,
+        key: &CaptureKey,
+        dataset_name: &str,
+        entry: &CaptureEntry,
+        trace_feedback: Option<&str>,
+        indexer: Option<&dyn CaptureQaIndexer>,
+    ) -> Result<CaptureOutcome, CaptureError> {
+        let digest = entry.payload_hash()?;
+        let entry_id = key.entry_id()?;
+        let receipt = CaptureReceipt {
+            status: "session_stored".to_string(),
+            dataset_name: dataset_name.to_string(),
+            dataset_id: key.dataset_id.to_string(),
+            session_ids: vec![key.session_id.clone()],
+            entry_type: entry.entry_type().to_string(),
+            entry_id: entry_id.to_string(),
+            client_event_id: key.client_event_id.to_string(),
+            payload_hash: digest.clone(),
+        };
+        let row = match entry {
+            CaptureEntry::Qa(qa) => {
+                let used = qa
+                    .used_graph_element_ids
+                    .clone()
+                    .map(serde_json::from_value::<crate::types::UsedGraphElementIds>)
+                    .transpose()
+                    .map_err(|e| {
+                        CaptureError::InvalidEntry(format!(
+                            "used_graph_element_ids does not match \
+                             {{node_ids:[], edge_ids:[]}} shape: {e}"
+                        ))
+                    })?;
+                CaptureEntryRow::Qa {
+                    id: entry_id,
+                    question: qa.question.clone(),
+                    answer: qa.answer.clone(),
+                    context: Some(qa.context.clone()),
+                    feedback_text: qa.feedback_text.clone(),
+                    feedback_score: qa.feedback_score,
+                    used_graph_element_ids: used
+                        .as_ref()
+                        .map(to_json)
+                        .transpose()
+                        .map_err(|e| CaptureError::InvalidEntry(e.to_string()))?,
+                }
+            }
+            CaptureEntry::Trace(trace) => {
+                let step = SessionTraceStep {
+                    trace_id: entry_id.to_string(),
+                    origin_function: trace.origin_function.clone(),
+                    status: trace.status.clone(),
+                    memory_query: trace.memory_query.clone(),
+                    memory_context: trace.memory_context.clone(),
+                    method_params: trace
+                        .method_params
+                        .clone()
+                        .unwrap_or(serde_json::Value::Null),
+                    method_return_value: trace.method_return_value.clone(),
+                    error_message: trace.error_message.clone(),
+                    session_feedback: trace_feedback.unwrap_or_default().to_string(),
+                };
+                CaptureEntryRow::Trace(
+                    step_to_row(step).map_err(|e| CaptureError::InvalidEntry(e.to_string()))?,
+                )
+            }
+        };
+        let receipt_json = serde_json::to_string(&receipt)
+            .map_err(|e| CaptureError::Store(format!("json error: {e}")))?;
+        let is_qa = matches!(entry, CaptureEntry::Qa(_));
+        let admission = self
+            .db
+            .admit_capture(
+                CaptureReceiptRow {
+                    scope: key_scope(key),
+                    dataset_name: dataset_name.to_string(),
+                    payload_hash: digest.clone(),
+                    receipt: receipt_json,
+                    indexed: !is_qa,
+                },
+                row,
+            )
+            .await
+            .map_err(capture_store_err)?;
+        let (receipt, newly_admitted) = match admission {
+            CaptureAdmission::Admitted => (receipt, true),
+            CaptureAdmission::Existing(existing) => {
+                if existing.payload_hash != digest {
+                    return Err(CaptureError::PayloadConflict);
+                }
+                (parse_receipt(&existing)?.receipt, false)
+            }
+        };
+        if is_qa {
+            self.finish_capture_index(key, &receipt.entry_id, indexer)
+                .await?;
+        }
+        self.maybe_sweep_capture_receipts().await;
+        Ok(CaptureOutcome {
+            receipt,
+            newly_admitted,
+        })
+    }
+
+    async fn resume_capture(
+        &self,
+        existing: &StoredCapture,
+        indexer: Option<&dyn CaptureQaIndexer>,
+    ) -> Result<CaptureReceipt, CaptureError> {
+        self.finish_capture_index(&existing.key, &existing.receipt.entry_id, indexer)
+            .await?;
+        Ok(existing.receipt.clone())
+    }
+
+    async fn delete_capture_receipts_for_user(&self, user_id: Uuid) -> Result<u64, CaptureError> {
+        self.db
+            .delete_capture_receipts_for_user(&user_id.to_string())
+            .await
+            .map_err(capture_store_err)
+    }
+
+    async fn sweep_capture_receipts(&self) -> Result<u64, CaptureError> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(CAPTURE_RECEIPT_RETENTION_DAYS);
+        self.db
+            .sweep_capture_receipts(cutoff, epoch_seconds())
+            .await
+            .map_err(capture_store_err)
     }
 }
 
