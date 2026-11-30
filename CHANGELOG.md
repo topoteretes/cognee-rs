@@ -2725,15 +2725,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's
-    lock. It used to truncate first, so a sidecar it could not remove
+    lock. It used to truncate first (unreleased; O12), so a sidecar it could not remove
     (permissions, `EBUSY`) left an empty store next to the old 0.14 `.wal`:
     a rerun saw no 0.14 header and returned `Ok(false)`, and lbug 0.23 then
     refused the path for good ("Database ID for temporary file … does not
     match"). Now a failure leaves the 0.14 store whole and a rerun finishes
     the job; an empty store that still has sidecars (what the old order
     left) is removed too.
-  - New `cognee_graph::LADYBUG_SIDECAR_SUFFIXES`, the files lbug 0.23 writes
-    next to a store (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`,
+  - New `cognee_graph::LADYBUG_SIDECAR_SUFFIXES`, the sidecars lbug 0.23 checks
+    at open or cognee can leave next to a store (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`,
     `.tmp`, `.checkpoint.intent.lock`, `.checkpoint.apply.lock`), available
     without the `ladybug` feature.
   - The per-dataset Ladybug handler's `delete_dataset` (dataset delete and

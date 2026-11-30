@@ -476,8 +476,8 @@ Limitations:
   locks it afterwards finds an empty store), then the store goes. When a
   sidecar cannot be removed (permissions, `EBUSY`, a directory in its place),
   the call fails with the store still whole; fix the cause and run it again.
-  An empty store with sidecars still next to it, which earlier releases (that
-  truncated first) left after such a failure, is removed as well, under the
+  An empty store with sidecars still next to it, which earlier, unreleased builds
+  (that truncated first) left after such a failure, is removed as well, under the
   same claim, lock and symlink rules. A process that opened the file before
   the truncation and reads through its own descriptor afterwards is an
   accepted residual.
@@ -489,7 +489,7 @@ Limitations:
 
 #### Sidecar files
 
-lbug 0.23 writes these next to a store at `<graph>` (lbug 0.23.0
+lbug 0.23 writes these sidecars next to a store at `<graph>` (lbug 0.23.0
 `src/include/storage/storage_utils.h`), listed in
 `cognee_graph::LADYBUG_SIDECAR_SUFFIXES`: `<graph>.wal` (the write-ahead
 log), `<graph>.wal.checkpoint` (the WAL a checkpoint froze),
@@ -497,7 +497,10 @@ log), `<graph>.wal.checkpoint` (the WAL a checkpoint froze),
 pinned-checkpoint marker), `<graph>.tmp`, and the checkpoint lock files
 `<graph>.checkpoint.intent.lock` / `<graph>.checkpoint.apply.lock`. Delete
 them with the store, whether by hand, by `remove_legacy_store`, or by the
-per-dataset handler's `delete_dataset`.
+per-dataset handler's `delete_dataset`. Not in that list:
+`<graph>.pk_validator.<N>.tmp`, the spill file of a primary-key check during
+a `COPY` into a table without an index, which cognee never runs and lbug
+never reads back at open; deleting `<graph>.*` by hand covers it too.
 
 A stale one is not harmless: lbug 0.23 checks a `.wal` whose header it can
 read against the store's database id, and refuses to open a store (a fresh
