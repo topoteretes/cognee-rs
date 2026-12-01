@@ -76,6 +76,7 @@ pub fn print_preview(preview: &cognee::delete::DeletePreview) {
         data = preview.data_to_delete,
         storage_files = preview.storage_files_to_delete,
         graph_nodes = preview.graph_nodes_to_delete,
+        graph_edges = preview.graph_edges_to_delete,
         vector_points = preview.vector_points_to_delete,
         "delete preview"
     );
@@ -88,6 +89,7 @@ pub fn print_result(result: &cognee::delete::DeleteResult) {
         deleted_data = result.deleted_data,
         deleted_storage = result.deleted_storage_files,
         deleted_graph_nodes = result.deleted_graph_nodes,
+        deleted_graph_edges = result.deleted_graph_edges,
         deleted_vector_points = result.deleted_vector_points,
         deleted_orphan_entities = result.deleted_orphan_entities,
         deleted_orphan_entity_types = result.deleted_orphan_entity_types,

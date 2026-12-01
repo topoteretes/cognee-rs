@@ -19,6 +19,8 @@ public final class DeleteResult {
     public int deletedData() { return root.path("deleted_data").asInt(); }
     public int deletedDatasets() { return root.path("deleted_datasets").asInt(); }
     public int deletedGraphNodes() { return root.path("deleted_graph_nodes").asInt(); }
+    /** Distinct graph edges the delete removed (Python's receipt {@code deleted_edges}). */
+    public int deletedGraphEdges() { return root.path("deleted_graph_edges").asInt(); }
     public int deletedVectorPoints() { return root.path("deleted_vector_points").asInt(); }
     public boolean prunedSessions() { return root.path("pruned_sessions").asBoolean(false); }
 

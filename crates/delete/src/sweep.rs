@@ -88,6 +88,13 @@ pub fn holding_run_id(pipeline_run_id: Uuid) -> Uuid {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepOutcome {
     pub graph_nodes_deleted: usize,
+    /// Distinct graph edges `(source, target, relationship)` the sweep
+    /// removed: those of the scope's rows no row outside it claims that leave
+    /// the graph — with a deleted endpoint, or directly because the scope held
+    /// their last per-document row. The run-sweep counterpart of
+    /// [`DeleteResult::deleted_graph_edges`](crate::DeleteResult::deleted_graph_edges).
+    #[serde(default)]
+    pub graph_edges_deleted: usize,
     pub vector_points_deleted: usize,
     pub provenance_nodes_deleted: usize,
     pub provenance_edges_deleted: usize,
@@ -388,6 +395,7 @@ impl RunSweeper {
         outcome
             .warnings
             .extend(crate::delete_unowned_edges(Some(&self.graph_db), &edges, &nodes).await?);
+        outcome.graph_edges_deleted = crate::graph_edge_count(&edges);
 
         let (vector_points, vector_warnings) =
             delete_vector_artifacts(Some(&self.vector_db), &nodes, &edges, &edge_type_ids).await?;

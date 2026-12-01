@@ -398,6 +398,7 @@ impl RunContext<'_> {
             dataset_id = %self.dataset_id,
             pipeline_run_id = %pipeline_run_id,
             graph_nodes_deleted = outcome.graph_nodes_deleted,
+            graph_edges_deleted = outcome.graph_edges_deleted,
             vector_points_deleted = outcome.vector_points_deleted,
             provenance_nodes_deleted = outcome.provenance_nodes_deleted,
             provenance_edges_deleted = outcome.provenance_edges_deleted,

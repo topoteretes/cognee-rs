@@ -220,13 +220,19 @@ async fn deleting_a_dataset_drops_only_its_store() {
     fx.cognify(b, vec![file_b], graph_response("Bob", "Globex"))
         .await;
 
+    let request = DeleteRequest {
+        scope: DeleteScope::DatasetById { dataset_id: a },
+        mode: DeleteMode::Hard,
+        memory_only: false,
+    };
+    let preview = fx
+        .delete_service()
+        .preview(&request)
+        .await
+        .expect("preview dataset a");
     let result = fx
         .delete_service()
-        .execute(&DeleteRequest {
-            scope: DeleteScope::DatasetById { dataset_id: a },
-            mode: DeleteMode::Hard,
-            memory_only: false,
-        })
+        .execute(&request)
         .await
         .expect("delete dataset a");
     assert_eq!(result.deleted_datasets, 1);
@@ -234,6 +240,11 @@ async fn deleting_a_dataset_drops_only_its_store() {
         result.deleted_graph_nodes > 0,
         "the ledger sizes the report"
     );
+    assert!(
+        result.deleted_graph_edges > 0,
+        "the ledger sizes the edges too"
+    );
+    assert_eq!(preview.graph_edges_to_delete, result.deleted_graph_edges);
 
     assert_eq!(fx.stores.graph_datasets(), vec![b], "a's store is gone");
     assert!(fx.names(b).await.contains("bob"));
@@ -249,18 +260,28 @@ async fn deleting_an_item_cleans_its_dataset_store() {
         .await;
     assert!(fx.names(a).await.contains("alice"));
 
-    fx.delete_service()
-        .execute(&DeleteRequest {
-            scope: DeleteScope::DataInDataset {
-                data_id: file.id,
-                dataset_id: a,
-                delete_dataset_if_empty: false,
-            },
-            mode: DeleteMode::Hard,
-            memory_only: false,
-        })
+    let request = DeleteRequest {
+        scope: DeleteScope::DataInDataset {
+            data_id: file.id,
+            dataset_id: a,
+            delete_dataset_if_empty: false,
+        },
+        mode: DeleteMode::Hard,
+        memory_only: false,
+    };
+    let preview = fx
+        .delete_service()
+        .preview(&request)
+        .await
+        .expect("preview the item");
+    let result = fx
+        .delete_service()
+        .execute(&request)
         .await
         .expect("delete the item");
+    // The item's edges leave its dataset's own graph (SDK-1565).
+    assert!(result.deleted_graph_edges > 0);
+    assert_eq!(preview.graph_edges_to_delete, result.deleted_graph_edges);
     let left = fx.names(a).await;
     assert!(
         !left.contains("alice") && !left.contains("acme"),
