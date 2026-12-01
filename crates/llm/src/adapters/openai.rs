@@ -216,8 +216,14 @@ enum JsonSchemaSupport {
     /// has to be *coordinated* — see [`JsonSchemaMemo::try_begin_probe`].
     #[default]
     Unknown,
-    /// Strict constrained decoding, observed to work: send the
+    /// Strict constrained decoding, observed to be **accepted**: send the
     /// strict-transformed schema with `"strict": true`.
+    ///
+    /// Recorded on any 2xx answer to the strict request, usable or not. What
+    /// the ladder tracks is whether the endpoint takes the request *shape*; a
+    /// truncated, empty or invalid answer is about that one generation, and
+    /// leaving the level undiscovered over it would make every call parked
+    /// behind the probe (see [`MemoState::probing`]) re-probe one at a time.
     Strict,
     /// `strict` was refused and the demoted rung has not been tried yet.
     ///
@@ -228,9 +234,10 @@ enum JsonSchemaSupport {
     /// so a concurrent caller arriving in that window would see a settled state,
     /// decide it needed no reservation, and send a duplicate non-strict probe.
     NonStrictPending,
-    /// `strict` was refused. Send the same `response_format: json_schema`
-    /// envelope without it, carrying the shallow schema the tool-calling path
-    /// uses.
+    /// `strict` was refused, and the non-strict envelope was accepted (any
+    /// 2xx, as for [`Self::Strict`]). Send the same `response_format:
+    /// json_schema` envelope without `strict`, carrying the shallow schema the
+    /// tool-calling path uses.
     ///
     /// Both knobs move together on purpose. The only MEASURED evidence about
     /// this endpoint class is Baseten's, where the recursive all-required
@@ -292,19 +299,30 @@ struct JsonSchemaMemo {
 #[derive(Debug, Default)]
 struct MemoState {
     levels: HashMap<u64, JsonSchemaSupport>,
-    /// Fingerprints whose probe is on the wire right now.
+    /// Fingerprints whose probe is on the wire right now, each with a receiver
+    /// that resolves when that probe ends.
     ///
     /// Without this the "one probe per schema" above is only true of a serial
     /// caller. Cognify extracts chunks concurrently through one shared adapter
     /// with one shared schema, so every task in the first wave would read
     /// `Unknown`, and a refusing endpoint would take a burst of rejections —
     /// two per task, since each would also walk its own ladder — instead of one.
-    /// A task that finds a probe already in flight skips the mode for that call
-    /// and goes straight to the cascade, which is where it would have ended up
-    /// anyway if the probe fails. The cost when the probe *succeeds* is that the
-    /// first wave misses constrained decoding once; every later call has the
-    /// answer.
-    probing: std::collections::HashSet<u64>,
+    ///
+    /// A task that finds a probe already in flight **waits for it** and then
+    /// re-decides from what the probe recorded. It used to skip the mode and go
+    /// straight to the cascade, on the theory that the cascade is where it would
+    /// end up anyway if the probe failed, and that the only cost of a
+    /// *succeeding* probe was the first wave missing constrained decoding once.
+    /// That holds only where the cascade works. An endpoint that accepts
+    /// `json_schema` and refuses every cascade shape — LM Studio answers a
+    /// forced `tool_choice` and `json_object` with 400s (cognee-rs#510) — failed
+    /// every call that arrived during the probe, though the probe succeeded.
+    ///
+    /// The receiver never carries a value: the sender lives in the owner's
+    /// [`ProbeGuard`], so the probe ending *is* the sender being dropped, on
+    /// every exit path including a panic or a cancelled future. A waiter
+    /// therefore cannot be left hanging by an owner that forgot to signal.
+    probing: HashMap<u64, tokio::sync::watch::Receiver<()>>,
 }
 
 /// What a caller should do for one rung of the ladder, decided atomically.
@@ -315,8 +333,10 @@ enum RungDecision {
         strict: bool,
         guard: Option<ProbeGuard>,
     },
-    /// Another call is discovering this schema — use the cascade for this one.
-    Deferred,
+    /// Another call is discovering this schema. The receiver resolves (with a
+    /// `RecvError`, since nothing is ever sent) when that probe ends, after
+    /// which the caller asks again.
+    Deferred(tokio::sync::watch::Receiver<()>),
     /// The endpoint has refused constrained decoding for this schema.
     Unsupported,
 }
@@ -328,9 +348,15 @@ enum RungDecision {
 /// caller is cancelled. Any one of them leaking the reservation would disable
 /// constrained decoding for that schema for the life of the process, with
 /// nothing recorded to explain why.
+///
+/// It also owns the sender half of the probe's completion channel. `Drop::drop`
+/// below removes the reservation first, and the sender is dropped right after
+/// it, so a waiter woken by that drop always finds the reservation gone and the
+/// probe's outcome (if any) already recorded.
 struct ProbeGuard {
     memo: Arc<JsonSchemaMemo>,
     fingerprint: u64,
+    _done: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for ProbeGuard {
@@ -387,12 +413,15 @@ impl JsonSchemaMemo {
         }
         let mut guard = None;
         if level.is_discovering() && !holding {
-            if !state.probing.insert(fingerprint) {
-                return RungDecision::Deferred;
+            if let Some(done) = state.probing.get(&fingerprint) {
+                return RungDecision::Deferred(done.clone());
             }
+            let (done_tx, done_rx) = tokio::sync::watch::channel(());
+            state.probing.insert(fingerprint, done_rx);
             guard = Some(ProbeGuard {
                 memo: Arc::clone(self),
                 fingerprint,
+                _done: done_tx,
             });
         }
         RungDecision::Send {
@@ -2618,6 +2647,14 @@ impl OpenAIAdapter {
             // The discovery reservation, taken lazily at the top of each rung
             // and released by `Drop` on every exit from this block.
             let mut probe_guard: Option<ProbeGuard> = None;
+            // Whether this call has already sat out one probe by another call.
+            // It waits for at most one: if that probe ended without recording
+            // anything (a network error, a deadline, a cancelled owner), the
+            // first caller back takes the reservation, and queueing behind
+            // *that* as well would turn a wave of concurrent calls into a chain
+            // of serial generations. The second deferral takes the cascade,
+            // which is what every deferral did before cognee-rs#510.
+            let mut waited_for_probe = false;
             // A schema whose root is not an object cannot go in a
             // `response_format.json_schema` at all — OpenAI and the compatible
             // servers require an object root. Two HTTP routes ask for a bare
@@ -2671,12 +2708,49 @@ impl OpenAIAdapter {
                             }
                             strict
                         }
-                        RungDecision::Deferred => {
+                        RungDecision::Deferred(mut probe_done) => {
+                            if waited_for_probe {
+                                debug!(
+                                    "another call is probing constrained decoding for this \
+                                     schema and this call already waited for one probe; \
+                                     using the cascade for this one",
+                                );
+                                break 'levels;
+                            }
+                            waited_for_probe = true;
                             debug!(
                                 "another call is probing constrained decoding for this \
-                                 schema; using the cascade for this one",
+                                 schema; waiting for its outcome",
                             );
-                            break 'levels;
+                            // Nothing is ever sent, so this resolves only when the
+                            // owner's guard drops the sender: `Err` is the signal.
+                            let probe_ended = probe_done.changed();
+                            match call_deadline {
+                                // The wait counts against this call's own budget,
+                                // like any other wait inside it. Running out takes
+                                // the cascade, whose head-of-attempt budget check
+                                // then reports the timeout.
+                                Some(deadline) => {
+                                    if tokio::time::timeout_at(
+                                        tokio::time::Instant::from_std(deadline),
+                                        probe_ended,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        debug!(
+                                            "call deadline reached while waiting for another \
+                                             call's constrained-decoding probe; using the \
+                                             cascade",
+                                        );
+                                        break 'levels;
+                                    }
+                                }
+                                None => {
+                                    let _ = probe_ended.await;
+                                }
+                            }
+                            continue 'levels;
                         }
                         RungDecision::Unsupported => {
                             debug!(
@@ -2771,6 +2845,22 @@ impl OpenAIAdapter {
                             .await
                         {
                             Ok(response) => {
+                                // The endpoint accepted the request shape, which is
+                                // all the ladder tracks — record it before looking at
+                                // the answer, so that an unusable one (truncated,
+                                // empty, refused, invalid) still settles the level
+                                // and releases every call waiting on this probe to
+                                // send the same shape concurrently. See
+                                // [`JsonSchemaSupport::Strict`]. A no-op on a rung
+                                // already recorded.
+                                self.json_schema_memo.record(
+                                    fingerprint,
+                                    if strict {
+                                        JsonSchemaSupport::Strict
+                                    } else {
+                                        JsonSchemaSupport::NonStrict
+                                    },
+                                );
                                 let choice = response.choices.first().ok_or_else(|| {
                                     LlmError::InvalidResponse(
                                         "No choices in constrained-decoding response".to_string(),
@@ -2842,18 +2932,6 @@ impl OpenAIAdapter {
                                             );
                                             break 'levels;
                                         }
-                                        // Record what the endpoint just accepted, so
-                                        // the next call skips the probe reservation
-                                        // and sends this rung straight away. A
-                                        // no-op on a rung already recorded.
-                                        self.json_schema_memo.record(
-                                            fingerprint,
-                                            if strict {
-                                                JsonSchemaSupport::Strict
-                                            } else {
-                                                JsonSchemaSupport::NonStrict
-                                            },
-                                        );
                                         return Ok(parsed);
                                     }
                                     Err(_) => {
@@ -4127,6 +4205,80 @@ mod tests {
     )]
     use super::*;
 
+    #[tokio::test]
+    async fn a_deferred_caller_is_woken_when_the_probe_ends_and_sees_its_outcome() {
+        // cognee-rs#510: a caller deferred behind a probe waits for it instead of
+        // taking the cascade. The wake-up is the owner's guard dropping the
+        // channel's sender, and by then the reservation must already be gone and
+        // the outcome recorded, or the woken caller would just be deferred again.
+        let memo = Arc::new(JsonSchemaMemo::default());
+        let RungDecision::Send {
+            guard: Some(guard), ..
+        } = memo.begin_rung(7, false)
+        else {
+            panic!("the first caller takes the reservation");
+        };
+        let RungDecision::Deferred(mut done) = memo.begin_rung(7, false) else {
+            panic!("a second caller is deferred while the probe is held");
+        };
+
+        let waiter = {
+            let memo = Arc::clone(&memo);
+            tokio::spawn(async move {
+                // Resolves with `Err` — nothing is ever sent, only dropped.
+                assert!(done.changed().await.is_err());
+                memo.begin_rung(7, false)
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must block while the probe runs"
+        );
+
+        memo.record(7, JsonSchemaSupport::Strict);
+        drop(guard);
+        match waiter.await.unwrap() {
+            RungDecision::Send { strict, guard } => {
+                assert!(strict);
+                assert!(guard.is_none(), "a settled level needs no reservation");
+            }
+            _ => panic!("the woken caller sends the recorded rung"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_owner_that_unwinds_still_wakes_its_waiters() {
+        // The owner can leave by a panic or a dropped future. The guard is the
+        // only signal, so a waiter must wake on those paths too — and, with
+        // nothing recorded, be offered the reservation itself.
+        let memo = Arc::new(JsonSchemaMemo::default());
+        let owner = {
+            let memo = Arc::clone(&memo);
+            tokio::spawn(async move {
+                let _held = memo.begin_rung(9, false);
+                std::future::pending::<()>().await;
+            })
+        };
+        // Let the owner take the reservation.
+        while memo.lock().probing.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let RungDecision::Deferred(mut done) = memo.begin_rung(9, false) else {
+            panic!("deferred while the owner holds the probe");
+        };
+        owner.abort();
+        let _ = owner.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), done.changed())
+            .await
+            .expect("cancelling the owner wakes the waiter")
+            .expect_err("nothing is ever sent on the channel");
+        assert!(matches!(
+            memo.begin_rung(9, false),
+            RungDecision::Send { guard: Some(_), .. }
+        ));
+    }
+
     #[test]
     fn begin_rung_reserves_discovery_and_lets_settled_levels_through() {
         let memo = Arc::new(JsonSchemaMemo::default());
@@ -4141,13 +4293,19 @@ mod tests {
             }
             _ => panic!("expected Send"),
         };
-        assert!(matches!(memo.begin_rung(1, false), RungDecision::Deferred));
+        assert!(matches!(
+            memo.begin_rung(1, false),
+            RungDecision::Deferred(_)
+        ));
 
         // The owner stays in while it walks the ladder: the demotion moves the
         // level to another *discovering* state, and `holding` keeps it from
         // contending with its own reservation.
         memo.record(1, JsonSchemaSupport::NonStrictPending);
-        assert!(matches!(memo.begin_rung(1, false), RungDecision::Deferred));
+        assert!(matches!(
+            memo.begin_rung(1, false),
+            RungDecision::Deferred(_)
+        ));
         match memo.begin_rung(1, true) {
             RungDecision::Send { strict, guard } => {
                 assert!(!strict, "the demoted rung is non-strict");

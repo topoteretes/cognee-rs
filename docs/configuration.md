@@ -687,10 +687,12 @@ This is safe on a mixed fleet because the mode demotes rather than failing:
 
 Only an outright refusal of the request *shape* moves that ladder — HTTP 501, or
 an HTTP 400 whose body names `response_format` / `json_schema` / `schema` /
-`strict`. A rate limit, any **other** 5xx, a network error, a model refusal, a
-bad answer, and a 400 about something else (an oversized prompt, say) all leave
-the memo untouched. That last exclusion matters more than it looks: the memo is
-monotonic and lives for the whole process, so demoting on an unrelated 400 would
+`strict`. A rate limit, any **other** 5xx, a network error, and a 400 about
+something else (an oversized prompt, say) all leave the memo untouched; a model
+refusal or a bad answer arrives as a 2xx, so it records the shape as accepted
+and never demotes it. The unrelated-400 exclusion matters more than it looks:
+the memo is monotonic and lives for the whole process, so demoting on an
+unrelated 400 would
 strip constrained decoding from every *later* extraction in a long-lived server,
 including the ones that would have succeeded. The trade is that a server which
 refuses the shape without naming it is re-probed on each call rather than once —
@@ -700,11 +702,19 @@ needs no prose matching.
 Both statuses are terminal in the transport layer, so the probe costs one request
 rather than a retry ladder, and discovery is single-flighted per schema: a wave
 of concurrent extractions sharing one schema costs one rejection, not one per
-task. Calls arriving while a probe is in flight use the cascade for that call.
-Single-flighting covers the cold start and every rung after a demotion; what it
-cannot cover is an endpoint that *stops* accepting a shape it had already
-accepted (an Azure api-version rollover, a gateway upgrade), because there is no
-way to learn that except by sending. Every call in flight at that moment pays one
+task. Calls arriving while a probe is in flight wait for it and then send
+whatever it established: the accepted rung, or the cascade if it was refused.
+They used to take the cascade at once, which failed every one of them on an
+endpoint that accepts `json_schema` but refuses the cascade's shapes — LM Studio
+answers a forced `tool_choice` and `json_object` with 400s. Any 2xx to a
+constrained request counts as acceptance, usable answer or not, so the wave is
+released to run concurrently as soon as the probe answers. A call waits for at
+most one probe and never past its own `LLM_REQUEST_DEADLINE_SECONDS`; past
+either, it takes the cascade as before. Single-flighting covers the cold start
+and every rung after a demotion; what it cannot cover is an endpoint that
+*stops* accepting a shape it had already accepted (an Azure api-version
+rollover, a gateway upgrade), because there is no way to learn that except by
+sending. Every call in flight at that moment pays one
 rejection; from the demotion onwards the ladder is coordinated again.
 
 A schema whose root is not an object never enters the mode at all — a
