@@ -82,18 +82,22 @@ impl DatasetRef {
 /// What to forget.
 #[derive(Debug, Clone)]
 pub enum ForgetTarget {
-    /// Delete a single data item from a specific dataset.
+    /// Delete a single data item from a specific dataset. No other row's
+    /// pipeline stamps change, except that deleting a code repository from a
+    /// dataset that survives marks the dataset's other repositories for
+    /// rebuild by the next cognify (Python `datasets.delete_data`).
     Item { data_id: Uuid, dataset: DatasetRef },
     /// Delete an entire dataset (by name or UUID).
     Dataset { dataset: DatasetRef },
     /// Delete the owner's datasets in the caller's tenant, one after another
     /// by id, stopping at the first failure (Python `datasets.delete_all`).
     All,
-    /// Wipe graph+vector for a dataset, keep files + Data/Dataset rows,
-    /// reset cognify pipeline status only. Mirrors Python's
-    /// `dataset_memory_only` forget target.
+    /// Wipe graph+vector for a dataset, keep files + Data/Dataset rows, and
+    /// remove every pipeline's stamp for the dataset from its rows. Mirrors
+    /// Python's `dataset_memory_only` forget target.
     DatasetMemoryOnly { dataset: DatasetRef },
-    /// Same, for a single data item.
+    /// Same, for a single data item, which loses only its `indexing_pipeline`
+    /// and `cognify_pipeline` stamps (Python's `data_item_memory_only`).
     DataItemMemoryOnly { data_id: Uuid, dataset: DatasetRef },
 }
 

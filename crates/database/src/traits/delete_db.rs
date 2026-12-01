@@ -151,6 +151,17 @@ pub trait DeleteDb: Send + Sync {
         dataset_id: Uuid,
     ) -> Result<(), DatabaseError>;
 
+    /// Clear the named pipelines' entries for `dataset_id` from a single Data
+    /// record's `pipeline_status`, keeping every other entry (Python
+    /// `reset_data_pipeline_status(data_id, dataset_id, pipeline_names=...)`).
+    /// A missing row is a no-op. Returns whether the row changed.
+    async fn reset_data_pipeline_status(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        pipeline_names: &[&str],
+    ) -> Result<bool, DatabaseError>;
+
     /// Remove the `provenance_edge_evidence` rows of a dataset, or of one data
     /// item in it. The rows have no foreign key, so the memory-only forget
     /// (which keeps the `Data` rows) sweeps them explicitly. Returns the
@@ -456,6 +467,15 @@ impl DeleteDb for DatabaseConnection {
         dataset_id: Uuid,
     ) -> Result<(), DatabaseError> {
         data::clear_cognify_pipeline_status_for_data(self, data_id, dataset_id).await
+    }
+
+    async fn reset_data_pipeline_status(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        pipeline_names: &[&str],
+    ) -> Result<bool, DatabaseError> {
+        data::clear_pipeline_status_for_data(self, data_id, dataset_id, pipeline_names).await
     }
 
     // ------------------------------------------------------------------

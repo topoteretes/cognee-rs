@@ -24,8 +24,9 @@
 //!   [`refresh_dataset_code_graph`]): the dataset's other repositories are
 //!   rebuilt with the new ones, up to
 //!   [`CLUSTER_INLINE_REBUILD_LIMIT`];
-//! - a delete ([`mark_dataset_code_repos_for_rebuild`]): the remaining
-//!   repositories are marked for the next cognify.
+//! - a data-item delete of a repository whose dataset survives
+//!   ([`mark_dataset_code_repos_for_rebuild`], called by `cognee-delete`):
+//!   the remaining repositories are marked for the next cognify.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -48,15 +49,7 @@ use uuid::Uuid;
 use crate::config::CognifyConfig;
 use crate::error::CognifyError;
 use crate::routing::{CognifyRoute, cognify_route_for};
-use crate::tasks::{
-    CODE_GRAPH_PIPELINE_NAME, CodeRepoLoadMode, CognifyInput, code_graph_ledger,
-    run_code_graph_pipeline,
-};
-
-/// The `pipeline_status` entries a built repository is stamped with, and a
-/// repository marked for rebuild loses (Python `pipeline_names=
-/// ("cognify_pipeline", "code_graph_pipeline")`).
-const REBUILD_PIPELINE_NAMES: &[&str] = &["cognify_pipeline", CODE_GRAPH_PIPELINE_NAME];
+use crate::tasks::{CodeRepoLoadMode, CognifyInput, code_graph_ledger, run_code_graph_pipeline};
 
 /// One member of a cluster snapshot, as a code graph pipeline run loads it
 /// ([`CodeRepoLoadMode::Member`]).
@@ -499,23 +492,13 @@ pub async fn refresh_dataset_code_graph(
 /// `code_graph_pipeline`) so the next `cognify()` rebuilds them. Python's
 /// `_mark_rows_for_rebuild`. A row that cannot be marked is logged: it costs
 /// only a stale cross-repository edge until the dataset is cognified.
+///
+/// A thin wrapper over
+/// [`cognee_delete::code_repo_rebuild::mark_code_repos_for_rebuild`], which
+/// the delete marks with too (this crate depends on `cognee-delete`, not the
+/// other way round).
 pub async fn mark_code_repos_for_rebuild(db: &dyn RelationalDb, dataset_id: Uuid, rows: &[Data]) {
-    for row in rows {
-        if let Err(error) = cognee_database::ProvenanceDb::clear_pipeline_status_for_data(
-            db,
-            row.id,
-            dataset_id,
-            REBUILD_PIPELINE_NAMES,
-        )
-        .await
-        {
-            warn!(
-                data_id = %row.id,
-                dataset_id = %dataset_id,
-                "Could not mark the code repository for re-extraction: {error}"
-            );
-        }
-    }
+    cognee_delete::code_repo_rebuild::mark_code_repos_for_rebuild(db, dataset_id, rows).await;
 }
 
 /// Mark the remaining repositories of a dataset for re-extraction after one
@@ -528,28 +511,26 @@ pub async fn mark_code_repos_for_rebuild(db: &dyn RelationalDb, dataset_id: Uuid
 /// `cognify()`: the survivors' completion stamps are dropped so cognify
 /// processes them again. Never fails: the delete has succeeded.
 ///
-/// This SDK's data-item delete already clears every row's `pipeline_status`
-/// entries for the dataset (`cognee-delete`), which covers this; the
-/// function is for callers that delete otherwise.
+/// `cognee-delete`'s data-item delete calls this itself
+/// ([`cognee_delete::code_repo_rebuild::mark_dataset_code_repos_for_rebuild`])
+/// when the deleted row was a code repository and its dataset survives, as
+/// Python's `datasets.delete_data` does; this wrapper is for callers that
+/// delete otherwise.
 pub async fn mark_dataset_code_repos_for_rebuild(db: &dyn RelationalDb, dataset_id: Uuid) {
-    let rows = match dataset_code_repo_rows(db, dataset_id).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            warn!(
-                "Could not mark the code repositories of dataset {dataset_id} for re-extraction \
-                 after a repository was deleted ({error}); cognify() the dataset to rebuild \
-                 their graph."
-            );
-            return;
-        }
-    };
-    mark_code_repos_for_rebuild(db, dataset_id, &rows).await;
-    if !rows.is_empty() {
-        info!(
-            "Marked {} code repositor{} of dataset {dataset_id} for re-extraction on the next \
-             cognify().",
-            rows.len(),
-            if rows.len() == 1 { "y" } else { "ies" }
+    cognee_delete::code_repo_rebuild::mark_dataset_code_repos_for_rebuild(db, dataset_id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    /// The delete's rebuild marking drops the stamps this crate writes.
+    #[test]
+    fn rebuild_marking_drops_the_stamps_a_built_repository_carries() {
+        assert_eq!(
+            cognee_delete::code_repo_rebuild::CODE_REPO_REBUILD_PIPELINE_NAMES,
+            [
+                crate::tasks::COGNIFY_PIPELINE_STAMP_NAME,
+                crate::tasks::CODE_GRAPH_PIPELINE_NAME
+            ]
         );
     }
 }

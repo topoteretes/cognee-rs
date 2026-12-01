@@ -13,6 +13,7 @@
 
 mod authorized;
 mod code_repo_cleanup;
+pub mod code_repo_rebuild;
 mod startup_recovery;
 mod sweep;
 
@@ -218,8 +219,9 @@ pub struct DeleteRequest {
     pub scope: DeleteScope,
     pub mode: DeleteMode,
     /// When true: delete graph + vector only; preserve relational rows and raw
-    /// files; force a cognify-only pipeline-status reset. Mirrors Python's
-    /// `*_memory_only` forget targets.
+    /// files; reset the pipeline stamps Python's `*_memory_only` forget
+    /// targets reset (a dataset: every pipeline's; one item: its
+    /// `indexing_pipeline` and `cognify_pipeline` stamps).
     #[serde(default)]
     pub memory_only: bool,
 }
@@ -252,6 +254,12 @@ pub struct DeleteResult {
     pub deleted_orphan_entity_types: usize,
     pub deleted_orphan_edge_types: usize,
     pub deleted_pipeline_runs: usize,
+    /// Data rows whose `pipeline_status` the delete changed: the rows of a
+    /// deleted (or memory-only forgotten) dataset, the item of a memory-only
+    /// item forget, and the surviving code repositories a data-item delete
+    /// of a code repository marked for rebuild
+    /// ([`code_repo_rebuild::mark_dataset_code_repos_for_rebuild`]). A plain
+    /// data-item delete of any other row changes no other row's stamps.
     pub cleared_pipeline_statuses: usize,
     pub deleted_search_queries: usize,
     pub pruned_sessions: bool,
@@ -838,7 +846,7 @@ impl DeleteService {
         let mut cleared_pipeline_statuses = 0usize;
 
         // ------------------------------------------------------------------
-        // Memory-only path: wipe graph+vector, reset only cognify pipeline,
+        // Memory-only path: wipe graph+vector, reset the pipeline stamps,
         // preserve relational rows and files.
         // ------------------------------------------------------------------
         if request.memory_only {
@@ -871,32 +879,10 @@ impl DeleteService {
             // what lets a re-add be cognified again.
         }
 
-        // For data-scoped deletion, clear pipeline_status for each affected
-        // dataset (the data item's pipeline_status entries keyed by dataset_id).
-        if request.scope.is_data_item() {
-            // Collect unique dataset IDs from links_to_detach (that are NOT in
-            // datasets_to_delete, which were already handled above).
-            let already_handled: HashSet<Uuid> =
-                targets.datasets_to_delete.iter().map(|d| d.id).collect();
-            let mut affected_dataset_ids: HashSet<Uuid> = HashSet::new();
-            for (dataset_id, _) in &targets.links_to_detach {
-                if !already_handled.contains(dataset_id) {
-                    affected_dataset_ids.insert(*dataset_id);
-                }
-            }
-            for dataset_id in affected_dataset_ids {
-                let count = self
-                    .database
-                    .clear_pipeline_status_for_dataset(dataset_id)
-                    .await
-                    .map_err(|error| {
-                        DeleteError::Runtime(format!(
-                            "Failed to clear pipeline_status for dataset {dataset_id}: {error}"
-                        ))
-                    })?;
-                cleared_pipeline_statuses += count;
-            }
-        }
+        // A data-item delete clears no other row's stamps: the deleted row
+        // goes with its own, and only a deleted code repository's surviving
+        // siblings are marked for rebuild (after phase 2, below). Python's
+        // `datasets.delete_data` touches no other row either.
 
         // ------------------------------------------------------------------
         // Phase 1: Graph/vector cleanup (before relational provenance is gone)
@@ -1114,11 +1100,37 @@ impl DeleteService {
         );
 
         // ------------------------------------------------------------------
+        // Phase 2a: code-repository rebuild marking
+        // ------------------------------------------------------------------
+        // A dataset's code repositories are extracted together, so the ones
+        // that remain still describe a deleted one: drop their
+        // `cognify_pipeline` and `code_graph_pipeline` stamps so the next
+        // cognify() of the dataset rebuilds them. Only for a data-item delete
+        // of a code repository whose dataset survives (Python
+        // `datasets.delete_data`: `if not dataset_deleted and was_code_repo`).
+        // Runs after the rows are gone, so the survivors are what is read.
+        if request.scope.is_data_item() {
+            let deleted: HashSet<Uuid> = targets.datasets_to_delete.iter().map(|d| d.id).collect();
+            for dataset_id in code_repo_links
+                .datasets
+                .iter()
+                .filter(|dataset_id| !deleted.contains(dataset_id))
+            {
+                cleared_pipeline_statuses +=
+                    code_repo_rebuild::mark_dataset_code_repos_for_rebuild(
+                        self.database.as_ref(),
+                        *dataset_id,
+                    )
+                    .await;
+            }
+        }
+
+        // ------------------------------------------------------------------
         // Phase 2b: code-repository working copies (best effort, logged)
         // ------------------------------------------------------------------
         // `.enola-<dataset_id>` snapshots of the detached pairs, and cognee
         // clones no row references any more (see `code_repo_cleanup`).
-        self.cleanup_code_repos(code_repo_links).await;
+        self.cleanup_code_repos(code_repo_links.links).await;
 
         // ------------------------------------------------------------------
         // Phase 3: Hard-mode orphan sweep (degree-one Entity/EntityType nodes)
@@ -1341,33 +1353,39 @@ impl DeleteService {
         //
         // The dataset and data-item variants differ exactly as Python does:
         //
-        // * Dataset variant (Python `_forget_dataset_memory`, forget.py:271-289):
-        //   on every Data record linked to the dataset, remove the dataset_id
-        //   entry from EVERY pipeline in `pipeline_status` (Python loops over
-        //   `list(pipeline_status.keys())`), then reset the dataset-level
-        //   *run* status for `cognify_pipeline` only.
+        // * Dataset variant (Python `_forget_dataset_memory`): on every Data
+        //   record of the dataset, remove the dataset_id entry from EVERY
+        //   pipeline in `pipeline_status` (Python loops over
+        //   `list(pipeline_status.keys())`). No `INITIATED` reset row (Python
+        //   `dc0b4ad6a`).
         //
-        // * Data-item variant (Python `_forget_data_memory`, forget.py:331-351):
-        //   remove only the `cognify_pipeline` entry for `(data_id, dataset_id)`
-        //   on that single Data record; NO dataset-level run-status reset.
+        // * Data-item variant (Python `_forget_data_memory`): on that single
+        //   Data record, remove the `indexing_pipeline` and `cognify_pipeline`
+        //   entries for the dataset; the add stamp and every other pipeline's
+        //   (`code_graph_pipeline` included) are kept. No code-repository
+        //   rebuild marking: Python's memory-only forget does none.
+        let mut cleared_pipeline_statuses = 0usize;
         if request.scope.is_data_item() {
-            // Data-item: surgically clear cognify status for the single data
-            // record in each affected (dataset_id, data_id) pair.
             for (dataset_id, data_id) in &targets.links_to_detach {
-                self.database
-                    .clear_cognify_pipeline_status_for_data(*data_id, *dataset_id)
+                let changed = self
+                    .database
+                    .reset_data_pipeline_status(
+                        *data_id,
+                        *dataset_id,
+                        code_repo_rebuild::DATA_MEMORY_RESET_PIPELINE_NAMES,
+                    )
                     .await
                     .map_err(|e| {
                         DeleteError::Runtime(format!(
-                            "Failed to clear cognify pipeline_status for data {data_id} in dataset {dataset_id}: {e}"
+                            "Failed to reset pipeline_status for data {data_id} in dataset {dataset_id}: {e}"
                         ))
                     })?;
+                cleared_pipeline_statuses += usize::from(changed);
             }
         } else {
-            // Dataset (and All): mirror Python's per-record all-pipeline key
-            // removal. No `INITIATED` reset row (Python `dc0b4ad6a`).
             for dataset in &targets.datasets_to_delete {
-                self.database
+                cleared_pipeline_statuses += self
+                    .database
                     .clear_pipeline_status_for_dataset(dataset.id)
                     .await
                     .map_err(|e| {
@@ -1399,7 +1417,7 @@ impl DeleteService {
             deleted_orphan_entity_types: 0,
             deleted_orphan_edge_types: 0,
             deleted_pipeline_runs: 0,
-            cleared_pipeline_statuses: 0,
+            cleared_pipeline_statuses,
             deleted_search_queries: 0,
             pruned_sessions: false,
             warnings,
