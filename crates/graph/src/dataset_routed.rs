@@ -121,6 +121,10 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
         self.engine().await?.add_nodes_raw(nodes).await
     }
 
+    async fn replace_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()> {
+        self.engine().await?.replace_nodes_raw(nodes).await
+    }
+
     async fn delete_node(&self, node_id: &str) -> GraphDBResult<()> {
         self.engine().await?.delete_node(node_id).await
     }

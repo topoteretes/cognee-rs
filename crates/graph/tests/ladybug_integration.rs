@@ -78,6 +78,7 @@ ladybug_test!(test_node_truth_state_round_trip);
 ladybug_test!(test_node_truth_state_missing_and_invalid);
 ladybug_test!(test_node_truth_state_preserves_other_properties);
 ladybug_test!(test_update_node_property_preserves_edges_and_siblings);
+ladybug_test!(test_replace_nodes_overwrites);
 ladybug_test!(test_node_feedback_weight_round_trip);
 ladybug_test!(test_node_feedback_weight_preserves_edges_and_siblings);
 ladybug_test!(test_edge_feedback_weight_round_trip);

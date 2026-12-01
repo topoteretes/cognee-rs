@@ -262,6 +262,26 @@ pub trait GraphDBTrait: Send + Sync {
     /// Prefer [`GraphDBTraitExt::add_nodes`] for typed access.
     async fn add_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()>;
 
+    /// Add multiple nodes, storing every node that already exists exactly as
+    /// given (type-erased). Prefer [`GraphDBTraitExt::replace_nodes`] for
+    /// typed access.
+    ///
+    /// The force path of [`Self::add_nodes_raw`], Python's
+    /// `add_nodes(replace=True)` / `add_data_points(replace_nodes=True)`. An
+    /// adapter may keep a stored node whose incoming copy differs only in what
+    /// it treats as non-content: the Postgres adapter keeps an `Entity`'s first
+    /// non-empty `description` across runs (SDK-1694 F1). A caller that changes
+    /// such a property on purpose (an edited or merged description) writes
+    /// through this method instead.
+    ///
+    /// The default forwards to [`Self::add_nodes_raw`], which is right for an
+    /// adapter whose node writes always replace. A wrapper that forwards
+    /// `add_nodes_raw` to an inner adapter must forward this one too, or the
+    /// force path reaches the inner adapter's comparing write.
+    async fn replace_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()> {
+        self.add_nodes_raw(nodes).await
+    }
+
     /// Delete a node by ID.
     ///
     async fn delete_node(&self, node_id: &str) -> GraphDBResult<()>;
@@ -1287,6 +1307,19 @@ pub trait GraphDBTraitExt: GraphDBTrait {
                 crate::GraphDBError::QueryError(format!("Failed to serialize nodes: {e}"))
             })?;
         self.add_nodes_raw(values).await
+    }
+
+    /// Add multiple nodes, storing every node that already exists exactly as
+    /// given — see [`GraphDBTrait::replace_nodes_raw`].
+    async fn replace_nodes<T: Serialize + Sync>(&self, nodes: &[&T]) -> GraphDBResult<()> {
+        let values: Vec<Value> = nodes
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                crate::GraphDBError::QueryError(format!("Failed to serialize nodes: {e}"))
+            })?;
+        self.replace_nodes_raw(values).await
     }
 }
 

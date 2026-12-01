@@ -120,6 +120,94 @@ const SEMI_JOIN_MIN_SEEDS: usize = 64;
 /// Only these column names may appear in dynamic WHERE clauses to prevent SQL injection.
 const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 
+/// `$properties` (a `jsonb` expression) without what [`NODE_UPSERT_KEEPING`]
+/// leaves out when it decides whether a stored node differs from the incoming
+/// one, which depends on the incoming type.
+///
+/// Python `postgres_demo/adapter.py` `_UNCOMPARED_NODE_PROPERTIES` (SDK-651,
+/// `c3f6e0e77`), name for name: the write timestamps and the `source_*`
+/// stamps say when and by which run a node was written, not what it is, so
+/// they differ on every write of the same node; an `Entity` is described again
+/// by every document that mentions it, so its `description` and `relations`
+/// are left out for that type only. On any other type those two are content.
+/// Rust's `Entity` has no `relations` field; it is listed so a raw node that
+/// carries one is compared as Python compares it.
+///
+/// On an `Entity` this also leaves out three properties Python's stored node
+/// does not have, so the comparison sees what Python's sees:
+///
+/// - `metadata.chunk_id` and `metadata.original_node_id`, the chunk that
+///   extracted this copy and the extractor's own node id. Every document's
+///   copy has its own, so comparing them would rewrite the entity on every
+///   run and the rule would never keep a description;
+/// - `is_a`, the primary type. Python stores it only as an `is_a` edge, which
+///   a later run adds next to the earlier one without touching the node;
+///   here the node keeps the type it was first written with, its first
+///   declared type, and the later type is an `is_a` edge, as in one run
+///   (SDK-1694 D1, O6).
+macro_rules! comparable_node_properties {
+    ($properties:literal) => {
+        concat!(
+            "CASE WHEN EXCLUDED.type = 'Entity' \
+                  THEN (",
+            $properties,
+            " - ARRAY['created_at', 'updated_at', \
+                         'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
+                         'source_content_hash', 'description', 'relations', 'is_a']) \
+                       #- '{metadata,chunk_id}' #- '{metadata,original_node_id}' \
+                  ELSE ",
+            $properties,
+            " - ARRAY['created_at', 'updated_at', \
+                         'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
+                         'source_content_hash'] \
+             END"
+        )
+    };
+}
+
+/// The node upsert, through `ON CONFLICT (id) DO UPDATE SET`. Every column
+/// travels as one array parameter (see [`PgGraphAdapter::upsert_nodes`]).
+macro_rules! node_upsert {
+    () => {
+        "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
+             SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], \
+                                  $5::text[]::timestamptz[], $6::text[]::timestamptz[]) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, type = EXCLUDED.type, \
+               properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP"
+    };
+}
+
+/// [`GraphDBTrait::add_nodes_raw`]'s upsert: a stored node is rewritten only
+/// when the incoming one differs from it in its name, its type, or a property
+/// [`comparable_node_properties`] does not leave out — or when the stored node
+/// is an `Entity` whose `description` is empty (missing, JSON `null` or `""`)
+/// and the incoming one's is not. Otherwise the stored row is kept whole, its
+/// `updated_at` column included.
+///
+/// Python `_ONLY_CHANGED_NODES` (SDK-651, `c3f6e0e77`), clause for clause, over
+/// Rust's node shape (see [`comparable_node_properties`]). So a
+/// node many documents share keeps the description, the timestamps and the
+/// source stamps it was first written with, across runs; within one run the
+/// ordered writer already makes the first block win (SDK-1694 D5). A rewrite
+/// stores the incoming properties whole, description included. Only the empty
+/// string counts as empty: a description of spaces is a real one, as in Python.
+const NODE_UPSERT_KEEPING: &str = concat!(
+    node_upsert!(),
+    " WHERE (graph_node.name, graph_node.type) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.type) \
+        OR (",
+    comparable_node_properties!("graph_node.properties"),
+    ") IS DISTINCT FROM (",
+    comparable_node_properties!("EXCLUDED.properties"),
+    ") \
+        OR (EXCLUDED.type = 'Entity' \
+            AND COALESCE(graph_node.properties -> 'description', 'null') IN ('null', '\"\"') \
+            AND COALESCE(EXCLUDED.properties -> 'description', 'null') NOT IN ('null', '\"\"'))"
+);
+
+/// [`GraphDBTrait::replace_nodes_raw`]'s upsert: every stored node is
+/// rewritten with the incoming one (Python `add_nodes(replace=True)`).
+const NODE_UPSERT_REPLACING: &str = node_upsert!();
+
 // ---------------------------------------------------------------------------
 // Table / column identifiers for sea_query
 // ---------------------------------------------------------------------------
@@ -593,6 +681,73 @@ impl PgGraphAdapter {
         })
     }
 
+    /// Upsert `nodes` with `statement`, [`NODE_UPSERT_KEEPING`] or
+    /// [`NODE_UPSERT_REPLACING`]: the one write path of every node.
+    async fn upsert_nodes(&self, nodes: Vec<Value>, statement: &'static str) -> GraphDBResult<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+
+        // One row per id before batching — see `crate::dedup`: Postgres
+        // rejects a batch whose `ON CONFLICT DO UPDATE` would touch one row
+        // twice. Keyed on the sanitized id, which is what the conflict target
+        // compares (`serialize_node_to_row` strips NULs from it). Each id takes
+        // everything from its last occurrence and `created_at` from its first:
+        // `ON CONFLICT` never updates `created_at`, so that is what the same
+        // upserts issued one by one leave. Only survivors are serialized, one
+        // batch at a time.
+        let survivors = crate::dedup::first_and_last_occurrence(
+            nodes
+                .iter()
+                .map(|node| sanitize_str(node.get("id").and_then(Value::as_str).unwrap_or(""))),
+        );
+
+        // One `INSERT … SELECT FROM unnest(…)` per `WRITE_BATCH` rows: every
+        // column travels as a single array parameter, so the statement text
+        // (and its cached prepared plan) is the same for every batch, and a
+        // batch costs one round trip instead of `rows / 100`.
+        for chunk in survivors.chunks(WRITE_BATCH) {
+            let mut ids = Vec::with_capacity(chunk.len());
+            let mut names = Vec::with_capacity(chunk.len());
+            let mut types = Vec::with_capacity(chunk.len());
+            let mut props = Vec::with_capacity(chunk.len());
+            let mut created = Vec::with_capacity(chunk.len());
+            let mut updated = Vec::with_capacity(chunk.len());
+            for &(first, last) in chunk {
+                let mut row = Self::serialize_node_to_row(&nodes[last])?;
+                if first != last {
+                    row.created_at = parse_audit_timestamp(nodes[first].get("created_at"))
+                        .unwrap_or_else(Utc::now);
+                }
+                ids.push(row.id);
+                names.push(row.name);
+                types.push(row.node_type);
+                props.push(row.properties);
+                created.push(row.created_at.to_rfc3339());
+                updated.push(row.updated_at.to_rfc3339());
+            }
+            self.execute_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                statement,
+                [
+                    sea_orm::Value::from(ids),
+                    sea_orm::Value::from(names),
+                    sea_orm::Value::from(types),
+                    sea_orm::Value::from(props),
+                    sea_orm::Value::from(created),
+                    sea_orm::Value::from(updated),
+                ],
+            ))
+            .await
+            .map_err(|e| GraphDBError::NodeError(format!("Failed to upsert nodes: {e}")))?;
+        }
+        if survivors.len() >= ANALYZE_MIN_ROWS {
+            self.analyze_if_never_analyzed("graph_node").await;
+        }
+
+        Ok(())
+    }
+
     /// Convert a query result row (`id, name, type, properties`) into a [`NodeData`]
     /// HashMap, merging JSONB properties back into the top level.
     fn parse_node_row(row: &sea_orm::QueryResult) -> GraphDBResult<NodeData> {
@@ -804,72 +959,11 @@ impl GraphDBTrait for PgGraphAdapter {
     }
 
     async fn add_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()> {
-        if nodes.is_empty() {
-            return Ok(());
-        }
+        self.upsert_nodes(nodes, NODE_UPSERT_KEEPING).await
+    }
 
-        // One row per id before batching — see `crate::dedup`: Postgres
-        // rejects a batch whose `ON CONFLICT DO UPDATE` would touch one row
-        // twice. Keyed on the sanitized id, which is what the conflict target
-        // compares (`serialize_node_to_row` strips NULs from it). Each id takes
-        // everything from its last occurrence and `created_at` from its first:
-        // `ON CONFLICT` never updates `created_at`, so that is what the same
-        // upserts issued one by one leave. Only survivors are serialized, one
-        // batch at a time.
-        let survivors = crate::dedup::first_and_last_occurrence(
-            nodes
-                .iter()
-                .map(|node| sanitize_str(node.get("id").and_then(Value::as_str).unwrap_or(""))),
-        );
-
-        // One `INSERT … SELECT FROM unnest(…)` per `WRITE_BATCH` rows: every
-        // column travels as a single array parameter, so the statement text
-        // (and its cached prepared plan) is the same for every batch, and a
-        // batch costs one round trip instead of `rows / 100`.
-        for chunk in survivors.chunks(WRITE_BATCH) {
-            let mut ids = Vec::with_capacity(chunk.len());
-            let mut names = Vec::with_capacity(chunk.len());
-            let mut types = Vec::with_capacity(chunk.len());
-            let mut props = Vec::with_capacity(chunk.len());
-            let mut created = Vec::with_capacity(chunk.len());
-            let mut updated = Vec::with_capacity(chunk.len());
-            for &(first, last) in chunk {
-                let mut row = Self::serialize_node_to_row(&nodes[last])?;
-                if first != last {
-                    row.created_at = parse_audit_timestamp(nodes[first].get("created_at"))
-                        .unwrap_or_else(Utc::now);
-                }
-                ids.push(row.id);
-                names.push(row.name);
-                types.push(row.node_type);
-                props.push(row.properties);
-                created.push(row.created_at.to_rfc3339());
-                updated.push(row.updated_at.to_rfc3339());
-            }
-            self.execute_tuned(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
-                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], \
-                                          $5::text[]::timestamptz[], $6::text[]::timestamptz[]) \
-                     ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, type = EXCLUDED.type, \
-                       properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP",
-                [
-                    sea_orm::Value::from(ids),
-                    sea_orm::Value::from(names),
-                    sea_orm::Value::from(types),
-                    sea_orm::Value::from(props),
-                    sea_orm::Value::from(created),
-                    sea_orm::Value::from(updated),
-                ],
-            ))
-            .await
-            .map_err(|e| GraphDBError::NodeError(format!("Failed to upsert nodes: {e}")))?;
-        }
-        if survivors.len() >= ANALYZE_MIN_ROWS {
-            self.analyze_if_never_analyzed("graph_node").await;
-        }
-
-        Ok(())
+    async fn replace_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()> {
+        self.upsert_nodes(nodes, NODE_UPSERT_REPLACING).await
     }
 
     async fn delete_node(&self, node_id: &str) -> GraphDBResult<()> {
@@ -977,7 +1071,7 @@ impl GraphDBTrait for PgGraphAdapter {
         updates: &HashMap<String, crate::NodeTruthState>,
     ) -> GraphDBResult<HashMap<String, bool>> {
         // Fetch current full property maps in one round-trip, merge the two
-        // truth-state fields into each, then upsert via `add_nodes_raw`
+        // truth-state fields into each, then upsert via `replace_nodes_raw`
         // (`INSERT ... ON CONFLICT DO UPDATE`), which never touches edges — so
         // unlike the default's per-property delete+re-add it cannot drop edges.
         let ids: Vec<String> = updates.keys().cloned().collect();
@@ -1005,8 +1099,10 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
+        // The replacing upsert: the stored row plus two deliberately changed
+        // properties, which must land whatever they are.
         if !merged.is_empty() {
-            self.add_nodes_raw(merged).await?;
+            self.replace_nodes_raw(merged).await?;
         }
         Ok(out)
     }
@@ -1021,10 +1117,10 @@ impl GraphDBTrait for PgGraphAdapter {
     /// node *and* its edges, and the edge read is `unwrap_or_default()`, so a
     /// failed read silently drops every edge on the recreate. This override
     /// merges the property into the fetched map and upserts through
-    /// `add_nodes_raw` (`INSERT ... ON CONFLICT DO UPDATE`), which never touches
+    /// `replace_nodes_raw` (`INSERT ... ON CONFLICT DO UPDATE`), which never touches
     /// the edge table — the approach `set_node_truth_state` above already uses.
     ///
-    /// Going through `add_nodes_raw` rather than a raw `jsonb ||` update keeps
+    /// Going through `replace_nodes_raw` rather than a raw `jsonb ||` update keeps
     /// `serialize_node_to_row`'s split between the core `id`/`name`/`type`
     /// columns and the `properties` JSONB, so `key` lands exactly where
     /// `parse_node_row` reads it back from.
@@ -1052,7 +1148,11 @@ impl GraphDBTrait for PgGraphAdapter {
         }
         obj.insert(key.to_string(), value);
 
-        self.add_nodes_raw(vec![Value::Object(obj)]).await
+        // The replacing upsert (SDK-1694 F1): the comparing one would keep the
+        // stored row when `key` is one it leaves out — an `Entity`'s
+        // `description`, a timestamp, a `source_*` stamp — and this call
+        // changes `key` on purpose.
+        self.replace_nodes_raw(vec![Value::Object(obj)]).await
     }
 
     /// One round-trip for the whole batch, versus the default's `get_node` per
@@ -1119,8 +1219,9 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
+        // The replacing upsert, as in `set_node_truth_state`.
         if !merged.is_empty() {
-            self.add_nodes_raw(merged).await?;
+            self.replace_nodes_raw(merged).await?;
         }
         Ok(out)
     }
