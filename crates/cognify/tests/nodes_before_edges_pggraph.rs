@@ -27,7 +27,13 @@
 //! The two `standalone_*` cases drive the public standalone writers
 //! (`extract_graph_from_data` with an ontology, `create_web_page_nodes` on
 //! unstored chunks), which bypass the pipeline's ordered writer.
+//!
+//! The file also holds the other cognify-on-Postgres case, so the
+//! `pggraph-postgres` lane runs it with the rest: an entity keeps its first
+//! description across runs, into one dataset or two (SDK-1694 F1,
+//! `first_description/mod.rs`).
 
+mod first_description;
 mod nodes_before_edges;
 
 use std::future::Future;
@@ -97,6 +103,28 @@ async fn standalone_web_page_edges_reach_a_postgres_graph() {
     on_a_postgres_graph(
         "standalone_web_page_edges_reach_a_postgres_graph",
         nodes_before_edges::standalone_web_page_edges_reach_the_graph,
+    )
+    .await;
+}
+
+/// A second cognify run that describes an entity again keeps the first run's
+/// description (SDK-1694 F1).
+#[tokio::test]
+async fn a_second_run_keeps_the_first_description_on_a_postgres_graph() {
+    on_a_postgres_graph(
+        "a_second_run_keeps_the_first_description_on_a_postgres_graph",
+        first_description::a_second_run_keeps_the_first_description,
+    )
+    .await;
+}
+
+/// The same when the second run cognifies into another dataset on the same
+/// Postgres graph (SDK-1694 F1 review round 1).
+#[tokio::test]
+async fn a_second_dataset_keeps_the_first_description_on_a_postgres_graph() {
+    on_a_postgres_graph(
+        "a_second_dataset_keeps_the_first_description_on_a_postgres_graph",
+        first_description::a_second_dataset_keeps_the_first_description,
     )
     .await;
 }

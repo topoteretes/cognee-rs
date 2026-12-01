@@ -924,6 +924,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **On the Postgres graph an entity keeps its first non-empty description
+  across runs, as Python's does (SDK-1694 F1, behaviour change).** Python's
+  Postgres adapter rewrites a stored node only when its content changed
+  (SDK-651, `c3f6e0e77`, `postgres_demo/adapter.py` `_ONLY_CHANGED_NODES`);
+  Rust's `PgGraphAdapter::add_nodes_raw` overwrote every stored node, so a
+  later cognify run of another document replaced an entity's description.
+  The upsert now keeps the stored row whole when the incoming node differs
+  only in the write timestamps (`created_at`, `updated_at`), the `source_*`
+  stamps and, on an `Entity`, its `description` and `relations`; on an
+  `Entity` it also leaves out the per-document and per-dataset properties
+  Python's node does not carry (`metadata.chunk_id`,
+  `metadata.original_node_id`, `metadata.original_name` — the extractor's
+  spelling of an ontology individual, which the fuzzy match lets two documents
+  spell differently — the primary `is_a`, which Python holds only as an edge,
+  and the dataset-id entries of `belongs_to_set`, the bare UUID strings Rust
+  seeds it with; Python's holds only NodeSet names). So an entity cognified
+  again into a second dataset on a shared graph keeps its first description
+  and the dataset id it was first written with, while a NodeSet change is
+  still content, as in Python. `metadata` keys are left out only when
+  `metadata` is an object, so a raw node whose `metadata` is an array is
+  compared whole instead of failing the write. A stored `Entity` whose
+  description is empty (missing, `null` or `""`; a description of spaces is a
+  real one) still takes a real one, and so, unlike Python, does an ontology
+  placeholder (an `ontology_valid` entity whose description is its name): the
+  first real extraction replaces it across runs as it already did within one
+  (D5). A node that differs in anything else is stored whole, description
+  included. So every node type keeps its first
+  timestamps and source stamps when it is written again unchanged, and its
+  `graph_node.updated_at` column no longer moves then. Within one run the
+  ordered writer already made the first block win (D5). Ladybug and the mock
+  still overwrite, as Python's Ladybug and Neo4j do. The force path is the
+  new `GraphDBTrait::replace_nodes_raw` (typed:
+  `GraphDBTraitExt::replace_nodes`), Python's `add_nodes(replace=True)`: it
+  stores every node as given, and defaults to `add_nodes_raw` for an adapter
+  that always replaces. `PgGraphAdapter`'s `update_node_property`,
+  `set_node_truth_state` and `set_node_feedback_weights` write through it. A
+  wrapper that forwards `add_nodes_raw` to an inner adapter must forward
+  `replace_nodes_raw` too (`DatasetRoutedGraphDB` does); the shared graph
+  contract case `test_replace_nodes_overwrites` catches one that does not.
+  Rust ports neither of Python's two callers of the force path
+  (`consolidate_entities`, `consolidate_entity_descriptions`), so no task
+  passes it yet.
+
 - **The code routes task is named after the route that ran (SDK-1703).**
   cognify's one task for both code routes is now `extract_code_files_graph`
   (`EXTRACT_CODE_FILES_GRAPH_TASK_NAME`, Python's CODE-route task) when every

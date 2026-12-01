@@ -1151,6 +1151,53 @@ pub async fn test_update_node_property_preserves_edges_and_siblings(db: &dyn Gra
     );
 }
 
+/// The force path of a node write (`replace_nodes_raw` / `replace_nodes`,
+/// Python `add_nodes(replace=True)`) stores the incoming node whole on every
+/// backend, even where the plain `add_nodes_raw` keeps the stored one: the
+/// Postgres adapter keeps an `Entity`'s first non-empty `description` across
+/// runs (SDK-1694 F1, pinned in `pg_graph_integration.rs`), so a wrapper that
+/// forgets to forward the force path fails this case there.
+pub async fn test_replace_nodes_overwrites(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+
+    let entity = |description: &str, stamp: &str| {
+        json!({
+            "id": "rep_e", "name": "Alice", "type": "Entity",
+            "description": description, "source_pipeline": stamp,
+            "created_at": 1_700_000_000_000_i64, "updated_at": 1_700_000_000_000_i64,
+        })
+    };
+    db.add_nodes_raw(vec![entity("first", "run-1")])
+        .await
+        .unwrap();
+
+    db.replace_nodes_raw(vec![entity("edited", "run-2")])
+        .await
+        .unwrap();
+    let node = db.get_node("rep_e").await.unwrap().expect("node exists");
+    assert_eq!(node["description"], json!("edited"));
+    assert_eq!(node["source_pipeline"], json!("run-2"));
+
+    // The typed form takes the same path.
+    db.replace_nodes(&[&entity("merged", "run-3")])
+        .await
+        .unwrap();
+    let node = db.get_node("rep_e").await.unwrap().expect("node exists");
+    assert_eq!(node["description"], json!("merged"));
+    assert_eq!(node["source_pipeline"], json!("run-3"));
+
+    // Through `update_node_property`, which changes one property on purpose.
+    db.update_node_property("rep_e", "description", json!("set"))
+        .await
+        .unwrap();
+    let node = db.get_node("rep_e").await.unwrap().expect("node exists");
+    assert_eq!(node["description"], json!("set"));
+    assert_eq!(node["name"], json!("Alice"));
+
+    let metrics = db.get_graph_metrics(false).await.unwrap();
+    assert_eq!(metrics.get("node_count").unwrap().as_i64().unwrap(), 1);
+}
+
 /// Round-trip for the batched node feedback-weight accessors.
 ///
 /// Ids that do not exist, and ids that exist without a numeric
