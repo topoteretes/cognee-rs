@@ -208,10 +208,13 @@ Notes:
 - **Postgres node writes keep an unchanged node (SDK-1694 F1).** As in Python
   (SDK-651), `PgGraphAdapter::add_nodes_raw` rewrites a stored node only when
   its content changed: the write timestamps and `source_*` stamps are not
-  content, and neither, on an `Entity`, are `description`, `relations` and the
-  per-document `is_a`, `metadata.chunk_id` and `metadata.original_node_id`. So
-  an entity keeps the first non-empty description it was written with across
-  cognify runs (an empty one is still replaced by a real one). Ladybug and the
+  content, and neither, on an `Entity`, are `description`, `relations`, the
+  per-document `is_a`, `metadata.chunk_id`, `metadata.original_node_id` and
+  `metadata.original_name`, and the dataset-id entries of `belongs_to_set`
+  (NodeSet entries stay content). So an entity keeps the first non-empty
+  description it was written with across cognify runs, into one dataset or
+  several on a shared graph (an empty one is still replaced by a real one, and,
+  unlike Python, so is an ontology placeholder's description, its name). Ladybug and the
   mock overwrite on every write, as Python's Ladybug and Neo4j do. A caller
   that changes one of those properties on purpose writes through
   `GraphDBTrait::replace_nodes_raw` (Python's `add_nodes(replace=True)`), which

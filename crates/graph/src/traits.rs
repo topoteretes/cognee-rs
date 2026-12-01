@@ -260,6 +260,11 @@ pub trait GraphDBTrait: Send + Sync {
 
     /// Add multiple nodes (type-erased). Takes pre-serialized JSON values.
     /// Prefer [`GraphDBTraitExt::add_nodes`] for typed access.
+    ///
+    /// An adapter may keep a stored node whose incoming copy differs only in
+    /// what it treats as non-content (the Postgres adapter keeps an `Entity`'s
+    /// first non-empty `description`); [`Self::replace_nodes_raw`] stores
+    /// every node as given.
     async fn add_nodes_raw(&self, nodes: Vec<Value>) -> GraphDBResult<()>;
 
     /// Add multiple nodes, storing every node that already exists exactly as

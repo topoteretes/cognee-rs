@@ -5,7 +5,9 @@
 //! as Python's Postgres adapter does since SDK-651 (`c3f6e0e77`): the second
 //! run's copy of the node differs only in what the adapter does not compare —
 //! the description, the write timestamps, the source stamps and the
-//! per-document properties Python's node does not carry.
+//! per-document properties Python's node does not carry. The same holds when
+//! the second run cognifies into another dataset on the same graph: the
+//! dataset id Rust's `belongs_to_set` carries is not content either.
 
 use std::sync::Arc;
 
@@ -80,24 +82,41 @@ impl Llm for CannedLlm {
 }
 
 /// Cognify two documents, one run each, into `graph_db`, and return TechCorp's
-/// stored description after each run.
-async fn descriptions_after_two_runs(graph_db: Arc<dyn GraphDBTrait>) -> (Value, Value) {
-    let dataset_id = Uuid::new_v4();
+/// stored description after each run. With `second_dataset` the second run
+/// cognifies into another dataset than the first.
+async fn descriptions_after_two_runs(
+    graph_db: Arc<dyn GraphDBTrait>,
+    second_dataset: bool,
+) -> (Value, Value) {
+    let first_dataset = Uuid::new_v4();
+    let datasets = if second_dataset {
+        [first_dataset, Uuid::new_v4()]
+    } else {
+        [first_dataset, first_dataset]
+    };
     let owner_id = Uuid::new_v4();
     let conn = connect("sqlite::memory:").await.expect("connect sqlite");
     initialize(&conn).await.expect("initialize");
-    create_dataset(
-        &conn,
-        Dataset::new("first-description".into(), owner_id, None, dataset_id),
-    )
-    .await
-    .expect("seed dataset");
+    for (n, dataset_id) in datasets.into_iter().enumerate() {
+        if n > 0 && dataset_id == first_dataset {
+            continue;
+        }
+        create_dataset(
+            &conn,
+            Dataset::new(format!("first-description-{n}"), owner_id, None, dataset_id),
+        )
+        .await
+        .expect("seed dataset");
+    }
     let db = Arc::new(conn);
     let storage: Arc<dyn StorageTrait> = Arc::new(MockStorage::new());
     let techcorp = Entity::id_for("techcorp").to_string();
 
     let mut descriptions = Vec::new();
-    for (name, text) in [("first.txt", FIRST_TEXT), ("second.txt", SECOND_TEXT)] {
+    for ((name, text), dataset_id) in [("first.txt", FIRST_TEXT), ("second.txt", SECOND_TEXT)]
+        .into_iter()
+        .zip(datasets)
+    {
         let data_id = Uuid::new_v4();
         let location = storage.store(text.as_bytes(), name).await.expect("store");
         let item = Data::builder(
@@ -151,11 +170,24 @@ async fn descriptions_after_two_runs(graph_db: Arc<dyn GraphDBTrait>) -> (Value,
 
 /// The second run leaves the first run's description in place.
 pub async fn a_second_run_keeps_the_first_description(graph_db: Arc<dyn GraphDBTrait>) {
-    let (first, second) = descriptions_after_two_runs(graph_db).await;
+    let (first, second) = descriptions_after_two_runs(graph_db, false).await;
     assert_eq!(first, json!(FIRST_DESCRIPTION));
     assert_eq!(
         second,
         json!(FIRST_DESCRIPTION),
         "the second run must keep the description the first run wrote"
+    );
+}
+
+/// A second run into another dataset on the same graph leaves the first
+/// run's description in place too: the entity differs only in the dataset id
+/// of its `belongs_to_set`, which Python's node does not carry.
+pub async fn a_second_dataset_keeps_the_first_description(graph_db: Arc<dyn GraphDBTrait>) {
+    let (first, second) = descriptions_after_two_runs(graph_db, true).await;
+    assert_eq!(first, json!(FIRST_DESCRIPTION));
+    assert_eq!(
+        second,
+        json!(FIRST_DESCRIPTION),
+        "a second dataset's run must keep the description the first run wrote"
     );
 }

@@ -133,18 +133,32 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 /// Rust's `Entity` has no `relations` field; it is listed so a raw node that
 /// carries one is compared as Python compares it.
 ///
-/// On an `Entity` this also leaves out three properties Python's stored node
-/// does not have, so the comparison sees what Python's sees:
+/// On an `Entity` this also leaves out what Rust's node carries and Python's
+/// does not, so the comparison sees what Python's sees. Each is per document
+/// or per dataset, so comparing it would rewrite a shared entity on every run
+/// and the rule would never keep a description:
 ///
 /// - `metadata.chunk_id` and `metadata.original_node_id`, the chunk that
-///   extracted this copy and the extractor's own node id. Every document's
-///   copy has its own, so comparing them would rewrite the entity on every
-///   run and the rule would never keep a description;
+///   extracted this copy and the extractor's own node id;
+/// - `metadata.original_name`, the extractor's spelling of an entity the
+///   ontology resolved to a canonical individual. The ontology match is fuzzy,
+///   so two documents can spell one individual differently;
 /// - `is_a`, the primary type. Python stores it only as an `is_a` edge, which
 ///   a later run adds next to the earlier one without touching the node;
 ///   here the node keeps the type it was first written with, its first
 ///   declared type, and the later type is an `is_a` edge, as in one run
-///   (SDK-1694 D1, O6).
+///   (SDK-1694 D1, O6);
+/// - the dataset-id entries of `belongs_to_set`: the bare UUID strings
+///   `DataPoint::new` seeds it with. Python's `belongs_to_set` holds only
+///   NodeSet names (`_belongs_to_set_names`), so the same entity cognified into
+///   a second dataset on a shared graph is the same node there. The NodeSet
+///   entries (objects, or names that are not UUIDs) stay content, as in
+///   Python. A kept node keeps the dataset id it was first written with; no
+///   reader takes a dataset from it (`index_schema` drops it).
+///
+/// The `metadata` keys are removed only when `metadata` is an object, and the
+/// dataset ids only when `belongs_to_set` is an array; any other shape is
+/// compared as it is (a `#-` path into a JSON array would raise an error).
 macro_rules! comparable_node_properties {
     ($properties:literal) => {
         concat!(
@@ -154,7 +168,23 @@ macro_rules! comparable_node_properties {
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
                          'source_content_hash', 'description', 'relations', 'is_a']) \
-                       #- '{metadata,chunk_id}' #- '{metadata,original_node_id}' \
+                    || CASE WHEN jsonb_typeof(",
+            $properties,
+            " -> 'metadata') = 'object' \
+                            THEN jsonb_build_object('metadata', (",
+            $properties,
+            " -> 'metadata') - ARRAY['chunk_id', 'original_node_id', 'original_name']) \
+                            ELSE '{}'::jsonb END \
+                    || CASE WHEN jsonb_typeof(",
+            $properties,
+            " -> 'belongs_to_set') = 'array' \
+                            THEN jsonb_build_object('belongs_to_set', jsonb_path_query_array(",
+            $properties,
+            " -> 'belongs_to_set', \
+                                 '$[*] ? (@.type() != \"string\" || !(@ like_regex \
+                                 \"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$\" \
+                                 flag \"i\"))')) \
+                            ELSE '{}'::jsonb END \
                   ELSE ",
             $properties,
             " - ARRAY['created_at', 'updated_at', \
@@ -181,8 +211,9 @@ macro_rules! node_upsert {
 /// when the incoming one differs from it in its name, its type, or a property
 /// [`comparable_node_properties`] does not leave out — or when the stored node
 /// is an `Entity` whose `description` is empty (missing, JSON `null` or `""`)
-/// and the incoming one's is not. Otherwise the stored row is kept whole, its
-/// `updated_at` column included.
+/// and the incoming one's is not — or when the stored node is an ontology
+/// placeholder the incoming one describes. Otherwise the stored row is kept
+/// whole, its `updated_at` column included.
 ///
 /// Python `_ONLY_CHANGED_NODES` (SDK-651, `c3f6e0e77`), clause for clause, over
 /// Rust's node shape (see [`comparable_node_properties`]). So a
@@ -191,6 +222,19 @@ macro_rules! node_upsert {
 /// ordered writer already makes the first block win (SDK-1694 D5). A rewrite
 /// stores the incoming properties whole, description included. Only the empty
 /// string counts as empty: a description of spaces is a real one, as in Python.
+///
+/// The last clause is Rust's own. An ontology individual another document's
+/// lookup brought in is written as a placeholder `Entity` whose description is
+/// its name (`ontology_valid`, description equal to the `name` column), and
+/// the first real extraction of it replaces that description. Within one run
+/// cognify's `merge_expansions` already lets a placeholder give way, and its
+/// per-document writer (`cognee_cognify::persist`) rewrites the node when a
+/// later document brings the extraction; this clause lets that rewrite
+/// through, now that `metadata.original_name` no longer differs, and makes the
+/// same hold across runs. Python keeps the placeholder's description on
+/// Postgres here, since its node differs only in the description; Rust
+/// deliberately does not (SDK-1694 D5). An `ontology_valid` entity whose real
+/// description equals its name is taken for a placeholder too.
 const NODE_UPSERT_KEEPING: &str = concat!(
     node_upsert!(),
     " WHERE (graph_node.name, graph_node.type) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.type) \
@@ -201,7 +245,13 @@ const NODE_UPSERT_KEEPING: &str = concat!(
     ") \
         OR (EXCLUDED.type = 'Entity' \
             AND COALESCE(graph_node.properties -> 'description', 'null') IN ('null', '\"\"') \
-            AND COALESCE(EXCLUDED.properties -> 'description', 'null') NOT IN ('null', '\"\"'))"
+            AND COALESCE(EXCLUDED.properties -> 'description', 'null') NOT IN ('null', '\"\"')) \
+        OR (EXCLUDED.type = 'Entity' \
+            AND graph_node.properties -> 'ontology_valid' = 'true' \
+            AND graph_node.properties -> 'description' = to_jsonb(graph_node.name) \
+            AND COALESCE(EXCLUDED.properties -> 'description', 'null') NOT IN ('null', '\"\"') \
+            AND EXCLUDED.properties -> 'description' IS DISTINCT FROM \
+                graph_node.properties -> 'description')"
 );
 
 /// [`GraphDBTrait::replace_nodes_raw`]'s upsert: every stored node is
@@ -692,10 +742,14 @@ impl PgGraphAdapter {
         // rejects a batch whose `ON CONFLICT DO UPDATE` would touch one row
         // twice. Keyed on the sanitized id, which is what the conflict target
         // compares (`serialize_node_to_row` strips NULs from it). Each id takes
-        // everything from its last occurrence and `created_at` from its first:
-        // `ON CONFLICT` never updates `created_at`, so that is what the same
-        // upserts issued one by one leave. Only survivors are serialized, one
-        // batch at a time.
+        // everything from its last occurrence, as Python's `_prepare_node_rows`
+        // keeps the last row per id, and `created_at` from its first, since
+        // `ON CONFLICT` never updates `created_at`. On the replacing path that
+        // is what the same upserts issued one by one leave. On the keeping path
+        // it is not: one by one, a later occurrence that differs only in what
+        // [`NODE_UPSERT_KEEPING`] does not compare would leave the first one
+        // stored, while the batch stores the last. Only survivors are
+        // serialized, one batch at a time.
         let survivors = crate::dedup::first_and_last_occurrence(
             nodes
                 .iter()

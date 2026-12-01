@@ -296,7 +296,8 @@ mod first_description {
     /// another document changes its description, its write timestamps, its
     /// source stamps and the per-document properties Python's node does not
     /// carry (`is_a`, `metadata.chunk_id`, `metadata.original_node_id`), and
-    /// nothing else.
+    /// nothing else. Its `belongs_to_set` holds a NodeSet name, which is
+    /// content (see `per_dataset_and_ontology_spellings_are_not_content`).
     fn entity(id: &str, description: Value, run: i64) -> Value {
         json!({
             "id": id, "name": format!("name of {id}"), "type": "Entity", "description": description,
@@ -428,8 +429,9 @@ mod first_description {
                 db.add_nodes_raw(vec![weight.clone()]).await.unwrap();
                 assert_eq!(Value::Object(stored(&db, "weight").await), weight);
 
-                // Only the two per-document metadata keys are left out: any
-                // other metadata key is content.
+                // Only the per-document metadata keys (`chunk_id`,
+                // `original_node_id`, `original_name`) are left out: any other
+                // metadata key is content.
                 let mut metadata = entity("weight", json!("Third."), 3);
                 metadata["importance_weight"] = json!(0.9);
                 metadata["metadata"]["index_fields"] = json!(["name", "description"]);
@@ -483,6 +485,136 @@ mod first_description {
                 chunk["metadata"]["chunk_id"] = json!("another chunk");
                 db.add_nodes_raw(vec![chunk.clone()]).await.unwrap();
                 assert_eq!(Value::Object(stored(&db, "t").await), chunk);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn per_dataset_and_ontology_spellings_are_not_content() {
+        with_adapter(
+            "per_dataset_and_ontology_spellings_are_not_content",
+            |db| async move {
+                let node_set = json!({"id": "ns-1", "name": "crm", "type": "NodeSet"});
+                let copy = |description: &str, run: i64, dataset: &str, spelling: &str| {
+                    let mut node = entity("e", json!(description), run);
+                    node["belongs_to_set"] = json!([dataset, node_set.clone()]);
+                    node["metadata"]["original_name"] = json!(spelling);
+                    node
+                };
+                let first = copy(
+                    "First.",
+                    1,
+                    "0b6c3a6e-1b2c-4d5e-8f90-123456789abc",
+                    "techcorp",
+                );
+                db.add_nodes_raw(vec![first.clone()]).await.unwrap();
+
+                // Another dataset's id (a bare UUID string `DataPoint::new`
+                // seeds) and another ontology spelling of the same individual
+                // are not content: the stored row is kept whole.
+                db.add_nodes_raw(vec![copy(
+                    "Second.",
+                    2,
+                    "6f0e5a1d-2c3b-4a59-9e8d-abcdefabcdef",
+                    "tech corp",
+                )])
+                .await
+                .unwrap();
+                assert_eq!(Value::Object(stored(&db, "e").await), first);
+
+                // A NodeSet change is content, as in Python: a new NodeSet
+                // object, or a bare name that is not a UUID.
+                let mut new_set = copy("Third.", 3, "0b6c3a6e-1b2c-4d5e-8f90-123456789abc", "x");
+                new_set["belongs_to_set"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id": "ns-2", "name": "sales", "type": "NodeSet"}));
+                db.add_nodes_raw(vec![new_set.clone()]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "e").await), new_set);
+
+                let mut named = new_set.clone();
+                named["description"] = json!("Fourth.");
+                named["belongs_to_set"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("support"));
+                db.add_nodes_raw(vec![named.clone()]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "e").await), named);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_ontology_placeholder_takes_the_first_real_description() {
+        with_adapter(
+            "an_ontology_placeholder_takes_the_first_real_description",
+            |db| async move {
+                // The placeholder an ontology lookup writes: `ontology_valid`,
+                // its name as its description, no `original_name`.
+                let mut placeholder = entity("p", json!("name of p"), 1);
+                placeholder["ontology_valid"] = json!(true);
+                placeholder["metadata"] = json!({"index_fields": ["name"]});
+                placeholder.as_object_mut().unwrap().remove("is_a");
+                db.add_nodes_raw(vec![placeholder.clone()]).await.unwrap();
+
+                // Another placeholder copy changes nothing.
+                let mut again = placeholder.clone();
+                again["source_pipeline"] = json!("pipeline-2");
+                db.add_nodes_raw(vec![again]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "p").await), placeholder);
+
+                // The first real extraction replaces it whole.
+                let mut real = entity("p", json!("A real description."), 2);
+                real["ontology_valid"] = json!(true);
+                real["metadata"]["original_name"] = json!("p");
+                db.add_nodes_raw(vec![real.clone()]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "p").await), real);
+
+                // From then on the first real description is kept.
+                let mut later = entity("p", json!("A later description."), 3);
+                later["ontology_valid"] = json!(true);
+                later["metadata"]["original_name"] = json!("pee");
+                db.add_nodes_raw(vec![later]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "p").await), real);
+
+                // A description equal to the name is a real one on an entity
+                // no ontology validated.
+                let mut plain = entity("q", json!("name of q"), 1);
+                plain["ontology_valid"] = json!(false);
+                db.add_nodes_raw(vec![plain.clone()]).await.unwrap();
+                let mut described = entity("q", json!("Described."), 2);
+                described["ontology_valid"] = json!(false);
+                db.add_nodes_raw(vec![described]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "q").await), plain);
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_metadata_that_is_not_an_object_is_compared_whole() {
+        with_adapter(
+            "a_metadata_that_is_not_an_object_is_compared_whole",
+            |db| async move {
+                // A JSON array `metadata` (a raw node's own shape) must not make
+                // the comparison raise: it is compared as it is.
+                let mut first = entity("a", json!("First."), 1);
+                first["metadata"] = json!(["a"]);
+                first["belongs_to_set"] = json!("not an array");
+                db.add_nodes_raw(vec![first.clone()]).await.unwrap();
+                let mut same = entity("a", json!("Second."), 2);
+                same["metadata"] = json!(["a"]);
+                same["belongs_to_set"] = json!("not an array");
+                db.add_nodes_raw(vec![same]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "a").await), first);
+
+                let mut changed = entity("a", json!("Third."), 3);
+                changed["metadata"] = json!(["b"]);
+                changed["belongs_to_set"] = json!("not an array");
+                db.add_nodes_raw(vec![changed.clone()]).await.unwrap();
+                assert_eq!(Value::Object(stored(&db, "a").await), changed);
             },
         )
         .await;

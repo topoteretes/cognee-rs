@@ -884,12 +884,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The upsert now keeps the stored row whole when the incoming node differs
   only in the write timestamps (`created_at`, `updated_at`), the `source_*`
   stamps and, on an `Entity`, its `description` and `relations`; on an
-  `Entity` it also leaves out the per-document properties Python's node does
-  not carry (`metadata.chunk_id`, `metadata.original_node_id` and the primary
-  `is_a`, which Python holds only as an edge). A stored `Entity` whose
+  `Entity` it also leaves out the per-document and per-dataset properties
+  Python's node does not carry (`metadata.chunk_id`,
+  `metadata.original_node_id`, `metadata.original_name` — the extractor's
+  spelling of an ontology individual, which the fuzzy match lets two documents
+  spell differently — the primary `is_a`, which Python holds only as an edge,
+  and the dataset-id entries of `belongs_to_set`, the bare UUID strings Rust
+  seeds it with; Python's holds only NodeSet names). So an entity cognified
+  again into a second dataset on a shared graph keeps its first description
+  and the dataset id it was first written with, while a NodeSet change is
+  still content, as in Python. `metadata` keys are left out only when
+  `metadata` is an object, so a raw node whose `metadata` is an array is
+  compared whole instead of failing the write. A stored `Entity` whose
   description is empty (missing, `null` or `""`; a description of spaces is a
-  real one) still takes a real one. A node that differs in anything else is
-  stored whole, description included. So every node type keeps its first
+  real one) still takes a real one, and so, unlike Python, does an ontology
+  placeholder (an `ontology_valid` entity whose description is its name): the
+  first real extraction replaces it across runs as it already did within one
+  (D5). A node that differs in anything else is stored whole, description
+  included. So every node type keeps its first
   timestamps and source stamps when it is written again unchanged, and its
   `graph_node.updated_at` column no longer moves then. Within one run the
   ordered writer already made the first block win (D5). Ladybug and the mock

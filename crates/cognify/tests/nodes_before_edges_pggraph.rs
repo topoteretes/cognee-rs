@@ -30,7 +30,8 @@
 //!
 //! The file also holds the other cognify-on-Postgres case, so the
 //! `pggraph-postgres` lane runs it with the rest: an entity keeps its first
-//! description across runs (SDK-1694 F1, `first_description/mod.rs`).
+//! description across runs, into one dataset or two (SDK-1694 F1,
+//! `first_description/mod.rs`).
 
 mod first_description;
 mod nodes_before_edges;
@@ -113,6 +114,17 @@ async fn a_second_run_keeps_the_first_description_on_a_postgres_graph() {
     on_a_postgres_graph(
         "a_second_run_keeps_the_first_description_on_a_postgres_graph",
         first_description::a_second_run_keeps_the_first_description,
+    )
+    .await;
+}
+
+/// The same when the second run cognifies into another dataset on the same
+/// Postgres graph (SDK-1694 F1 review round 1).
+#[tokio::test]
+async fn a_second_dataset_keeps_the_first_description_on_a_postgres_graph() {
+    on_a_postgres_graph(
+        "a_second_dataset_keeps_the_first_description_on_a_postgres_graph",
+        first_description::a_second_dataset_keeps_the_first_description,
     )
     .await;
 }
