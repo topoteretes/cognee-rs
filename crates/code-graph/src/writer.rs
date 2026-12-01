@@ -688,36 +688,35 @@ async fn write_code_graph_data_points(
                 && missing_targets.contains(node.id.to_string().as_str())
         }))
         .collect();
+    // What this write stores: the written nodes' storage-walk edges, plus
+    // the restored edges they do not already cover.
+    let written_edge_keys: HashSet<EdgeKey> = written_edges
+        .iter()
+        .map(|(source, target, relationship, _)| {
+            (source.clone(), target.clone(), relationship.clone())
+        })
+        .collect();
+    let stored_edges: Vec<EdgeData> = written_edges
+        .into_iter()
+        .chain(
+            missing_edges
+                .iter()
+                .filter(|(source, target, relationship, _)| {
+                    !written_edge_keys.contains(&(
+                        source.clone(),
+                        target.clone(),
+                        relationship.clone(),
+                    ))
+                })
+                .cloned(),
+        )
+        .collect();
     // The ledger records what this write stores, before it is stored, as
     // Python's `add_data_points` does for `to_write`: the written nodes and
     // their storage walk's edges, plus the restored edges (and their node
     // sets), which this run writes too. An unchanged node is not recorded:
     // it stays with the owner that wrote it.
-    if ledger.is_some() {
-        let written_edge_keys: HashSet<EdgeKey> = written_edges
-            .iter()
-            .map(|(source, target, relationship, _)| {
-                (source.clone(), target.clone(), relationship.clone())
-            })
-            .collect();
-        let ledger_edges: Vec<EdgeData> = written_edges
-            .iter()
-            .cloned()
-            .chain(
-                missing_edges
-                    .iter()
-                    .filter(|(source, target, relationship, _)| {
-                        !written_edge_keys.contains(&(
-                            source.clone(),
-                            target.clone(),
-                            relationship.clone(),
-                        ))
-                    })
-                    .cloned(),
-            )
-            .collect();
-        record_in_ledger(ledger, &written_nodes, &ledger_edges).await?;
-    }
+    record_in_ledger(ledger, &written_nodes, &stored_edges).await?;
     let node_rows: Vec<Value> = written_nodes
         .into_iter()
         .map(|node| node.properties)
@@ -746,27 +745,8 @@ async fn write_code_graph_data_points(
                     && restored_sources.contains(point.id().to_string().as_str())
             }))
             .collect();
-        let mut index_edges = written_edges;
-        let written_edge_keys: HashSet<EdgeKey> = index_edges
-            .iter()
-            .map(|(source, target, relationship, _)| {
-                (source.clone(), target.clone(), relationship.clone())
-            })
-            .collect();
-        index_edges.extend(
-            missing_edges
-                .iter()
-                .filter(|(source, target, relationship, _)| {
-                    !written_edge_keys.contains(&(
-                        source.clone(),
-                        target.clone(),
-                        relationship.clone(),
-                    ))
-                })
-                .cloned(),
-        );
-        if !to_index.is_empty() || !index_edges.is_empty() {
-            index_code_graph_vectors(vectors, &to_index, &index_edges).await?;
+        if !to_index.is_empty() || !stored_edges.is_empty() {
+            index_code_graph_vectors(vectors, &to_index, &stored_edges).await?;
         }
     }
 
