@@ -406,9 +406,9 @@ it; a rating `r` pulls each node's weight toward `(r - 1) / 4` by
 `preference_alpha`, from its decayed value
 `0.5 + (w - 0.5) * (1 - preference_beta)^(idle turns)`. Every turn advances
 the node's turn counter once; an edge that decayed to within 0.01 of neutral
-is deleted (the edge only; the node and its targets stay). The node's text collects the usable `preferences`-section
-session-context entries newer than its watermark, newest first, capped at
-2000 characters on line boundaries. Turns are marked in `memify_metadata`
+is deleted (only the edge: the node and its targets stay). The node's text
+collects the usable `preferences`-section session-context entries newer than
+its watermark, newest first, capped at 2000 characters on line boundaries. Turns are marked in `memify_metadata`
 (`preference_turn_counted`, `preference_weights_applied`), so a re-run
 counts and applies each once. Counts: `turns_applied`, `edges_written`,
 `edges_pruned`, `text_lines_added`; nothing to fold is `completed` with the
