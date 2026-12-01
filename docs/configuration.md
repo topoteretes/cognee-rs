@@ -973,7 +973,7 @@ nothing to turn on.
   so a second `cognify` of a dataset **waits** for the first and then proceeds.
   Different datasets run in parallel. Like Python's `get_dataset_lock`, the lock
   is per process: two processes on one database are not serialized by it.
-- **A killed run is recovered at startup.** A `cognify` or `add` run records
+- **A killed run is recovered at startup.** A `cognify`, `indexing_pipeline` or `add` run records
   `{"recovery_lock": "<token>"}` in its `STARTED` row and holds an OS file lock
   on `<system_root>/pipeline_run_locks/<token>/owner.lock`. The OS drops the lock
   when the process dies, however it dies. At startup — on the first operation
@@ -983,11 +983,16 @@ nothing to turn on.
   pipeline has completed on the dataset since), that is older than
   `cognify.stale_run_recovery_min_age_seconds`, whose dataset no run of this
   process holds the lock of, whose marker can be claimed without blocking, and
-  whose dataset still exists, is **rolled back** (a `cognify` run's graph and
-  vector artifacts, scoped to that run in its dataset, except what the items
-  it touched that now carry a completion marker own — Python's recovery keeps
-  the stamped items too, `_kept_data_ids` without run results; other pipelines
-  have nothing to roll back, as in Python's `ROLLBACK_HANDLERS`) and then **closed**
+  whose dataset still exists, is **rolled back** (a `cognify` or
+  `indexing_pipeline` run's graph and vector artifacts, scoped to that run in
+  its dataset, except what the items it touched that now carry a completion
+  marker own — Python's recovery keeps the stamped items too, `_kept_data_ids`
+  without run results. For a cognify run that marker is the cognify one; for
+  an indexing run (early chunk indexing) it is the `indexing_pipeline` stamp
+  or the cognify one, so a document indexed before the kill keeps its chunks.
+  The sweep clears the cognify marker of every item it rolls back. Other
+  pipelines, such as `add`, have nothing to roll back, as in Python's
+  `ROLLBACK_HANDLERS`) and then **closed**
   with an `ERRORED` row whose `run_info` is
   `{"error": "AbandonedPipelineRunError: …"}`. A row without a marker, or whose
   marker is locked by a live process, cannot be proven abandoned and is left
@@ -1061,6 +1066,7 @@ prompt and the summary schema:
 |---|---|---|---|
 | `CHUNKS_PER_BATCH` | `cognify.chunks_per_batch` (`chunks_per_batch`) | chunks of one data item per block the graph is built from (Python's `CognifyConfig.chunks_per_batch`); `0` keeps the default. It does not batch or limit the LLM extraction calls: every chunk of the run goes through one stream capped by `max_parallel_extractions` (`LLM_MAX_PARALLEL_REQUESTS`), which is the setting to lower to limit LLM load. A graph backend is still handed one block per call | `2000` |
 | `EDGE_EVIDENCE_ENABLED` | `cognify.edge_evidence_enabled` | record which chunk supports which graph edge (`provenance_edge_evidence`) during cognify, so `include_references` can cite edge sources (Python's `EDGE_EVIDENCE_ENABLED`); off only stops new capture | `true` |
+| `EARLY_CHUNK_INDEXING` | `cognify.early_chunk_indexing` (`early_chunk_indexing`) | index each document's chunks before entity extraction (Python's `EARLY_CHUNK_INDEXING`): cognify writes the chunks and their documents to the graph and vector stores under a run of their own (`indexing_pipeline`) before the first LLM call, so chunk searches answer while extraction runs and a document whose extraction fails keeps its chunks searchable (see [Early chunk indexing](operations.md#early-chunk-indexing)). `CognifyConfig::with_early_chunk_indexing`, or the bindings' `earlyChunkIndexing` cognify option (Python `early_chunk_indexing=`), sets it per call | `true` |
 | `COGNEE_COGNIFY_EXTRACTION_STRATEGY` | `cognify.extraction_strategy` | graph extraction: `single_pass` (one LLM call per chunk) or `cascade` (Python's multi-round `extract_graph_from_data_v2`: nodes → relationship names → edge triplets, `3 × rounds` calls per chunk, no date hints; ignores a custom prompt). Rust-only: Python reaches the cascade only from its eval framework. An unrecognised value keeps the default, with a warning | `single_pass` |
 | `COGNEE_COGNIFY_CASCADE_ROUNDS` | `cognify.cascade_rounds` | rounds per cascade stage (Python's `n_rounds`); `0` keeps the default | `2` |
 | `COGNEE_COGNIFY_MAX_UNSAVED_DOCUMENTS` | `cognify.max_unsaved_documents` | how many documents may be in progress and not yet saved at once. cognify saves each document as soon as all its extraction and summary results are in, one document at a time and in input order; a document's chunks are sent to the LLM only while fewer than this many documents are waiting to be saved, so it bounds the LLM results (graphs, summaries, built expansions) waiting to be saved. The run's chunk text, its merged graph and edge-status map, and the `CognifyResult` still grow with the run. A slow document holds back the saves behind it and, once the window is full, the dispatch of new documents (never the calls already in flight). `0` counts as `1`. Rust-only knob: Python runs 20 documents at once | `32` |

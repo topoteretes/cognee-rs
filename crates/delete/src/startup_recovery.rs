@@ -62,6 +62,13 @@ use crate::RunSweeper;
 /// pipeline's abandoned run is only closed, as in Python's `ROLLBACK_HANDLERS`.
 const COGNIFY_PIPELINE_NAME: &str = "cognify_pipeline";
 
+/// The early chunk indexing run cognify starts before its first LLM call
+/// (SDK-1694 F2; `cognee_cognify::early_indexing::INDEXING_PIPELINE_NAME`).
+/// Its rows are rolled back the same way, as Python's `ROLLBACK_HANDLERS`
+/// gives it the cognify handler: the items it stamped indexed keep their
+/// chunks.
+const INDEXING_PIPELINE_NAME: &str = "indexing_pipeline";
+
 /// The error recorded on a run recovery closes: Python's
 /// `str(AbandonedPipelineRunError())`.
 pub const ABANDONED_RUN_ERROR: &str = "AbandonedPipelineRunError: Pipeline run was abandoned: \
@@ -210,14 +217,24 @@ pub async fn recover_stale_pipeline_runs(
             "recovering a pipeline run its process abandoned"
         );
 
-        if current.pipeline_name == COGNIFY_PIPELINE_NAME {
+        if current.pipeline_name == COGNIFY_PIPELINE_NAME
+            || current.pipeline_name == INDEXING_PIPELINE_NAME
+        {
             // Python's recovery has no run results, so the stamps decide
             // alone which items it keeps (`_kept_data_ids`): an item the dead
-            // run marked complete was fully saved before it died.
+            // run marked complete was fully saved before it died. An
+            // abandoned indexing run keeps the items it stamped indexed, as
+            // Python's does, and the items its cognify run completed, whose
+            // chunks are the indexing run's rows. So no item it sweeps
+            // carries an indexing stamp, which Python's rollback would clear
+            // (`_reset_pipeline_status`), and the sweep clears the cognify
+            // marker of every item it sweeps.
+            let indexing = current.pipeline_name == INDEXING_PIPELINE_NAME;
             let kept = match stamped_items_of_run(
                 database.as_ref(),
                 current.pipeline_run_id,
                 dataset_id,
+                indexing,
             )
             .await
             {
@@ -284,20 +301,34 @@ pub async fn recover_stale_pipeline_runs(
 
 /// The data items `pipeline_run_id` wrote rows for in `dataset_id` that carry
 /// the dataset's cognify completion marker: the items a dead `failed_items`
-/// run saved and marked before it died (SDK-1694 O5b).
+/// run saved and marked before it died (SDK-1694 O5b). For an indexing run
+/// (`indexing`), also the items stamped under `indexing_pipeline`: the ones
+/// it indexed before it died (SDK-1694 F2).
 async fn stamped_items_of_run(
     database: &dyn RelationalDb,
     pipeline_run_id: uuid::Uuid,
     dataset_id: uuid::Uuid,
+    indexing: bool,
 ) -> Result<Vec<uuid::Uuid>, cognee_database::DatabaseError> {
     let scope = cognee_database::RunScope::whole_run(pipeline_run_id, dataset_id);
     let touched = cognee_database::ProvenanceDb::get_data_ids_for_run(database, &scope).await?;
     if touched.is_empty() {
         return Ok(Vec::new());
     }
-    let stamped = cognee_database::ProvenanceDb::get_cognify_completed_data_ids(
+    let mut stamped = cognee_database::ProvenanceDb::get_cognify_completed_data_ids(
         database, dataset_id, &touched,
     )
     .await?;
+    if indexing {
+        stamped.extend(
+            cognee_database::ProvenanceDb::get_pipeline_completed_data_ids(
+                database,
+                dataset_id,
+                &touched,
+                INDEXING_PIPELINE_NAME,
+            )
+            .await?,
+        );
+    }
     Ok(stamped.into_iter().collect())
 }

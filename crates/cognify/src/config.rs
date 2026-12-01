@@ -444,6 +444,22 @@ pub struct CognifyConfig {
     #[serde(default = "default_edge_evidence_enabled")]
     pub edge_evidence_enabled: bool,
 
+    /// Index every document's chunks before entities are extracted (Python
+    /// `EARLY_CHUNK_INDEXING`, `CognifyConfig.early_chunk_indexing`, SDK-397;
+    /// SDK-1694 F2). Default `true`, as in Python.
+    ///
+    /// On, [`crate::cognify`] writes each standard document's chunks and the
+    /// document itself to the graph and vector stores right after chunking,
+    /// under a run of their own (`indexing_pipeline`), before the first LLM
+    /// call: chunk searches answer while extraction runs, and a document
+    /// whose extraction fails keeps its chunks searchable, because the
+    /// rollback of the cognify run selects what that run created. The cognify
+    /// run then saves those chunks again without embedding them a second
+    /// time. Off, chunks are written with the rest of their document and go
+    /// with it when its extraction fails. See [`crate::early_indexing`].
+    #[serde(default = "default_early_chunk_indexing")]
+    pub early_chunk_indexing: bool,
+
     /// The run id stamped on the `provenance_edge_evidence` rows this run
     /// records, in place of the pipeline executor's own run id.
     ///
@@ -572,6 +588,24 @@ pub struct CognifyConfig {
     /// without completing them, as before.
     #[serde(skip)]
     pub completion: Option<CompletionHandle>,
+
+    /// Where the run's early chunk indexing writes its `pipeline_runs` rows
+    /// and ownership marker (SDK-1694 F2). [`crate::cognify`] fills it when
+    /// [`Self::early_chunk_indexing`] is on; a pipeline of the caller's own
+    /// leaves it `None` and indexes nothing early.
+    #[serde(skip)]
+    pub early_indexing: Option<EarlyIndexingHandle>,
+}
+
+/// The run's early chunk indexing ([`CognifyConfig::early_indexing`]),
+/// opaque outside the crate.
+#[derive(Clone)]
+pub struct EarlyIndexingHandle(pub(crate) Arc<crate::early_indexing::EarlyIndexing>);
+
+impl std::fmt::Debug for EarlyIndexingHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EarlyIndexingHandle(…)")
+    }
 }
 
 /// The run's completion log ([`CognifyConfig::completion`]), opaque outside
@@ -738,6 +772,12 @@ fn default_edge_evidence_enabled() -> bool {
     true
 }
 
+/// Serde default for [`CognifyConfig::early_chunk_indexing`]: on, as in
+/// Python.
+fn default_early_chunk_indexing() -> bool {
+    true
+}
+
 /// Serde default for [`CognifyConfig::failure_report_cap`].
 fn default_failure_report_cap() -> usize {
     FailurePolicy::DEFAULT_REPORT_CAP
@@ -790,6 +830,8 @@ impl Default for CognifyConfig {
             cpu_pool: None,
             code_graph: cognee_code_graph::CodeGraphConfig::default(),
             completion: None,
+            early_chunk_indexing: default_early_chunk_indexing(),
+            early_indexing: None,
         }
     }
 }
@@ -1042,6 +1084,14 @@ impl CognifyConfig {
     /// Set axis 2 — what a failed run removes.
     pub fn with_rollback_scope(mut self, scope: RollbackScope) -> Self {
         self.rollback_scope = Some(scope);
+        self
+    }
+
+    /// Index chunks before extraction, or not (see
+    /// [`Self::early_chunk_indexing`]). Python's
+    /// `cognify(early_chunk_indexing=...)`.
+    pub fn with_early_chunk_indexing(mut self, enabled: bool) -> Self {
+        self.early_chunk_indexing = enabled;
         self
     }
 

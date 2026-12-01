@@ -3007,6 +3007,66 @@
     "err": "TypeMismatch",
     "key": "cognify.cross_chunk_endpoints"
   },
+  "cognify.early_chunk_indexing <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- -1": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- 0": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- 1": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- 70000": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- [1]": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- false": {
+    "ok": {
+      "cognify.early_chunk_indexing": false
+    }
+  },
+  "cognify.early_chunk_indexing <- null": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
+  "cognify.early_chunk_indexing <- true": {
+    "ok": {}
+  },
+  "cognify.early_chunk_indexing <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "cognify.early_chunk_indexing"
+  },
   "cognify.edge_evidence_enabled <- \"\"": {
     "err": "TypeMismatch",
     "key": "cognify.edge_evidence_enabled"
@@ -4571,6 +4631,66 @@
   "default_user_password <- {\"a\":1}": {
     "err": "TypeMismatch",
     "key": "default_user_password"
+  },
+  "early_chunk_indexing <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- -1": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- 0": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- 1": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- 70000": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- [1]": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- false": {
+    "ok": {
+      "cognify.early_chunk_indexing": false
+    }
+  },
+  "early_chunk_indexing <- null": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
+  },
+  "early_chunk_indexing <- true": {
+    "ok": {}
+  },
+  "early_chunk_indexing <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "early_chunk_indexing"
   },
   "embedding.api_key <- \"\"": {
     "ok": {}

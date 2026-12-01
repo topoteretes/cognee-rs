@@ -122,6 +122,17 @@ pub(crate) async fn run_document_stage(
     config: &CognifyConfig,
     stamp: &StageStamp,
 ) -> Result<(CognifyResult, StageStats), CognifyError> {
+    // Early chunk indexing (SDK-1694 F2): the chunks are searchable before
+    // the first LLM call, and stay so if their document's extraction fails.
+    // `indexed` holds the indexing run's ownership marker until this stage
+    // returns, so the writer below never relies on chunk vectors a recovery
+    // elsewhere could sweep.
+    let indexed = match config.early_indexing.as_ref() {
+        Some(handle) => {
+            crate::early_indexing::index_chunks(input, stores, config, stamp, &handle.0).await?
+        }
+        None => crate::early_indexing::IndexedChunks::default(),
+    };
     let plan = Plan::new(input);
     let policy = config.failure_policy();
     let fail_fast = policy.stop == FailureStop::FailFast;
@@ -204,7 +215,7 @@ pub(crate) async fn run_document_stage(
         ready,
     );
     let writer = write_documents(
-        input, stores, config, stamp, &policy, &admission, &stop, ready_rx,
+        input, stores, config, stamp, &policy, &admission, &stop, &indexed, ready_rx,
     );
 
     let (_, _, records, mut written) = futures::try_join!(extraction, summaries, assembler, writer)
@@ -229,7 +240,22 @@ pub(crate) async fn run_document_stage(
         });
     }
 
-    let outputs = written.state.into_outputs();
+    let mut outputs = written.state.into_outputs();
+    if let Some(early) = indexed.outputs {
+        // The run reports what it embedded either way: the indexed chunk and
+        // document vectors first, as they were written first.
+        let mut embeddings = early.embeddings;
+        embeddings.append(&mut outputs.embeddings);
+        outputs.embeddings = embeddings;
+        outputs.embedding_count += early.embedding_count;
+        for (collection, count) in early.indexed_fields.field_counts {
+            *outputs
+                .indexed_fields
+                .field_counts
+                .entry(collection)
+                .or_insert(0) += count;
+        }
+    }
     let (entities, edges) = written.graph.into_parts();
     let edges = edges
         .into_iter()
@@ -1135,10 +1161,16 @@ async fn write_documents(
     policy: &crate::failure::FailurePolicy,
     admission: &Admission,
     stop: &StopFlag,
+    indexed: &crate::early_indexing::IndexedChunks,
     mut ready: mpsc::UnboundedReceiver<ReadyDocument>,
 ) -> Result<Written, CognifyError> {
     let mut written = Written {
-        state: PersistState::per_document(),
+        // The vectors the early chunk indexing wrote are not embedded again
+        // (Python `find_indexed_chunks`).
+        state: PersistState::per_document().with_indexed_points(
+            indexed.chunks.iter().copied(),
+            indexed.documents.iter().copied(),
+        ),
         graph: RunGraph::default(),
         edge_status: HashMap::new(),
         resolution: ResolutionLog::default(),
@@ -1380,6 +1412,7 @@ async fn write_document(
         user_id: input.user_id,
         config,
         run_chunk_documents: Some(&written.chunk_documents),
+        index_edge_types: true,
     };
     let group = PersistGroup {
         chunks: &chunks,

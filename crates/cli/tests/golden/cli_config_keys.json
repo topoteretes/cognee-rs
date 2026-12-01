@@ -30,6 +30,7 @@
     "cognify.cascade_rounds",
     "cognify.chunks_per_batch",
     "cognify.cross_chunk_endpoints",
+    "cognify.early_chunk_indexing",
     "cognify.edge_evidence_enabled",
     "cognify.extraction_strategy",
     "cognify.failure_report_cap",
@@ -324,6 +325,7 @@
     "cognify.rollback_scope",
     "cognify.tolerate_summarization_failures",
     "cognify.edge_evidence_enabled",
+    "cognify.early_chunk_indexing",
     "cognify.max_chunk_failure_ratio",
     "cognify.failure_report_cap",
     "cognify.chunks_per_batch",
@@ -2881,6 +2883,53 @@
   "set cognify.cross_chunk_endpoints <- {\"a\":1}": {
     "err": true
   },
+  "set cognify.early_chunk_indexing <- \"\"": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- \"1\"": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- \"s\"": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- \"true\"": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- -1": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- 0": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- 1": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- 1.5": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- 5000000000": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- 70000": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- [1]": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- false": {
+    "ok": {
+      "cognify.early_chunk_indexing": false
+    }
+  },
+  "set cognify.early_chunk_indexing <- null": {
+    "err": true
+  },
+  "set cognify.early_chunk_indexing <- true": {
+    "ok": {}
+  },
+  "set cognify.early_chunk_indexing <- {\"a\":1}": {
+    "err": true
+  },
   "set cognify.edge_evidence_enabled <- \"\"": {
     "err": true
   },
@@ -4158,6 +4207,53 @@
     "err": true
   },
   "set default_user_password <- {\"a\":1}": {
+    "err": true
+  },
+  "set early_chunk_indexing <- \"\"": {
+    "err": true
+  },
+  "set early_chunk_indexing <- \"1\"": {
+    "err": true
+  },
+  "set early_chunk_indexing <- \"s\"": {
+    "err": true
+  },
+  "set early_chunk_indexing <- \"true\"": {
+    "err": true
+  },
+  "set early_chunk_indexing <- -1": {
+    "err": true
+  },
+  "set early_chunk_indexing <- 0": {
+    "err": true
+  },
+  "set early_chunk_indexing <- 1": {
+    "err": true
+  },
+  "set early_chunk_indexing <- 1.5": {
+    "err": true
+  },
+  "set early_chunk_indexing <- 5000000000": {
+    "err": true
+  },
+  "set early_chunk_indexing <- 70000": {
+    "err": true
+  },
+  "set early_chunk_indexing <- [1]": {
+    "err": true
+  },
+  "set early_chunk_indexing <- false": {
+    "ok": {
+      "cognify.early_chunk_indexing": false
+    }
+  },
+  "set early_chunk_indexing <- null": {
+    "err": true
+  },
+  "set early_chunk_indexing <- true": {
+    "ok": {}
+  },
+  "set early_chunk_indexing <- {\"a\":1}": {
     "err": true
   },
   "set embedding.api_key <- \"\"": {
@@ -16431,6 +16527,13 @@
       "relational.port": 1
     }
   },
+  "unset cognify.early_chunk_indexing": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
   "unset cognify.edge_evidence_enabled": {
     "ok": {
       "chunk_size": 7,
@@ -16599,6 +16702,13 @@
     }
   },
   "unset default_user_password": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
+  "unset early_chunk_indexing": {
     "ok": {
       "chunk_size": 7,
       "llm.model": "changed",

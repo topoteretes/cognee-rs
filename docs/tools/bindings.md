@@ -24,8 +24,10 @@ binding's README and its generated docs.
 `extractor` (Python's argument: `auto`, `llm`, `gliner`/`gliner_demo` or another
 registered kind; `graphBackend` wins when both are given), `graphSchema` (a custom graph model's JSON Schema, as
 an object or a JSON string; alias `graphModel`), `graphSpec` (the same model in
-the spec DSL, compiled into a `graphSchema`; not together with it) and
-`chunkAttachment` (`"direct"` or `"all"`). Python accepts the snake_case
+the spec DSL, compiled into a `graphSchema`; not together with it),
+`chunkAttachment` (`"direct"` or `"all"`) and `earlyChunkIndexing` (a boolean:
+Python's `cognify(early_chunk_indexing=...)`, overriding the
+`cognify.early_chunk_indexing` setting for one call). Python accepts the snake_case
 spellings too, and its compat `cognify(graph_model=…)` converts a Pydantic model
 class to its JSON Schema. Python also exposes the spec compiler on its own as
 `cognee_py.graph_spec_to_json_schema` (re-exported by `cognee_py.compat`, as
@@ -39,6 +41,7 @@ as a warning. See [the custom graph schema guide](../guides/custom-graph-schema.
 | Graph schema | `opts={"graph_schema": …}`; compat `graph_model=` | `{ graphSchema }` | `CognifyOptions.graphSchema(json \| map)` | `"graphSchema"` in `opts_json` |
 | Graph spec | `opts={"graph_spec": …}`; `graph_spec_to_json_schema(spec)` | `{ graphSpec }` (typed `GraphSchemaSpec`) | `CognifyOptions.graphSpec(json \| map)` | `"graphSpec"` in `opts_json` |
 | Chunk attachment | `opts={"chunk_attachment": "all"}` | `{ chunkAttachment: "all" }` | `CognifyOptions.chunkAttachment("all")` | `"chunkAttachment"` in `opts_json` |
+| Early chunk indexing | `opts={"early_chunk_indexing": False}`; compat `cognify(early_chunk_indexing=False)` | `{ earlyChunkIndexing: false }` | `CognifyOptions.earlyChunkIndexing(false)` | `"earlyChunkIndexing"` in `opts_json` |
 
 ## Process-wide configuration (logging, OTLP, analytics)
 

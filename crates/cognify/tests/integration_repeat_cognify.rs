@@ -194,6 +194,20 @@ impl Harness {
     /// invisible to it — seeding only a graph node would make a rollback test
     /// pass against a rollback that does nothing at all.
     async fn seed_run_artifact(&self, dataset_id: Uuid, data_id: Uuid, run: Uuid) -> Uuid {
+        self.seed_typed_artifact(dataset_id, data_id, run, "Entity", "name")
+            .await
+    }
+
+    /// [`Self::seed_run_artifact`] for a node of `node_type` whose vector
+    /// point lives in the `<node_type>_<field>` collection.
+    async fn seed_typed_artifact(
+        &self,
+        dataset_id: Uuid,
+        data_id: Uuid,
+        run: Uuid,
+        node_type: &str,
+        field: &str,
+    ) -> Uuid {
         let slug = Uuid::new_v4();
         upsert_nodes(
             &self.database,
@@ -205,8 +219,8 @@ impl Harness {
                 dataset_id,
                 pipeline_run_id: Some(run),
                 label: Some(format!("killed-run-entity-{slug}")),
-                node_type: "Entity".into(),
-                indexed_fields: serde_json::json!(["name"]),
+                node_type: node_type.into(),
+                indexed_fields: serde_json::json!([field]),
                 attributes: None,
                 created_at: chrono::Utc::now(),
             }],
@@ -221,19 +235,19 @@ impl Harness {
 
         if !self
             .vector_db
-            .has_collection("Entity", "name")
+            .has_collection(node_type, field)
             .await
             .expect("has_collection")
         {
             self.vector_db
-                .create_collection("Entity", "name", 8)
+                .create_collection(node_type, field, 8)
                 .await
                 .expect("create collection");
         }
         self.vector_db
             .index_points(
-                "Entity",
-                "name",
+                node_type,
+                field,
                 &[cognee_vector::VectorPoint::new(slug, vec![1.0; 8])],
             )
             .await
@@ -350,12 +364,23 @@ impl Harness {
     /// was killed mid-run. Returns the `pipeline_run_id` it used — the same id
     /// the ownership ledger keys on, so a caller can attribute artifacts to it.
     async fn seed_started_row(&self, dataset_id: Uuid, recovery_lock: Option<Uuid>) -> Uuid {
+        self.seed_started_row_of(dataset_id, recovery_lock, COGNIFY_PIPELINE)
+            .await
+    }
+
+    /// [`Self::seed_started_row`] for the pipeline named `pipeline_name`.
+    async fn seed_started_row_of(
+        &self,
+        dataset_id: Uuid,
+        recovery_lock: Option<Uuid>,
+        pipeline_name: &str,
+    ) -> Uuid {
         let pipeline_run_id = Uuid::new_v4();
         self.pipeline_run_repo
             .log_pipeline_run(
                 pipeline_run_id,
                 Uuid::new_v4(),
-                COGNIFY_PIPELINE,
+                pipeline_name,
                 Some(dataset_id),
                 PipelineRunStatus::Started,
                 Some(run_info_for_started(recovery_lock)),
@@ -951,6 +976,122 @@ async fn a_run_abandoned_before_a_newer_completed_run_is_still_recovered() {
         0,
         "nothing is left in flight"
     );
+}
+
+/// An early chunk indexing run (SDK-1694 F2) killed mid-flight is recovered
+/// like a cognify run, as Python's `ROLLBACK_HANDLERS` gives
+/// `indexing_pipeline` the cognify handler: the chunks, Document node and
+/// vectors it wrote for an item nothing stamped go and the run is closed
+/// `ERRORED`; an item it stamped indexed (Python's kept rule) and an item
+/// its cognify run completed keep theirs.
+#[tokio::test]
+async fn an_abandoned_indexing_run_is_rolled_back_keeping_the_stamped_items() {
+    const INDEXING_PIPELINE: &str = cognee_cognify::early_indexing::INDEXING_PIPELINE_NAME;
+    let h = Harness::new().await;
+    let dataset_name = "repeat_cognify_indexing_recovered";
+    let cognified = h.add(dataset_name, WAVE_1_TEXT).await[0].id;
+    let indexed = h.add(dataset_name, WAVE_2_TEXT).await[0].id;
+    let unstamped = h
+        .add(dataset_name, "Carol is a designer at PixelCorp.")
+        .await[0]
+        .id;
+    let dataset_id = h.dataset_id(dataset_name).await;
+
+    let marker = RunOwnership::acquire(&h.ownership_dir);
+    let token = marker.token().expect("marker created");
+    drop(marker);
+    let dead_run = h
+        .seed_started_row_of(dataset_id, Some(token), INDEXING_PIPELINE)
+        .await;
+    let mut slugs = std::collections::HashMap::new();
+    for data_id in [cognified, indexed, unstamped] {
+        let chunk = h
+            .seed_typed_artifact(dataset_id, data_id, dead_run, "DocumentChunk", "text")
+            .await;
+        let document = h
+            .seed_typed_artifact(dataset_id, data_id, dead_run, "TextDocument", "name")
+            .await;
+        slugs.insert(data_id, (chunk, document));
+    }
+    ops::data::mark_cognify_pipeline_status_complete(&h.database, cognified, dataset_id)
+        .await
+        .expect("cognify marker");
+    ops::data::mark_pipeline_status_complete(&h.database, indexed, dataset_id, INDEXING_PIPELINE)
+        .await
+        .expect("indexing marker");
+    let chunk_points = || async {
+        h.vector_db
+            .collection_size("DocumentChunk", "text")
+            .await
+            .expect("collection_size")
+    };
+    assert_eq!(chunk_points().await, 3);
+    assert_eq!(h.ledger_rows_for_run(dead_run, dataset_id).await, 6);
+
+    let report = h.recover(std::time::Duration::ZERO).await;
+    assert_eq!(report.recovered, 1, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
+
+    let (chunk, document) = slugs[&unstamped];
+    assert!(
+        !h.graph_has(chunk).await && !h.graph_has(document).await,
+        "the unstamped item's chunk and Document node are gone"
+    );
+    for kept in [cognified, indexed] {
+        let (chunk, document) = slugs[&kept];
+        assert!(
+            h.graph_has(chunk).await && h.graph_has(document).await,
+            "a stamped item keeps its chunk and Document node"
+        );
+    }
+    assert_eq!(
+        chunk_points().await,
+        2,
+        "only the unstamped chunk's vector goes"
+    );
+    assert_eq!(
+        h.vector_db
+            .collection_size("TextDocument", "name")
+            .await
+            .expect("collection_size"),
+        2
+    );
+    assert_eq!(
+        h.ledger_rows_for_run(dead_run, dataset_id).await,
+        4,
+        "the kept items' rows stay under the run"
+    );
+    let completed = ops::data::get_cognify_completed_data_ids(
+        &h.database,
+        dataset_id,
+        &[cognified, indexed, unstamped],
+    )
+    .await
+    .expect("cognify markers");
+    assert_eq!(completed, std::collections::BTreeSet::from([cognified]));
+    let indexed_stamps = ops::data::get_pipeline_completed_data_ids(
+        &h.database,
+        dataset_id,
+        &[cognified, indexed, unstamped],
+        INDEXING_PIPELINE,
+    )
+    .await
+    .expect("indexing markers");
+    assert_eq!(indexed_stamps, std::collections::BTreeSet::from([indexed]));
+
+    let latest = h
+        .pipeline_run_repo
+        .get_pipeline_run(dead_run)
+        .await
+        .expect("get_pipeline_run")
+        .expect("rows exist");
+    assert_eq!(latest.status, PipelineRunStatus::Errored);
+    assert_eq!(latest.pipeline_name, INDEXING_PIPELINE);
+    assert!(
+        !h.ownership_dir.join(token.to_string()).exists(),
+        "the closed run's marker is removed"
+    );
+    assert_eq!(h.recover(std::time::Duration::ZERO).await.candidates, 0);
 }
 
 /// Python reads the run's `Dataset` first and leaves the run alone when it is

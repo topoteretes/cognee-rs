@@ -18,6 +18,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **cognify indexes chunks before extraction, on by default, as Python does
+  (SDK-1694 F2, `early_chunk_indexing`).** Python's `cognify()` runs an
+  `indexing_pipeline` before the cognify pipeline (`EARLY_CHUNK_INDEXING`,
+  default `true`): every document's chunks are stored and embedded before any
+  LLM call, and a document whose extraction fails keeps its chunks
+  searchable. Rust now does the same inside the cognify run: right after
+  chunking, each standard document's chunks and the document itself are
+  written (graph nodes, the chunks' `is_part_of` edges, ownership rows, chunk
+  and document vectors, no `EdgeType` points) under a run of their own, recorded as
+  `indexing_pipeline` rows in `pipeline_runs` inside the cognify run's, and
+  with `incremental_loading` stamped under
+  `pipeline_status["indexing_pipeline"]`. The cognify run saves them again
+  without re-embedding them; `embedding_count` and retained `embeddings`
+  count each vector once. What changes for callers:
+  - a failed run's rollback (any scope) no longer removes the chunks and
+    `Document` nodes of the documents it processed: they belong to the
+    indexing run, and stay searchable by CHUNKS / CHUNKS_LEXICAL and the
+    chunk lane of RAG and hybrid search until the document is deleted or
+    cognified again. Entities, summaries, edges and completion markers are
+    rolled back as before;
+  - a chunk's and a document's ownership rows name the indexing run, not the
+    cognify run;
+  - each cognify run with standard documents writes two more
+    `pipeline_runs` rows (`indexing_pipeline` `STARTED`, then `COMPLETED` or
+    `ERRORED`);
+  - a failed indexing write is rolled back by the run's rollback scope, as
+    Python's cognify handler rolls the indexing run back: under
+    `failed_items` that document's indexing rows only, under `whole_run` the
+    whole indexing run (and its `indexing_pipeline` stamps), after which
+    indexing stops. Under `FailFast` indexing stops at the failed document,
+    as Python's `run_tasks` cancels the other items, and the run fails before
+    any LLM call (`FailureStage::Persistence`, the rest unreached); under
+    `RunToEnd` it goes on and the cognify run saves what is not indexed
+    itself;
+  - startup recovery rolls back an abandoned `indexing_pipeline` run as it
+    does a cognify run, keeping the documents stamped indexed or cognified,
+    as Python keeps the stamped items. The indexing run's ownership marker is
+    held until the document stage ends.
+
+  New: `CognifyConfig::early_chunk_indexing` (`with_early_chunk_indexing`),
+  the `cognify.early_chunk_indexing` key (`EARLY_CHUNK_INDEXING`, alias
+  `early_chunk_indexing`, default `true`), `CognifyConfig::early_indexing`
+  (a run-time handle `cognify()` fills, like `completion`),
+  `cognee_cognify::early_indexing::INDEXING_PIPELINE_NAME`, the
+  `earlyChunkIndexing` cognify option of every binding (Python's per-call
+  `cognify(early_chunk_indexing=...)`), and
+  `ProvenanceDb::get_pipeline_completed_data_ids` /
+  `ops::data::get_pipeline_completed_data_ids` (the reader of a named
+  pipeline's completion stamp). A caller that
+  builds `CognifyConfig` with a struct literal must add the two fields. Set
+  `EARLY_CHUNK_INDEXING=false` for the previous behaviour. Rust chunks each
+  document once (Python twice) and, unlike Python, does not skip documents an
+  earlier indexing run already indexed, so a retried document's chunks are
+  embedded again; see `docs/operations.md` "Early chunk indexing".
 - **`remember(content_type="code", index_vectors=true)` probes the embedding
   engine before it writes anything (SDK-1705, stage P1).** Python's `add()`
   runs `test_embedding_connection` before the repository's row is stored;

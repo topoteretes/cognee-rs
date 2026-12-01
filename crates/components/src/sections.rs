@@ -819,6 +819,14 @@ config_section! {
         pub edge_evidence_enabled: bool = true => {
             env: ["EDGE_EVIDENCE_ENABLED"], alias: [], secret: false,
         },
+        /// Index each document's chunks before entity extraction (Python's
+        /// `EARLY_CHUNK_INDEXING`, on by default): chunk searches answer while
+        /// extraction runs, and a document whose extraction fails keeps its
+        /// chunks searchable. `false` writes chunks only with the rest of
+        /// their document.
+        pub early_chunk_indexing: bool = true => {
+            env: ["EARLY_CHUNK_INDEXING"], alias: ["early_chunk_indexing"], secret: false,
+        },
         /// Share of failed chunks, in (0, 1]. Still read and validated, but it
         /// no longer decides anything: since SDK-1694 O5b any failed chunk
         /// fails its data item, as in Python.

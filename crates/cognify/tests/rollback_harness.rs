@@ -65,11 +65,17 @@ pub fn canned_graph_response() -> String {
 ///
 /// Summarization is off: both stages read the same chunk text, so leaving it on
 /// would double every count and say nothing extra.
+///
+/// Early chunk indexing is off: these fixtures pin what the cognify run's own
+/// rollback removes, and early indexing (on by default, SDK-1694 F2) puts the
+/// chunks and documents in a run of their own that no cognify rollback
+/// touches. `tests/early_chunk_indexing.rs` covers the default.
 pub fn extraction_config() -> CognifyConfig {
     CognifyConfig::default()
         .with_chunk_size(1500)
         .with_max_parallel_extractions(1)
         .with_summarization(false)
+        .with_early_chunk_indexing(false)
 }
 
 /// The report of a run that failed with `RunFailed`. A `FailedItems` run errors
@@ -435,8 +441,11 @@ impl cognee_llm::Llm for SummarizationFailingLlm {
 /// what makes the abort-time partition look qualitatively different from the
 /// one-call-at-a-time fixtures: every extraction call is dispatched before the
 /// failure is noticed, so nothing is ever left unreached.
+///
+/// Early chunk indexing is off, as in [`extraction_config`].
 pub fn default_batch_extraction_config() -> CognifyConfig {
     CognifyConfig::default()
         .with_chunk_size(1500)
         .with_summarization(false)
+        .with_early_chunk_indexing(false)
 }

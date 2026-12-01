@@ -654,8 +654,12 @@ fn ontology() -> Arc<dyn OntologyResolver> {
 /// counting unless `cognee-chunking/tiktoken` is compiled in, and that depends
 /// on feature unification: `cargo test -p cognee-cognify` leaves it out, a
 /// workspace build (CI) brings it in through `cognee`'s defaults.
+/// Early chunk indexing is off: the snapshots pin one cognify run's writes,
+/// and early indexing moves the chunk and document ledger rows to a run of
+/// their own (`tests/early_chunk_indexing.rs`).
 fn pinned_chunking(config: CognifyConfig) -> CognifyConfig {
     config
+        .with_early_chunk_indexing(false)
         .with_chunk_size(CHUNK_SIZE)
         .with_token_counter(TokenCounterKind::Word)
         .with_token_count_mode(TokenCountMode::Span)

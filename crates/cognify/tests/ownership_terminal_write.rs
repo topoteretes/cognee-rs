@@ -229,7 +229,11 @@ async fn run_cognify_runs(ownership_dir: &Path, runs: &[Fail]) -> Outcome {
     let thread_pool: Arc<dyn cognee_core::CpuPool> =
         Arc::new(cognee_core::RayonThreadPool::with_default_threads().expect("pool"));
 
-    let config = CognifyConfig::default().with_run_ownership_dir(ownership_dir);
+    // Early chunk indexing off: these pin the cognify run's own rows (the
+    // indexing run's are covered in `tests/early_chunk_indexing.rs`).
+    let config = CognifyConfig::default()
+        .with_run_ownership_dir(ownership_dir)
+        .with_early_chunk_indexing(false);
     let mut result = None;
     for fail in runs {
         // lock poison is unrecoverable

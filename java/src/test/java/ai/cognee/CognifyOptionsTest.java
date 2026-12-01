@@ -1,6 +1,7 @@
 package ai.cognee;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +27,13 @@ class CognifyOptionsTest {
 
         JsonNode m = Json.tree(new CognifyOptions().graphSchema(Map.of("title", "Graph")).toJson());
         assertEquals("Graph", m.path("graphSchema").path("title").asText());
+    }
+
+    @Test
+    void earlyChunkIndexingSerializes() {
+        JsonNode n = Json.tree(new CognifyOptions().earlyChunkIndexing(false).toJson());
+        assertTrue(n.path("earlyChunkIndexing").isBoolean());
+        assertFalse(n.path("earlyChunkIndexing").asBoolean());
     }
 
     @Test

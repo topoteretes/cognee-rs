@@ -902,8 +902,12 @@ async fn a_loaded_repo_is_kept_when_the_run_fails_after_it() {
         let (manifest, documents) = split(&items);
         let backend = Arc::new(MockChunkGraphExtractor::new());
         backend.set_failure_after(0);
+        // Early chunk indexing off: the README's chunks would be kept in a
+        // run of their own (`tests/early_chunk_indexing.rs`).
         let config = policy(
-            config(false).with_graph_backend(backend),
+            config(false)
+                .with_graph_backend(backend)
+                .with_early_chunk_indexing(false),
             stop,
             RollbackScope::FailedItems,
         );
@@ -965,8 +969,13 @@ async fn a_failing_repo_beside_good_documents_follows_the_policy() {
         std::fs::rename(&repo, root.path().join("moved")).unwrap();
         let label = format!("{stop:?}/{scope:?}");
 
+        // Early chunk indexing off: the README's chunks would be kept in a
+        // run of their own (`tests/early_chunk_indexing.rs`).
         let outcome = stack
-            .cognify(items.clone(), &policy(config(true), stop, scope))
+            .cognify(
+                items.clone(),
+                &policy(config(true).with_early_chunk_indexing(false), stop, scope),
+            )
             .await;
 
         if (stop, scope) == (FailureStop::RunToEnd, RollbackScope::FailedItems) {

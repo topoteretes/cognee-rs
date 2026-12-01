@@ -188,11 +188,15 @@ async fn run_cognify(config: CognifyConfig, texts: &[&str]) -> RunOutcome {
 /// it on would double every count and say nothing extra. The summarization
 /// tests below drive it with an LLM that fails only on the summarization
 /// schema.
+///
+/// Early chunk indexing is off: these tests pin what the cognify run's own
+/// rollback removes (`tests/early_chunk_indexing.rs` covers the default).
 fn extraction_config() -> CognifyConfig {
     CognifyConfig::default()
         .with_chunk_size(1500)
         .with_max_parallel_extractions(1)
         .with_summarization(false)
+        .with_early_chunk_indexing(false)
 }
 
 /// The default pair still aborts at the first failure — but the caller now gets

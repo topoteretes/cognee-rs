@@ -196,6 +196,11 @@ pub(crate) struct PersistContext<'a> {
     /// group: where the ownership fallbacks look an entity's `chunk_id` stamp
     /// up, so a group gets the rows one group would. `None` for one group.
     pub(crate) run_chunk_documents: Option<&'a HashMap<Uuid, Uuid>>,
+    /// Whether the group's edges get `EdgeType` points. `false` only for the
+    /// early chunk indexing write ([`crate::early_indexing`]), which, like
+    /// Python's `index_chunks_for_search` (`add_data_points(...,
+    /// index_edges=False)`), leaves them to the cognify run's own write.
+    pub(crate) index_edge_types: bool,
 }
 
 /// The vector-point classes [`Written::vectors`] tracks. A point's identity is
@@ -353,6 +358,22 @@ impl PersistState {
             versions: Some(Versions::default()),
             ..Self::default()
         }
+    }
+
+    /// Take the chunk and document vector points `chunks` and `documents`
+    /// name as already written, so no group of this state embeds them again.
+    /// Their graph nodes and ownership rows are still written (SDK-1694 F2:
+    /// the early chunk indexing write embedded them, and Python's
+    /// `find_indexed_chunks` skips only the embedding).
+    pub(crate) fn with_indexed_points(
+        mut self,
+        chunks: impl IntoIterator<Item = Uuid>,
+        documents: impl IntoIterator<Item = Uuid>,
+    ) -> Self {
+        let vectors = &mut self.written.vectors;
+        vectors.extend(chunks.into_iter().map(|id| (CHUNK_POINT, id)));
+        vectors.extend(documents.into_iter().map(|id| (DOCUMENT_POINT, id)));
+        self
     }
 
     pub(crate) fn into_outputs(self) -> PersistOutputs {
@@ -864,6 +885,9 @@ pub(crate) async fn persist_group(
         context.ledger.dataset_id,
         user_label.as_deref(),
     );
+    if !context.index_edge_types {
+        edge_types.clear();
+    }
     edge_types.retain(|edge_type| match versions.as_ref() {
         // Per document: a point is written when it is new, or when this group
         // reaches it with a smaller spelling than the one embedded, which is
@@ -2025,6 +2049,7 @@ pub(crate) mod tests {
                 user_id: data.user_id,
                 config,
                 run_chunk_documents: None,
+                index_edge_types: true,
             };
             let mut state = PersistState::default();
             for group in groups {
@@ -2314,6 +2339,7 @@ pub(crate) mod tests {
                 user_id: Some(USER),
                 config: &config,
                 run_chunk_documents: None,
+                index_edge_types: true,
             };
             let mut state = PersistState::per_document();
             for (index, text) in order.iter().enumerate() {

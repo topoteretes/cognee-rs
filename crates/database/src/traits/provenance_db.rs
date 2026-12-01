@@ -143,6 +143,15 @@ pub trait ProvenanceDb: Send + Sync {
         data_ids: &[Uuid],
     ) -> Result<BTreeSet<Uuid>, DatabaseError>;
 
+    /// Which of `data_ids` carry the named pipeline's completion marker in
+    /// the dataset (e.g. `indexing_pipeline`).
+    async fn get_pipeline_completed_data_ids(
+        &self,
+        dataset_id: Uuid,
+        data_ids: &[Uuid],
+        pipeline_name: &str,
+    ) -> Result<BTreeSet<Uuid>, DatabaseError>;
+
     /// Append one `pipeline_runs` row.
     async fn create_pipeline_run(&self, run: PipelineRun) -> Result<PipelineRun, DatabaseError>;
 
@@ -285,6 +294,15 @@ impl ProvenanceDb for DatabaseConnection {
         data_ids: &[Uuid],
     ) -> Result<BTreeSet<Uuid>, DatabaseError> {
         data::get_cognify_completed_data_ids(self, dataset_id, data_ids).await
+    }
+
+    async fn get_pipeline_completed_data_ids(
+        &self,
+        dataset_id: Uuid,
+        data_ids: &[Uuid],
+        pipeline_name: &str,
+    ) -> Result<BTreeSet<Uuid>, DatabaseError> {
+        data::get_pipeline_completed_data_ids(self, dataset_id, data_ids, pipeline_name).await
     }
 
     async fn create_pipeline_run(&self, run: PipelineRun) -> Result<PipelineRun, DatabaseError> {
