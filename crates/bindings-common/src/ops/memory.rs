@@ -402,6 +402,8 @@ async fn run_remember_code(
     // code items; the configured default is not.
     crate::graph_backend::check_explicit_graph_backend(&svc.component_manager, opts)?;
     let owner_id = state.owner_id().await?;
+    // Read before the call: the settings guard must not live across its await.
+    let skip_connection_test = svc.component_manager.settings().skip_connection_test;
     let result = remember_code(RememberCodeParams {
         data: inputs,
         dataset_name: dataset_name.to_string(),
@@ -412,6 +414,7 @@ async fn run_remember_code(
         repo_credentials: opt_str(opts, "repoCredentials")?.map(str::to_string),
         index_vectors,
         embedding_engine: index_vectors.then(|| svc.embedding_engine.clone()),
+        skip_connection_test,
         raise_on_error,
         add_pipeline: svc.add_pipeline.clone(),
         storage: svc.storage.clone(),

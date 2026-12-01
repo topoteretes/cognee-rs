@@ -549,9 +549,12 @@ pub(crate) async fn record_snapshot_in_ledger(
 /// embedded ([`crate::index_code_graph_vectors`]): the `name` of each code
 /// node into `{type}_name` and the edges' retrieval texts into
 /// `EdgeType_relationship_name`. Only what this call writes is embedded, as
-/// in Python: an unchanged node keeps whatever vector it had. A node whose
-/// structural edge this call restores (an earlier load failed after writing
-/// it) is embedded again, with the restored edges.
+/// in Python: an unchanged node keeps whatever vector it had, including none
+/// (a node an earlier graph-only load wrote, or one a failed embed left in
+/// place). A node whose structural edge this call restores (an earlier load
+/// failed after writing it) is embedded again, with the restored edges. To
+/// embed every node of a repository, forget it and remember it again with
+/// `index_vectors=true`.
 ///
 /// An empty `data_points` (a skipped load) writes and reads nothing.
 ///
@@ -706,7 +709,8 @@ async fn write_code_graph_data_points(
     // Graph before vectors: a vector never exists without its graph row.
     // A node whose structural edge was restored was left by a load that
     // failed before its vectors were written: it is indexed again, with the
-    // restored edges, so a retry leaves no node without its vectors.
+    // restored edges. A node that load only updated kept its edges, so a
+    // retry sees it unchanged and does not embed it (see `add_code_graph_data_points`).
     if let Some(vectors) = vectors {
         let restored_sources: HashSet<&str> = missing_edges
             .iter()

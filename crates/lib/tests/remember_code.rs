@@ -120,6 +120,7 @@ impl Stack {
             repo_credentials: None,
             index_vectors: false,
             embedding_engine: None,
+            skip_connection_test: false,
             raise_on_error,
             add_pipeline: Arc::new(add_pipeline),
             storage: Arc::clone(&self.storage),
@@ -1755,4 +1756,220 @@ async fn forgetting_an_indexed_repository_removes_its_vectors() {
             .get_payload("CodeRepository", "name", repositories[0])
             .is_none()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The embedding connection test of index_vectors (SDK-1705 P1)
+// ---------------------------------------------------------------------------
+
+/// A mock embedder that counts the connection tests it answers (a call
+/// embedding exactly `["test"]`, Python's probe text) and fails them while
+/// `fail_probe` is set; every other call is the mock's.
+struct ProbedEmbedder {
+    inner: cognee_embedding::MockEmbeddingEngine,
+    fail_probe: std::sync::atomic::AtomicBool,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl ProbedEmbedder {
+    fn new(fail_probe: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: cognee_embedding::MockEmbeddingEngine::new(8),
+            fail_probe: std::sync::atomic::AtomicBool::new(fail_probe),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl cognee_embedding::EmbeddingEngine for ProbedEmbedder {
+    async fn embed(&self, texts: &[&str]) -> cognee_embedding::EmbeddingResult<Vec<Vec<f32>>> {
+        use std::sync::atomic::Ordering;
+        if texts == ["test"] {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            if self.fail_probe.load(Ordering::SeqCst) {
+                return Err(cognee_embedding::EmbeddingError::HttpError(
+                    "connection refused".to_string(),
+                ));
+            }
+        }
+        self.inner.embed(texts).await
+    }
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+    fn batch_size(&self) -> usize {
+        self.inner.batch_size()
+    }
+    fn max_sequence_length(&self) -> usize {
+        self.inner.max_sequence_length()
+    }
+}
+
+fn index_with(params: &mut RememberCodeParams, engine: &Arc<ProbedEmbedder>) {
+    params.index_vectors = true;
+    params.embedding_engine =
+        Some(Arc::clone(engine) as Arc<dyn cognee_embedding::EmbeddingEngine>);
+}
+
+/// Nothing of the call is stored: no dataset (so no `Data` row), no graph
+/// node, no vector.
+async fn assert_nothing_stored(stack: &Stack) {
+    assert!(
+        get_dataset_by_name_in_tenant(&stack.db, DATASET, stack.owner_id, None)
+            .await
+            .unwrap()
+            .is_none(),
+        "no dataset or Data row"
+    );
+    assert!(stack.nodes().await.is_empty(), "no graph node");
+    assert!(stack.vector_db.list_collections().await.unwrap().is_empty());
+    assert_eq!(stack.vector_db.index_points_call_count(), 0);
+}
+
+// py: setup_and_check_environment probes embeddings in the add() that stores
+// the repository's row (remember.py _store_repo, skip_connection_test=not
+// index_vectors), so a failed probe raises before that row or graph is
+// written. Rust probes once per call, before the clone, the dataset lock and
+// the enola run, so no repository of the call is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_embedding_probe_stores_nothing() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let stack = Stack::new().await;
+    let engine = ProbedEmbedder::new(true);
+
+    // The dataset's lock is held elsewhere: a call that took it would hang
+    // (and `Stack::remember` would time out).
+    let dataset_id = cognee_ingestion::generate_dataset_id(DATASET, stack.owner_id, None);
+    let _held = cognee::core::DatasetLocks::global()
+        .try_lock(dataset_id)
+        .expect("the dataset lock is free");
+
+    let mut params = stack.params(vec![path_input(&shop)], true);
+    index_with(&mut params, &engine);
+    let error = stack.remember(params).await.unwrap_err();
+    assert!(
+        matches!(&error, ApiError::Ingestion(m)
+            if m.contains("connection refused") && m.contains("COGNEE_SKIP_CONNECTION_TEST")),
+        "{error:?}"
+    );
+    assert_eq!(engine.probes(), 1);
+    assert_nothing_stored(&stack).await;
+    assert!(!shop.join(".enola").exists(), "no enola snapshot written");
+
+    // raise_on_error = false: one probe for the batch, and every repository
+    // is failed on its item, with no row id.
+    let other = project(root.path(), "other", "snapshot:basic");
+    let mut params = stack.params(vec![path_input(&shop), path_input(&other)], false);
+    index_with(&mut params, &engine);
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.items.len(), 2);
+    assert_eq!(result.status, RememberStatus::Errored);
+    assert_eq!(result.items_processed, 0);
+    for item in &result.items {
+        assert_eq!(item.status.as_deref(), Some("errored"));
+        assert_eq!(item.id, None);
+        assert!(
+            item.error
+                .as_deref()
+                .unwrap()
+                .contains("Connection to the embedding engine could not be established"),
+            "{item:?}"
+        );
+    }
+    assert_eq!(engine.probes(), 2);
+    assert_nothing_stored(&stack).await;
+    assert!(!shop.join(".enola").exists() && !other.join(".enola").exists());
+    drop(_held);
+
+    // The failure is not remembered: once the engine answers, the same
+    // engine is probed again and indexes.
+    engine
+        .fail_probe
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut params = stack.params(vec![path_input(&shop)], true);
+    index_with(&mut params, &engine);
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result:?}");
+    assert_eq!(engine.probes(), 3);
+    let repository = node_ids_of(&stack, "CodeRepository").await[0];
+    assert!(
+        stack
+            .vector_db
+            .get_payload("CodeRepository", "name", repository)
+            .is_some()
+    );
+}
+
+// py: _embeddings_checked is set on success, so a second run does not probe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passed_embedding_probe_is_not_repeated() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let other = project(root.path(), "other", "snapshot:docs_and_flows");
+    let stack = Stack::new().await;
+    let engine = ProbedEmbedder::new(false);
+
+    // Two repositories in one call, then another call: one probe.
+    let mut params = stack.params(vec![path_input(&shop), path_input(&other)], true);
+    index_with(&mut params, &engine);
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result:?}");
+    assert_eq!(engine.probes(), 1);
+    let engine_dyn = Arc::clone(&engine) as Arc<dyn cognee_embedding::EmbeddingEngine>;
+    assert!(cognee_embedding::EmbeddingConnectionCheck::global().is_checked(&engine_dyn));
+
+    let mut params = stack.params(vec![path_input(&shop)], true);
+    index_with(&mut params, &engine);
+    stack.remember(params).await.unwrap();
+    assert_eq!(engine.probes(), 1);
+}
+
+// py: COGNEE_SKIP_CONNECTION_TEST skips the probe (process-wide in Python;
+// here the resolved `skip_connection_test` setting the caller passes).
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_connection_test_skips_the_embedding_probe() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let stack = Stack::new().await;
+    // A probe would fail: skipped, the run indexes through the mock.
+    let engine = ProbedEmbedder::new(true);
+    let mut params = stack.params(vec![path_input(&shop)], true);
+    index_with(&mut params, &engine);
+    params.skip_connection_test = true;
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result:?}");
+    assert_eq!(engine.probes(), 0);
+    let repository = node_ids_of(&stack, "CodeRepository").await[0];
+    assert!(
+        stack
+            .vector_db
+            .get_payload("CodeRepository", "name", repository)
+            .is_some()
+    );
+    // A skip records nothing: the engine is still unchecked.
+    let engine_dyn = Arc::clone(&engine) as Arc<dyn cognee_embedding::EmbeddingEngine>;
+    assert!(!cognee_embedding::EmbeddingConnectionCheck::global().is_checked(&engine_dyn));
+}
+
+// py: test_each_repo_is_stored_as_a_data_row_in_the_dataset (remember passes
+// skip_connection_test=True without index_vectors).
+#[tokio::test(flavor = "multi_thread")]
+async fn without_index_vectors_the_embedder_is_never_probed() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let stack = Stack::new().await;
+    let engine = ProbedEmbedder::new(true);
+    let mut params = stack.params(vec![path_input(&shop)], true);
+    params.embedding_engine =
+        Some(Arc::clone(&engine) as Arc<dyn cognee_embedding::EmbeddingEngine>);
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result:?}");
+    assert_eq!(engine.probes(), 0);
+    assert!(!node_ids_of(&stack, "CodeRepository").await.is_empty());
 }

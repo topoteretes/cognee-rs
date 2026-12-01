@@ -741,8 +741,11 @@ pub struct RememberArgs {
 
     /// With `--content-type code`: also embed the code nodes into the vector
     /// store, for the semantic and completion retrievers (Python
-    /// `index_vectors=True`; needs an embedding provider). Off by default:
-    /// the code graph is built with no embedding call.
+    /// `index_vectors=True`; needs an embedding provider, probed once before
+    /// anything is written). Off by default: the code graph is built with no
+    /// embedding call. Only the nodes a run rewrites are embedded: to embed a
+    /// repository loaded earlier without vectors, forget it and remember it
+    /// again with this flag.
     #[arg(long = "index-vectors", default_value_t = false)]
     pub index_vectors: bool,
 

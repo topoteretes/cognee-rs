@@ -1748,6 +1748,12 @@ config:
 | `COGNEE_SKIP_CONNECTION_TEST` | `skip_connection_test` | `false` |
 | `MOCK_EMBEDDING` | `embedding.mock` (`mock_embedding`) | _(empty)_ |
 
+`skip_connection_test` also skips the embedding connection test that
+`remember(content_type="code", index_vectors=true)` runs before its first
+write (see [operations](operations.md)); `skip_preflight` does not, as in
+Python, where `COGNEE_SKIP_PREFLIGHT` disables only the preflight and
+`COGNEE_SKIP_CONNECTION_TEST` disables both.
+
 Python reads the same three env vars for this; it counts `MOCK_EMBEDDING` only
 as `true`/`1`/`yes`, while here any mock mode (`zero`, `deterministic`, …)
 counts. Python's settings report the effective embedder; here the configured

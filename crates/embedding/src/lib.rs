@@ -2,6 +2,7 @@
 
 /// Embedding engine configuration.
 pub mod config;
+pub mod connection;
 /// `EmbeddingEngine` trait definition.
 pub mod engine;
 /// Error types for embedding operations.
@@ -30,6 +31,10 @@ pub mod download;
 pub mod onnx;
 
 pub use config::EmbeddingConfig;
+pub use connection::{
+    CONNECTION_TEST_TIMEOUT, EmbeddingConnectionCheck, EmbeddingConnectionError,
+    test_embedding_connection,
+};
 pub use engine::{EmbeddingEngine, embed_in_batches};
 pub use error::{EmbeddingError, EmbeddingResult};
 pub use mock::{MockEmbeddingEngine, MockVectorMode};

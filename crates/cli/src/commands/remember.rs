@@ -231,6 +231,7 @@ fn run_code(
             .with_repo_sources(repo_sources),
         );
         let cognify_config = Arc::new(cm.settings().cognify_config());
+        let skip_connection_test = cm.settings().skip_connection_test;
         let embedding_engine = if index_vectors {
             Some(cm.embedding_engine().await.map_err(|e| runtime(&e))?)
         } else {
@@ -246,6 +247,7 @@ fn run_code(
             repo_credentials: None,
             index_vectors,
             embedding_engine,
+            skip_connection_test,
             raise_on_error: true,
             add_pipeline,
             storage,

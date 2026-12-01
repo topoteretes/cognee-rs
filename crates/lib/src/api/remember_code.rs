@@ -20,6 +20,24 @@
 //! `name`, and the retrieval texts of their structural edges), for the
 //! semantic and completion retrievers; it needs an embedding engine. The
 //! default makes no embedding call: `SearchType.CODE` reads the graph only.
+//!
+//! With `index_vectors=true` the embedding engine is probed with one tiny
+//! embed (Python's `test_embedding_connection`) once per call, before any
+//! repository is cloned, the dataset is locked or anything is written, so an
+//! unreachable or misconfigured embedder fails every repository of the call
+//! with nothing stored. Python probes in each repository's `add()` instead,
+//! after the earlier repositories are stored. A success is
+//! remembered per engine for the life of the process
+//! ([`cognee_embedding::EmbeddingConnectionCheck`]); `skip_connection_test`
+//! skips the probe. The LLM is never probed, unlike Python (whose code-graph
+//! task asks for an LLM probe it does not need): this route makes no LLM call.
+//!
+//! Only the nodes a run rewrites are embedded, and a repository whose
+//! snapshot is unchanged is skipped entirely, as in Python. Turning
+//! `index_vectors` on after a graph-only load, or retrying after a failed
+//! embed, therefore leaves the unchanged nodes without `{Type}_name` vectors
+//! (`edge-reindex` repairs edge vectors only). To get every vector, forget the
+//! repository and remember it again with `index_vectors=true`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +48,7 @@ use cognee_cognify::code_cluster::{
     CodeGraphRunTarget, CodeGraphVectors, plan_dataset_refresh, refresh_dataset_code_graph,
 };
 use cognee_database::{PipelineRunRepository, RelationalDb};
-use cognee_embedding::EmbeddingEngine;
+use cognee_embedding::{CONNECTION_TEST_TIMEOUT, EmbeddingConnectionCheck, EmbeddingEngine};
 use cognee_graph::GraphDBTrait;
 use cognee_ingestion::AddPipeline;
 use cognee_ingestion::resolve_repo::{CodeRepositoryError, RepoSourceSettings};
@@ -177,10 +195,20 @@ pub struct RememberCodeParams {
     /// default) builds the graph only and makes no embedding call. Applies to
     /// the repositories of this call only: the dataset's other repositories,
     /// rebuilt with them, stay graph-only.
+    ///
+    /// Only rewritten nodes are embedded and an unchanged repository is
+    /// skipped, so nodes loaded earlier without vectors keep none: forget the
+    /// repository and remember it again with `index_vectors=true` to embed
+    /// all of it.
     pub index_vectors: bool,
     /// The engine `index_vectors` embeds with; required when it is `true`,
     /// ignored (and best left `None`, so no engine is built) otherwise.
     pub embedding_engine: Option<Arc<dyn EmbeddingEngine>>,
+    /// The resolved `skip_connection_test` setting
+    /// (`COGNEE_SKIP_CONNECTION_TEST`): `true` skips the embedding connection
+    /// test `index_vectors` runs before the first write. Read from the
+    /// configuration by the caller, never from the environment here.
+    pub skip_connection_test: bool,
     /// `false` records a failed repository as an errored item of the result
     /// (as Python's HTTP router asks) instead of returning the error.
     pub raise_on_error: bool,
@@ -243,7 +271,10 @@ fn repo_spec(input: &DataInput) -> Option<String> {
 /// Index code repositories (local paths or remote git URLs) as a code
 /// graph, keyless.
 ///
-/// Every spec is first resolved to a local directory (a remote one
+/// With `index_vectors` (and no `skip_connection_test`), the embedding
+/// engine is first probed once; a failure fails every repository, with
+/// nothing cloned, locked or stored.
+/// Every spec is then resolved to a local directory (a remote one
 /// shallow-cloned into the clones directory, outside the dataset lock).
 /// Then, under the dataset's lock as in Python: the dataset's refresh is
 /// planned ([`cognee_cognify::code_cluster::plan_dataset_refresh`]: with the
@@ -271,7 +302,8 @@ fn repo_spec(input: &DataInput) -> Option<String> {
 /// remote repository while outbound HTTP requests are disabled; with
 /// `raise_on_error`, the first repository failure
 /// ([`ApiError::CodeRepository`], [`ApiError::CodeRepositoryForbidden`],
-/// [`ApiError::Ingestion`] or [`ApiError::Cognify`]).
+/// [`ApiError::Ingestion`] — also a failed embedding connection test — or
+/// [`ApiError::Cognify`]).
 pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult, ApiError> {
     let start = Instant::now();
     let RememberCodeParams {
@@ -284,6 +316,7 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
         repo_credentials,
         index_vectors,
         embedding_engine,
+        skip_connection_test,
         raise_on_error,
         add_pipeline,
         storage,
@@ -331,6 +364,23 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
         })),
     );
 
+    // Probe the embedder once for the whole batch, after the telemetry event
+    // (as in Python) and before any clone, lock or write, so a failure stores
+    // nothing. Python probes in each repository's `add()` instead
+    // (`skip_connection_test=not index_vectors`); only a success is
+    // remembered, in both.
+    let probe_error = match embedding_engine.as_ref() {
+        Some(engine) if !skip_connection_test => match EmbeddingConnectionCheck::global()
+            .ensure(engine, CONNECTION_TEST_TIMEOUT)
+            .await
+        {
+            Ok(_) => None,
+            Err(e) if raise_on_error => return Err(ApiError::Ingestion(e.to_string())),
+            Err(e) => Some(ApiError::Ingestion(e.to_string())),
+        },
+        _ => None,
+    };
+
     // The dataset the rows land in: the given one, else the owner's dataset
     // of that name, else the id `add` creates it under. A dataset given by id
     // answers under its own name, as Python's result does (`dataset.name`).
@@ -372,6 +422,11 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
             source: Some(redact_repo_spec(spec)),
             ..RememberItemInfo::default()
         });
+        // A failed embedding probe fails every repository of the batch.
+        if let Some(e) = &probe_error {
+            fail(&mut items[index], e, index, specs.len());
+            continue;
+        }
         let resolved_path = cognee_ingestion::resolve_repo::resolve_repo_source(
             spec,
             add_pipeline.repo_sources(),
@@ -417,8 +472,11 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
     // dataset's lock (re-entrant for the add and the runs inside it) from the
     // plan to the last stamp keeps a concurrent add or cognify of the dataset
     // from interleaving.
+    // With nothing resolved (every clone failed, or the embedding probe did)
+    // there is nothing to plan or store, so the lock is not taken.
+    let lock_ids = (!resolved.is_empty()).then_some(dataset_id);
     let outcome: Result<(), ApiError> = cognee_core::DatasetLocks::global()
-        .hold([dataset_id], async {
+        .hold(lock_ids, async {
             // The dataset's repositories are extracted together, so the ones
             // already in it are rebuilt with the new ones. The enola run
             // writes the dataset's snapshot directory, so it runs under the
