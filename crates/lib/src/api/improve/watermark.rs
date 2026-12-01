@@ -36,8 +36,10 @@
 //! `global_context_index` stage's own run, which ends after its stamp, is
 //! never a change. Every other improve row — a failed one, or one that
 //! stamped nothing — counts, as in Python, and so do a later improve's memify
-//! runs: after an improve with `session_ids`, its `feedback_weights` run makes
-//! the next check report a change, as in Python. A delete records
+//! runs: an improve with `session_ids` rebuilds the index in that same run,
+//! its `feedback_weights` run being a change since the previous stamp, while
+//! a following run without them reports `already_completed`, as in Python.
+//! A delete records
 //! a `forget` row on every dataset it touched (`cognee_delete`), Python's
 //! `forget` operation row.
 //! Missing or unreadable state means "changed": being conservative costs extra

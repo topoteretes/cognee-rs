@@ -311,8 +311,16 @@ is the improve run's `improve` operation row id. The `pipeline_run_id` is the
 one the stage's `run` reports. A stage reported `already_completed` before
 its work (no Q&A, no trace steps, no writes since the index was built) or
 skipped records none; a stage whose dataset does not exist yet records its
-run once the stage created it, and none if it never does. Startup recovery
-closes an abandoned memify run as it does any non-cognify run.
+run once the stage created it, and none if it never does. Writes are
+best-effort: a failed write is logged and the stage's outcome stands, but the
+stage reports its `run` only when the terminal row was written, so a reported
+`pipeline_run_id` always names the run's latest row (`run: null` otherwise,
+and always without a relational database). The `STARTED` row names a
+`recovery_lock` when `ImproveParams::cognify_config.run_ownership_dir` is set
+(`Settings::cognify_config` sets it); startup recovery then closes an
+abandoned memify run as it does any non-cognify run (`ERRORED`, nothing
+rolled back). With no marker directory the row names no lock and recovery
+skips it as unverifiable.
 
 Known gaps against Python's stage `run` and status:
 
@@ -455,9 +463,13 @@ when no `pipeline_runs` row other than a `search`, a `recall`, a host's
 `improve_pipeline` record, or a row of the stamping improve run itself (its
 `improve` operation row and the memify runs whose `parent_operation_id`
 names it) was written since it last ran. So, as in Python, the index's own
-`memify_pipeline` run never invalidates it, while an improve with session ids
-does: its `feedback_weights` run is a later operation's, so the next
-improve rebuilds the index. A delete records a
+`memify_pipeline` run never invalidates it, and an improve run with session
+ids always rebuilds the index in that same run, even when no stage wrote
+anything: its `feedback_weights` memify run (whenever that stage runs, on an
+existing dataset) was written after the previous
+stamp and belongs to a different operation than the stamped one. A following
+run without session ids reports `already_completed`, since the stamping run's
+own memify runs are left out. A delete records a
 `forget` row on every dataset it touched, and an improve run whose stage may
 have written to the graph (anything but the index itself, unless its write
 counts say it wrote nothing) records one `improve` row, so both count as

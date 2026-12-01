@@ -28,12 +28,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the runs show up wherever `pipeline_runs` is read: the activity listing,
     recall's graph-readiness probe (a completed memify run is a graph write,
     as in Python), the per-dataset delete of runs, startup recovery (an
-    abandoned memify run is closed, not rolled back);
+    abandoned memify run is closed, not rolled back, when its `STARTED` row
+    names a `recovery_lock`: the marker directory is the improve's
+    `cognify_config.run_ownership_dir`, so a host that leaves it `None` gets
+    runs recovery cannot close);
+  - a stage reports its `run` only when the run's terminal row was written,
+    so the reported `pipeline_run_id` always names a row (`run: null` without
+    a relational database or after a failed write);
   - `global_context_index`'s change check leaves out the stamping improve
     run's own runs, as Python's does, so the index's own run never
-    invalidates it, but after an improve with session ids the next run
-    rebuilds the index (the `feedback_weights` run counts), where Rust used to
-    report `already_completed`;
+    invalidates it. An improve run with session ids always rebuilds the index
+    in that same run, even when no stage wrote anything: its
+    `feedback_weights` memify run (whenever that stage runs, on an existing
+    dataset) was written after the previous stamp and
+    belongs to a different operation than the stamped one. A following run
+    without session ids reports `already_completed`, since the stamping run's
+    own memify runs are left out. Rust used to report `already_completed` for
+    the run with session ids;
   - `persist_session_qa` reads its sessions before persisting, as Python's
     pre-check does, and reports `already_completed` / `no_new_entries` only
     when none holds Q&A;

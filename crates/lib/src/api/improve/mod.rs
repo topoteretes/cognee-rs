@@ -180,6 +180,13 @@ pub struct ImproveParams<'a> {
     pub dataset_locks: Option<Arc<DatasetLocks>>,
 
     /// Borrowed cognify configuration of the cognify-backed stages.
+    ///
+    /// Its `run_ownership_dir` is also where each stage's `memify_pipeline`
+    /// run keeps its ownership marker: with `None` those runs' `STARTED`
+    /// rows name no `recovery_lock`, and startup recovery can never close a
+    /// run the process abandoned. A host that writes the nested cognify's
+    /// rows itself still passes the directory here, since the memify rows go
+    /// straight to `db`'s pipeline-run repository.
     pub cognify_config: &'a CognifyConfig,
 }
 

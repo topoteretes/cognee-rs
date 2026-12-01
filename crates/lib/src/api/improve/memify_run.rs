@@ -34,7 +34,14 @@
 //! creates) the dataset before any stage runs, so its run always has one. A
 //! run whose dataset never comes to exist writes no row and reports no `run`.
 //! Writes are best-effort: a failed write is logged and the stage's own
-//! outcome stands.
+//! outcome stands, but a stage reports its `run` only when the run's terminal
+//! row was written, so a reported `pipeline_run_id` always names the run's
+//! latest row. Without a relational database (no repository) nothing is
+//! written and no stage reports a `run`.
+//!
+//! The `STARTED` row names an ownership marker only when the run has a marker
+//! directory (`CognifyConfig::run_ownership_dir` of the improve run); a host
+//! that leaves it `None` gets rows startup recovery can never close.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,6 +166,8 @@ impl MemifyRun {
         });
     }
 
+    /// Write the terminal row and return the run's dataset, `None` when the
+    /// run has no dataset or the terminal row was not written.
     async fn finish(
         mut self,
         dataset_id: Option<Uuid>,
@@ -171,23 +180,26 @@ impl MemifyRun {
             .map(|started| started.dataset_id)
             .or(dataset_id)?;
         self.start(Some(dataset_id)).await;
-        let written = self.write(dataset_id, status, run_info).await;
-        if written
-            && let Some(ownership) = self
-                .started
-                .as_mut()
-                .and_then(|started| started.ownership.as_mut())
-        {
+        if !self.write(dataset_id, status, run_info).await {
             // Python marks the marker closed only once the terminal row is
             // written (`run_tasks.py:390`); otherwise the run still reads
             // `STARTED` and startup recovery needs the marker to close it.
+            return None;
+        }
+        if let Some(ownership) = self
+            .started
+            .as_mut()
+            .and_then(|started| started.ownership.as_mut())
+        {
             ownership.mark_closed();
         }
         Some(dataset_id)
     }
 
     /// Close the run as `COMPLETED` and return the run the stage reports.
-    /// `None` when the run has no dataset (nothing to report, no row).
+    /// `None` when the run has no dataset or its `COMPLETED` row was not
+    /// written (no repository, or a failed write): a reported run id always
+    /// names the run's latest row.
     pub(crate) async fn complete(
         self,
         dataset_id: Option<Uuid>,
@@ -311,6 +323,42 @@ mod tests {
         run.start(None).await;
         assert!(run.complete(None, "ds").await.is_none());
         assert!(repo.list_recent(None, 10).await.unwrap().is_empty());
+    }
+
+    /// Without a repository nothing is written, so the stage reports no run:
+    /// a reported run id must name a row.
+    #[tokio::test]
+    async fn a_run_without_a_repository_reports_no_run() {
+        let mut run = MemifyRun::new(Uuid::new_v4(), Uuid::new_v4(), None, None);
+        run.start(Some(Uuid::new_v4())).await;
+        assert!(run.complete(None, "ds").await.is_none());
+    }
+
+    /// A `COMPLETED` row that could not be written reports no run, and the
+    /// marker stays on disk so startup recovery can close the `STARTED` row.
+    #[tokio::test]
+    async fn a_run_whose_terminal_row_fails_reports_no_run() {
+        let (db, repo) = repo().await;
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = Uuid::new_v4();
+        let mut run = MemifyRun::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Some(Arc::clone(&repo)),
+            Some(dir.path().into()),
+        );
+        run.start(Some(dataset)).await;
+        let rows = repo.list_recent(Some(dataset), 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let token = cognee_core::pipeline_run_registry::recovery_lock_of(rows[0].run_info.as_ref())
+            .expect("STARTED names an ownership marker");
+
+        cognee_database::close(&db).await.unwrap();
+        assert!(run.complete(None, "ds").await.is_none());
+        assert!(
+            dir.path().join(token.to_string()).exists(),
+            "the marker outlives a run whose terminal row is missing"
+        );
     }
 
     /// A dataset that appeared during the stage gets both rows at the end.
