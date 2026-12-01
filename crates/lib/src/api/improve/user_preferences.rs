@@ -336,21 +336,22 @@ pub async fn update_user_preferences(
     }
 
     // Step 6: prune whenever the clock moved — an edge can decay out of
-    // existence through unrated turns. A pruned edge is deleted, so unlike
-    // Python (whose fallback for adapters without `delete_edge_triples`
-    // leaves a neutral tombstone, which its prune then skips) nothing here
-    // is skipped: a neutral row an older build left behind is collected
-    // once like any other edge within the threshold.
+    // existence through unrated turns. A pruned edge is deleted. Edges at
+    // exactly neutral are skipped, as Python skips them (`update.py`) even
+    // when its adapter deletes: the neutral rows an older build wrote
+    // instead of deleting carry no ranking signal and stay, rather than
+    // being collected (and counted in `edges_pruned`) here.
     let mut edges_pruned = 0;
     if counter_moved {
         let state_for_prune = if write_ok { &weights_state } else { &stored };
         let mut prune_ids: Vec<String> = state_for_prune
             .iter()
             .filter(|(_, s)| {
-                (effective_weight(s.weight, s.updated_at_turn, turn_counter, config.beta)
-                    - NEUTRAL_WEIGHT)
-                    .abs()
-                    <= PREFERENCE_DELETE_THRESHOLD
+                s.weight != NEUTRAL_WEIGHT
+                    && (effective_weight(s.weight, s.updated_at_turn, turn_counter, config.beta)
+                        - NEUTRAL_WEIGHT)
+                        .abs()
+                        <= PREFERENCE_DELETE_THRESHOLD
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -755,19 +756,33 @@ mod tests {
         assert_eq!(f.state().await.unwrap().0, 16);
     }
 
-    // A neutral row an older build wrote instead of deleting (weight 0.5,
-    // turn 0) is collected once, then gone.
+    // Python `test_neutralized_edge_is_not_re_pruned_on_the_next_run`: an
+    // edge at exactly neutral (the row an older build wrote instead of
+    // deleting) is not pruned, as Python's prune skips it even when its
+    // adapter deletes; an edge just off neutral is.
     #[tokio::test]
-    async fn a_legacy_neutral_row_is_pruned_once() {
+    async fn an_edge_at_exactly_neutral_is_not_pruned() {
         let f = fixture().await;
-        f.seed_node(5, &[("n-old", NEUTRAL_WEIGHT, 0)]).await;
+        f.seed_node(5, &[("n-neutral", NEUTRAL_WEIGHT, 0), ("n-old", 0.505, 0)])
+            .await;
         f.qa("s1", None, None).await;
         let first = f.run(&["s1"]).await;
         assert_eq!((first.edges_pruned, first.edges_written), (1, 0));
-        assert!(f.state().await.unwrap().2.is_empty());
+        let weights = f.state().await.unwrap().2;
+        assert_eq!(
+            weights,
+            HashMap::from([(
+                "n-neutral".to_string(),
+                StoredPreferenceWeight {
+                    weight: NEUTRAL_WEIGHT,
+                    updated_at_turn: 0
+                }
+            )])
+        );
 
         f.qa("s2", None, None).await;
         assert_eq!(f.run(&["s2"]).await.edges_pruned, 0);
+        assert_eq!(f.state().await.unwrap().2, weights);
     }
 
     // Python `test_strong_edge_survives_the_prune_pass`.
