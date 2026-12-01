@@ -202,6 +202,22 @@ Differences from the Python SDK that are deliberate, not gaps (SDK-1045):
   hits through the same metadata projection as every other hybrid result; Python returns the
   raw metadata there.
 
+## Intentional divergences from Python (delete)
+
+Differences in how a delete removes graph edges whose endpoints both survive (SDK-1565; see
+[`crates/delete/README.md`](../../crates/delete/README.md#graph-edges-between-surviving-entities)):
+
+- **Older ledger rows leave the edge until an endpoint goes.** Rust removes such an edge with
+  the last *per-document* ledger row naming it, as Python removes it with its last source ref.
+  Rows that do not say who else holds the edge never remove it directly: nil-`data_id` rows,
+  rows Python wrote (one per edge, first writer wins) and Rust rows from before per-document
+  ids (SDK-1694 O6). On such a store the edge stays until a later delete takes an endpoint.
+- **`GraphDBTrait::delete_edge_triples` has a working default** (delete the source node,
+  re-add it, restore its other edges) where Python's interface default raises
+  `UnsupportedProvenanceCapability`. Python's callers have a fallback (the ledger delete path,
+  the neutral `prefers` rewrite); Rust's have none, so every caller can rely on the method. No
+  adapter shipped here uses the default.
+
 ## HTTP server
 
 `cognee-http-server` is not in this repository; its known gaps (server, notebook
