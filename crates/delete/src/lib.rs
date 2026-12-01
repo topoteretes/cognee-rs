@@ -2113,7 +2113,8 @@ impl DeleteService {
     /// [`ledger_tenants`] of these datasets, as the database has them. A
     /// dataset that is gone contributes nothing; a failed lookup is an error,
     /// not a silent narrowing of the candidates (SDK-1565 S4): it runs before
-    /// the delete changes anything, so the delete can be retried.
+    /// the delete removes these datasets' artifacts, so the delete can be
+    /// retried.
     async fn ledger_tenants_of(
         &self,
         dataset_ids: &[Uuid],
@@ -3178,21 +3179,19 @@ fn is_ontology_edge_row(edge: &GraphEdge) -> bool {
 }
 
 /// Whether `edge` is keyed on the edge alone, under one of `tenants`: Python's
-/// `upsert_edges` id, `uuid5(str(tenant) + user + dataset + source + text +
-/// target)`, which Rust wrote too before per-document ids. Such a row is
-/// expected not to be per-document ([`written_per_document`]).
+/// `upsert_edges` id (`provenance_ids::per_edge_provenance_edge_id`), which
+/// Rust wrote too before per-document ids. Such a row is expected not to be
+/// per-document ([`written_per_document`]).
 fn written_per_edge(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
     tenants.iter().any(|tenant| {
-        let tenant = tenant.map_or_else(|| "None".to_string(), |tenant| tenant.to_string());
-        let raw = format!(
-            "{tenant}{}{}{}{}{}",
+        cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            *tenant,
             edge.user_id,
             edge.dataset_id,
             edge.source_node_id,
-            edge.relationship_name,
-            edge.destination_node_id
-        );
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes()) == edge.id
+            &edge.relationship_name,
+            edge.destination_node_id,
+        ) == edge.id
     })
 }
 
@@ -4564,7 +4563,9 @@ mod tests {
             pear,
             "is_a",
             Some("is_a"),
-            python_edge_id(None, owner, dataset_id, pear, "is_a", fruit),
+            cognee_database::provenance_ids::per_edge_provenance_edge_id(
+                None, owner, dataset_id, pear, "is_a", fruit,
+            ),
         );
         ops::graph_storage::upsert_edges(&db, &[is_a, likes, python])
             .await
@@ -4609,21 +4610,6 @@ mod tests {
             BTreeSet::from([(pear.to_string(), "is_a".to_string())]),
             "the dataset's own edges go; the one a Python-shaped row names stays"
         );
-    }
-
-    /// Python's `upsert_edges` row id, keyed on the edge alone (and Rust's
-    /// before per-document ids).
-    fn python_edge_id(
-        tenant: Option<Uuid>,
-        user: Uuid,
-        dataset: Uuid,
-        source: Uuid,
-        text: &str,
-        target: Uuid,
-    ) -> Uuid {
-        let tenant = tenant.map_or_else(|| "None".to_string(), |t| t.to_string());
-        let raw = format!("{tenant}{user}{dataset}{source}{text}{target}");
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
     }
 
     /// A ledger row of `source -relationship-> target` for `data` in `dataset`,
@@ -4691,7 +4677,9 @@ mod tests {
 
         let row = |tenant, data, edge| tenant_row(tenant, owner, dataset, data, edge);
         let mut python = row(None, data, (alice, "likes", acme));
-        python.id = python_edge_id(None, owner, dataset, alice, "likes", acme);
+        python.id = cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            None, owner, dataset, alice, "likes", acme,
+        );
         let mut nil = row(None, Uuid::nil(), (acme, "owns", alice));
         nil.id = Uuid::new_v4();
         let mut ontology = row(foreign, data, (acme, "is_a", alice));

@@ -49,6 +49,24 @@ pub fn provenance_edge_id(
     Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
 }
 
+/// The edge row id keyed on the edge alone, without its `data_id`: Python's
+/// `upsert_edges`,
+/// `uuid5(NAMESPACE_OID, str(tenant_id) + str(user_id) + str(dataset_id) + str(source_id) + str(edge_text) + str(target_id))`,
+/// which Rust wrote too before [`provenance_edge_id`] folded in `data_id`.
+/// Nothing writes it any more; a delete uses it to recognise such rows.
+pub fn per_edge_provenance_edge_id(
+    tenant_id: Option<Uuid>,
+    user_id: Uuid,
+    dataset_id: Uuid,
+    source_id: Uuid,
+    edge_text: &str,
+    target_id: Uuid,
+) -> Uuid {
+    let tenant = tenant_text(tenant_id);
+    let raw = format!("{tenant}{user_id}{dataset_id}{source_id}{edge_text}{target_id}");
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+}
+
 /// Deterministic edge slug, the value edge ownership is compared on:
 /// `uuid5(NAMESPACE_OID, normalize(str(source_id) + relationship_name + str(target_id)))`,
 /// lower-cased, spaces to `_`, apostrophes dropped (matches `Triplet::new`).
@@ -78,6 +96,23 @@ mod tests {
         assert_ne!(
             provenance_node_id(Some(Uuid::from_u128(9)), user, dataset, data, node),
             provenance_node_id(None, user, dataset, data, node)
+        );
+    }
+
+    /// The per-edge id is Python's `upsert_edges` formula, byte for byte.
+    #[test]
+    fn per_edge_id_is_pythons_upsert_edges_id() {
+        let (user, dataset) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (source, target, tenant) = (Uuid::from_u128(5), Uuid::from_u128(6), Uuid::from_u128(9));
+        let raw = format!("{tenant}{user}{dataset}{source}is_a{target}");
+        assert_eq!(
+            per_edge_provenance_edge_id(Some(tenant), user, dataset, source, "is_a", target),
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+        );
+        let raw = format!("None{user}{dataset}{source}is_a{target}");
+        assert_eq!(
+            per_edge_provenance_edge_id(None, user, dataset, source, "is_a", target),
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
         );
     }
 

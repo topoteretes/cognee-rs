@@ -536,16 +536,14 @@ async fn a_row_without_edge_text_frees_the_point_its_graph_edge_carries() {
 /// The id Python's `upsert_edges` (and Rust before per-document ids) gives
 /// `edge`'s row: keyed on the edge alone, without its `data_id`.
 fn per_edge_id(tenant: Option<Uuid>, edge: &GraphEdge) -> Uuid {
-    let tenant = tenant.map_or_else(|| "None".to_string(), |t| t.to_string());
-    let raw = format!(
-        "{tenant}{}{}{}{}{}",
+    cognee_database::provenance_ids::per_edge_provenance_edge_id(
+        tenant,
         edge.user_id,
         edge.dataset_id,
         edge.source_node_id,
-        edge.relationship_name,
-        edge.destination_node_id
-    );
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+        &edge.relationship_name,
+        edge.destination_node_id,
+    )
 }
 
 /// SDK-1565 S4: the sweep tries the dataset's own tenant for its rows' ids,
