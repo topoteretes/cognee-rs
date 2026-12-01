@@ -708,9 +708,14 @@ They used to take the cascade at once, which failed every one of them on an
 endpoint that accepts `json_schema` but refuses the cascade's shapes — LM Studio
 answers a forced `tool_choice` and `json_object` with 400s. Any 2xx to a
 constrained request counts as acceptance, usable answer or not, so the wave is
-released to run concurrently as soon as the probe answers. A call waits for at
-most one probe and never past its own `LLM_REQUEST_DEADLINE_SECONDS`; past
-either, it takes the cascade as before. Single-flighting covers the cold start
+released to run concurrently as soon as the probe answers. A probe that ends
+with nothing established (a network error, a rate limit, a cancelled caller)
+hands the reservation to one waiting call, and the others take the cascade:
+a call waits for at most one probe and never past its own
+`LLM_REQUEST_DEADLINE_SECONDS` (with the deadline disabled, it waits as long as
+the probe takes). So on such an endpoint one transient failure of the probe can
+still fail the rest of that first wave, and a slow or retrying probe delays it.
+Single-flighting covers the cold start
 and every rung after a demotion; what it cannot cover is an endpoint that
 *stops* accepting a shape it had already accepted (an Azure api-version
 rollover, a gateway upgrade), because there is no way to learn that except by

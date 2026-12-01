@@ -221,9 +221,17 @@ enum JsonSchemaSupport {
     ///
     /// Recorded on any 2xx answer to the strict request, usable or not. What
     /// the ladder tracks is whether the endpoint takes the request *shape*; a
-    /// truncated, empty or invalid answer is about that one generation, and
-    /// leaving the level undiscovered over it would make every call parked
-    /// behind the probe (see [`MemoState::probing`]) re-probe one at a time.
+    /// truncated, empty or invalid answer is about that one generation. Leaving
+    /// the level undiscovered over it would send the calls parked behind the
+    /// probe (see [`MemoState::probing`]) back into discovery: one of them would
+    /// re-probe, and the rest — already past their one wait — would take the
+    /// cascade, which is exactly what fails on a `json_schema`-only endpoint.
+    ///
+    /// The flip side: an endpoint that answers 2xx but never usefully stays
+    /// `Strict`, so every call pays one unusable constrained generation before
+    /// its cascade. A serial caller already paid that before, since the level
+    /// never settled; what is new is that concurrent callers pay it too. No
+    /// such endpoint is known, so there is no "accepted but useless" demotion.
     Strict,
     /// `strict` was refused and the demoted rung has not been tried yet.
     ///
@@ -261,8 +269,9 @@ impl JsonSchemaSupport {
     /// True for both incomplete states, which is what makes one reservation
     /// cover the whole ladder: `Unknown` before the first rung and
     /// `NonStrictPending` between the two. The settled states need no
-    /// reservation — `Strict` and `NonStrict` are confirmed working and should
-    /// go out concurrently at full rate, and `Unsupported` sends nothing.
+    /// reservation — `Strict` and `NonStrict` are shapes the endpoint has
+    /// accepted (a 2xx; see [`Self::Strict`]) and should go out concurrently at
+    /// full rate, and `Unsupported` sends nothing.
     const fn is_discovering(self) -> bool {
         matches!(self, Self::Unknown | Self::NonStrictPending)
     }
@@ -2861,6 +2870,15 @@ impl OpenAIAdapter {
                                         JsonSchemaSupport::NonStrict
                                     },
                                 );
+                                // …and release the reservation now, not when this
+                                // call leaves the mode. Discovery is over, and a
+                                // truncated answer below `continue`s this loop for
+                                // a second generation with a raised budget — the
+                                // waiters must not sit that out too. Should a later
+                                // attempt of this call be refused after all, the
+                                // next rung re-decides through `begin_rung`, which
+                                // coordinates a demotion away from a settled level.
+                                probe_guard = None;
                                 let choice = response.choices.first().ok_or_else(|| {
                                     LlmError::InvalidResponse(
                                         "No choices in constrained-decoding response".to_string(),

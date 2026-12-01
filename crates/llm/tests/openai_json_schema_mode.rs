@@ -525,6 +525,27 @@ async fn concurrent_callers_wait_for_one_succeeding_probe() {
         "{elapsed:?} looks like the tasks ran one after another, so this run did not \
          exercise concurrency at all",
     );
+
+    // Once the probe has landed, the answer is in the memo and a later call
+    // sends strict straight away, without coordinating or waiting.
+    let later = std::time::Instant::now();
+    llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        strict.calls_async().await,
+        7,
+        "a later call sends strict directly"
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        0,
+        "and does not touch the cascade"
+    );
+    assert!(
+        later.elapsed() < DELAY * 2,
+        "a settled schema needs no reservation, so nothing to wait behind",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -941,5 +962,229 @@ async fn a_call_deferred_during_a_successful_probe_does_not_fail_on_a_json_schem
         json_object.calls_async().await,
         0,
         "nothing should reach the cascade once the probe has shown json_schema works ({wire})",
+    );
+}
+
+/// Matches a constrained request carrying the corrective instruction, i.e. a
+/// re-ask rather than a first ask.
+const CORRECTIVE: &str = "Your previous response";
+
+/// A constrained answer cut off at the output budget.
+const TRUNCATED: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant","content":"{\"foo\": \"b"},
+      "finish_reason":"length"}],
+    "usage":{"prompt_tokens":1,"completion_tokens":100,"total_tokens":101}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncated_probe_releases_its_waiters_before_its_second_generation() {
+    // The probe's first answer is a 2xx, so the shape is accepted — but it is
+    // truncated, and the owner re-asks with a raised budget. Discovery ended
+    // with the first answer, so the waiter must be released then, not after the
+    // owner's second generation (which on a local model is minutes).
+    //
+    // Owner and waiter send different text, so the mocks can answer them
+    // differently. The ordering assertion carries the test: released at the
+    // first answer, the waiter's own (instant) request finishes long before the
+    // owner's slow second generation; released only when the owner leaves the
+    // mode, it would finish after it.
+    let server = MockServer::start_async().await;
+    let _owner_first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(400))
+                .body(TRUNCATED);
+        })
+        .await;
+    let _owner_reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(600))
+                .body(USABLE);
+        })
+        .await;
+    let waiter_mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    let llm = std::sync::Arc::new(
+        adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3),
+    );
+    // No caller budget, so the owner's truncation may raise it.
+    let no_cap = || {
+        Some(cognee_llm::GenerationOptions {
+            max_tokens: None,
+            ..Default::default()
+        })
+    };
+
+    let owner = {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            let r = llm
+                .create_structured_output_raw("owner text", "system prompt", &schema(), no_cap())
+                .await;
+            (r, std::time::Instant::now())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waiter = {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            let r = llm
+                .create_structured_output_raw("waiter text", "system prompt", &schema(), no_cap())
+                .await;
+            (r, std::time::Instant::now())
+        })
+    };
+    let (owner_result, owner_done) = owner.await.unwrap();
+    let (waiter_result, waiter_done) = waiter.await.unwrap();
+    assert_eq!(owner_result.unwrap(), json!({"foo": "bar"}));
+    assert_eq!(waiter_result.unwrap(), json!({"foo": "bar"}));
+    assert_eq!(
+        waiter_mock.calls_async().await,
+        1,
+        "the waiter used json_schema"
+    );
+    assert!(
+        waiter_done < owner_done,
+        "the waiter must be released by the probe's first (truncated) answer, not \
+         wait out the owner's second generation",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_deferral_takes_the_cascade_instead_of_queueing_again() {
+    // A probe that ends with nothing recorded — here an unrelated 400, which is
+    // no evidence about the shape — hands the reservation to one waiting call.
+    // The other waiter must not queue behind that one as well (a wave of calls
+    // would become a chain of serial generations); it takes the cascade.
+    let server = MockServer::start_async().await;
+    let _owner_probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes("\"json_schema\"");
+            then.status(400)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(r#"{"error":"context_length_exceeded"}"#);
+        })
+        .await;
+    let waiter_probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::Auto));
+
+    let call = |text: &'static str| {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            llm.create_structured_output_raw(text, "system prompt", &schema(), None)
+                .await
+        })
+    };
+    let owner = call("owner text");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let waiters = [call("waiter text"), call("waiter text")];
+    owner
+        .await
+        .unwrap()
+        .expect("the owner falls back to the cascade");
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), json!({"foo": "bar"}));
+    }
+    assert_eq!(
+        waiter_probe.calls_async().await,
+        1,
+        "exactly one waiter inherits the reservation and probes",
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        2,
+        "the owner and the other waiter (on its second deferral) use the cascade",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_gives_up_at_its_own_deadline() {
+    // The wait counts against the waiting call's own budget. The owner here has
+    // no deadline and a slow probe; the waiter (a clone, so it shares the memo)
+    // has a short one, and must fail with a timeout at it rather than wait out
+    // the probe — and must not have sent anything.
+    let server = MockServer::start_async().await;
+    let strict = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(2000))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let owner_llm = adapter(&server, StructuredOutputMode::Auto);
+    let waiter_llm = owner_llm
+        .clone()
+        .with_request_deadline(Some(std::time::Duration::from_millis(300)));
+
+    let owner = tokio::spawn(async move {
+        owner_llm
+            .create_structured_output_raw("input text", "system prompt", &schema(), None)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let error = waiter_llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("the waiter's budget runs out during the wait");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1500),
+        "it gave up at its deadline, not when the probe ended ({:?})",
+        started.elapsed(),
+    );
+    assert!(
+        matches!(error, cognee_llm::LlmError::Timeout(_)),
+        "a timeout, naming the budget: {error:?}",
+    );
+    owner.await.unwrap().unwrap();
+    assert_eq!(
+        strict.calls_async().await,
+        1,
+        "only the owner's probe was sent"
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        0,
+        "the waiter sent nothing at all"
     );
 }
