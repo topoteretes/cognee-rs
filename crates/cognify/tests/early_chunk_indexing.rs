@@ -116,6 +116,18 @@ async fn chunk_points(harness: &Harness) -> usize {
         .unwrap_or(0)
 }
 
+/// Which of `data_ids` carry the `indexing_pipeline` completion stamp.
+async fn indexing_stamped(harness: &Harness, data_ids: &[Uuid]) -> BTreeSet<Uuid> {
+    cognee_database::ops::data::get_pipeline_completed_data_ids(
+        &harness.db,
+        harness.dataset_id,
+        data_ids,
+        INDEXING_PIPELINE_NAME,
+    )
+    .await
+    .expect("read the indexing stamps")
+}
+
 fn started_then(pipeline: &str, status: PipelineRunStatus) -> [(String, PipelineRunStatus); 2] {
     [
         (pipeline.to_string(), PipelineRunStatus::Started),
@@ -395,10 +407,12 @@ async fn a_successful_run_embeds_each_chunk_once_and_stores_the_same_graph() {
 }
 
 /// An indexing failure under `FailFast` (Python's default
-/// `RAISE_INCREMENTAL_LOADING_ERRORS=true`) fails the cognify run before any
-/// LLM call. The failed document is rolled back out of the indexing run; the
-/// other documents are still indexed (Python's indexing run lets its items
-/// in flight finish before it raises) and keep their chunks.
+/// `RAISE_INCREMENTAL_LOADING_ERRORS=true`) stops indexing at the failed
+/// document and fails the cognify run before any LLM call, as Python's
+/// `run_tasks` cancels every other item once one raises. Under
+/// `failed_items` the failed document is rolled back out of the indexing
+/// run, the document indexed before it keeps its chunks (and its indexing
+/// stamp), and the one after it is never indexed.
 #[tokio::test]
 async fn an_indexing_failure_under_fail_fast_fails_the_run_before_any_llm_call() {
     let mut harness = Harness::new().await;
@@ -437,17 +451,24 @@ async fn an_indexing_failure_under_fail_fast_fails_the_run_before_any_llm_call()
         "the failed document's chunk is rolled back: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t.contains("Carol")),
-        "indexed after the failure: {texts:?}"
+        !texts.iter().any(|t| t.contains("Carol")),
+        "nothing is indexed after the failure: {texts:?}"
     );
-    assert!(
-        ledger_runs(&harness, second, "DocumentChunk")
-            .await
-            .is_empty()
-    );
+    assert_eq!(chunk_points(&harness).await, 1, "only Alice's chunk");
+    for data_id in [second, third] {
+        assert!(
+            ledger_runs(&harness, data_id, "DocumentChunk")
+                .await
+                .is_empty()
+        );
+    }
     for data_id in [first, second, third] {
         assert!(!harness.is_marked(data_id).await);
     }
+    assert_eq!(
+        indexing_stamped(&harness, &[first, second, third]).await,
+        BTreeSet::from([first])
+    );
     let trail = run_trail(&harness).await;
     assert!(
         trail.contains(&(
@@ -462,6 +483,70 @@ async fn an_indexing_failure_under_fail_fast_fails_the_run_before_any_llm_call()
             COGNIFY_PIPELINE_STAMP_NAME.to_string(),
             PipelineRunStatus::Errored
         )
+    );
+}
+
+/// Under `whole_run` an indexing failure rolls the whole indexing run back,
+/// as Python's rollback keeps nothing when nothing is stamped: the document
+/// indexed before the failure loses its chunks and its indexing stamp, and
+/// indexing stops. Here the scope is set explicitly with
+/// `incremental_loading` on, so the stamp is written and must be cleared.
+#[tokio::test]
+async fn an_indexing_failure_under_whole_run_sweeps_the_whole_indexing_run() {
+    let mut harness = Harness::new().await;
+    let first = harness.add_file("Alice works at Acme.").await;
+    let second = harness.add_file("Bob works at Acme.").await;
+    let third = harness.add_file("Carol works at Acme.").await;
+    harness
+        .vector_db
+        .set_index_error_for_point(second, "the vector store is down for document 2");
+
+    let llm = Arc::new(CountingLlm::new(8));
+    let report = failed_report(
+        harness
+            .run_over(
+                &early(extraction_config()).with_rollback_scope(RollbackScope::WholeRun),
+                &[first, second, third],
+                llm.clone(),
+            )
+            .await,
+        "the indexing failure fails the run",
+    );
+    assert_eq!(llm.call_count(), 0, "nothing reached the LLM");
+    assert_eq!(report.failed_items(), &BTreeSet::from([second]), "{report}");
+
+    assert!(chunk_search(&harness, "works").await.is_empty());
+    assert_eq!(
+        chunk_points(&harness).await,
+        0,
+        "every indexed chunk is swept"
+    );
+    for data_id in [first, second, third] {
+        assert!(
+            ledger_runs(&harness, data_id, "DocumentChunk")
+                .await
+                .is_empty()
+        );
+        assert!(
+            !harness
+                .graph_node_id_set()
+                .await
+                .contains(&data_id.to_string())
+        );
+    }
+    assert!(
+        indexing_stamped(&harness, &[first, second, third])
+            .await
+            .is_empty(),
+        "the swept document's indexing stamp is cleared"
+    );
+    let trail = run_trail(&harness).await;
+    assert!(
+        trail.contains(&(
+            INDEXING_PIPELINE_NAME.to_string(),
+            PipelineRunStatus::Errored
+        )),
+        "{trail:?}"
     );
 }
 

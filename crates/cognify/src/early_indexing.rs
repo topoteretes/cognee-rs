@@ -22,8 +22,9 @@
 //!   run that *created* a row (`upsert_nodes_on`), so the cognify run's own
 //!   save of the same chunks leaves them the indexing run's.
 //! - **What it writes.** Per document, in input order: its chunks and the
-//!   document as graph nodes, their structural edges (`is_part_of`, NodeSet
-//!   memberships), their ownership rows, and the chunk and document vectors.
+//!   document as graph nodes, the chunks' `is_part_of` edges (NodeSet
+//!   membership is a property, `belongs_to_set`, not an edge), their
+//!   ownership rows, and the chunk and document vectors.
 //!   No `EdgeType` point: Python's `index_chunks_for_search` calls
 //!   `add_data_points(..., index_edges=False)`, and the cognify run's write
 //!   indexes the edges. DLT rows are left out (Python routes a DLT manifest to
@@ -47,35 +48,50 @@
 //!   the vector store, see below).
 //! - **Completion.** With `incremental_loading`, each indexed document is
 //!   marked complete under `pipeline_status["indexing_pipeline"]`, as
-//!   Python's per-item stamp. Nothing in Rust reads that stamp: the cognify
-//!   completion marker alone decides what a run skips.
-//! - **Failures.** A document whose save fails is rolled back alone (a sweep
-//!   of the indexing run scoped to it), as Python's per-item rollback of the
-//!   indexing run, and indexing goes on with the next document (Python's
-//!   indexing run lets its items in flight finish before it raises). Under
-//!   `FailFast` (Python's default `RAISE_INCREMENTAL_LOADING_ERRORS=true`)
-//!   the cognify run then fails with the first failure's cause, before any
-//!   LLM call: that document is `Failed`, the others `Unreached`, and every
-//!   other document keeps its indexed chunks. Under `RunToEnd` the cognify
-//!   run goes on and saves the failed document's chunks itself with the rest
-//!   of it. Either way the indexing run is recorded `ERRORED`.
+//!   Python's per-item stamp. The cognify completion marker alone decides
+//!   what a run skips; the indexing stamp only decides what startup recovery
+//!   of an abandoned indexing run keeps (`cognee_delete::startup_recovery`),
+//!   as in Python.
+//! - **Failures.** What a failed save rolls back follows the cognify run's
+//!   rollback scope, as Python rolls the indexing run back with the cognify
+//!   handler:
+//!   - `failed_items` (the default with `incremental_loading`): the document
+//!     is rolled back alone (a sweep of the indexing run scoped to it), and
+//!     the documents indexed before it keep their chunks, as Python's
+//!     rollback keeps the items it stamped;
+//!   - `whole_run` (the default without it): the whole indexing run is swept
+//!     and the indexing markers it wrote are cleared, as Python's rollback
+//!     keeps nothing when nothing is stamped. Indexing stops there, since
+//!     nothing it wrote afterwards would stay;
+//!   - `Nothing` (code only): nothing is swept.
 //!
-//! Differences from Python, all in cost rather than in what is stored:
+//!   Under `FailFast` (Python's default `RAISE_INCREMENTAL_LOADING_ERRORS=true`)
+//!   indexing stops at the first failed document, as Python's `run_tasks`
+//!   cancels every other item once one raises, and the cognify run fails with
+//!   that cause before any LLM call: the document is `Failed`, every other
+//!   one `Unreached`, and no document after it is indexed. Under `RunToEnd`
+//!   (`failed_items`) indexing goes on with the next document, and the
+//!   cognify run goes on and saves the chunks that are not indexed itself.
+//!   Either way the indexing run is recorded `ERRORED`.
 //!
-//! - Python's indexing run skips an item an earlier run already indexed or
-//!   cognified, and `find_indexed_chunks` asks the vector store which chunks
-//!   already have a vector. Rust indexes every document the cognify run
-//!   processes (a cognified one is never processed again with
-//!   `incremental_loading`), so a document whose extraction failed has its
-//!   chunks embedded again on the next run. In exchange there is no stale
-//!   vector to detect: chunk ids are `uuid5(document_id-index)`, so a
-//!   re-chunked document reuses ids for new text, and Python needs
-//!   `retire_chunks_cut_differently` to drop the earlier cut. Rust rewrites
-//!   every id the new cut uses; chunks beyond the new cut's last index, left
-//!   by an earlier indexing run whose extraction failed before the chunk size
-//!   changed, stay until the document is deleted.
-//! - Python reads and chunks each document twice (once per run). Rust chunks
-//!   once and indexes inside the cognify run.
+//! Differences from Python:
+//!
+//! - **Stored data.** Python's indexing run skips an item an earlier run
+//!   already indexed or cognified, and `find_indexed_chunks` asks the vector
+//!   store which chunks already have a vector. Rust indexes every document
+//!   the cognify run processes (a cognified one is never processed again
+//!   with `incremental_loading`). Chunk ids are `uuid5(document_id-index)`,
+//!   so a re-chunked document reuses ids for new text, and Python needs
+//!   `retire_chunks_cut_differently` to drop the earlier cut; Rust rewrites
+//!   every id the new cut uses, but chunks beyond the new cut's last index,
+//!   left by an earlier indexing run whose extraction failed before the
+//!   chunk size changed, stay (without entities) until the document is
+//!   deleted, where Python retires them.
+//! - **Cost.** A document whose extraction failed has its chunks embedded
+//!   again on the next run. Python reads and chunks each document twice
+//!   (once per run); Rust chunks once and indexes inside the cognify run, one
+//!   document at a time with one embedding call each, where Python runs up
+//!   to `data_per_batch` items at once.
 
 use std::sync::Arc;
 
@@ -90,7 +106,7 @@ use uuid::Uuid;
 use crate::config::CognifyConfig;
 use crate::document_stage::{StageStamp, StageStores};
 use crate::error::CognifyError;
-use crate::failure::{FailureStage, FailureStop, StageFailure};
+use crate::failure::{FailureStage, FailureStop, RollbackScope, StageFailure};
 use crate::persist::{PersistContext, PersistGroup, PersistOutputs, PersistState};
 use crate::tasks::{
     COGNIFY_PIPELINE_STAMP_NAME, EXTRACT_GRAPH_TASK_NAME, ExtractedChunks, LedgerIdentity,
@@ -126,23 +142,32 @@ pub(crate) struct IndexedChunks {
     pub(crate) documents: Vec<Uuid>,
     /// The indexing run's share of the run's embedding totals.
     pub(crate) outputs: Option<PersistOutputs>,
+    /// The indexing run's ownership marker, held until the cognify run's
+    /// document stage drops this value. Closed when the indexing run's
+    /// terminal row was written; when that write failed, the row is still
+    /// `STARTED` and holding the OS lock keeps startup recovery in another
+    /// process from sweeping the chunks while the cognify run still relies
+    /// on them (it does not embed them again).
+    pub(crate) _ownership: Option<cognee_core::RunOwnership>,
 }
 
-/// One document's share of the input: the document and its non-DLT chunks.
-struct IndexedDocument {
-    document: Document,
-    chunks: Vec<DocumentChunk>,
+/// One document's share of the input: the document and its non-DLT chunks,
+/// borrowed from the input so the pass holds a copy of one document at a
+/// time.
+struct DocumentToIndex<'a> {
+    document: &'a Document,
+    chunks: Vec<&'a DocumentChunk>,
 }
 
 /// The documents to index, in input order: every document of `input` with
 /// at least one non-DLT chunk. Chunks with no document in the input (a
 /// hand-built input) are left to the cognify run.
-fn documents_to_index(input: &ExtractedChunks) -> Vec<IndexedDocument> {
-    let mut documents: Vec<IndexedDocument> = input
+fn documents_to_index(input: &ExtractedChunks) -> Vec<DocumentToIndex<'_>> {
+    let mut documents: Vec<DocumentToIndex<'_>> = input
         .documents
         .iter()
-        .map(|document| IndexedDocument {
-            document: document.clone(),
+        .map(|document| DocumentToIndex {
+            document,
             chunks: Vec::new(),
         })
         .collect();
@@ -157,7 +182,7 @@ fn documents_to_index(input: &ExtractedChunks) -> Vec<IndexedDocument> {
             continue;
         }
         if let Some(index) = position.get(&chunk.document_id) {
-            documents[*index].chunks.push(chunk.clone());
+            documents[*index].chunks.push(chunk);
         }
     }
     documents.retain(|document| !document.chunks.is_empty());
@@ -166,10 +191,10 @@ fn documents_to_index(input: &ExtractedChunks) -> Vec<IndexedDocument> {
 
 /// Index the chunks of `input` before extraction (see the module docs).
 ///
-/// Returns what was indexed. Fails only under `FailFast`, once every
-/// document was tried, with [`CognifyError::RunFailed`] naming the first
-/// document whose save failed as failed (any other failed one too) and every
-/// other document unreached, before any LLM call.
+/// Returns what was indexed. Fails only under `FailFast`, at the first
+/// document whose save fails, with [`CognifyError::RunFailed`] naming that
+/// document as failed and every other document unreached, before any LLM
+/// call.
 pub(crate) async fn index_chunks(
     input: &ExtractedChunks,
     stores: &StageStores,
@@ -177,35 +202,13 @@ pub(crate) async fn index_chunks(
     stamp: &StageStamp,
     indexing: &EarlyIndexing,
 ) -> Result<IndexedChunks, CognifyError> {
-    let mut documents = documents_to_index(input);
+    let documents = documents_to_index(input);
     if documents.is_empty() {
         info!(
             dataset_id = %input.dataset_id,
             "Skipping {INDEXING_PIPELINE_NAME}: no document needs it"
         );
         return Ok(IndexedChunks::default());
-    }
-
-    // The same stamps the cognify run's writer puts on its copies, so the
-    // vectors written here are the ones it would have written.
-    let user_label = stamp.user_label.as_deref();
-    for document in &mut documents {
-        crate::tasks::stamp_provenance(
-            &mut document.document.base,
-            COGNIFY_PIPELINE_STAMP_NAME,
-            EXTRACT_GRAPH_TASK_NAME,
-            user_label,
-            stamp.extract_rank,
-        );
-        for chunk in &mut document.chunks {
-            crate::tasks::stamp_provenance(
-                &mut chunk.base,
-                COGNIFY_PIPELINE_STAMP_NAME,
-                EXTRACT_GRAPH_TASK_NAME,
-                user_label,
-                stamp.extract_rank,
-            );
-        }
     }
 
     let watcher = DbPipelineWatcher::new(Arc::clone(&indexing.repo));
@@ -260,22 +263,53 @@ pub(crate) async fn index_chunks(
         index_edge_types: false,
     };
     let fail_fast = config.failure_policy().stop == FailureStop::FailFast;
+    let scope = config.effective_rollback_scope();
+    let sweeper = RunSweeper::new(
+        Arc::clone(&stores.db),
+        Arc::clone(&stores.graph_db),
+        Arc::clone(&stores.vector_db),
+    );
+    // The same stamps the cognify run's writer puts on its copies, so the
+    // vectors written here are the ones it would have written.
+    let user_label = stamp.user_label.as_deref();
+    let stamped = |base: &mut cognee_models::DataPoint| {
+        crate::tasks::stamp_provenance(
+            base,
+            COGNIFY_PIPELINE_STAMP_NAME,
+            EXTRACT_GRAPH_TASK_NAME,
+            user_label,
+            stamp.extract_rank,
+        );
+    };
     let mut state = PersistState::default();
     let mut indexed = IndexedChunks::default();
     let mut failed: Option<(Uuid, CognifyError)> = None;
     let mut also_failed: Vec<(Uuid, String)> = Vec::new();
-    for document in &documents {
-        let data_id = document.document.base.id;
+    let mut swept_whole_run = false;
+    for entry in &documents {
+        let data_id = entry.document.base.id;
+        // One document's copy at a time, stamped.
+        let mut document = entry.document.clone();
+        stamped(&mut document.base);
+        let chunks: Vec<DocumentChunk> = entry
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let mut chunk = (*chunk).clone();
+                stamped(&mut chunk.base);
+                chunk
+            })
+            .collect();
         let group = PersistGroup {
-            chunks: &document.chunks,
-            documents: std::slice::from_ref(&document.document),
+            chunks: &chunks,
+            documents: std::slice::from_ref(&document),
             ..PersistGroup::empty()
         };
         match crate::persist::persist_group(group, &mut state, &context).await {
             Ok(()) => {
                 indexed
                     .chunks
-                    .extend(document.chunks.iter().map(|chunk| chunk.base.id));
+                    .extend(chunks.iter().map(|chunk| chunk.base.id));
                 indexed.documents.push(data_id);
                 if config.incremental_loading
                     && let Err(error) =
@@ -299,28 +333,53 @@ pub(crate) async fn index_chunks(
                     pipeline_run_id = %run.run_id,
                     "cognify: indexing the document's chunks failed; rolling it back: {error}"
                 );
-                // Python's per-item rollback of the indexing run: the failed
-                // item loses what it wrote, the others keep theirs.
-                let outcome = RunSweeper::new(
-                    Arc::clone(&stores.db),
-                    Arc::clone(&stores.graph_db),
-                    Arc::clone(&stores.vector_db),
-                )
-                .sweep_logging_failure(&SweepScope::for_data(
-                    run.run_id,
-                    input.dataset_id,
-                    vec![data_id],
-                ))
-                .await;
-                for warning in &outcome.warnings {
-                    warn!(pipeline_run_id = %run.run_id, "cognify: {warning}");
+                match scope {
+                    // Python's per-item rollback of the indexing run: the
+                    // failed item loses what it wrote, the items it completed
+                    // keep theirs.
+                    RollbackScope::FailedItems => {
+                        let outcome = sweeper
+                            .sweep_logging_failure(&SweepScope::for_data(
+                                run.run_id,
+                                input.dataset_id,
+                                vec![data_id],
+                            ))
+                            .await;
+                        for warning in &outcome.warnings {
+                            warn!(pipeline_run_id = %run.run_id, "cognify: {warning}");
+                        }
+                    }
+                    // Python's rollback without incremental loading: nothing
+                    // is stamped, so it keeps nothing and the whole indexing
+                    // run goes. Whatever is indexed after this would go too,
+                    // so indexing stops here under either stop policy.
+                    RollbackScope::WholeRun => {
+                        sweep_whole_indexing_run(
+                            &sweeper,
+                            stores,
+                            config,
+                            run.run_id,
+                            input.dataset_id,
+                            &indexed.documents,
+                        )
+                        .await;
+                        indexed.chunks.clear();
+                        indexed.documents.clear();
+                        swept_whole_run = true;
+                    }
+                    // A caller who keeps every partial write keeps this one.
+                    RollbackScope::Nothing => {}
                 }
-                // Every document is indexed, as Python's indexing run lets
-                // the items in flight finish before it raises.
                 if failed.is_none() {
                     failed = Some((data_id, error));
                 } else {
                     also_failed.push((data_id, error.to_string()));
+                }
+                // Python's `run_tasks` cancels every other item as soon as
+                // one raises (`RAISE_INCREMENTAL_LOADING_ERRORS`, the
+                // default): no later document is indexed.
+                if fail_fast || swept_whole_run {
+                    break;
                 }
             }
         }
@@ -358,11 +417,20 @@ pub(crate) async fn index_chunks(
                 .on_pipeline_run_errored(&run, &error.to_string())
                 .await;
             if !fail_fast {
-                info!(
-                    dataset_id = %input.dataset_id,
-                    data_id = %data_id,
-                    "Entity extraction runs anyway and saves the failed document's chunks itself"
-                );
+                if swept_whole_run {
+                    info!(
+                        dataset_id = %input.dataset_id,
+                        data_id = %data_id,
+                        "Entity extraction runs anyway and saves every document's chunks itself"
+                    );
+                } else {
+                    info!(
+                        dataset_id = %input.dataset_id,
+                        data_id = %data_id,
+                        "Entity extraction runs anyway and saves the failed document's chunks \
+                         itself"
+                    );
+                }
             }
         }
     }
@@ -393,8 +461,8 @@ pub(crate) async fn index_chunks(
                 fails_item: true,
             });
         }
-        for document in &documents {
-            let other = document.document.base.id;
+        for entry in &documents {
+            let other = entry.document.base.id;
             if !report.failed_items().contains(&other) {
                 report.mark_unreached(other);
             }
@@ -404,6 +472,49 @@ pub(crate) async fn index_chunks(
         });
     }
 
-    indexed.outputs = Some(state.into_outputs());
+    // Swept whole, nothing indexed here stays: the cognify run embeds every
+    // chunk itself and reports those embeddings.
+    if !swept_whole_run {
+        indexed.outputs = Some(state.into_outputs());
+    }
+    indexed._ownership = ownership;
     Ok(indexed)
+}
+
+/// Roll the whole indexing run back (its `whole_run` scope) and clear the
+/// indexing completion marker of the documents it had already indexed, as
+/// Python's rollback resets the stamp of the pipeline it rolls back.
+async fn sweep_whole_indexing_run(
+    sweeper: &RunSweeper,
+    stores: &StageStores,
+    config: &CognifyConfig,
+    run_id: Uuid,
+    dataset_id: Uuid,
+    indexed_documents: &[Uuid],
+) {
+    let outcome = sweeper
+        .sweep_logging_failure(&SweepScope::whole_run(run_id, dataset_id))
+        .await;
+    for warning in &outcome.warnings {
+        warn!(pipeline_run_id = %run_id, "cognify: {warning}");
+    }
+    if !config.incremental_loading {
+        // Nothing was stamped.
+        return;
+    }
+    for data_id in indexed_documents {
+        if let Err(error) = cognee_database::ProvenanceDb::clear_pipeline_status_for_data(
+            stores.db.as_ref(),
+            *data_id,
+            dataset_id,
+            &[INDEXING_PIPELINE_NAME],
+        )
+        .await
+        {
+            warn!(
+                data_id = %data_id,
+                "cognify: failed to clear the indexing completion marker: {error}"
+            );
+        }
+    }
 }

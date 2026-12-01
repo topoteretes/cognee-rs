@@ -124,6 +124,9 @@ pub(crate) async fn run_document_stage(
 ) -> Result<(CognifyResult, StageStats), CognifyError> {
     // Early chunk indexing (SDK-1694 F2): the chunks are searchable before
     // the first LLM call, and stay so if their document's extraction fails.
+    // `indexed` holds the indexing run's ownership marker until this stage
+    // returns, so the writer below never relies on chunk vectors a recovery
+    // elsewhere could sweep.
     let indexed = match config.early_indexing.as_ref() {
         Some(handle) => {
             crate::early_indexing::index_chunks(input, stores, config, stamp, &handle.0).await?
