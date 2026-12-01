@@ -414,7 +414,7 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
 
         let mut edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
         if !per_document {
-            edge.id = Uuid::new_v4();
+            edge.id = per_edge_id(None, &edge);
         }
         edge.attributes = Some(json!({ "edge_text": "Alice knows Bob" }));
         f.seed_edges(&[edge.clone()]).await;
@@ -454,6 +454,11 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
             .expect("sweep");
 
         assert_eq!(outcome.provenance_edges_deleted, 1);
+        assert!(
+            outcome.warnings.is_empty(),
+            "a legacy row is expected to stay: {:?}",
+            outcome.warnings
+        );
         assert_eq!(
             outcome.graph_edges_deleted,
             usize::from(per_document),
@@ -525,6 +530,85 @@ async fn a_row_without_edge_text_frees_the_point_its_graph_edge_carries() {
             .unwrap(),
         0,
         "the point the graph edge's text keys goes with the edge"
+    );
+}
+
+/// The id Python's `upsert_edges` (and Rust before per-document ids) gives
+/// `edge`'s row: keyed on the edge alone, without its `data_id`.
+fn per_edge_id(tenant: Option<Uuid>, edge: &GraphEdge) -> Uuid {
+    let tenant = tenant.map_or_else(|| "None".to_string(), |t| t.to_string());
+    let raw = format!(
+        "{tenant}{}{}{}{}{}",
+        edge.user_id,
+        edge.dataset_id,
+        edge.source_node_id,
+        edge.relationship_name,
+        edge.destination_node_id
+    );
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+}
+
+/// SDK-1565 S4: the sweep tries the dataset's own tenant for its rows' ids,
+/// so a tenant dataset's per-document row takes its edge; a row written under
+/// any other tenant matches no key, and the edge it leaves behind is reported
+/// in the outcome's warnings rather than kept silently.
+#[tokio::test]
+async fn a_sweep_reports_the_edges_of_rows_from_another_tenant() {
+    let f = Fixture::new().await;
+    let tenant = Uuid::new_v4();
+    let dataset = Dataset::new("ds".to_string(), f.owner, Some(tenant), Uuid::new_v4());
+    let dataset = {
+        let id = dataset.id;
+        ops::datasets::create_dataset(&f.db, dataset)
+            .await
+            .expect("dataset");
+        id
+    };
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+
+    let rekeyed = |tenant: Option<Uuid>| {
+        let mut edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+        edge.id = cognee_database::provenance_ids::provenance_edge_id(
+            tenant,
+            edge.user_id,
+            edge.dataset_id,
+            edge.data_id,
+            edge.source_node_id,
+            &edge.relationship_name,
+            edge.destination_node_id,
+        );
+        edge
+    };
+    let own = rekeyed(Some(tenant));
+    let foreign = rekeyed(Some(Uuid::new_v4()));
+    f.seed_edges(&[own.clone(), foreign.clone()]).await;
+    for edge in [&own, &foreign] {
+        f.graph
+            .add_edge(
+                &edge.source_node_id.to_string(),
+                &edge.destination_node_id.to_string(),
+                &edge.relationship_name,
+                None,
+            )
+            .await
+            .expect("graph edge");
+    }
+
+    let outcome = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect("sweep");
+
+    assert_eq!(outcome.graph_edges_deleted, 1, "the dataset tenant's row");
+    assert_eq!(f.graph.edge_count(), 1, "the foreign row's edge stays");
+    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+    assert!(
+        outcome.warnings[0].starts_with("1 graph edge(s)")
+            && outcome.warnings[0].contains("under a tenant other than the dataset's"),
+        "{:?}",
+        outcome.warnings
     );
 }
 

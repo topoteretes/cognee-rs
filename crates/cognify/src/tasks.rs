@@ -5588,6 +5588,10 @@ fn semantic_edge_provenance_rows(
         // document without an ownership row for an endpoint entity would keep
         // claiming the edge's `EdgeType` text after the endpoint, and with it
         // the graph edge, left with another document's delete.
+        //
+        // A delete does not remove an ontology edge through these rows while
+        // both endpoints stay: a pre-O5a store's single heuristic row looks
+        // the same (`cognee_delete::written_per_document`, SDK-1565 S4).
         let ontology_documents =
             producing_data_ids(producers.ontology_edge_chunks(&key), chunk_data_map);
         let add_ontology_documents = |data_ids: &mut Vec<Uuid>| {

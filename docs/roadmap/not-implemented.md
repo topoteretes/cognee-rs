@@ -212,6 +212,12 @@ Differences in how a delete removes graph edges whose endpoints both survive (SD
   Rows that do not say who else holds the edge never remove it directly: nil-`data_id` rows,
   rows Python wrote (one per edge, first writer wins) and Rust rows from before per-document
   ids (SDK-1694 O6). On such a store the edge stays until a later delete takes an endpoint.
+- **Ontology edges stay until an endpoint goes.** An ontology edge's ledger row never removes
+  the edge directly: on a store from before SDK-1694 O5a it can be the one row of an edge later
+  documents also produced, and it looks like a per-document row. Python removes the edge with the
+  last looking-up document's source ref.
+- **Rows written under another tenant** match no key the delete tries (none, the dataset's
+  tenant), so their edge stays; the delete and the run sweep report how many such edges stayed.
 - **`GraphDBTrait::delete_edge_triples` has a working default** (delete the source node,
   re-add it, restore its other edges) where Python's interface default raises
   `UnsupportedProvenanceCapability`. Python's callers have a fallback (the ledger delete path,
