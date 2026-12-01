@@ -481,6 +481,53 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
     }
 }
 
+/// A run's row that records no `edge_text` (its document found the edge
+/// already in the graph) still frees the `EdgeType` point the graph edge's
+/// own text keys, when the sweep takes the edge's last row (SDK-1565
+/// review): the text is read from the graph edge, as Python takes it from
+/// the edge itself.
+#[tokio::test]
+async fn a_row_without_edge_text_frees_the_point_its_graph_edge_carries() {
+    let f = Fixture::new().await;
+    let dataset = f.dataset("ds").await;
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+    let edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+    f.seed_edges(std::slice::from_ref(&edge)).await;
+    let mut graph_edge = edge.clone();
+    graph_edge.attributes = Some(json!({ "edge_text": "Alice is a person" }));
+    f.seed_edge_artifacts(&graph_edge).await;
+    f.graph
+        .add_edge(
+            &edge.source_node_id.to_string(),
+            &edge.destination_node_id.to_string(),
+            &edge.relationship_name,
+            Some(std::collections::HashMap::from([(
+                std::borrow::Cow::Borrowed("edge_text"),
+                json!("Alice is a person"),
+            )])),
+        )
+        .await
+        .expect("graph edge");
+
+    let outcome = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect("sweep");
+
+    assert_eq!(outcome.graph_edges_deleted, 1);
+    assert_eq!(f.graph.edge_count(), 0);
+    assert_eq!(
+        f.vector
+            .collection_size("EdgeType", "relationship_name")
+            .await
+            .unwrap(),
+        0,
+        "the point the graph edge's text keys goes with the edge"
+    );
+}
+
 /// The other half of that claim: cascading is how a swept node's edges *do*
 /// leave the graph. A backend deletes a node with `DETACH DELETE`
 /// (Ladybug) or `ON DELETE CASCADE` (Postgres), so nothing incident to a

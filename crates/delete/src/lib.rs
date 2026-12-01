@@ -2015,6 +2015,12 @@ impl DeleteService {
             ..
         } = selection;
 
+        // The `EdgeType` points the leaving edges free, weighed before the
+        // graph cleanup: a row that records no text is read from its edge.
+        let edge_type_ids = self
+            .edge_type_ids_to_delete(data_id, dataset_id, &edges, &structural_edges)
+            .await?;
+
         // --- Graph cleanup ---
         let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &nodes).await?;
         graph_node_count += gn;
@@ -2025,9 +2031,6 @@ impl DeleteService {
         }
 
         // --- Vector cleanup ---
-        let edge_type_ids = self
-            .edge_type_ids_to_delete(data_id, dataset_id, &edges, &structural_edges)
-            .await?;
         let (vp, vw) =
             delete_vector_artifacts(self.vector_db.as_ref(), &nodes, &leaving, &edge_type_ids)
                 .await?;
@@ -2111,6 +2114,18 @@ impl DeleteService {
         ledger_tenants(datasets.iter())
     }
 
+    /// The `EdgeType` retrieval texts a delete weighs for the rows `edges`
+    /// (whose edges leave the graph): each row's own text and, for a row that
+    /// records none, the text the graph edge carries (see
+    /// [`graph_retrieval_texts`]). Called before the graph cleanup, while the
+    /// edges are still there.
+    async fn edge_text_candidates(&self, edges: &[GraphEdge]) -> Vec<String> {
+        let mut candidates: BTreeSet<String> =
+            retrieval_text_candidates(edges).into_iter().collect();
+        candidates.extend(graph_retrieval_texts(self.graph_db.as_ref(), edges).await);
+        candidates.into_iter().collect()
+    }
+
     async fn edge_type_ids_to_delete(
         &self,
         data_id: Uuid,
@@ -2118,7 +2133,8 @@ impl DeleteService {
         edges: &[GraphEdge],
         structural_edges: &[GraphEdge],
     ) -> Result<Vec<Uuid>, DeleteError> {
-        let candidates = retrieval_text_candidates(edges.iter().chain(structural_edges));
+        let leaving: Vec<GraphEdge> = edges.iter().chain(structural_edges).cloned().collect();
+        let candidates = self.edge_text_candidates(&leaving).await;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -2154,7 +2170,7 @@ impl DeleteService {
         dataset_ids: &[Uuid],
         edges: &[GraphEdge],
     ) -> Result<Vec<Uuid>, DeleteError> {
-        let candidates = retrieval_text_candidates(edges);
+        let candidates = self.edge_text_candidates(edges).await;
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -3556,6 +3572,72 @@ fn parse_indexed_fields(value: &serde_json::Value) -> Vec<String> {
 pub(crate) fn edge_type_vector_id(edge: &GraphEdge) -> Option<Uuid> {
     let text = edge_retrieval_text(edge);
     (!text.is_empty()).then(|| EdgeType::deterministic_id(&text))
+}
+
+/// The `EdgeType` retrieval texts the graph edges of `rows` carry, for the
+/// rows that record no `edge_text` of their own (SDK-1565 review).
+///
+/// Cognify stamps the default `edge_text` only on an edge it creates: a
+/// document that finds the edge already in the graph writes a row without
+/// one, which names the bare relationship text while the edge and its
+/// `EdgeType` point carry the creator's sentence. When such a row is the
+/// edge's last, the row's text alone would leave the point behind. Python
+/// takes the text from the edge itself (`_cleanup_orphaned_edge_types` reads
+/// the edge snapshot's `edge_text`), so the delete reads the graph edge here,
+/// before it goes: one `get_edges` per distinct source node.
+///
+/// Best-effort, like Python's cleanup: a failed read logs a warning and adds
+/// nothing, so the point is kept rather than the delete failed.
+pub(crate) async fn graph_retrieval_texts(
+    graph_db: Option<&Arc<dyn GraphDBTrait>>,
+    rows: &[GraphEdge],
+) -> Vec<String> {
+    let Some(graph_db) = graph_db else {
+        return Vec::new();
+    };
+    let mut wanted: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    for row in rows.iter().filter(|row| !records_edge_text(row)) {
+        let (source, target, relationship) = graph_edge_key(row);
+        wanted
+            .entry(source)
+            .or_default()
+            .insert((target, relationship));
+    }
+    let mut texts = BTreeSet::new();
+    for (source, targets) in wanted {
+        let edges = match graph_db.get_edges(&source).await {
+            Ok(edges) => edges,
+            Err(error) => {
+                warn!(
+                    source = %source,
+                    "Failed to read the graph edges of a deleted row for their EdgeType text: {error}"
+                );
+                continue;
+            }
+        };
+        for (edge_source, target, relationship, properties) in edges {
+            if edge_source != source || !targets.contains(&(target, relationship.clone())) {
+                continue;
+            }
+            let edge_text = properties
+                .get("edge_text")
+                .and_then(serde_json::Value::as_str);
+            let text = EdgeType::retrieval_text(edge_text, &relationship);
+            if !text.is_empty() {
+                texts.insert(text);
+            }
+        }
+    }
+    texts.into_iter().collect()
+}
+
+/// Whether the ledger row `edge` records a nonblank `edge_text` attribute.
+fn records_edge_text(edge: &GraphEdge) -> bool {
+    edge.attributes
+        .as_ref()
+        .and_then(|attributes| attributes.get("edge_text"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
 }
 
 /// The text cognify keyed this edge's `EdgeType` DataPoint on: the nonblank

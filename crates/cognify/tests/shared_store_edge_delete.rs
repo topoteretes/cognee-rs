@@ -403,3 +403,39 @@ async fn an_edge_another_dataset_still_produces_stays() {
         }
     }
 }
+
+/// Then B goes too (SDK-1565 review): B's row was the edge's last, so the
+/// edge leaves the graph and its `EdgeType` point with it. B's row records
+/// the bare `works_at` text while the point is keyed on the graph edge's
+/// "alice works at acme.", so the delete reads the text of an edge that
+/// leaves from the graph, as Python's `_cleanup_orphaned_edge_types` takes it
+/// from the edge itself, rather than from the row alone.
+#[tokio::test]
+async fn the_last_dataset_to_produce_an_edge_frees_its_point() {
+    for backend in [Backend::Mock, Backend::Ladybug] {
+        for target in [Target::Dataset, Target::Document] {
+            for mode in [DeleteMode::Soft, DeleteMode::Hard] {
+                let case = format!("{backend:?}/{target:?}/{mode:?}");
+                let store = Store::new(backend).await;
+                let a = store.cognified_dataset("dataset_a", A_TEXT).await;
+                let b = store.cognified_dataset("dataset_b", B_CLAIMING_TEXT).await;
+                let point = store.works_at_point().await;
+
+                store.delete(scope(&store, &a, target), mode.clone()).await;
+                assert!(store.has_edge_type_point(point), "{case}: B keeps it");
+
+                let removed = store.delete(scope(&store, &b, target), mode.clone()).await;
+
+                assert!(removed > 0, "{case}");
+                assert!(
+                    !store.edges().await.contains(&works_at()),
+                    "{case}: the edge goes with its last producer"
+                );
+                assert!(
+                    !store.has_edge_type_point(point),
+                    "{case}: and so does its EdgeType point"
+                );
+            }
+        }
+    }
+}
