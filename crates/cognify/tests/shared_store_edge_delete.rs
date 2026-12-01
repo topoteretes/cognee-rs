@@ -164,8 +164,8 @@ impl Store {
     }
 
     /// Preview and execute `scope`, check the preview predicted the graph
-    /// edges the delete reports and that the report is what left the graph,
-    /// and return that count.
+    /// edges (and, for a dataset, the vector points) the delete reports and
+    /// that the edge report is what left the graph, and return that count.
     async fn delete(&self, scope: DeleteScope, mode: DeleteMode) -> usize {
         let service = DeleteService::new(
             Arc::clone(&self.storage),
@@ -185,6 +185,14 @@ impl Store {
             preview.graph_edges_to_delete, result.deleted_graph_edges,
             "the preview predicts the graph edges the delete removes"
         );
+        // A data-item preview does not count vector points yet (SDK-1383).
+        if matches!(request.scope, DeleteScope::Dataset { .. }) {
+            assert_eq!(
+                preview.vector_points_to_delete, result.deleted_vector_points,
+                "the preview predicts the vector points the delete removes, \
+                 the EdgeType points of the edges that leave included"
+            );
+        }
         assert_eq!(
             before - self.edges().await.len(),
             result.deleted_graph_edges,
