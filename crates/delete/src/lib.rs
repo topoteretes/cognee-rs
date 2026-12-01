@@ -2112,9 +2112,12 @@ impl DeleteService {
     /// them rather than every edge row in the database.
     /// [`ledger_tenants`] of these datasets, as the database has them. A
     /// dataset that is gone contributes nothing; a failed lookup is an error,
-    /// not a silent narrowing of the candidates (SDK-1565 S4): it runs before
-    /// the delete removes these datasets' artifacts, so the delete can be
-    /// retried.
+    /// not a silent narrowing of the candidates (SDK-1565 S4). It runs before
+    /// the cleanup of the dataset (or item) it serves removes anything, so
+    /// that cleanup can be retried. In a delete of several datasets
+    /// (`execute_datasets_by_id`) the datasets cleaned up before the failing
+    /// one stay deleted: the run stops with a [`DeleteError::Partial`] that
+    /// reports them, and a retry has only the rest to do.
     async fn ledger_tenants_of(
         &self,
         dataset_ids: &[Uuid],
@@ -3232,9 +3235,9 @@ pub(crate) fn foreign_tenant_edges_warning(
     }
     Some(format!(
         "{} graph edge(s) no remaining document holds were kept: their ledger rows were \
-         written under a tenant other than the dataset's, which the rows do not record, so \
-         the delete cannot tell they were per-document. Each stays until a delete removes one \
-         of its endpoints.",
+         written under a tenant other than the dataset's (a row does not record its tenant), \
+         so their ids match neither the per-document nor the per-edge key the delete removes \
+         an edge by. Each stays until a delete removes one of its endpoints.",
         kept.len()
     ))
 }

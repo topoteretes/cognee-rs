@@ -110,7 +110,17 @@ pub struct SweepOutcome {
     /// common case. An item whose clear failed is reported in `warnings`
     /// instead of counted here.
     pub data_items_unmarked: usize,
+    /// What went wrong: a failed phase, an artifact that could not be
+    /// removed, a marker that could not be cleared. Startup recovery leaves a
+    /// run whose sweep reports any of these `STARTED`, for a later retry.
     pub warnings: Vec<String>,
+    /// What the sweep did right but an operator should know about: the edges
+    /// of rows written under a tenant other than the dataset's, which it
+    /// leaves in the graph ([`crate::foreign_tenant_edges_warning`],
+    /// SDK-1565 S4). Not a failure: retrying would change nothing, so
+    /// recovery closes the run as usual.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// Removes one pipeline run's contribution to one dataset.
@@ -395,7 +405,7 @@ impl RunSweeper {
                     ))
                 })?;
         let tenants = crate::ledger_tenants(dataset.iter());
-        outcome.warnings.extend(crate::foreign_tenant_edges_warning(
+        outcome.notices.extend(crate::foreign_tenant_edges_warning(
             &edges, &nodes, &tenants,
         ));
         let edges = crate::removed_edges(&edges, &nodes, &tenants);

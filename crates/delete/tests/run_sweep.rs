@@ -549,7 +549,8 @@ fn per_edge_id(tenant: Option<Uuid>, edge: &GraphEdge) -> Uuid {
 /// SDK-1565 S4: the sweep tries the dataset's own tenant for its rows' ids,
 /// so a tenant dataset's per-document row takes its edge; a row written under
 /// any other tenant matches no key, and the edge it leaves behind is reported
-/// in the outcome's warnings rather than kept silently.
+/// in the outcome's notices rather than kept silently: a notice, not a
+/// failure warning, since the sweep did what it could.
 #[tokio::test]
 async fn a_sweep_reports_the_edges_of_rows_from_another_tenant() {
     let f = Fixture::new().await;
@@ -601,12 +602,17 @@ async fn a_sweep_reports_the_edges_of_rows_from_another_tenant() {
 
     assert_eq!(outcome.graph_edges_deleted, 1, "the dataset tenant's row");
     assert_eq!(f.graph.edge_count(), 1, "the foreign row's edge stays");
-    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
     assert!(
-        outcome.warnings[0].starts_with("1 graph edge(s)")
-            && outcome.warnings[0].contains("under a tenant other than the dataset's"),
-        "{:?}",
+        outcome.warnings.is_empty(),
+        "not a failure: {:?}",
         outcome.warnings
+    );
+    assert_eq!(outcome.notices.len(), 1, "{:?}", outcome.notices);
+    assert!(
+        outcome.notices[0].starts_with("1 graph edge(s)")
+            && outcome.notices[0].contains("under a tenant other than the dataset's"),
+        "{:?}",
+        outcome.notices
     );
 }
 
@@ -1295,4 +1301,55 @@ async fn a_failing_marker_clear_does_not_abandon_the_remaining_items() {
         .await
         .expect_err("still an error");
     assert!(matches!(err, DeleteError::Runtime(_)), "{err:?}");
+}
+
+/// SDK-1565 S4: the sweep reads the dataset for its ledger tenant before it
+/// removes anything. When that read fails, the sweep fails rather than
+/// falling back to no tenant (which would leave a tenant dataset's edges
+/// behind silently), and the run's rows stay for a retry.
+#[tokio::test]
+async fn a_failed_tenant_lookup_fails_the_sweep_before_anything_goes() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let f = Fixture::new().await;
+    let dataset = f.dataset("ds").await;
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+    let edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+    f.seed_edges(std::slice::from_ref(&edge)).await;
+    f.graph
+        .add_edge(
+            &edge.source_node_id.to_string(),
+            &edge.destination_node_id.to_string(),
+            &edge.relationship_name,
+            None,
+        )
+        .await
+        .expect("graph edge");
+
+    // Break every read of `datasets`: the sweep's selection reads the
+    // provenance tables alone, so the tenant lookup is the first to fail.
+    f.db.execute(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "ALTER TABLE datasets RENAME COLUMN name TO name_gone",
+    ))
+    .await
+    .expect("break the datasets table");
+
+    let err = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect_err("the sweep fails");
+
+    assert!(err.to_string().contains("ledger tenant"), "{err}");
+    assert_eq!(f.graph.edge_count(), 1, "the edge stays");
+    assert_eq!(
+        get_edges_for_run(&f.db, &RunScope::whole_run(run, dataset))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the run's row stays for a retry"
+    );
 }

@@ -99,20 +99,27 @@ mod tests {
         );
     }
 
-    /// The per-edge id is Python's `upsert_edges` formula, byte for byte.
+    /// The per-edge id is Python's `upsert_edges` id, byte for byte. The
+    /// expected values were computed by Python itself, with the expression
+    /// `upsert_edges.py` builds the id from:
+    ///
+    /// ```python
+    /// from uuid import uuid5, NAMESPACE_OID, UUID
+    /// u, d, s, t, tenant = (UUID(int=i) for i in (1, 2, 5, 6, 9))
+    /// uuid5(NAMESPACE_OID, str(tenant) + str(u) + str(d) + str(s) + str("is_a") + str(t))
+    /// # tenant = None for the second value
+    /// ```
     #[test]
     fn per_edge_id_is_pythons_upsert_edges_id() {
         let (user, dataset) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let (source, target, tenant) = (Uuid::from_u128(5), Uuid::from_u128(6), Uuid::from_u128(9));
-        let raw = format!("{tenant}{user}{dataset}{source}is_a{target}");
         assert_eq!(
             per_edge_provenance_edge_id(Some(tenant), user, dataset, source, "is_a", target),
-            Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+            Uuid::from_u128(0xc6d5e72d_3a9d_5950_a0bf_7a897e569e34)
         );
-        let raw = format!("None{user}{dataset}{source}is_a{target}");
         assert_eq!(
             per_edge_provenance_edge_id(None, user, dataset, source, "is_a", target),
-            Uuid::new_v5(&Uuid::NAMESPACE_OID, raw.as_bytes())
+            Uuid::from_u128(0x1267ab18_6a1a_5a81_8cbc_850929ddca51)
         );
     }
 

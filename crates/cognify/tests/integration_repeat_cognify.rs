@@ -21,9 +21,11 @@ use std::sync::Arc;
 use cognee_cognify::{CognifyConfig, CognifyError, CognifyResult, cognify};
 use cognee_core::pipeline_run_registry::{recovery_lock_of, run_info_for_started};
 use cognee_core::{DatasetLocks, RunOwnership};
-use cognee_database::ops::graph_storage::{RunScope, get_nodes_for_run, upsert_nodes};
+use cognee_database::ops::graph_storage::{
+    RunScope, get_nodes_for_run, upsert_edges, upsert_nodes,
+};
 use cognee_database::{
-    DatabaseConnection, GraphNode, IngestDb, PipelineRunRepository, PipelineRunStatus,
+    DatabaseConnection, GraphEdge, GraphNode, IngestDb, PipelineRunRepository, PipelineRunStatus,
     SeaOrmPipelineRunRepository, connect, initialize, ops,
 };
 use cognee_embedding::{EmbeddingEngine, MockEmbeddingEngine};
@@ -822,6 +824,58 @@ async fn a_stale_started_row_left_by_a_killed_process_is_recovered_and_the_next_
     assert!(
         !result.already_completed && !result.entities.is_empty(),
         "the dataset must be cognifiable again once the corpse is cleared"
+    );
+}
+
+/// SDK-1565 review: a sweep that leaves the edge of a row written under
+/// another tenant reports it as a notice, not a failure, so recovery still
+/// closes the run instead of leaving it `STARTED` for a retry that would
+/// change nothing.
+#[tokio::test]
+async fn a_foreign_tenant_row_does_not_fail_the_recovery() {
+    let h = Harness::new().await;
+    let items = h.add("repeat_cognify_foreign_tenant", WAVE_1_TEXT).await;
+    let dataset_id = h.dataset_id("repeat_cognify_foreign_tenant").await;
+    let data_id = items[0].id;
+    let marker = RunOwnership::acquire(&h.ownership_dir);
+    let token = marker.token().expect("marker created");
+    drop(marker);
+    let dead_run = h.seed_started_row(dataset_id, Some(token)).await;
+    let (source, target) = (Uuid::new_v4(), Uuid::new_v4());
+    let row = GraphEdge {
+        // Keyed under a tenant the (tenant-less) dataset does not have.
+        id: cognee_database::provenance_ids::provenance_edge_id(
+            Some(Uuid::new_v4()),
+            h.owner_id,
+            dataset_id,
+            data_id,
+            source,
+            "knows",
+            target,
+        ),
+        slug: Uuid::new_v4(),
+        user_id: h.owner_id,
+        data_id,
+        dataset_id,
+        pipeline_run_id: Some(dead_run),
+        source_node_id: source,
+        destination_node_id: target,
+        relationship_name: "knows".into(),
+        label: None,
+        attributes: None,
+        created_at: chrono::Utc::now(),
+    };
+    upsert_edges(&h.database, &[row])
+        .await
+        .expect("upsert edge");
+
+    let report = h.recover(std::time::Duration::ZERO).await;
+
+    assert_eq!((report.recovered, report.failed), (1, 0), "{report:?}");
+    assert_eq!(
+        h.latest_cognify_status(dataset_id).await,
+        Some(PipelineRunStatus::Errored),
+        "closed as abandoned"
     );
 }
 
