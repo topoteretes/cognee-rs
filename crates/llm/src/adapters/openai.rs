@@ -551,6 +551,50 @@ fn names_the_refused_shape(message: &str) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// A constrained-decoding answer the endpoint **accepted** but that could not
+/// be used — empty, not JSON, or failing the caller's validation — kept so the
+/// call can come back to `json_schema` if the cascade cannot serve it either.
+///
+/// Such an answer leaves the mode for the cascade at once, so that a model which
+/// cannot use the shape costs one request rather than the retry budget. That
+/// assumes the cascade works. On an endpoint that accepts `json_schema` and
+/// refuses every cascade shape (LM Studio: a forced `tool_choice` and
+/// `json_object` are 400s), a single fumbled generation used to fail the call,
+/// although the endpoint had just shown it takes the shape. See
+/// [`OpenAIAdapter::structured_output_impl`].
+struct UnusableConstrainedAnswer {
+    /// The constrained request as last sent, *before* any corrective
+    /// instruction — each re-ask appends its own to a fresh copy.
+    request: Value,
+    /// Why the answer was unusable, carried into the first re-ask.
+    reason: String,
+    /// What is left of `structured_output_retries` after the attempts the
+    /// constrained loop spent.
+    attempts_left: usize,
+    call_started: Instant,
+    call_deadline: Option<Instant>,
+    caller_max_tokens: Option<u32>,
+}
+
+/// Whether the cascade's failure says the endpoint refused the cascade's
+/// request shapes, as opposed to the model failing to answer within them.
+///
+/// Only then is coming back to `json_schema` worth it: after the cascade has
+/// spent its own retry budget on bad answers, another round of constrained
+/// re-asks would only add requests. The two arms are the transport layer's
+/// mapping of 400 and 501, which are terminal there, so they surface as the
+/// cascade's own error. Broader than [`is_request_shape_rejection`] on purpose:
+/// the cascade's requests differ from the accepted constrained one only in how
+/// they ask for structure, and refusals of `tool_choice` or `json_object` need
+/// not use any of the words that function matches.
+fn cascade_refused_by_endpoint(error: &LlmError) -> bool {
+    match error {
+        LlmError::FeatureNotSupported(_) => true,
+        LlmError::InvalidResponse(message) => message.starts_with("Bad request:"),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenAIAdapter {
     model: String,
@@ -2535,6 +2579,141 @@ impl OpenAIAdapter {
     /// Shared implementation backing both the plain and the validated
     /// structured-output trait methods.
     ///
+    /// Runs [`Self::structured_output_once`], and when that fails after a
+    /// constrained-decoding answer was accepted but unusable *and* the cascade
+    /// was refused by the endpoint, re-asks `json_schema` with a corrective
+    /// instruction inside what is left of the retry budget (cognee-rs#510).
+    /// The order is deliberate: the cascade still gets the first turn after a
+    /// fumble, so an endpoint where it works pays exactly what it did before;
+    /// only an endpoint that just refused it pays for the re-ask. Python reaches
+    /// the same place by a different road — its native path falls back to a
+    /// `json_object` request, LM Studio refuses that, and tenacity re-sends the
+    /// whole call after a backoff, with no feedback about what was wrong.
+    async fn structured_output_impl(
+        &self,
+        messages: Vec<Message>,
+        json_schema: &Value,
+        options: Option<GenerationOptions>,
+        validator: Option<StructuredOutputValidator<'_>>,
+    ) -> LlmResult<Value> {
+        let mut unusable = None;
+        let cascade_error = match self
+            .structured_output_once(messages, json_schema, options, validator, &mut unusable)
+            .await
+        {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match unusable {
+            Some(unusable)
+                if unusable.attempts_left > 0 && cascade_refused_by_endpoint(&cascade_error) =>
+            {
+                self.reask_constrained(unusable, validator, cascade_error)
+                    .await
+            }
+            _ => Err(cascade_error),
+        }
+    }
+
+    /// The corrective `json_schema` re-asks behind [`Self::structured_output_impl`].
+    ///
+    /// Same answer handling as the constrained loop in
+    /// [`Self::structured_output_once`], except that an unusable answer is
+    /// re-asked here rather than handed to the cascade, which has already
+    /// failed. A refusal is final: re-asking the same content gets the same
+    /// refusal.
+    async fn reask_constrained(
+        &self,
+        mut unusable: UnusableConstrainedAnswer,
+        validator: Option<StructuredOutputValidator<'_>>,
+        cascade_error: LlmError,
+    ) -> LlmResult<Value> {
+        warn!(
+            error_kind = cascade_error.log_kind(),
+            attempts = unusable.attempts_left,
+            "the endpoint refused the tools/functions/json cascade after accepting a \
+             constrained-decoding request whose answer was unusable; re-asking with \
+             json_schema",
+        );
+        let mut reason = unusable.reason;
+        for attempt in 0..unusable.attempts_left {
+            if let Some(e) = self.deadline_exceeded(
+                unusable.call_started,
+                "a corrective constrained-decoding re-ask",
+            ) {
+                return Err(e);
+            }
+            let mut request = unusable.request.clone();
+            Self::append_json_corrective_instruction(&mut request, Some(&reason));
+            if !self.is_reasoning_model() {
+                request["temperature"] = json!(0.0);
+            }
+            let response = self
+                .call_api_before(request, unusable.call_deadline)
+                .await?;
+            let choice = response.choices.first().ok_or_else(|| {
+                LlmError::InvalidResponse("No choices in constrained-decoding response".to_string())
+            })?;
+            if Self::is_length_truncated(choice) {
+                let (why, _) = self.raise_budget_after_truncation(
+                    &mut unusable.request,
+                    "Constrained-decoding",
+                    unusable.caller_max_tokens,
+                    response.usage.as_ref().map(|u| u.completion_tokens),
+                )?;
+                debug!(attempt, %why, "corrective re-ask truncated; raising the budget");
+                reason = why;
+                continue;
+            }
+            if choice
+                .message
+                .refusal
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+            {
+                return Err(LlmError::InvalidResponse(format!(
+                    "the model refused a corrective constrained-decoding re-ask, after the \
+                     endpoint refused the tools/functions/json cascade: {cascade_error}"
+                )));
+            }
+            let content = choice.message.content.as_deref().unwrap_or("");
+            reason = match Self::usable_constrained_answer(content, validator) {
+                Ok(parsed) => return Ok(parsed),
+                Err(why) => why,
+            };
+            debug!(attempt, %reason, "corrective constrained-decoding re-ask still unusable");
+        }
+        Err(LlmError::DeserializationError(format!(
+            "constrained-decoding answers stayed unusable after {} corrective re-ask(s) \
+             (last: {reason}), and the endpoint refused the tools/functions/json cascade: \
+             {cascade_error}",
+            unusable.attempts_left,
+        )))
+    }
+
+    /// Parse and validate a constrained-decoding answer: the value, or why it
+    /// cannot be used, phrased for a corrective instruction.
+    fn usable_constrained_answer(
+        content: &str,
+        validator: Option<StructuredOutputValidator<'_>>,
+    ) -> Result<Value, String> {
+        if content.trim().is_empty() {
+            return Err("the response was empty".to_string());
+        }
+        let parsed: Value = serde_json::from_str(content)
+            .map_err(|e| format!("the response was not valid JSON ({e})"))?;
+        if let Some(reason) = validator.and_then(|v| v(&parsed).err()) {
+            return Err(reason);
+        }
+        Ok(parsed)
+    }
+
+    /// One pass through the modes: constrained decoding, then the cascade.
+    ///
+    /// `unusable` is set when a constrained-decoding answer was accepted but
+    /// could not be used, so [`Self::structured_output_impl`] can come back to
+    /// the mode if the cascade is refused.
+    ///
     /// When `validator` is `Some`, a response that parses as JSON but fails it
     /// (e.g. the model returned a well-formed object that omits a required
     /// field) is treated as a *retryable miss* — exactly like a malformed or
@@ -2543,12 +2722,13 @@ impl OpenAIAdapter {
     /// existing repair loop (the mechanism instructor uses for parity) without
     /// introducing a second, multiplying retry loop: total attempts stay bounded
     /// by `structured_output_retries` because validation reuses the same loop.
-    async fn structured_output_impl(
+    async fn structured_output_once(
         &self,
         messages: Vec<Message>,
         json_schema: &Value,
         options: Option<GenerationOptions>,
         validator: Option<StructuredOutputValidator<'_>>,
+        unusable: &mut Option<UnusableConstrainedAnswer>,
     ) -> LlmResult<Value> {
         // Start of the aggregate budget. Every mode, re-ask and transport retry
         // below is measured against this one instant, because the thing that
@@ -2937,6 +3117,16 @@ impl OpenAIAdapter {
                                         "constrained-decoding response is empty; falling back \
                                          to the cascade",
                                     );
+                                    *unusable = Some(UnusableConstrainedAnswer {
+                                        request: js_request.clone(),
+                                        reason: "the response was empty".to_string(),
+                                        attempts_left: self
+                                            .structured_output_retries
+                                            .saturating_sub(attempt + 1),
+                                        call_started,
+                                        call_deadline,
+                                        caller_max_tokens,
+                                    });
                                     break 'levels;
                                 }
                                 match parse_json(content) {
@@ -2948,16 +3138,38 @@ impl OpenAIAdapter {
                                                 "constrained-decoding response parsed but failed \
                                                  typed validation; falling back to the cascade",
                                             );
+                                            *unusable = Some(UnusableConstrainedAnswer {
+                                                request: js_request.clone(),
+                                                reason,
+                                                attempts_left: self
+                                                    .structured_output_retries
+                                                    .saturating_sub(attempt + 1),
+                                                call_started,
+                                                call_deadline,
+                                                caller_max_tokens,
+                                            });
                                             break 'levels;
                                         }
                                         return Ok(parsed);
                                     }
-                                    Err(_) => {
+                                    Err(e) => {
                                         debug!(
                                             attempt,
                                             "constrained-decoding response is not valid JSON; \
                                              falling back to the cascade",
                                         );
+                                        *unusable = Some(UnusableConstrainedAnswer {
+                                            request: js_request.clone(),
+                                            reason: format!(
+                                                "the response was not valid JSON ({e})"
+                                            ),
+                                            attempts_left: self
+                                                .structured_output_retries
+                                                .saturating_sub(attempt + 1),
+                                            call_started,
+                                            call_deadline,
+                                            caller_max_tokens,
+                                        });
                                         break 'levels;
                                     }
                                 }

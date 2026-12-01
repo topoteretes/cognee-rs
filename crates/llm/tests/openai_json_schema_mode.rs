@@ -1262,3 +1262,223 @@ const NOT_JSON_ANSWER: &str = r#"{"id":"x","object":"chat.completion","created":
     "choices":[{"index":0,"message":{"role":"assistant",
         "content":"Sure! Here is the object: {\"foo\": "},
       "finish_reason":"stop"}]}"#;
+/// LM Studio's answers to the three cascade shapes (cognee-rs#510): a forced
+/// `tool_choice` and `json_object` are 400s, and `functions` is answered in
+/// prose with no call.
+async fn lm_studio_cascade(
+    server: &MockServer,
+) -> (httpmock::Mock<'_>, httpmock::Mock<'_>, httpmock::Mock<'_>) {
+    let tools = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"tools\"")
+                .body_excludes("\"json_schema\"");
+            then.status(400)
+                .header("content-type", "application/json")
+                .body(r#"{"error":"Invalid tool_choice type: 'object'"}"#);
+        })
+        .await;
+    let functions = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"functions\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+                        "choices":[{"index":0,"message":{"role":"assistant",
+                        "content":"I cannot call functions."},"finish_reason":"stop"}]}"#,
+                );
+        })
+        .await;
+    let json_object = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("json_object");
+            then.status(400)
+                .header("content-type", "application/json")
+                .body(r#"{"error":"'response_format.type' must be 'json_schema' or 'text'"}"#);
+        })
+        .await;
+    (tools, functions, json_object)
+}
+
+/// A constrained answer that is not JSON — one fumbled generation.
+const NOT_JSON: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant",
+        "content":"Sure! Here is the object: {\"foo\": "},
+      "finish_reason":"stop"}]}"#;
+
+#[tokio::test]
+async fn a_fumbled_answer_is_reasked_when_the_endpoint_refuses_the_cascade() {
+    // cognee-rs#510 follow-up. The endpoint accepts json_schema and refuses
+    // every cascade shape, and the model fumbles its first answer. The call
+    // still tries the cascade first — that is unchanged — and when the
+    // endpoint refuses it, comes back to json_schema with the reason the
+    // answer was unusable, instead of failing.
+    let server = MockServer::start_async().await;
+    let first_ask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes(CORRECTIVE)
+                .body_includes("not valid JSON");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    let (tools, functions, json_object) = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    let value = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect("one fumbled generation must not fail the call");
+    assert_eq!(value, json!({"foo": "bar"}));
+
+    assert_eq!(
+        first_ask.calls_async().await,
+        1,
+        "one first ask, which fumbled"
+    );
+    assert_eq!(
+        (
+            tools.calls_async().await,
+            functions.calls_async().await,
+            json_object.calls_async().await
+        ),
+        (1, 1, 1),
+        "the cascade still gets the first turn after a fumble",
+    );
+    assert_eq!(
+        reask.calls_async().await,
+        1,
+        "one corrective re-ask, naming why the first answer was unusable",
+    );
+}
+
+#[tokio::test]
+async fn corrective_reasks_stay_within_the_retry_budget() {
+    // A model that never produces a usable answer must not loop: the first ask
+    // and the re-asks together spend `structured_output_retries`, and the error
+    // says both what went wrong with the answers and that the cascade was
+    // refused.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    let error = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("every answer was unusable");
+    assert_eq!(
+        constrained.calls_async().await,
+        3,
+        "one first ask plus two re-asks: the retry budget of three, not more",
+    );
+    let message = error.to_string();
+    assert!(message.contains("not valid JSON"), "{message}");
+    assert!(
+        message.contains("refused the tools/functions/json cascade"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_cascade_that_fails_on_bad_answers_is_not_followed_by_reasks() {
+    // The re-ask is for an endpoint that *refuses* the cascade's shapes. One
+    // that accepts them and gets bad answers has already spent the cascade's
+    // own retry budget on the model; more constrained requests would only add
+    // to the bill.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let prose = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"no idea"},
+        "finish_reason":"stop"}]}"#;
+    let _cascade = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_excludes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(prose);
+        })
+        .await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("nothing usable anywhere");
+    assert_eq!(
+        constrained.calls_async().await,
+        1,
+        "the cascade was accepted, so the call does not come back to json_schema",
+    );
+}
+
+#[tokio::test]
+async fn a_budget_of_one_leaves_no_room_for_a_reask() {
+    // With `structured_output_retries = 1` the first ask spent the whole
+    // budget, so the cascade's error is what the caller sees, as before.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto);
+
+    let error = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("no budget left to recover");
+    assert_eq!(constrained.calls_async().await, 1);
+    assert!(
+        error
+            .to_string()
+            .contains("must be 'json_schema' or 'text'"),
+        "the cascade's own error surfaces: {error}",
+    );
+}

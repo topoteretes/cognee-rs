@@ -674,7 +674,15 @@ process, one strict and one non-strict, then gets the cascade straight away.
 
 An answer that arrives but is unusable — empty, a refusal, not JSON, or failing
 validation — leaves the mode for the cascade at once rather than being re-asked.
-Only a truncated answer is re-asked, with a raised output budget.
+Only a truncated answer is re-asked, with a raised output budget. The exception
+is an endpoint that then **refuses the cascade itself** (an HTTP 400 or 501 as
+the cascade's final error): it has just accepted the constrained request, so an
+empty, non-JSON or invalid answer is re-asked in `json_schema` after all, with
+the reason it was unusable, within what is left of the structured-output retry
+budget. LM Studio is such an endpoint — it answers a forced `tool_choice` and
+`json_object` with 400s — and without this, one fumbled generation failed the
+call. A refusal is never re-asked, and an endpoint whose cascade works pays
+exactly what it did before.
 
 This is safe on a mixed fleet because the mode demotes rather than failing:
 
