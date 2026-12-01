@@ -326,11 +326,13 @@ pub struct Settings {
     /// usable LLM, cognify keeps the LLM extractor and the configured
     /// embedder instead of switching to GLiNER and local ONNX embeddings.
     /// Python's preflight-skip switch, which disables the same rerouting.
+    /// It does not skip the embedding connection test; as in Python, only
+    /// [`Self::skip_connection_test`] does.
     pub skip_preflight: bool,
 
-    /// Same effect as [`Self::skip_preflight`]
-    /// (`COGNEE_SKIP_CONNECTION_TEST`), kept as its own key as in Python.
-    /// It also skips the embedding connection test that
+    /// Everything [`Self::skip_preflight`] does
+    /// (`COGNEE_SKIP_CONNECTION_TEST`), kept as its own key as in Python,
+    /// and also skips the embedding connection test that
     /// `remember(content_type="code", index_vectors=true)` runs before it
     /// writes anything.
     pub skip_connection_test: bool,

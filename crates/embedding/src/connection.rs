@@ -79,7 +79,10 @@ pub enum EmbeddingConnectionError {
 ///
 /// [`EmbeddingConnectionError`] when the engine errors, does not answer
 /// within `timeout`, answers without a vector, or answers with a vector
-/// whose width differs from [`EmbeddingEngine::dimension`].
+/// whose width differs from [`EmbeddingEngine::dimension`]. The last one is
+/// a deliberate difference from Python, which adopts the detected width: a
+/// Rust engine's width is fixed when it is built and the vector stores
+/// refuse vectors of another width, so the probe reports it up front.
 pub async fn test_embedding_connection(
     engine: &dyn EmbeddingEngine,
     timeout: Duration,
@@ -107,8 +110,9 @@ pub async fn test_embedding_connection(
 /// Remembers which engines passed the connection test, so each is probed
 /// once (Python's `_embeddings_checked`, recorded only on success).
 ///
-/// Engines are held weakly: a remembered engine stays allocated until it is
-/// forgotten, so a later engine can never be mistaken for it.
+/// Engines are held weakly, so the record never keeps an engine alive.
+/// Entries of dropped engines are pruned on every lookup, so a later engine
+/// allocated at the same address is never mistaken for a dropped one.
 #[derive(Debug, Default)]
 pub struct EmbeddingConnectionCheck {
     checked: Mutex<Vec<Weak<dyn EmbeddingEngine>>>,
@@ -131,12 +135,13 @@ impl EmbeddingConnectionCheck {
         &GLOBAL
     }
 
-    /// Whether `engine` already passed the test.
+    /// Whether `engine` already passed the test. Prunes dropped engines.
     #[must_use]
     pub fn is_checked(&self, engine: &Arc<dyn EmbeddingEngine>) -> bool {
         let target = Arc::downgrade(engine);
         #[allow(clippy::unwrap_used, reason = "lock poison is unrecoverable")]
-        let checked = self.checked.lock().unwrap(); // lock poison is unrecoverable
+        let mut checked = self.checked.lock().unwrap(); // lock poison is unrecoverable
+        checked.retain(|seen| seen.strong_count() > 0);
         checked.iter().any(|seen| Weak::ptr_eq(seen, &target))
     }
 
@@ -166,6 +171,17 @@ impl EmbeddingConnectionCheck {
             checked.push(target);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+impl EmbeddingConnectionCheck {
+    /// The number of remembered entries, dropped engines included.
+    fn len(&self) -> usize {
+        self.checked
+            .lock()
+            .map(|checked| checked.len())
+            .unwrap_or(0)
     }
 }
 
@@ -334,5 +350,43 @@ mod tests {
         let other: Arc<dyn EmbeddingEngine> = Arc::new(Probe::new(4, 4));
         assert!(!check.is_checked(&other));
         assert!(check.ensure(&other, CONNECTION_TEST_TIMEOUT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_engine_is_pruned() {
+        let check = EmbeddingConnectionCheck::new();
+        let dropped: Arc<dyn EmbeddingEngine> = Arc::new(Probe::new(4, 4));
+        assert!(
+            check
+                .ensure(&dropped, CONNECTION_TEST_TIMEOUT)
+                .await
+                .unwrap()
+        );
+        drop(dropped);
+        assert_eq!(check.len(), 1);
+
+        // A lookup of any engine, and a failed probe, prune it.
+        let live: Arc<dyn EmbeddingEngine> = Arc::new(Probe::new(4, 4));
+        assert!(!check.is_checked(&live));
+        assert_eq!(check.len(), 0);
+
+        let dropped: Arc<dyn EmbeddingEngine> = Arc::new(Probe::new(4, 4));
+        assert!(
+            check
+                .ensure(&dropped, CONNECTION_TEST_TIMEOUT)
+                .await
+                .unwrap()
+        );
+        drop(dropped);
+        let failing = Arc::new(Probe::new(4, 4));
+        failing.fail.store(true, Ordering::SeqCst);
+        let failing: Arc<dyn EmbeddingEngine> = failing;
+        assert!(
+            check
+                .ensure(&failing, CONNECTION_TEST_TIMEOUT)
+                .await
+                .is_err()
+        );
+        assert_eq!(check.len(), 0);
     }
 }

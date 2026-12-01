@@ -62,12 +62,13 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   `{type}_name`, its structural edges' texts into `EdgeType_relationship_name`)
   for the semantic and completion retrievers; it needs an embedding provider,
   and applies to the call's own repositories only: the dataset's other
-  repositories, rebuilt with them, stay graph-only. Before a repository's
-  item or graph is written, the embedding engine is probed with one tiny
-  embed (once per engine per process, on success); a failure fails that
-  repository with nothing stored. `skip_connection_test`
-  (`COGNEE_SKIP_CONNECTION_TEST`) skips the probe. The LLM is never probed,
-  unlike Python. Only the nodes a run rewrites are embedded, and an
+  repositories, rebuilt with them, stay graph-only. Before any repository
+  is cloned or written, the embedding engine is probed once with one tiny
+  embed (remembered per engine per process, on success); a failure fails
+  every repository of the call with nothing stored (Python probes per
+  repository, after storing the earlier ones). `skip_connection_test`
+  (`COGNEE_SKIP_CONNECTION_TEST`) skips the probe; `skip_preflight` does
+  not. The LLM is never probed, unlike Python. Only the nodes a run rewrites are embedded, and an
   unchanged repository is skipped, so turning `index_vectors` on after a
   graph-only load, or retrying after a failed embed, leaves the unchanged
   nodes without vectors (`edge-reindex` repairs edge vectors only): forget
