@@ -1307,10 +1307,7 @@ async fn lm_studio_cascade(
 }
 
 /// A constrained answer that is not JSON — one fumbled generation.
-const NOT_JSON: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
-    "choices":[{"index":0,"message":{"role":"assistant",
-        "content":"Sure! Here is the object: {\"foo\": "},
-      "finish_reason":"stop"}]}"#;
+const NOT_JSON: &str = NOT_JSON_ANSWER;
 
 #[tokio::test]
 async fn a_fumbled_answer_is_reasked_when_the_endpoint_refuses_the_cascade() {
@@ -1540,8 +1537,14 @@ async fn a_validation_failure_is_reasked_with_its_reason() {
     // Valid JSON that fails the caller's typed validation (no `foo`): the
     // re-ask names the validation error, and the typed answer comes back.
     let server = MockServer::start_async().await;
-    let (first_ask, reask) =
-        first_ask_then_reask(&server, constrained_answer(r#""{\"bar\":\"x\"}""#), "foo").await;
+    let (first_ask, reask) = first_ask_then_reask(
+        &server,
+        constrained_answer(r#""{\"bar\":\"x\"}""#),
+        // The validator's own message — not just "foo", which the schema in
+        // every request already contains.
+        "missing field",
+    )
+    .await;
     let _cascade = lm_studio_cascade(&server).await;
     let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
 
@@ -1676,7 +1679,9 @@ async fn a_cascade_accepted_part_way_and_refused_at_the_end_is_followed_by_reask
     // Only the cascade's final error is classified: here `tools` is accepted
     // but answered badly, `functions` in prose, and `json_object` is refused.
     // The endpoint has just accepted json_schema, so re-asking it is the right
-    // move, and the error wording must not claim the whole cascade was refused.
+    // move. (The error wording for this case — "the cascade ended in a refused
+    // request", not "the endpoint refused the cascade" — is pinned by
+    // `corrective_reasks_stay_within_the_retry_budget`.)
     let server = MockServer::start_async().await;
     let (first_ask, reask) =
         first_ask_then_reask(&server, NOT_JSON.to_string(), "not valid JSON").await;
@@ -1743,4 +1748,114 @@ async fn a_501_ending_the_cascade_is_not_followed_by_reasks() {
         .await
         .expect_err("nothing usable");
     assert_eq!(constrained.calls_async().await, 1, "no re-ask after a 501");
+}
+
+#[tokio::test]
+async fn a_truncated_reask_raises_the_budget_for_the_next_one() {
+    // A corrective re-ask cut off at the output budget is re-asked with a raised
+    // budget, as in the main loop — raised on the request the re-asks are built
+    // from, so the next one does not truncate at the same budget again.
+    //
+    // No caller budget is set, so the first ask and the first re-ask carry no
+    // token cap at all; only a re-ask built from the *raised* request can match
+    // a `…_tokens":` field (`max_tokens` or `max_completion_tokens`).
+    let server = MockServer::start_async().await;
+    let first_ask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let truncated_reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes(CORRECTIVE)
+                .body_excludes("_tokens\":");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(TRUNCATED);
+        })
+        .await;
+    let raised_reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes(CORRECTIVE)
+                .body_includes("_tokens\":");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+    let options = Some(cognee_llm::GenerationOptions {
+        max_tokens: None,
+        ..Default::default()
+    });
+
+    let value = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), options)
+        .await
+        .expect("the re-ask after the truncation succeeds");
+    assert_eq!(value, json!({"foo": "bar"}));
+    assert_eq!(first_ask.calls_async().await, 1);
+    assert_eq!(
+        truncated_reask.calls_async().await,
+        1,
+        "one re-ask was truncated"
+    );
+    assert_eq!(
+        raised_reask.calls_async().await,
+        1,
+        "the next re-ask carried a raised budget",
+    );
+}
+
+#[tokio::test]
+async fn a_first_ask_refusal_is_not_reasked_after_a_refused_cascade() {
+    // "A refusal by the model is never re-asked": on the first ask too, even
+    // when the cascade that follows is refused by the endpoint. A refusal is a
+    // content decision; re-asking the same content gets the same refusal.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":null,
+                    "refusal":"I can't help with that."},"finish_reason":"stop"}]}"#,
+                );
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    let error = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("the cascade is refused and the refusal is not re-asked");
+    assert_eq!(
+        constrained.calls_async().await,
+        1,
+        "only the first ask; no corrective re-ask after a refusal",
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("must be 'json_schema' or 'text'"),
+        "the cascade's own error surfaces: {error}",
+    );
 }

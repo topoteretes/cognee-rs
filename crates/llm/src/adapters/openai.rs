@@ -2663,7 +2663,10 @@ impl OpenAIAdapter {
                         error_kind = e.log_kind(),
                         cascade_error_kind = cascade_error.log_kind(),
                         attempt,
-                        %reason,
+                        // Not `reason`: for a typed caller it is serde's message,
+                        // which can quote the model's output — document-derived
+                        // text this crate keeps out of log sinks (see
+                        // `LlmError::log_kind`).
                         "corrective constrained-decoding re-ask failed; the first answer \
                          was unusable and the cascade's final request was refused",
                     );
