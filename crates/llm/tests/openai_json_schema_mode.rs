@@ -1337,7 +1337,8 @@ async fn a_fumbled_answer_is_reasked_when_the_endpoint_refuses_the_cascade() {
                 .path("/chat/completions")
                 .body_includes("\"json_schema\"")
                 .body_includes(CORRECTIVE)
-                .body_includes("not valid JSON");
+                .body_includes("not valid JSON")
+                .body_includes("\"temperature\":0.0");
             then.status(200)
                 .header("content-type", "application/json")
                 .body(USABLE);
@@ -1405,17 +1406,18 @@ async fn corrective_reasks_stay_within_the_retry_budget() {
     let message = error.to_string();
     assert!(message.contains("not valid JSON"), "{message}");
     assert!(
-        message.contains("refused the tools/functions/json cascade"),
+        message.contains("cascade ended in a refused request"),
         "{message}"
     );
 }
 
 #[tokio::test]
-async fn a_cascade_that_fails_on_bad_answers_is_not_followed_by_reasks() {
-    // The re-ask is for an endpoint that *refuses* the cascade's shapes. One
-    // that accepts them and gets bad answers has already spent the cascade's
-    // own retry budget on the model; more constrained requests would only add
-    // to the bill.
+async fn a_cascade_that_ends_in_a_bad_answer_is_not_followed_by_reasks() {
+    // The re-ask follows a cascade whose *final* request the endpoint refused.
+    // One that ends in a bad answer has already spent the cascade's own retry
+    // budget on the model; more constrained requests would only add to the
+    // bill. (A cascade that is accepted part-way and then refused at the end is
+    // followed by re-asks — see the mixed-cascade test below.)
     let server = MockServer::start_async().await;
     let constrained = server
         .mock_async(|when, then| {
@@ -1481,4 +1483,264 @@ async fn a_budget_of_one_leaves_no_room_for_a_reask() {
             .contains("must be 'json_schema' or 'text'"),
         "the cascade's own error surfaces: {error}",
     );
+}
+
+/// A tool call whose arguments are not JSON — the `tools` mode accepted the
+/// request, and the model answered it badly.
+const BAD_TOOL_CALL: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant","content":null,
+        "tool_calls":[{"id":"c","type":"function",
+          "function":{"name":"x","arguments":"{\"foo\": "}}]},
+      "finish_reason":"tool_calls"}]}"#;
+
+/// A constrained answer with `content`, given as a JSON string literal.
+fn constrained_answer(content: &str) -> String {
+    format!(
+        r#"{{"id":"x","object":"chat.completion","created":1,"model":"m",
+        "choices":[{{"index":0,"message":{{"role":"assistant","content":{content}}},
+        "finish_reason":"stop"}}]}}"#
+    )
+}
+
+/// First ask answered with `first`, every re-ask (identified by the corrective
+/// instruction, which must also contain `reask_mentions`) with `USABLE`.
+async fn first_ask_then_reask<'a>(
+    server: &'a MockServer,
+    first: String,
+    reask_mentions: &'static str,
+) -> (httpmock::Mock<'a>, httpmock::Mock<'a>) {
+    let first_ask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(first);
+        })
+        .await;
+    let reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes(CORRECTIVE)
+                .body_includes(reask_mentions);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    (first_ask, reask)
+}
+
+#[tokio::test]
+async fn a_validation_failure_is_reasked_with_its_reason() {
+    // Valid JSON that fails the caller's typed validation (no `foo`): the
+    // re-ask names the validation error, and the typed answer comes back.
+    let server = MockServer::start_async().await;
+    let (first_ask, reask) =
+        first_ask_then_reask(&server, constrained_answer(r#""{\"bar\":\"x\"}""#), "foo").await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    let answer: Foo = llm
+        .create_structured_output("input text", "system prompt", None)
+        .await
+        .expect("the re-ask's answer passes validation");
+    assert_eq!(answer.foo, "bar");
+    assert_eq!(first_ask.calls_async().await, 1);
+    assert_eq!(reask.calls_async().await, 1);
+}
+
+#[tokio::test]
+async fn an_empty_answer_is_reasked() {
+    let server = MockServer::start_async().await;
+    let (first_ask, reask) = first_ask_then_reask(
+        &server,
+        constrained_answer(r#""""#),
+        "the response was empty",
+    )
+    .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    let value = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .unwrap();
+    assert_eq!(value, json!({"foo": "bar"}));
+    assert_eq!(first_ask.calls_async().await, 1);
+    assert_eq!(reask.calls_async().await, 1);
+}
+
+#[tokio::test]
+async fn a_refusal_during_a_reask_is_final() {
+    // Re-asking the same content gets the same refusal, so the first refusal
+    // ends the call even with budget left.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":null,
+                    "refusal":"I can't help with that."},"finish_reason":"stop"}]}"#,
+                );
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(4);
+
+    let error = llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("a refusal is not re-asked");
+    assert!(
+        error.to_string().contains("refused a corrective"),
+        "{error}"
+    );
+    assert_eq!(constrained.calls_async().await, 1);
+    assert_eq!(
+        reask.calls_async().await,
+        1,
+        "no second re-ask after a refusal"
+    );
+}
+
+#[tokio::test]
+async fn the_reask_stays_on_the_rung_the_endpoint_accepted() {
+    // Strict is refused (a shape rejection), the non-strict rung is accepted and
+    // fumbles, the cascade is refused: the re-ask must be the non-strict
+    // request, not a strict one the endpoint has just refused.
+    let server = MockServer::start_async().await;
+    let strict = strict_mock(&server, 400, r#"{"error":"strict is not supported"}"#).await;
+    let non_strict_first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes("\"strict\":true")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let non_strict_reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes("\"strict\":true")
+                .body_includes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    let _cascade = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect("the non-strict re-ask succeeds");
+    assert_eq!(
+        strict.calls_async().await,
+        1,
+        "strict was refused once, never re-sent"
+    );
+    assert_eq!(non_strict_first.calls_async().await, 1);
+    assert_eq!(non_strict_reask.calls_async().await, 1);
+}
+
+#[tokio::test]
+async fn a_cascade_accepted_part_way_and_refused_at_the_end_is_followed_by_reasks() {
+    // Only the cascade's final error is classified: here `tools` is accepted
+    // but answered badly, `functions` in prose, and `json_object` is refused.
+    // The endpoint has just accepted json_schema, so re-asking it is the right
+    // move, and the error wording must not claim the whole cascade was refused.
+    let server = MockServer::start_async().await;
+    let (first_ask, reask) =
+        first_ask_then_reask(&server, NOT_JSON.to_string(), "not valid JSON").await;
+    let tools = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"tools\"")
+                .body_excludes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(BAD_TOOL_CALL);
+        })
+        .await;
+    let (_, _functions, json_object) = lm_studio_cascade(&server).await;
+    let llm = adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3);
+
+    llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect("the re-ask recovers");
+    assert!(tools.calls_async().await >= 1, "tools was accepted");
+    assert_eq!(
+        json_object.calls_async().await,
+        1,
+        "the cascade ended refused"
+    );
+    assert_eq!(first_ask.calls_async().await, 1);
+    assert_eq!(reask.calls_async().await, 1);
+}
+
+#[tokio::test]
+async fn a_501_ending_the_cascade_is_not_followed_by_reasks() {
+    // On a cascade request a 501 is a failed generation (Baseten answers its
+    // served shapes that way mid-generation), not a refused shape, so it is not
+    // a reason to come back to json_schema.
+    let server = MockServer::start_async().await;
+    let constrained = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(NOT_JSON);
+        })
+        .await;
+    let _cascade = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_excludes("\"json_schema\"");
+            then.status(501)
+                .header("content-type", "application/json")
+                .body(r#"{"error":"Error making prediction"}"#);
+        })
+        .await;
+    // The transport retries a cascade 501; drop its time floor so the test
+    // does not sit out `LLM_MIN_RETRY_SECONDS`.
+    let llm = adapter(&server, StructuredOutputMode::Auto)
+        .with_structured_output_retries(3)
+        .with_min_retry_elapsed(std::time::Duration::ZERO);
+
+    llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("nothing usable");
+    assert_eq!(constrained.calls_async().await, 1, "no re-ask after a 501");
 }
