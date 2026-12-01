@@ -752,10 +752,14 @@ impl Fixture {
 
 /// The config the sweep runs under. Summarization on, so the `TextSummary`
 /// node and `TextSummary_text` collection are exercised too.
+///
+/// Early chunk indexing is off: the interruption lands in the cognify run's
+/// own writes (`tests/early_chunk_indexing.rs` covers the default).
 fn full_config() -> CognifyConfig {
     CognifyConfig::default()
         .with_chunk_size(1500)
         .with_summarization(true)
+        .with_early_chunk_indexing(false)
 }
 
 const FIXTURE_TEXT: &str = "Alice works at Acme. Acme builds tools.";

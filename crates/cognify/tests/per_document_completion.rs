@@ -156,7 +156,9 @@ async fn test_13_a_failed_summary_keeps_the_documents_saved_before_it() {
     let config = failed_items(
         CognifyConfig::default()
             .with_chunk_size(1500)
-            .with_max_parallel_extractions(1),
+            .with_max_parallel_extractions(1)
+            // The cognify run's own rollback (early indexing keeps chunks).
+            .with_early_chunk_indexing(false),
     );
 
     let result = harness
@@ -476,7 +478,9 @@ async fn no_ledger_row_is_orphaned_after_a_partial_failure() {
         let config = failed_items(
             CognifyConfig::default()
                 .with_chunk_size(1500)
-                .with_failure_stop(FailureStop::RunToEnd),
+                .with_failure_stop(FailureStop::RunToEnd)
+                // The cognify run's own rollback (early indexing keeps chunks).
+                .with_early_chunk_indexing(false),
         );
 
         let result = harness

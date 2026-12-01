@@ -530,7 +530,8 @@ impl Settings {
                 cognify.legacy_per_word_token_count,
             ))
             .with_summarization_failure_tolerance(cognify.tolerate_summarization_failures)
-            .with_edge_evidence(cognify.edge_evidence_enabled);
+            .with_edge_evidence(cognify.edge_evidence_enabled)
+            .with_early_chunk_indexing(cognify.early_chunk_indexing);
         if let Some(raise) = cognify.raise_incremental_loading_errors {
             cfg = cfg.with_failure_stop(FailureStop::from_raise_errors(raise.get()));
         }

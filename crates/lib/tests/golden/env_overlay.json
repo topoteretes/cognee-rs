@@ -3914,6 +3914,60 @@
   "DEFAULT_USER_PASSWORD=\"{\\\"ssl\\\":true}\"": {
     "default_user_password": "{\"ssl\":true}"
   },
+  "EARLY_CHUNK_INDEXING=\"  \"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"\"": {},
+  "EARLY_CHUNK_INDEXING=\"-1\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"0\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"1\"": {},
+  "EARLY_CHUNK_INDEXING=\"1.5\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"42\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"5000000000\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"70000\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"TRUE\"": {},
+  "EARLY_CHUNK_INDEXING=\"[1]\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"abc\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"false\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"no\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"on\"": {},
+  "EARLY_CHUNK_INDEXING=\"require\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"true\"": {},
+  "EARLY_CHUNK_INDEXING=\"v\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"yes\"": {},
+  "EARLY_CHUNK_INDEXING=\"{\\\"a\\\":1}\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {
+    "cognify.early_chunk_indexing": false
+  },
+  "EARLY_CHUNK_INDEXING=\"{\\\"ssl\\\":true}\"": {
+    "cognify.early_chunk_indexing": false
+  },
   "EDGE_EVIDENCE_ENABLED=\"  \"": {
     "cognify.edge_evidence_enabled": false
   },

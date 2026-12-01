@@ -53,10 +53,14 @@ fn graph_response(person: &str, company: &str) -> String {
     .to_string()
 }
 
+/// Early chunk indexing is off: the rollback test pins what the cognify
+/// run's own sweep removes (`tests/early_chunk_indexing.rs` covers the
+/// default).
 fn config() -> CognifyConfig {
     CognifyConfig::default()
         .with_chunk_size(1500)
         .with_summarization(false)
+        .with_early_chunk_indexing(false)
 }
 
 struct Fixture {

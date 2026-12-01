@@ -2441,6 +2441,7 @@ pub async fn add_data_points(
         user_id: input.user_id,
         config,
         run_chunk_documents: None,
+        index_edge_types: true,
     };
     let group = crate::persist::PersistGroup {
         chunks: &input.chunks,
@@ -3325,6 +3326,7 @@ pub async fn extract_dlt_fk_edges(
         user_id: None,
         config,
         run_chunk_documents: None,
+        index_edge_types: true,
     };
     let group = crate::persist::PersistGroup {
         dlt: Some(&artifacts),
@@ -4701,8 +4703,20 @@ async fn cognify_in_scope(
                         effective_config.incremental_loading,
                     ))
                 });
+            // ── Early chunk indexing (SDK-1694 F2) ──────────────────────────
+            // Python's `indexing_pipeline`: the document stage writes the
+            // chunks under a run of their own before its first LLM call.
+            let early_indexing = effective_config.early_chunk_indexing.then(|| {
+                crate::config::EarlyIndexingHandle(Arc::new(
+                    crate::early_indexing::EarlyIndexing::new(
+                        Arc::clone(&pipeline_run_repo),
+                        tenant_id,
+                    ),
+                ))
+            });
             let effective_config = CognifyConfig {
                 completion: completion.clone().map(crate::config::CompletionHandle),
+                early_indexing,
                 ..effective_config.clone()
             };
 

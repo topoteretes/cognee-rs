@@ -11,6 +11,8 @@ pub mod dataset_resolver;
 mod document_stage;
 /// Runtime custom graph schemas and DataPoints.
 pub mod dynamic_graph;
+/// Early chunk indexing: chunks searchable before extraction (SDK-1694 F2).
+pub mod early_indexing;
 /// Capture of the graph-edge evidence sidecar (`provenance_edge_evidence`).
 pub mod edge_evidence;
 /// Whole-graph repair for `EdgeType` vector rows a killed run never wrote.

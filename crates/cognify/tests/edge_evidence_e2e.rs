@@ -119,7 +119,9 @@ async fn a_real_cognify_run_backs_the_source_evidence_of_a_search() {
         Arc::clone(&repo),
         thread_pool,
         Arc::new(NoOpOntologyResolver::new()),
-        &CognifyConfig::default(),
+        // One run's rows: early chunk indexing writes the chunks under a run
+        // of its own (`tests/early_chunk_indexing.rs`).
+        &CognifyConfig::default().with_early_chunk_indexing(false),
     )
     .await
     .expect("cognify succeeds");

@@ -62,6 +62,12 @@ use crate::RunSweeper;
 /// pipeline's abandoned run is only closed, as in Python's `ROLLBACK_HANDLERS`.
 const COGNIFY_PIPELINE_NAME: &str = "cognify_pipeline";
 
+/// The early chunk indexing run cognify starts before its first LLM call
+/// (SDK-1694 F2; `cognee_cognify::early_indexing::INDEXING_PIPELINE_NAME`).
+/// Its rows are rolled back the same way, as Python's `ROLLBACK_HANDLERS`
+/// gives it the cognify handler.
+const INDEXING_PIPELINE_NAME: &str = "indexing_pipeline";
+
 /// The error recorded on a run recovery closes: Python's
 /// `str(AbandonedPipelineRunError())`.
 pub const ABANDONED_RUN_ERROR: &str = "AbandonedPipelineRunError: Pipeline run was abandoned: \
@@ -210,10 +216,15 @@ pub async fn recover_stale_pipeline_runs(
             "recovering a pipeline run its process abandoned"
         );
 
-        if current.pipeline_name == COGNIFY_PIPELINE_NAME {
+        if current.pipeline_name == COGNIFY_PIPELINE_NAME
+            || current.pipeline_name == INDEXING_PIPELINE_NAME
+        {
             // Python's recovery has no run results, so the stamps decide
             // alone which items it keeps (`_kept_data_ids`): an item the dead
-            // run marked complete was fully saved before it died.
+            // run marked complete was fully saved before it died. An
+            // abandoned indexing run keeps the items its cognify run
+            // completed; Python keeps the ones it stamped indexed, which Rust
+            // indexes again on the next run instead.
             let kept = match stamped_items_of_run(
                 database.as_ref(),
                 current.pipeline_run_id,

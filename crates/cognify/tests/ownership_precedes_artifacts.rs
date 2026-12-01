@@ -132,7 +132,9 @@ async fn run_cognify(
         Arc::clone(&repo),
         thread_pool,
         Arc::new(NoOpOntologyResolver::new()),
-        &CognifyConfig::default(),
+        // One run's rows: early chunk indexing writes the chunks under a run
+        // of its own (`tests/early_chunk_indexing.rs`).
+        &CognifyConfig::default().with_early_chunk_indexing(false),
     )
     .await
     .expect("cognify must succeed against the mock backends");

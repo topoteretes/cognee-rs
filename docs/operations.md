@@ -657,6 +657,52 @@ saves it on its own:
   so [deleting a document](#forget) removes the types and edges only it
   produced.
 
+#### Early chunk indexing
+
+With `cognify.early_chunk_indexing` on (`EARLY_CHUNK_INDEXING`, the default,
+as in Python), each document's chunks are searchable before its entities are
+extracted (SDK-1694 F2; Python's `indexing_pipeline`). Right after chunking,
+before the first LLM call, cognify writes every standard document's chunks and
+the document itself — graph nodes, their `is_part_of` / NodeSet edges,
+ownership rows, and the `DocumentChunk_text` and document vectors — under a
+run of its own, recorded as `indexing_pipeline` in `pipeline_runs` between the
+cognify run's `STARTED` row and its end. The cognify run then saves those
+chunks again with their entity links, without embedding them a second time;
+the run's `embedding_count` counts them once. DLT rows and code items are not
+indexed early.
+
+- **A failed extraction keeps the chunks searchable.** The ownership ledger
+  keeps the run that created a row, so the chunks and documents belong to the
+  indexing run, and the cognify run's rollback — whatever its scope — leaves
+  them: CHUNKS, CHUNKS_LEXICAL and the chunk lane of RAG and hybrid search
+  still find a failed document's text. Its entities, summaries and completion
+  marker go as before (`ItemStatus::Failed`), and the next run extracts it
+  again. Deleting the document removes its chunks.
+- **A failed indexing write** rolls that document back out of the indexing
+  run (Python's per-item rollback), and indexing goes on with the next
+  document. Under `FailFast` (Python's default
+  `RAISE_INCREMENTAL_LOADING_ERRORS=true`) the cognify run then fails before
+  any LLM call, with that document `Failed` and the rest `Unreached`; the
+  other documents keep their indexed chunks. Under `RunToEnd` the cognify run
+  goes on and saves the failed document's chunks itself. The indexing run is
+  recorded `ERRORED` either way.
+- **Completion.** With `incremental_loading` each indexed document is marked
+  under `pipeline_status["indexing_pipeline"]`, as Python stamps it; only the
+  cognify marker decides what a run skips. Startup recovery rolls an
+  abandoned indexing run back like a cognify run.
+- **Differences from Python, in cost only.** Python reads and chunks each
+  document twice (once per run); Rust chunks once. Python skips indexing a
+  document an earlier indexing run stamped and looks the chunks up in the
+  vector store; Rust indexes every document the cognify run processes again,
+  so a document whose extraction failed has its chunks embedded again on the
+  retry, and a re-chunked document's ids are always rewritten with the new
+  text. Chunks past the end of a new, shorter cut of a document whose
+  extraction never completed stay until the document is deleted (Python
+  retires them, `retire_chunks_cut_differently`).
+
+`EARLY_CHUNK_INDEXING=false` writes chunks only with the rest of their
+document, so a failed extraction removes them too.
+
 #### When a cognify run fails
 
 A chunk or a file the pipeline cannot process is not a bare error: the chunking,
