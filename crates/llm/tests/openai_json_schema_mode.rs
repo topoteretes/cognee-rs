@@ -654,7 +654,8 @@ async fn a_refusal_is_not_an_empty_answer_and_does_not_demote() {
     assert_eq!(
         strict.calls_async().await,
         2,
-        "the memo was left alone, so the next call still asks for strict",
+        "a refusal never demotes: it arrives as a 2xx, which records the shape as \
+         accepted, so the next call asks for strict directly",
     );
 }
 
@@ -669,7 +670,8 @@ async fn a_settled_schema_that_starts_being_refused_coordinates_its_second_rung(
     // until a request comes back refused. What the per-rung reservation buys is
     // that the burst is not then *doubled* on the way down the ladder — the
     // demotion moves the level into a discovering state, and from there exactly
-    // one caller continues while the rest fall through to the cascade.
+    // one caller continues down the ladder while the rest wait for it, then take
+    // the cascade once it records `Unsupported`.
     let server = MockServer::start_async().await;
     let accepting = strict_mock(&server, 200, USABLE).await;
     let tools = tools_mock(&server, USABLE).await;
@@ -1188,3 +1190,75 @@ async fn a_waiter_gives_up_at_its_own_deadline() {
         "the waiter sent nothing at all"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_probe_answer_still_releases_every_waiter_onto_json_schema() {
+    // The probe's answer is a 2xx the model fumbled (not JSON). The endpoint
+    // accepted the shape all the same, so it must be recorded as accepted
+    // before the answer is judged: otherwise the probe ends with nothing
+    // established, one waiter inherits the reservation, and every other waiter
+    // — already past its one wait — takes the cascade. On an endpoint that
+    // refuses the cascade (LM Studio) that is the #510 failure all over again.
+    let server = MockServer::start_async().await;
+    let _probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(NOT_JSON_ANSWER);
+        })
+        .await;
+    let waiters_json_schema = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(100))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::Auto));
+
+    let call = |text: &'static str| {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            llm.create_structured_output_raw(text, "system prompt", &schema(), None)
+                .await
+        })
+    };
+    let owner = call("owner text");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let waiters: Vec<_> = (0..3).map(|_| call("waiter text")).collect();
+    owner
+        .await
+        .unwrap()
+        .expect("the owner's fumble falls back to the (working) cascade");
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), json!({"foo": "bar"}));
+    }
+    assert_eq!(
+        waiters_json_schema.calls_async().await,
+        3,
+        "every waiter was released onto json_schema by the fumbled-but-accepted probe",
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        1,
+        "only the owner, whose own answer was unusable, used the cascade",
+    );
+}
+
+/// A constrained answer that is not JSON — the model fumbled a generation the
+/// endpoint accepted.
+const NOT_JSON_ANSWER: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant",
+        "content":"Sure! Here is the object: {\"foo\": "},
+      "finish_reason":"stop"}]}"#;
