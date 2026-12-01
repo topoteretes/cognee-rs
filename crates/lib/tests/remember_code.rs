@@ -1833,13 +1833,22 @@ async fn assert_nothing_stored(stack: &Stack) {
 
 // py: setup_and_check_environment probes embeddings in the add() that stores
 // the repository's row (remember.py _store_repo, skip_connection_test=not
-// index_vectors), so a failed probe raises before any row or graph write.
+// index_vectors), so a failed probe raises before that row or graph is
+// written. Rust probes once per call, before the clone, the dataset lock and
+// the enola run, so no repository of the call is stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_embedding_probe_stores_nothing() {
     let root = TempDir::new().unwrap();
     let shop = project(root.path(), "shop", "snapshot:basic");
     let stack = Stack::new().await;
     let engine = ProbedEmbedder::new(true);
+
+    // The dataset's lock is held elsewhere: a call that took it would hang
+    // (and `Stack::remember` would time out).
+    let dataset_id = cognee_ingestion::generate_dataset_id(DATASET, stack.owner_id, None);
+    let _held = cognee::core::DatasetLocks::global()
+        .try_lock(dataset_id)
+        .expect("the dataset lock is free");
 
     let mut params = stack.params(vec![path_input(&shop)], true);
     index_with(&mut params, &engine);
@@ -1851,13 +1860,15 @@ async fn a_failed_embedding_probe_stores_nothing() {
     );
     assert_eq!(engine.probes(), 1);
     assert_nothing_stored(&stack).await;
+    assert!(!shop.join(".enola").exists(), "no enola snapshot written");
 
-    // raise_on_error = false: the repository is failed on its item, with no
-    // row id, and the failure is not remembered: the next one probes again.
+    // raise_on_error = false: one probe for the batch, and every repository
+    // is failed on its item, with no row id.
     let other = project(root.path(), "other", "snapshot:basic");
     let mut params = stack.params(vec![path_input(&shop), path_input(&other)], false);
     index_with(&mut params, &engine);
     let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.items.len(), 2);
     assert_eq!(result.status, RememberStatus::Errored);
     assert_eq!(result.items_processed, 0);
     for item in &result.items {
@@ -1871,10 +1882,13 @@ async fn a_failed_embedding_probe_stores_nothing() {
             "{item:?}"
         );
     }
-    assert_eq!(engine.probes(), 3);
+    assert_eq!(engine.probes(), 2);
     assert_nothing_stored(&stack).await;
+    assert!(!shop.join(".enola").exists() && !other.join(".enola").exists());
+    drop(_held);
 
-    // Once the engine answers, the same engine is probed and indexes.
+    // The failure is not remembered: once the engine answers, the same
+    // engine is probed again and indexes.
     engine
         .fail_probe
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1882,7 +1896,7 @@ async fn a_failed_embedding_probe_stores_nothing() {
     index_with(&mut params, &engine);
     let result = stack.remember(params).await.unwrap();
     assert_eq!(result.status, RememberStatus::Completed, "{result:?}");
-    assert_eq!(engine.probes(), 4);
+    assert_eq!(engine.probes(), 3);
     let repository = node_ids_of(&stack, "CodeRepository").await[0];
     assert!(
         stack
