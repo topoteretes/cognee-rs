@@ -11,9 +11,10 @@
 //! the deleted row was a code repository and its dataset survives, as
 //! Python's `datasets.delete_data` does.
 //!
-//! On one shared graph store a delete also marks the other datasets whose
-//! code-repository rows name the deleted repository's `repo_path`
-//! ([`datasets_naming_repo_paths`]); Python does not (see that function).
+//! On one shared graph store a data-item or dataset delete also marks the
+//! other datasets whose code-repository rows name the deleted repository's
+//! `repo_path` ([`datasets_naming_repo_paths`]); Python does not (see that
+//! function). A memory-only forget does not.
 //!
 //! This lives here rather than in `cognee-cognify`, which depends on this
 //! crate; `cognee_cognify::code_cluster` re-exposes it for its own callers.

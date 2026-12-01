@@ -259,9 +259,10 @@ pub struct DeleteResult {
     /// item forget, and the surviving code repositories a data-item delete
     /// of a code repository marked for rebuild
     /// ([`code_repo_rebuild::mark_dataset_code_repos_for_rebuild`]), and on a
-    /// shared graph store those of other datasets naming the same
-    /// `repo_path` ([`code_repo_rebuild::datasets_naming_repo_paths`]). A plain
-    /// data-item delete of any other row changes no other row's stamps.
+    /// shared graph store, for a data-item or dataset delete of a code
+    /// repository, those of other datasets naming the same `repo_path`
+    /// ([`code_repo_rebuild::datasets_naming_repo_paths`]). A plain data-item
+    /// delete of any other row changes no other row's stamps.
     pub cleared_pipeline_statuses: usize,
     pub deleted_search_queries: usize,
     pub pruned_sessions: bool,
@@ -1113,14 +1114,18 @@ impl DeleteService {
         // Runs after the rows are gone, so the survivors are what is read.
         //
         // Rust-only: on one shared graph store, the other datasets whose rows
-        // name a deleted repository's path are marked too. A later load of
-        // the same repository owns no node (first writer owns it), so this
-        // delete removed nodes they rely on
-        // (`code_repo_rebuild::datasets_naming_repo_paths`). Under
+        // name a deleted repository's path are marked too, for a data-item
+        // or a dataset delete. A later load of the same repository owns no
+        // node (first writer owns it), so this delete removed nodes they
+        // rely on (`code_repo_rebuild::datasets_naming_repo_paths`). Under
         // per-dataset storage their graphs are untouched.
-        if request.scope.is_data_item() {
+        {
             let deleted: HashSet<Uuid> = targets.datasets_to_delete.iter().map(|d| d.id).collect();
-            let mut to_mark = code_repo_links.datasets.clone();
+            let mut to_mark = if request.scope.is_data_item() {
+                code_repo_links.datasets.clone()
+            } else {
+                BTreeSet::new()
+            };
             if self.dataset_storage.is_none() {
                 let sharing = code_repo_rebuild::datasets_naming_repo_paths(
                     self.database.as_ref(),

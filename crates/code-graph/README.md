@@ -148,10 +148,11 @@ A node therefore belongs to the first owner that wrote it, as in Python
 unchanged and records nothing, so deleting the first owner removes them. This
 is a known limitation shared with Python. Python also leaves the second
 dataset's stamps complete, so nothing rebuilds its graph. Rust adds one step:
-on a shared graph store, deleting a code repository also marks for rebuild
-every other dataset whose rows name the same `repo_path`, so its next
-`cognify()` writes the graph again. A repository with the same name at another
-path still shares node ids and is not marked.
+on a shared graph store, a data-item or dataset delete of a code repository
+also marks for rebuild every other dataset whose rows name the same
+`repo_path`, so its next `cognify()` writes the graph again. A repository with
+the same name at another path still shares node ids and is not marked, and a
+memory-only forget marks no other dataset.
 
 Rust also restores structural edges an earlier failed load did not write for
 nodes the snapshot leaves unchanged (Python has no such step); those edges and
@@ -249,9 +250,10 @@ the next `cognify()`. A data-item delete of a repository whose dataset
 survives drops the `cognify_pipeline` and `code_graph_pipeline` stamps of the
 dataset's other repositories, so the next `cognify()` re-extracts the cluster
 (Python's `mark_dataset_code_repos_for_rebuild`, in
-`cognee_delete::code_repo_rebuild`). On a shared graph store it also marks
-the code repositories of every other dataset whose rows name the deleted
-repository's `repo_path` (Rust-only, see the ledger section). No other row's
+`cognee_delete::code_repo_rebuild`). On a shared graph store a data-item or
+dataset delete also marks the code repositories of every other dataset whose
+rows name the deleted repository's `repo_path` (Rust-only, see the ledger
+section). No other row's
 stamps change.
 
 ## Querying the graph: the CODE search engine

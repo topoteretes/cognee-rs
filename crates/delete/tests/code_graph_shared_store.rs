@@ -15,8 +15,9 @@
 //! stamps and nothing rebuilds its graph.
 //!
 //! The ownership rule stays as in Python. Rust adds one step beyond Python:
-//! on a shared store the delete also marks for rebuild every other dataset
-//! whose code-repository rows name the deleted repository's `repo_path`
+//! on a shared store a data-item or dataset delete also marks for rebuild
+//! every other dataset whose code-repository rows name the deleted
+//! repository's `repo_path`
 //! (`cognee_delete::code_repo_rebuild::datasets_naming_repo_paths`), so B's
 //! next cognify writes its graph again.
 //!
@@ -124,6 +125,36 @@ async fn stamps(db: &DatabaseConnection, data_id: Uuid, dataset_id: Uuid) -> BTr
 /// third dataset is left alone.
 #[tokio::test]
 async fn deleting_a_repo_from_one_dataset_marks_another_dataset_that_relied_on_its_graph() {
+    shared_store_delete_marks_the_other_dataset(
+        |a, in_a| DeleteScope::DataInDataset {
+            dataset_id: a,
+            data_id: in_a,
+            delete_dataset_if_empty: false,
+        },
+        1,
+    )
+    .await;
+}
+
+/// The same for deleting dataset A as a whole: its ledger rows take B's
+/// nodes too, and B is marked for rebuild (Rust-only). The cleared count
+/// also holds A's own row, whose stamps go with the dataset.
+#[tokio::test]
+async fn deleting_a_dataset_marks_another_dataset_that_relied_on_its_graph() {
+    shared_store_delete_marks_the_other_dataset(
+        |a, _| DeleteScope::DatasetById { dataset_id: a },
+        2,
+    )
+    .await;
+}
+
+/// Loads one repository in datasets A and B on one graph store, runs the
+/// delete `scope(a, in_a)` builds, and checks the graph, the stamps (and
+/// that the delete cleared `cleared` rows' stamps) and B's rebuild.
+async fn shared_store_delete_marks_the_other_dataset(
+    scope: impl Fn(Uuid, Uuid) -> DeleteScope,
+    cleared: usize,
+) {
     let db = connect("sqlite::memory:").await.unwrap();
     initialize(&db).await.unwrap();
     let db = Arc::new(db);
@@ -189,11 +220,7 @@ async fn deleting_a_repo_from_one_dataset_marks_another_dataset_that_relied_on_i
     .with_vector_db(Arc::new(MockVectorDB::new()) as Arc<dyn VectorDB>);
     let result = service
         .execute(&DeleteRequest {
-            scope: DeleteScope::DataInDataset {
-                dataset_id: a,
-                data_id: in_a,
-                delete_dataset_if_empty: false,
-            },
+            scope: scope(a, in_a),
             mode: DeleteMode::Soft,
             memory_only: false,
         })
@@ -214,7 +241,7 @@ async fn deleting_a_repo_from_one_dataset_marks_another_dataset_that_relied_on_i
     };
     assert_eq!(stamps(&db, in_b, b).await, set(&[ADD]));
     assert_eq!(stamps(&db, in_c, c).await, set(&[ADD, COGNIFY, CODE_GRAPH]));
-    assert_eq!(result.cleared_pipeline_statuses, 1);
+    assert_eq!(result.cleared_pipeline_statuses, cleared);
 
     // B's rebuild is a full load that owns what it writes.
     let outcome = load_code_graph(

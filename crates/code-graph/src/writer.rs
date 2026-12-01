@@ -43,11 +43,13 @@
 //! is skipped or finds everything unchanged and owns nothing, so deleting the
 //! repository from the first dataset removes the nodes the other relies on
 //! (`delete/tests/code_graph_shared_store.rs`). Python leaves the other
-//! dataset's stamps complete, so nothing rebuilds it. Rust adds one step: the
-//! delete also marks for rebuild every other dataset whose rows name the same
-//! `repo_path` (`cognee_delete::code_repo_rebuild::datasets_naming_repo_paths`),
-//! so its next `cognify()` writes the graph again. A repository with the same
-//! name at another path still shares node ids and is not marked.
+//! dataset's stamps complete, so nothing rebuilds it. Rust adds one step: a
+//! data-item or dataset delete also marks for rebuild every other dataset
+//! whose rows name the same `repo_path`
+//! (`cognee_delete::code_repo_rebuild::datasets_naming_repo_paths`), so its
+//! next `cognify()` writes the graph again. A repository with the same name
+//! at another path still shares node ids and is not marked, and a memory-only
+//! forget marks no other dataset.
 //!
 //! The node write also restores structural edges an earlier load failed to
 //! write for nodes this snapshot leaves unchanged (Python has no such step).

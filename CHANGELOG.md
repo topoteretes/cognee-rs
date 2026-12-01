@@ -61,11 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second dataset that loaded the same repository owns none of its nodes
   (first writer owns them, as in Python), so deleting it from the first
   dataset removed the graph the second relies on while the second's stamps
-  still said built. The delete now also drops the `cognify_pipeline` and
-  `code_graph_pipeline` stamps of the code repositories of every other
-  dataset whose rows name the same `repo_path`, so their next `cognify()`
-  rebuilds them. Not under per-dataset storage, where each dataset has its own
-  graph. Python marks only the deleting dataset.
+  still said built. A data-item or dataset delete now also drops the
+  `cognify_pipeline` and `code_graph_pipeline` stamps of the code
+  repositories of every other dataset whose rows name the same `repo_path`,
+  so their next `cognify()` rebuilds them. Not under per-dataset storage,
+  where each dataset has its own graph, and not for a memory-only forget.
+  Python marks only the deleting dataset.
 - **An improve stage's `run` carries its memify run info, as Python's does
   (SDK-1694, stage O11).** Python's `feedback_weights`,
   `persist_session_qa`, `persist_agent_traces` and `global_context_index`
