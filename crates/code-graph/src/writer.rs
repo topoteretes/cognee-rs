@@ -28,12 +28,26 @@
 //! relations the graph did not have yet, right after they are written
 //! (Python's `add_code_graph_edges`), only under a pipeline run, as Python's
 //! guard requires. An unchanged node, an edge the graph already had and a
-//! skipped load record nothing. A node or edge therefore belongs to the
-//! first owner that wrote it (Python's `remember._store_repo` accepts the
-//! same): deleting that owner deletes it even when a later owner loaded the
-//! same snapshot. The inserts are idempotent upserts that keep the creating
-//! run's `pipeline_run_id`, so a failed run's rollback removes only what that
-//! run created.
+//! skipped load record nothing. The inserts are idempotent upserts that keep
+//! the creating run's `pipeline_run_id`, so a failed run's rollback removes
+//! only what that run created.
+//!
+//! The typed-edge timing is deliberate Python parity, with two consequences.
+//! A crash between the edge write and its ledger write leaves typed edges
+//! that no rollback or delete can find. A load without a `pipeline_run_id`
+//! never records its typed edges, so deleting its owner leaves them.
+//!
+//! Known limitation, shared with Python: a node or edge belongs to the first
+//! owner that wrote it (`remember._store_repo` notes the same). If another
+//! dataset on the same graph store later loads the same repository, its load
+//! is skipped or finds everything unchanged and owns nothing, so deleting the
+//! repository from the first dataset removes the nodes the other relies on
+//! (`delete/tests/code_graph_shared_store.rs`). Python leaves the other
+//! dataset's stamps complete, so nothing rebuilds it. Rust adds one step: the
+//! delete also marks for rebuild every other dataset whose rows name the same
+//! `repo_path` (`cognee_delete::code_repo_rebuild::datasets_naming_repo_paths`),
+//! so its next `cognify()` writes the graph again. A repository with the same
+//! name at another path still shares node ids and is not marked.
 //!
 //! The node write also restores structural edges an earlier load failed to
 //! write for nodes this snapshot leaves unchanged (Python has no such step).
@@ -1414,9 +1428,12 @@ async fn write_edges_sweep_and_stamp(
     if !new_edges.is_empty() {
         graph.add_edges(&new_edges).await?;
         // Only the edges just written, right after their write, and only
-        // under a pipeline run: Python's `add_code_graph_edges` ledgers each
-        // batch after `add_edges` when the context has a run id. An edge the
-        // graph already had stays with the owner that wrote it.
+        // under a pipeline run: deliberate parity with Python's
+        // `add_code_graph_edges`, which ledgers each batch after `add_edges`
+        // when the context has a run id. So a crash between the two writes
+        // leaves typed edges no rollback or delete can find, and a load
+        // without a run id never records them. An edge the graph already had
+        // stays with the owner that wrote it.
         if let Some(ledger) = ledger.filter(|ledger| ledger.owner.pipeline_run_id.is_some()) {
             record_in_ledger(Some(ledger), &[], &new_edges).await?;
         }

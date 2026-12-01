@@ -11,8 +11,14 @@
 //! the deleted row was a code repository and its dataset survives, as
 //! Python's `datasets.delete_data` does.
 //!
+//! On one shared graph store a delete also marks the other datasets whose
+//! code-repository rows name the deleted repository's `repo_path`
+//! ([`datasets_naming_repo_paths`]); Python does not (see that function).
+//!
 //! This lives here rather than in `cognee-cognify`, which depends on this
 //! crate; `cognee_cognify::code_cluster` re-exposes it for its own callers.
+
+use std::collections::BTreeSet;
 
 use cognee_database::{DatabaseError, DeleteDb};
 use cognee_models::Data;
@@ -124,6 +130,40 @@ pub async fn mark_dataset_code_repos_for_rebuild(db: &dyn DeleteDb, dataset_id: 
         );
     }
     changed
+}
+
+/// The datasets whose code-repository rows name one of `repo_paths`, read
+/// after the delete. Rust-only, beyond Python.
+///
+/// A code node belongs to the first owner that wrote it, so a later load of
+/// the same repository in another dataset (skipped or unchanged) owns no
+/// node. On one shared graph store, deleting the repository from the first
+/// dataset therefore removes nodes the other dataset relies on, and its
+/// stamps still say it is built. Python has the same gap
+/// (`remember._store_repo`, `datasets.delete_data`). Marking those datasets
+/// for rebuild lets their next `cognify()` write the graph again.
+///
+/// Matching is on the stamped `repo_path` text, so a repository with the
+/// same name at another path (which shares node ids) is not found. A
+/// dataset whose own load wrote the nodes is marked too, and is rebuilt
+/// needlessly. A failed read is logged and yields nothing for that path.
+pub async fn datasets_naming_repo_paths<'a>(
+    db: &dyn DeleteDb,
+    repo_paths: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<Uuid> {
+    let mut datasets = BTreeSet::new();
+    let unique: BTreeSet<&str> = repo_paths.into_iter().collect();
+    for repo_path in unique {
+        match db.list_code_repo_path_references(repo_path).await {
+            Ok(references) => datasets.extend(references.into_iter().flatten()),
+            Err(error) => warn!(
+                %repo_path,
+                "Could not find the other datasets of a deleted code repository to mark them \
+                 for re-extraction: {error}"
+            ),
+        }
+    }
+    datasets
 }
 
 #[cfg(test)]

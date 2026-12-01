@@ -258,7 +258,9 @@ pub struct DeleteResult {
     /// deleted (or memory-only forgotten) dataset, the item of a memory-only
     /// item forget, and the surviving code repositories a data-item delete
     /// of a code repository marked for rebuild
-    /// ([`code_repo_rebuild::mark_dataset_code_repos_for_rebuild`]). A plain
+    /// ([`code_repo_rebuild::mark_dataset_code_repos_for_rebuild`]), and on a
+    /// shared graph store those of other datasets naming the same
+    /// `repo_path` ([`code_repo_rebuild::datasets_naming_repo_paths`]). A plain
     /// data-item delete of any other row changes no other row's stamps.
     pub cleared_pipeline_statuses: usize,
     pub deleted_search_queries: usize,
@@ -1109,10 +1111,33 @@ impl DeleteService {
         // of a code repository whose dataset survives (Python
         // `datasets.delete_data`: `if not dataset_deleted and was_code_repo`).
         // Runs after the rows are gone, so the survivors are what is read.
+        //
+        // Rust-only: on one shared graph store, the other datasets whose rows
+        // name a deleted repository's path are marked too. A later load of
+        // the same repository owns no node (first writer owns it), so this
+        // delete removed nodes they rely on
+        // (`code_repo_rebuild::datasets_naming_repo_paths`). Under
+        // per-dataset storage their graphs are untouched.
         if request.scope.is_data_item() {
             let deleted: HashSet<Uuid> = targets.datasets_to_delete.iter().map(|d| d.id).collect();
-            for dataset_id in code_repo_links
-                .datasets
+            let mut to_mark = code_repo_links.datasets.clone();
+            if self.dataset_storage.is_none() {
+                let sharing = code_repo_rebuild::datasets_naming_repo_paths(
+                    self.database.as_ref(),
+                    code_repo_links
+                        .links
+                        .iter()
+                        .map(|link| link.repo_path.as_str()),
+                )
+                .await;
+                for dataset_id in sharing {
+                    if to_mark.insert(dataset_id) {
+                        // Its graph changed: drop its parsed CODE snapshot.
+                        cognee_code_graph::query::invalidate_code_graph_snapshots(Some(dataset_id));
+                    }
+                }
+            }
+            for dataset_id in to_mark
                 .iter()
                 .filter(|dataset_id| !deleted.contains(dataset_id))
             {
