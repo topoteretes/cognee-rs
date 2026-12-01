@@ -168,8 +168,9 @@ pub unsafe extern "C" fn cg_sdk_add(
 /// (integer), `summarization` (boolean),
 /// `graphSchema` (a custom graph model's JSON Schema, as
 /// an object or a JSON string; alias `graphModel`), `graphSpec` (the same
-/// model in the spec DSL, as an object or a JSON string) and `chunkAttachment`
-/// (`"direct"` or `"all"`). A wrongly-typed or invalid value fails with
+/// model in the spec DSL, as an object or a JSON string), `chunkAttachment`
+/// (`"direct"` or `"all"`) and `earlyChunkIndexing` (boolean, overriding the
+/// `cognify.early_chunk_indexing` setting for this call). A wrongly-typed or invalid value fails with
 /// `CG_ERR_SDK_VALIDATION`; an unknown key is logged as a warning.
 ///
 /// Async (D4, R1): the callback fires on a tokio worker thread.

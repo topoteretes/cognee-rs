@@ -51,6 +51,14 @@ export interface CogneeCognifyOptions {
    */
   chunkAttachment?: "direct" | "all";
   /**
+   * Index every document's chunks before entity extraction, so chunk
+   * searches answer while it runs and a document whose extraction fails
+   * keeps its chunks searchable — Python's
+   * `cognify(early_chunk_indexing=...)`. Overrides the
+   * `cognify.early_chunk_indexing` setting (default `true`) for this call.
+   */
+  earlyChunkIndexing?: boolean;
+  /**
    * Graph extractor for this run — Python's `extractor`: `"auto"` (the
    * LLM when one is usable, else the local GLiNER extractor), `"llm"`,
    * `"gliner"` (alias `"gliner_demo"`) or another registered kind.

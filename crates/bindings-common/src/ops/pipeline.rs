@@ -82,6 +82,8 @@ pub fn opts_tenant(opts: &serde_json::Value) -> Result<Option<Uuid>, SdkError> {
 /// `graphModel` is an alias of `graphSchema` under Python's argument name.
 /// `graphSpec` is the same custom graph model written in the spec DSL
 /// (Python `cognee.low_level.GraphSchemaSpec`), compiled into a `graphSchema`.
+/// `earlyChunkIndexing` is Python's `cognify(early_chunk_indexing=...)`: it
+/// overrides the `cognify.early_chunk_indexing` setting for one call.
 pub const COGNIFY_OPT_KEYS: &[&str] = &[
     "tenant",
     "chunkSize",
@@ -93,6 +95,7 @@ pub const COGNIFY_OPT_KEYS: &[&str] = &[
     "graphModel",
     "graphSpec",
     "chunkAttachment",
+    "earlyChunkIndexing",
 ];
 
 /// The keys of a cognify `opts` object that nothing reads, sorted.
@@ -160,7 +163,8 @@ pub(crate) fn opt_bool(opts: &serde_json::Value, key: &str) -> Result<Option<boo
 /// it. `graphSchema` (alias
 /// `graphModel`) takes a JSON Schema object or a string holding one;
 /// `graphSpec` takes a spec-DSL object or a string holding one, compiled by
-/// [`cognee::cognify::graph_schema_from_spec_value`]; `chunkAttachment` takes `"direct"` or `"all"`. The combination is checked
+/// [`cognee::cognify::graph_schema_from_spec_value`]; `chunkAttachment` takes `"direct"` or `"all"`;
+/// `earlyChunkIndexing` takes a boolean. The combination is checked
 /// by [`cognee::cognify::CognifyConfig::validate`], which the callers run.
 ///
 /// # Errors
@@ -185,6 +189,9 @@ pub fn apply_cognify_opts(
     }
     if let Some(b) = opt_bool(opts, "summarization")? {
         cfg = cfg.with_summarization(b);
+    }
+    if let Some(b) = opt_bool(opts, "earlyChunkIndexing")? {
+        cfg = cfg.with_early_chunk_indexing(b);
     }
     let schema = match (
         opt_value(opts, "graphSchema"),

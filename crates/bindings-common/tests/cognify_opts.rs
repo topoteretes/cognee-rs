@@ -103,6 +103,30 @@ fn graph_schema_and_chunk_attachment_reach_the_config() {
     assert_eq!(cfg.graph_schema, Some(schema()));
 }
 
+/// Python's `cognify(early_chunk_indexing=...)`, for one call: it overrides
+/// the `cognify.early_chunk_indexing` setting either way, and an absent or
+/// null value keeps it.
+#[test]
+fn early_chunk_indexing_overrides_the_setting_for_one_call() {
+    assert!(apply(json!({})).expect("config").early_chunk_indexing);
+    assert!(
+        apply(json!({ "earlyChunkIndexing": null }))
+            .expect("config")
+            .early_chunk_indexing
+    );
+    assert!(
+        !apply(json!({ "earlyChunkIndexing": false }))
+            .expect("config")
+            .early_chunk_indexing
+    );
+    let off = CognifyConfig::default().with_early_chunk_indexing(false);
+    assert!(
+        apply_cognify_opts(off, &json!({ "earlyChunkIndexing": true }))
+            .expect("config")
+            .early_chunk_indexing
+    );
+}
+
 #[test]
 fn null_and_empty_schema_mean_the_default_model() {
     for opts in [
@@ -143,6 +167,10 @@ fn invalid_values_are_validation_errors() {
         (json!({ "chunkSize": -1 }), "`chunkSize` must be"),
         (json!({ "chunkOverlap": 1.5 }), "`chunkOverlap` must be"),
         (json!({ "summarization": "yes" }), "`summarization` must be"),
+        (
+            json!({ "earlyChunkIndexing": "no" }),
+            "`earlyChunkIndexing` must be",
+        ),
         (json!([1]), "must be an object"),
     ];
     for (opts, expected) in cases {
@@ -220,6 +248,7 @@ fn unknown_keys_are_reported_and_known_ones_are_not() {
         "graphModel": null,
         "graphSpec": null,
         "chunkAttachment": null,
+        "earlyChunkIndexing": null,
         "chunkAtachment": "all",
         "runInBackground": true,
         // Removed with triplet embedding (SDK-1039): warned about, not honoured.

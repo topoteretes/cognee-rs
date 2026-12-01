@@ -50,4 +50,15 @@ public final class CognifyOptions extends Options {
         put("chunkAttachment", attachment);
         return this;
     }
+
+    /**
+     * Index every document's chunks before entity extraction, so chunk searches answer while it
+     * runs and a document whose extraction fails keeps its chunks searchable (Python's {@code
+     * cognify(early_chunk_indexing=...)}). Overrides the {@code cognify.early_chunk_indexing}
+     * setting (default {@code true}) for this call.
+     */
+    public CognifyOptions earlyChunkIndexing(boolean enabled) {
+        put("earlyChunkIndexing", enabled);
+        return this;
+    }
 }

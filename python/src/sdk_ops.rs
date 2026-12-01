@@ -137,8 +137,9 @@ impl PyCognee {
     /// ``graphSchema`` (a custom graph
     /// model's JSON Schema, as a dict or a JSON string; alias
     /// ``graphModel``), ``graphSpec`` (the same model in the spec DSL, as a
-    /// dict or a JSON string) and ``chunkAttachment`` (``"direct"`` or
-    /// ``"all"``) —
+    /// dict or a JSON string), ``chunkAttachment`` (``"direct"`` or
+    /// ``"all"``) and ``earlyChunkIndexing`` (a boolean overriding the
+    /// ``cognify.early_chunk_indexing`` setting for this call) —
     /// ``snake_case`` spellings (``chunk_size``, …) are accepted too and
     /// normalised automatically. A wrongly-typed or invalid value raises
     /// ``CogneeValidationError``; an unknown key is logged as a warning.

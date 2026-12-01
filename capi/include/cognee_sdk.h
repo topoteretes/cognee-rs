@@ -435,6 +435,9 @@ void cg_sdk_add(const CgSdk*        sdk,
  *                      compiled into a graphSchema. Not with graphSchema.
  *   "chunkAttachment"— "direct" (default) or "all"; requires graphSchema
  *                      or graphSpec.
+ *   "earlyChunkIndexing" — boolean: index chunks before entity extraction
+ *                      (Python's early_chunk_indexing); overrides the
+ *                      cognify.early_chunk_indexing setting for this call.
  *
  * A wrongly-typed or invalid value, or an invalid combination, fails with
  * CG_ERR_SDK_VALIDATION before the dataset is looked up; an unknown key is
