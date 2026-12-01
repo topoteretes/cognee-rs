@@ -116,10 +116,11 @@ pub async fn mark_dataset_code_repos_for_rebuild(db: &dyn DeleteDb, dataset_id: 
     let changed = mark_code_repos_for_rebuild(db, dataset_id, &rows).await;
     if !rows.is_empty() {
         info!(
-            "Marked {} code repositor{} of dataset {dataset_id} for re-extraction on the next \
-             cognify().",
-            rows.len(),
-            if rows.len() == 1 { "y" } else { "ies" }
+            changed,
+            candidates = rows.len(),
+            "Marked {changed} code repositor{} of dataset {dataset_id} for re-extraction on the \
+             next cognify().",
+            if changed == 1 { "y" } else { "ies" }
         );
     }
     changed
