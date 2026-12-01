@@ -35,6 +35,13 @@ pub struct Model {
     /// `PipelineRun.user_id`, `models/PipelineRun.py:73@37f788bd2`).
     #[sea_orm(indexed, nullable)]
     pub user_id: Option<String>,
+    /// The `pipeline_run_id` of the operation the run ran under (uuid hex):
+    /// an improve stage's `memify_pipeline` run names its improve operation.
+    /// Written on a run's terminal row only, as Python does
+    /// (`PipelineRun.parent_operation_id`, `models/PipelineRun.py:87@e27c7903`);
+    /// `NULL` otherwise.
+    #[sea_orm(indexed, nullable)]
+    pub parent_operation_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

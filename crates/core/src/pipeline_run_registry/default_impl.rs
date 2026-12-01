@@ -315,6 +315,7 @@ impl DefaultPipelineRunRegistry {
                     status: DbStatus::Started,
                     run_info,
                     user_id: m.user_id,
+                    parent_operation_id: None,
                 })
                 .await;
             if let Err(e) = result {
@@ -358,6 +359,7 @@ impl DefaultPipelineRunRegistry {
                     status: db_status,
                     run_info,
                     user_id: m.user_id,
+                    parent_operation_id: None,
                 })
                 .await;
             if let Err(e) = result {
@@ -432,6 +434,7 @@ impl PipelineRunRegistry for DefaultPipelineRunRegistry {
                         status: DbStatus::Started,
                         run_info: started_run_info,
                         user_id,
+                        parent_operation_id: None,
                     })
                     .await;
                 if let Err(e) = result {
@@ -469,6 +472,7 @@ impl PipelineRunRegistry for DefaultPipelineRunRegistry {
                         status: db_status,
                         run_info,
                         user_id,
+                        parent_operation_id: None,
                     })
                     .await;
                 if let Err(e) = result {
@@ -693,6 +697,7 @@ impl PipelineRunRegistry for DefaultPipelineRunRegistry {
                     status: DbStatus::Errored,
                     run_info,
                     user_id,
+                    parent_operation_id: None,
                 })
                 .await;
             if let Err(e) = result {

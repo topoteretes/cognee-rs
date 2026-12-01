@@ -29,6 +29,7 @@
 
 mod background;
 mod config;
+mod memify_run;
 mod result;
 mod session_summary;
 mod stages;
@@ -61,6 +62,7 @@ pub use config::{
     DEFAULT_FEEDBACK_ALPHA, ImproveConfig, ImproveConfigError, parse_stages_disabled,
     validate_feedback_alpha, validate_stages_disabled,
 };
+pub use memify_run::MEMIFY_PIPELINE_NAME;
 pub use result::{
     ImproveResult, ImproveStatus, REASON_ABORTED_BY_FATAL_STAGE, REASON_BACKEND_UNSUPPORTED,
     REASON_BUDGET_EXHAUSTED, REASON_DISABLED_BY_CONFIG, REASON_NO_SESSION_IDS, StageResult,
@@ -451,7 +453,11 @@ async fn run_improve(
             let capabilities = GraphCapabilities::probe(&*graph_db, dataset_id).await;
 
             let has_sessions = !session_ids.is_empty();
+            // Python's `record_operation` id, known before the row is written
+            // so the stages' memify runs can name it as their parent.
+            let operation_id = Uuid::new_v4();
             let mut stages = ImproveStages {
+                operation_id,
                 dataset_name,
                 owner_id,
                 tenant_id,
@@ -506,6 +512,7 @@ async fn run_improve(
             let runs = stages.db.clone().map(|db| db.pipeline_runs());
             record_improve_operation(
                 runs.as_deref(),
+                operation_id,
                 owner_id,
                 result.dataset_id,
                 result.status(),

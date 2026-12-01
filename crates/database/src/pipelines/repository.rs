@@ -46,6 +46,13 @@ pub struct PipelineRunEntry<'a> {
     /// `log_pipeline_run_start.py:35`, `log_pipeline_run_complete.py:37`,
     /// `log_pipeline_run_error.py:56@37f788bd2`). `None` for system writes.
     pub user_id: Option<Uuid>,
+    /// The `pipeline_run_id` of the operation this run ran under
+    /// (`pipeline_runs.parent_operation_id`): an improve stage's
+    /// `memify_pipeline` run names its `improve` operation. Python writes it
+    /// on a run's terminal row only (`log_pipeline_run_complete.py:45`,
+    /// `log_pipeline_run_error.py:76@e27c7903`). `None` for a top-level run
+    /// and for every `STARTED` row.
+    pub parent_operation_id: Option<Uuid>,
 }
 
 /// An operation row found by its `run_info` stamp, for
@@ -323,14 +330,20 @@ pub trait PipelineRunRepository: Send + Sync {
 
     /// How many rows were written strictly after `since`, on `dataset_id`
     /// (`None`: on any dataset, or none), whose `pipeline_name` is not one of
-    /// `exclude_pipeline_names` and whose `pipeline_run_id` is not one of
-    /// `exclude_run_ids`. Every status row counts, whatever its status: a
-    /// started or errored run may already have written data.
+    /// `exclude_pipeline_names`, leaving out the rows of each operation in
+    /// `exclude_operations` and of the runs it started. Every status row
+    /// counts, whatever its status: a started or errored run may already have
+    /// written data.
+    ///
+    /// An operation's rows are those whose `pipeline_run_id` is the
+    /// operation's; the runs it started are every run with a row whose
+    /// `parent_operation_id` names it, matched by `pipeline_run_id` so their
+    /// `STARTED` rows, which carry no parent, go too.
     ///
     /// Backs the improve stage watermarks (Python
     /// `has_dataset_changed_since_last_improve`,
-    /// `cognee/modules/improve/graph_changes.py:100-154`, which leaves out
-    /// the stamped operation's own row by `pipeline_run_id`, `:132`).
+    /// `cognee/modules/improve/watermarks.py:100-154@e27c7903`, which leaves
+    /// out the stamped operation's own row and its runs, `:128-137`).
     ///
     /// The default implementation fails: a repository that cannot answer
     /// must not be read as "nothing changed".
@@ -339,9 +352,14 @@ pub trait PipelineRunRepository: Send + Sync {
         since: DateTime<Utc>,
         dataset_id: Option<Uuid>,
         exclude_pipeline_names: &[&str],
-        exclude_run_ids: &[Uuid],
+        exclude_operations: &[Uuid],
     ) -> Result<u64, DbError> {
-        let _ = (since, dataset_id, exclude_pipeline_names, exclude_run_ids);
+        let _ = (
+            since,
+            dataset_id,
+            exclude_pipeline_names,
+            exclude_operations,
+        );
         Err(DatabaseError::QueryError(
             "count_runs_created_after is not supported by this repository".to_string(),
         ))

@@ -299,6 +299,21 @@ being enforced by validation retries, the session's pinned node set is not
 added (Rust has no session node-set pin), and nothing is published while
 the dataset does not exist yet (Python's scope resolution raises).
 
+Each memify-backed stage (`feedback_weights`, `persist_session_qa`,
+`persist_agent_traces`, `global_context_index`) records one
+`memify_pipeline` run in `pipeline_runs`, as Python's `run_memify_tasks`
+does: a `DATASET_PROCESSING_STARTED` row (`run_info` holding the run's
+`recovery_lock`) before its work, then `DATASET_PROCESSING_COMPLETED` (`{}`)
+or `DATASET_PROCESSING_ERRORED` (`{"error": …}`), all on the run's dataset,
+as the triggering user, with `pipeline_id` `uuid5(OID,
+"{user}memify_pipeline{dataset}")`. The terminal row's `parent_operation_id`
+is the improve run's `improve` operation row id. The `pipeline_run_id` is the
+one the stage's `run` reports. A stage reported `already_completed` before
+its work (no Q&A, no trace steps, no writes since the index was built) or
+skipped records none; a stage whose dataset does not exist yet records its
+run once the stage created it, and none if it never does. Startup recovery
+closes an abandoned memify run as it does any non-cognify run.
+
 Known gaps against Python's stage `run` and status:
 
 - Rust has no session Q&A or trace persist watermark (SDK-1047): a rerun of
@@ -306,13 +321,10 @@ Known gaps against Python's stage `run` and status:
   persists them again and reports `completed` with a run, where Python
   reports `already_completed` (`no_new_entries` / `no_new_trace_steps`) and
   `run: null`.
-- Rust writes no `memify_pipeline` row to `pipeline_runs`, so
-  `run.pipeline_run_id` names no row. Python's `global_context_index` change
-  check counts the row a memify-backed stage writes, so after an improve
-  with session ids Python always rebuilds the index, while Rust reports
-  `already_completed` (`no_writes_since_last_improve`). The row is also
-  missing from what reads `pipeline_runs`: the activity listing and the
-  visualization's observed operations.
+- The visualization's observed operations come from the graph nodes'
+  `source_pipeline` stamps, not from `pipeline_runs`; the index nodes
+  `global_context_index` writes carry none in Rust, so that stage is not
+  observed even though it now records its `memify_pipeline` run.
 - Reading a result back (`Deserialize`), `run` keeps only a completed
   memify-shaped run; any other run (a Python server's `review_conflicts`
   run, an errored run) reads as `null`.
@@ -439,8 +451,13 @@ other's index. With no triplet found, the prelude alone is the context, and an
 `get_context_from_objects` does.
 
 `global_context_index` reports `already_completed` (`no_writes_since_last_improve`)
-when no `pipeline_runs` row other than a `search`, a `recall` or a host's
-`improve_pipeline` record was written since it last ran. A delete records a
+when no `pipeline_runs` row other than a `search`, a `recall`, a host's
+`improve_pipeline` record, or a row of the stamping improve run itself (its
+`improve` operation row and the memify runs whose `parent_operation_id`
+names it) was written since it last ran. So, as in Python, the index's own
+`memify_pipeline` run never invalidates it, while an improve with session ids
+does: its `feedback_weights` run is a later operation's, so the next
+improve rebuilds the index. A delete records a
 `forget` row on every dataset it touched, and an improve run whose stage may
 have written to the graph (anything but the index itself, unless its write
 counts say it wrote nothing) records one `improve` row, so both count as

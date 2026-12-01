@@ -279,6 +279,7 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
             status,
             run_info,
             user_id: None,
+            parent_operation_id: None,
         })
         .await
     }
@@ -295,6 +296,7 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
             status,
             run_info,
             user_id,
+            parent_operation_id,
         } = entry;
         let row_id = Uuid::new_v4();
 
@@ -320,6 +322,9 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
             // never stored.
             run_info: sea_orm::ActiveValue::Set(run_info.map(sanitize_json)),
             user_id: sea_orm::ActiveValue::Set(uuid_hex::to_hex_opt(user_id)),
+            parent_operation_id: sea_orm::ActiveValue::Set(uuid_hex::to_hex_opt(
+                parent_operation_id,
+            )),
         };
 
         active.insert(self.db.as_ref()).await.map_err(|e| {
@@ -606,9 +611,10 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
         since: chrono::DateTime<Utc>,
         dataset_id: Option<Uuid>,
         exclude_pipeline_names: &[&str],
-        exclude_run_ids: &[Uuid],
+        exclude_operations: &[Uuid],
     ) -> Result<u64, DatabaseError> {
         use sea_orm::PaginatorTrait;
+        use sea_orm::sea_query::Query;
 
         let mut query =
             pipeline_run::Entity::find().filter(pipeline_run::Column::CreatedAt.gt(since));
@@ -621,11 +627,23 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
                     .is_not_in(exclude_pipeline_names.iter().copied()),
             );
         }
-        if !exclude_run_ids.is_empty() {
-            query = query.filter(
-                pipeline_run::Column::PipelineRunId
-                    .is_not_in(exclude_run_ids.iter().map(|id| uuid_hex::to_hex(*id))),
-            );
+        if !exclude_operations.is_empty() {
+            let operations: Vec<String> = exclude_operations
+                .iter()
+                .map(|id| uuid_hex::to_hex(*id))
+                .collect();
+            // The runs the operations started, by run id: a run's `STARTED`
+            // row carries no parent (Python `watermarks.py:128-133`). A row
+            // with a NULL `pipeline_run_id` would make `NOT IN` match nothing.
+            let started_runs = Query::select()
+                .column(pipeline_run::Column::PipelineRunId)
+                .from(pipeline_run::Entity)
+                .and_where(pipeline_run::Column::ParentOperationId.is_in(operations.clone()))
+                .and_where(pipeline_run::Column::PipelineRunId.is_not_null())
+                .to_owned();
+            query = query
+                .filter(pipeline_run::Column::PipelineRunId.is_not_in(operations))
+                .filter(pipeline_run::Column::PipelineRunId.not_in_subquery(started_runs));
         }
         query.count(self.db.as_ref()).await.map_err(|e| {
             DatabaseError::QueryError(format!("count_runs_created_after query failed: {e}"))
@@ -776,6 +794,9 @@ impl PipelineRunRepository for SeaOrmPipelineRunRepository {
             // Python's ERRORED shape, `{"error": …}`.
             run_info: sea_orm::ActiveValue::Set(Some(sanitize_json(json!({"error": reason})))),
             user_id: sea_orm::ActiveValue::Set(uuid_hex::to_hex_opt(latest.user_id)),
+            // Python's recovery copies the abandoned `STARTED` row's parent
+            // (`recovery.py:208`), which a `STARTED` row never carries.
+            parent_operation_id: sea_orm::ActiveValue::Set(None),
         };
         active.insert(self.db.as_ref()).await.map_err(|e| {
             DatabaseError::QueryError(format!("reset_orphan_run insert failed: {e}"))

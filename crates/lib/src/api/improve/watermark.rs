@@ -28,12 +28,16 @@
 //!
 //! The dataset has changed since the stamp when any `pipeline_runs` row was
 //! written after it, except for reads (`search`, `recall`), the rows a host
-//! records an improve run under ([`IMPROVE_PIPELINE_NAME`]) and the stamped
-//! operation's own row (`graph_changes.py:128-143`). Every other improve
-//! row — a failed one, or one that stamped nothing — counts, as in Python.
-//! Python also leaves out the runs the stamped operation started (by
-//! `parent_operation_id`); Rust's only stamping stage, the last one, starts
-//! no `pipeline_runs` row, so there is nothing to leave out. A delete records
+//! records an improve run under ([`IMPROVE_PIPELINE_NAME`]), the stamped
+//! operation's own row and the runs it started (Python
+//! `watermarks.py:128-143@e27c7903`). Each memify-backed stage records a
+//! `memify_pipeline` run whose terminal row names the improve operation as
+//! its `parent_operation_id` ([`super::memify_run`]), so the stamping
+//! `global_context_index` stage's own run, which ends after its stamp, is
+//! never a change. Every other improve row — a failed one, or one that
+//! stamped nothing — counts, as in Python, and so do a later improve's memify
+//! runs: after an improve with `session_ids`, its `feedback_weights` run makes
+//! the next check report a change, as in Python. A delete records
 //! a `forget` row on every dataset it touched (`cognee_delete`), Python's
 //! `forget` operation row.
 //! Missing or unreadable state means "changed": being conservative costs extra
@@ -212,10 +216,12 @@ pub(crate) async fn has_dataset_changed_since_last_improve(
 /// `improve.py:271-279`). An errored run's row is `Errored` (Python
 /// `failed`): it invalidates every stamp it carries, since a stage after the
 /// stamping one may have half-written, and counts as a change. A run in which
-/// every stage skipped (`noop`) writes none. `owner_id` is the triggering
-/// user. A failed write only costs the next run a rebuild, so it is logged.
+/// every stage skipped (`noop`) writes none. `operation_id` is the row's
+/// `pipeline_run_id`, which the run's memify runs name as their parent.
+/// `owner_id` is the triggering user. A failed write only costs the next run a rebuild, so it is logged.
 pub(crate) async fn record_improve_operation(
     runs: Option<&dyn PipelineRunRepository>,
+    operation_id: Uuid,
     owner_id: Uuid,
     dataset_id: Option<Uuid>,
     run_status: ImproveStatus,
@@ -235,7 +241,7 @@ pub(crate) async fn record_improve_operation(
         .map(|stamp| (stamp.key.to_string(), stamp.entry()))
         .collect();
     let entry = PipelineRunEntry {
-        pipeline_run_id: Uuid::new_v4(),
+        pipeline_run_id: operation_id,
         pipeline_id: improve_pipeline_id(),
         pipeline_name: IMPROVE_WRITE_PIPELINE_NAME,
         // A run has one dataset; a stamp names it when the run could not.
@@ -243,6 +249,7 @@ pub(crate) async fn record_improve_operation(
         status,
         run_info: (!run_info.is_empty()).then_some(Value::Object(run_info)),
         user_id: Some(owner_id),
+        parent_operation_id: None,
     };
     if let Err(e) = runs.log_pipeline_run_entry(entry).await {
         warn!(
@@ -307,6 +314,7 @@ mod tests {
         async fn stamp(&self, at: DateTime<Utc>) {
             record_improve_operation(
                 Some(&*self.runs),
+                Uuid::new_v4(),
                 Uuid::new_v4(),
                 Some(self.dataset_id),
                 ImproveStatus::Completed,
@@ -392,6 +400,7 @@ mod tests {
         record_improve_operation(
             Some(&*f.runs),
             Uuid::new_v4(),
+            Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Completed,
             &[StageStamp::new(
@@ -405,6 +414,7 @@ mod tests {
         let other = Uuid::new_v4();
         record_improve_operation(
             Some(&*f.runs),
+            Uuid::new_v4(),
             Uuid::new_v4(),
             Some(other),
             ImproveStatus::Completed,
@@ -430,6 +440,7 @@ mod tests {
         let f = fixture().await;
         record_improve_operation(
             Some(&*f.runs),
+            Uuid::new_v4(),
             Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Completed,
@@ -571,6 +582,7 @@ mod tests {
         record_improve_operation(
             Some(&*f.runs),
             Uuid::new_v4(),
+            Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Errored,
             &[StageStamp::new(
@@ -603,6 +615,7 @@ mod tests {
         record_improve_operation(
             Some(&*f.runs),
             Uuid::new_v4(),
+            Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Errored,
             &[],
@@ -622,6 +635,7 @@ mod tests {
             record_improve_operation(
                 Some(&*f.runs),
                 Uuid::new_v4(),
+                Uuid::new_v4(),
                 Some(f.dataset_id),
                 status,
                 &[],
@@ -631,6 +645,7 @@ mod tests {
         assert!(!f.changed(false).await, "a noop run is no change");
         record_improve_operation(
             Some(&*f.runs),
+            Uuid::new_v4(),
             Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Completed,
@@ -700,6 +715,7 @@ mod tests {
         // A failed save is logged, not raised.
         record_improve_operation(
             Some(&noop),
+            Uuid::new_v4(),
             Uuid::new_v4(),
             Some(f.dataset_id),
             ImproveStatus::Completed,
