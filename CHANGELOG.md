@@ -18,6 +18,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`remember(content_type="code", index_vectors=true)` probes the embedding
+  engine before it writes anything (SDK-1705, stage P1).** Python's `add()`
+  runs `test_embedding_connection` before the repository's row is stored;
+  Rust wrote the graph first and failed at the first embed, and after a
+  failed embed on a re-run a retry never re-embedded the nodes it had
+  updated. The call now embeds `["test"]` (30 s timeout) once, before any
+  repository is cloned, the dataset is locked or anything is written, and a
+  failure fails every repository of the call with nothing stored
+  (`ApiError::Ingestion`; with `raise_on_error = false`, every item errored).
+  Python probes in each repository's `add()`, so its earlier repositories
+  are stored before a failure; Rust probes once up front.
+  A success is remembered per engine for the life of the process
+  (`cognee_embedding::EmbeddingConnectionCheck`, new, with
+  `test_embedding_connection`); a vector whose width differs from the
+  engine's `dimension()` also fails it (Python adopts the detected width;
+  a Rust engine's width is fixed and the stores refuse other widths). The LLM is never probed (Python's
+  code-graph task asks for an LLM probe this route does not need).
+  `RememberCodeParams` has a new `skip_connection_test` field, the resolved
+  `skip_connection_test` setting (`COGNEE_SKIP_CONNECTION_TEST`), which skips
+  the probe; the CLI and the bindings pass it. As in Python,
+  `skip_preflight` (`COGNEE_SKIP_PREFLIGHT`) does not skip it, and only
+  rewritten nodes are embedded: to embed a repository loaded earlier without vectors,
+  forget it and remember it again with `index_vectors = true`.
 - **An improve stage's `run` carries its memify run info, as Python's does
   (SDK-1694, stage O11).** Python's `feedback_weights`,
   `persist_session_qa`, `persist_agent_traces` and `global_context_index`
