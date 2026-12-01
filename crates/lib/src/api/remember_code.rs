@@ -350,22 +350,6 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
         }
     };
 
-    // Probe the embedder once for the whole batch, before any clone, lock or
-    // write, so a failure stores nothing. Python probes in each repository's
-    // `add()` instead (`skip_connection_test=not index_vectors`); only a
-    // success is remembered, in both.
-    let probe_error = match embedding_engine.as_ref() {
-        Some(engine) if !skip_connection_test => match EmbeddingConnectionCheck::global()
-            .ensure(engine, CONNECTION_TEST_TIMEOUT)
-            .await
-        {
-            Ok(_) => None,
-            Err(e) if raise_on_error => return Err(ApiError::Ingestion(e.to_string())),
-            Err(e) => Some(ApiError::Ingestion(e.to_string())),
-        },
-        _ => None,
-    };
-
     // Python `send_telemetry("cognee.remember.code_graph", ...)`.
     #[cfg(feature = "telemetry")]
     cognee_telemetry::send_telemetry(
@@ -379,6 +363,23 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
             "cognee_version": cognee_telemetry::cognee_version(),
         })),
     );
+
+    // Probe the embedder once for the whole batch, after the telemetry event
+    // (as in Python) and before any clone, lock or write, so a failure stores
+    // nothing. Python probes in each repository's `add()` instead
+    // (`skip_connection_test=not index_vectors`); only a success is
+    // remembered, in both.
+    let probe_error = match embedding_engine.as_ref() {
+        Some(engine) if !skip_connection_test => match EmbeddingConnectionCheck::global()
+            .ensure(engine, CONNECTION_TEST_TIMEOUT)
+            .await
+        {
+            Ok(_) => None,
+            Err(e) if raise_on_error => return Err(ApiError::Ingestion(e.to_string())),
+            Err(e) => Some(ApiError::Ingestion(e.to_string())),
+        },
+        _ => None,
+    };
 
     // The dataset the rows land in: the given one, else the owner's dataset
     // of that name, else the id `add` creates it under. A dataset given by id
