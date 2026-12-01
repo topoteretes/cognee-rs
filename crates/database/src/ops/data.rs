@@ -998,6 +998,8 @@ pub async fn clear_pipeline_status_for_dataset(
 /// [`pipeline_status_dataset_key_variants`]); a pipeline entry left empty is
 /// removed, and a `pipeline_status` left empty becomes `NULL`, as the other
 /// clearers do. A missing row is a no-op.
+///
+/// Returns whether the row's `pipeline_status` changed.
 #[instrument(
     name = "cognee.db.relational.data.clear_pipeline_status_for_data",
     level = "info",
@@ -1013,7 +1015,7 @@ pub async fn clear_pipeline_status_for_data(
     data_id: Uuid,
     dataset_id: Uuid,
     pipeline_names: &[&str],
-) -> Result<(), DatabaseError> {
+) -> Result<bool, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let model = data::Entity::find_by_id(uuid_hex::to_hex(data_id))
         .one(db)
@@ -1021,17 +1023,17 @@ pub async fn clear_pipeline_status_for_data(
         .map_err(map_sea_err)?;
     let Some(model) = model else {
         Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
+        return Ok(false);
     };
     let Some(ref status_json) = model.pipeline_status else {
         Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
+        return Ok(false);
     };
     let mut parsed: serde_json::Value =
         serde_json::from_str(status_json).unwrap_or(serde_json::Value::Object(Default::default()));
     let serde_json::Value::Object(ref mut top_map) = parsed else {
         Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
+        return Ok(false);
     };
 
     let dataset_keys = pipeline_status_dataset_key_variants(dataset_id);
@@ -1045,7 +1047,7 @@ pub async fn clear_pipeline_status_for_data(
     }
     if !modified {
         Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
+        return Ok(false);
     }
     top_map.retain(|name, value| {
         !pipeline_names.contains(&name.as_str())
@@ -1064,7 +1066,7 @@ pub async fn clear_pipeline_status_for_data(
     active.updated_at = Set(Some(Utc::now()));
     active.update(db).await.map_err(map_sea_err)?;
     Span::current().record(COGNEE_DB_ROW_COUNT, 1i64);
-    Ok(())
+    Ok(true)
 }
 
 /// Clear only the `cognify_pipeline` entry for `dataset_id` from a single

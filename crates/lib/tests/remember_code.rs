@@ -361,7 +361,11 @@ async fn remembering_a_changed_repository_sweeps_what_left_it() {
 }
 
 /// Forgetting one of two remembered repositories removes that repository's
-/// code graph through its ledger rows and leaves the other one whole.
+/// code graph through its ledger rows and leaves the other one whole. The
+/// survivor is marked for rebuild: its `cognify_pipeline` and
+/// `code_graph_pipeline` stamps go, every other stamp stays (SDK-1705 P2).
+/// py: test_code_graph_e2e step 3b (after `forget(data_id)` the survivor is
+/// pending), test_delete_marks_the_remaining_repositories_for_the_next_cognify.
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_one_of_two_repositories_keeps_the_other() {
     use cognee::api::forget::{DatasetRef, ForgetTarget, forget};
@@ -392,6 +396,9 @@ async fn forgetting_one_of_two_repositories_keeps_the_other() {
     .with_graph_db(Arc::clone(&stack.graph_db) as Arc<dyn GraphDBTrait>)
     .with_vector_db(Arc::clone(&stack.vector_db) as Arc<dyn VectorDB>);
     let dataset_id = stack.dataset_id().await;
+    let kept_id = kept.items[0].id.unwrap();
+    let status_before = pipeline_status(&stack, kept_id).await;
+    assert!(built(&status_before, dataset_id), "{status_before}");
     forget(
         ForgetTarget::Item {
             data_id: forgotten_id,
@@ -409,6 +416,23 @@ async fn forgetting_one_of_two_repositories_keeps_the_other() {
     let rows = get_dataset_data(&stack.db, dataset_id).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(Some(rows[0].id), kept.items[0].id);
+
+    // Only the two rebuild stamps went.
+    let mut expected = status_before;
+    for name in ["cognify_pipeline", "code_graph_pipeline"] {
+        let inner = expected[name].as_object_mut().unwrap();
+        inner.remove(&dataset_id.to_string());
+        if inner.is_empty() {
+            expected.as_object_mut().unwrap().remove(name);
+        }
+    }
+    let status_after = pipeline_status(&stack, kept_id).await;
+    let expected = if expected.as_object().unwrap().is_empty() {
+        Value::Null
+    } else {
+        expected
+    };
+    assert_eq!(status_after, expected);
 }
 
 type EdgeKeys = BTreeSet<(String, String, String)>;

@@ -217,10 +217,11 @@ CODE_REPO route loads every member from the run's first repo item
 (`load_dataset_cluster`); `remember(content_type="code")` rebuilds the
 dataset's other repositories with the new ones (`plan_dataset_refresh`,
 `refresh_dataset_code_graph`), past five of them only marking the rest for
-the next `cognify()`. A delete of a repository leaves its survivors without
-completion stamps, so the next `cognify()` re-extracts the cluster (Python's
-`mark_dataset_code_repos_for_rebuild`; this SDK's data-item delete already
-clears every row's stamps in the dataset).
+the next `cognify()`. A data-item delete of a repository whose dataset
+survives drops the `cognify_pipeline` and `code_graph_pipeline` stamps of the
+dataset's other repositories, so the next `cognify()` re-extracts the cluster
+(Python's `mark_dataset_code_repos_for_rebuild`, in
+`cognee_delete::code_repo_rebuild`). No other row's stamps change.
 
 ## Querying the graph: the CODE search engine
 
