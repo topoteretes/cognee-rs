@@ -23,8 +23,7 @@ use crate::snapshot::ParsedSnapshot;
 use crate::vectors::CodeGraphVectors;
 use crate::writer::{
     CodeGraphLedger, CodeGraphLoadState, StoredRepositoryState, add_code_graph_data_points,
-    add_code_graph_edges, member_edges, record_snapshot_in_ledger, stored_repository_state,
-    write_code_graph_edges,
+    add_code_graph_edges, stored_repository_state, write_code_graph_edges,
 };
 
 /// One async lock per repository directory, so two loads of the same
@@ -250,13 +249,14 @@ pub struct CodeGraphLoad {
 /// (`index_vectors=True`) the nodes the load writes are also embedded (see
 /// [`add_code_graph_data_points`]).
 ///
-/// With a `ledger`, every node and edge of the snapshot (written or already
-/// present) is recorded under its owner (the repository's `Data` row), so
-/// deleting the row finds them and deleting another owner keeps them. A
-/// skipped load records them too, without writing the graph: the owner
-/// may differ from the one that loaded the snapshot (another dataset over the
-/// same graph), and without its rows deleting that earlier owner would take
-/// the graph this one relies on. Python records nothing on a skip.
+/// With a `ledger`, what the load writes is recorded under its owner (the
+/// repository's `Data` row), as Python records it: the nodes it writes and
+/// their structural edges before the write, the new typed relations after
+/// it (see the [writer](crate::writer) module docs). Unchanged nodes, edges
+/// the graph already had and a skipped load record nothing, so a node belongs
+/// to the first owner that wrote it, and deleting that owner deletes it even
+/// when a later owner loaded the same snapshot (Python's
+/// `remember._store_repo` accepts the same).
 ///
 /// # Errors
 ///
@@ -277,13 +277,8 @@ pub async fn load_code_graph(
     } = extract_code_graph(graph, config, repo_path, None, node_set).await?;
     let repo_path_text = repo_path.to_string_lossy().into_owned();
     if skipped {
-        if let Some(ledger) = ledger {
-            let node_set = node_set.map(<[String]>::to_vec);
-            let path = repo_path_text.clone();
-            let (data_points, edges) =
-                blocking(move || Ok(map_snapshot(&snapshot, &path, node_set.as_deref()))).await?;
-            record_snapshot_in_ledger(ledger, &data_points, &edges).await?;
-        }
+        // Python's `extract_code_graph` returns before any write, ledger
+        // rows included.
         return Ok(CodeGraphLoad {
             state: CodeGraphLoadState::default(),
             delta: None,
@@ -322,8 +317,8 @@ pub async fn load_code_graph(
 /// loads later is written by that member's load). The stale sweep covers the
 /// whole snapshot, as Python's does. Members load one at a time.
 ///
-/// A skipped member records its nodes and edges in the ledger without
-/// writing the graph, as [`load_code_graph`] does.
+/// A skipped member writes nothing, ledger rows included, as
+/// [`load_code_graph`] does.
 ///
 /// # Errors
 ///
@@ -338,8 +333,7 @@ pub async fn load_cluster_member(
     vectors: Option<&CodeGraphVectors>,
 ) -> CodeGraphResult<CodeGraphLoad> {
     let repo_path_text = repo_path.to_string_lossy().into_owned();
-    let skipped = already_loaded(graph, snapshot, repo_scope, node_set).await;
-    if skipped && ledger.is_none() {
+    if already_loaded(graph, snapshot, repo_scope, node_set).await {
         return Ok(CodeGraphLoad {
             state: CodeGraphLoadState::default(),
             delta: None,
@@ -369,34 +363,6 @@ pub async fn load_cluster_member(
         })
         .await?
     };
-
-    if skipped {
-        if let Some(ledger) = ledger {
-            let resolved;
-            let edges: &[CodeGraphEdge] = match snapshot.edges.as_deref() {
-                Some(edges) => edges,
-                None => {
-                    resolved = build_code_graph_edges(&snapshot.facts, Some(&repo_path_text)).0;
-                    &resolved
-                }
-            };
-            let scope_ids: std::collections::HashSet<String> = data_points
-                .iter()
-                .map(|point| point.id().to_string())
-                .collect();
-            let edges: Vec<CodeGraphEdge> = member_edges(graph, edges, &scope_ids)
-                .await?
-                .into_iter()
-                .cloned()
-                .collect();
-            record_snapshot_in_ledger(ledger, &data_points, &edges).await?;
-        }
-        return Ok(CodeGraphLoad {
-            state: CodeGraphLoadState::default(),
-            delta: None,
-            skipped: true,
-        });
-    }
 
     let state = add_code_graph_data_points(graph, ledger, data_points, vectors).await?;
     let delta = write_code_graph_edges(

@@ -41,6 +41,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `skip_preflight` (`COGNEE_SKIP_PREFLIGHT`) does not skip it, and only
   rewritten nodes are embedded: to embed a repository loaded earlier without vectors,
   forget it and remember it again with `index_vectors = true`.
+- **The code-graph ledger records only what a load writes, as Python's
+  does (SDK-1705, stage P3).** Rust recorded every node and edge of the
+  snapshot, unchanged ones included, before the graph write, and recorded
+  the snapshot on a skipped load too. It now records the nodes the node
+  write stores (new or changed facts and the repository nodes) with their
+  structural edges before the write (Python's `add_data_points`), the new
+  typed relations right after their write and only under a pipeline run
+  (Python's `add_code_graph_edges`), and nothing on a skipped load. A code
+  node therefore belongs to the first owner that wrote it: deleting that
+  owner removes it even when another `Data` row or dataset later loaded the
+  same snapshot. Structural edges Rust restores for unchanged nodes (no
+  Python counterpart) are recorded by the run that restores them. Recording
+  typed edges after their write and only under a pipeline run is deliberate
+  parity: a crash between the two writes leaves typed edges no rollback or
+  delete can find, and a load without a `pipeline_run_id` never records them.
+- **Deleting a code repository on a shared graph store marks other datasets
+  that relied on its graph for rebuild (SDK-1705, stage P3; Rust-only).** A
+  second dataset that loaded the same repository owns none of its nodes
+  (first writer owns them, as in Python), so deleting it from the first
+  dataset removed the graph the second relies on while the second's stamps
+  still said built. A data-item or dataset delete now also drops the
+  `cognify_pipeline` and `code_graph_pipeline` stamps of the code
+  repositories of every other dataset whose rows name the same `repo_path`,
+  so their next `cognify()` rebuilds them. Not under per-dataset storage,
+  where each dataset has its own graph, and not for a memory-only forget.
+  Python marks only the deleting dataset.
 - **An improve stage's `run` carries its memify run info, as Python's does
   (SDK-1694, stage O11).** Python's `feedback_weights`,
   `persist_session_qa`, `persist_agent_traces` and `global_context_index`
