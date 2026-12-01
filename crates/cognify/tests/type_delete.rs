@@ -20,6 +20,7 @@
 //! Offline throughout — see `rollback_harness`.
 
 mod rollback_harness;
+mod token_graph_llm;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,78 +29,13 @@ use cognee_database::ops::graph_storage::{upsert_edges, upsert_nodes};
 use cognee_database::{DeleteDb, GraphEdge, GraphNode};
 use cognee_delete::{DeleteMode, DeleteRequest, DeleteResult, DeleteScope, DeleteService};
 use cognee_graph::GraphDBTrait;
-use cognee_llm::{LlmResult, Message, MessageRole};
 use cognee_models::{EdgeType, Entity, EntityType};
 use cognee_vector::VectorDB;
 use rollback_harness::{Harness, extraction_config};
 use sea_orm::ConnectionTrait;
 use serde_json::{Value, json};
+use token_graph_llm::TypesLlm;
 use uuid::Uuid;
-
-/// Answers each chunk from its text: one node per `Name:Type` token (type
-/// `Untyped` is the empty type), and one edge per `Source~relationship~Target`
-/// token, so an entity's only edges are its chunk's `contains`, its `is_a`
-/// edges and the edges named that way.
-struct TypesLlm;
-
-fn graph_from(text: &str) -> Value {
-    let edges: Vec<Value> = text
-        .split_whitespace()
-        .filter_map(|token| {
-            let mut parts = token.split('~');
-            let (source, relationship, target) = (parts.next()?, parts.next()?, parts.next()?);
-            Some(json!({"source_node_id": source.to_lowercase(),
-                        "target_node_id": target.to_lowercase(),
-                        "relationship_name": relationship}))
-        })
-        .collect();
-    let nodes: Vec<Value> = text
-        .split_whitespace()
-        .filter_map(|token| token.split_once(':'))
-        .filter(|(name, kind)| {
-            [name, kind].iter().all(|part| {
-                part.chars().next().is_some_and(char::is_uppercase)
-                    && part.chars().all(char::is_alphabetic)
-            })
-        })
-        .map(|(name, kind)| {
-            let kind = if kind == "Untyped" { "" } else { kind };
-            json!({"id": name.to_lowercase(), "name": name, "type": kind,
-                   "description": format!("{name} as a {kind}.")})
-        })
-        .collect();
-    json!({"nodes": nodes, "edges": edges})
-}
-
-#[async_trait::async_trait]
-impl cognee_llm::Llm for TypesLlm {
-    async fn generate(
-        &self,
-        _messages: Vec<Message>,
-        _options: Option<cognee_llm::GenerationOptions>,
-    ) -> LlmResult<cognee_llm::GenerationResponse> {
-        unreachable!("the cognify pipeline only uses structured output")
-    }
-
-    async fn create_structured_output_with_messages_raw(
-        &self,
-        messages: Vec<Message>,
-        _json_schema: &Value,
-        _options: Option<cognee_llm::GenerationOptions>,
-    ) -> LlmResult<Value> {
-        let text: String = messages
-            .iter()
-            .filter(|message| message.role == MessageRole::User)
-            .map(|message| message.content.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(graph_from(&text))
-    }
-
-    fn model(&self) -> &str {
-        "mock-types"
-    }
-}
 
 /// Two documents, cognified in one run.
 async fn cognified(first: &str, second: &str) -> (Harness, Uuid, Uuid) {

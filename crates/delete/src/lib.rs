@@ -1879,14 +1879,19 @@ impl DeleteService {
                         "Failed to get unshared provenance edges for dataset {dataset_id}: {e}"
                     ))
                 })?;
-            let edge_type_ids = self
-                .edge_type_ids_unclaimed_outside(&dataset_ids, &edges)
-                .await?;
             let tenants = self.ledger_tenants_of(&dataset_ids).await;
             let removed = removed_edges(&unique_edges, &unique_nodes, &tenants);
             // The edges that leave the graph: the removed rows, and the
             // dataset's other rows with a deleted endpoint.
             let leaving = triplet_edges(&edges, &removed, &unique_nodes);
+            // Only those free their `EdgeType` text, as on the data-scoped
+            // delete and the run sweep: an edge that stays in the graph keeps
+            // its point, even when the row of the dataset that still produces
+            // it records another text (SDK-1565: a document that found the
+            // edge already in the graph records no default `edge_text`).
+            let edge_type_ids = self
+                .edge_type_ids_unclaimed_outside(&dataset_ids, &leaving)
+                .await?;
 
             // --- Graph cleanup ---
             let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &unique_nodes).await?;
@@ -2135,8 +2140,9 @@ impl DeleteService {
     }
 
     /// The `EdgeType` point ids a delete of `dataset_ids` may remove from a
-    /// shared store: the retrieval texts of `edges` (the datasets' edge rows)
-    /// that no live edge row outside those datasets still produces.
+    /// shared store: the retrieval texts of `edges` (the datasets' edge rows
+    /// whose edge leaves the graph) that no live edge row outside those
+    /// datasets still produces.
     ///
     /// The dataset-scoped sibling of [`Self::edge_type_ids_to_delete`]. Python
     /// deletes the point of every deleted edge's text on this path
@@ -2439,11 +2445,8 @@ impl DeleteService {
             let (gn, vp) = ledger_node_counts(&unique_nodes);
             graph_nodes += gn;
             vector_points += vp;
-            let edge_type_ids = self
-                .edge_type_ids_unclaimed_outside(&dataset_ids, &shared_edges)
-                .await?;
-            // The edges that leave the graph, as `cleanup_dataset` selects
-            // them.
+            // The edges that leave the graph, and the `EdgeType` points they
+            // free, as `cleanup_dataset` selects them.
             let leaving = triplet_edges(
                 &shared_edges,
                 &removed_edges(
@@ -2453,6 +2456,9 @@ impl DeleteService {
                 ),
                 &unique_nodes,
             );
+            let edge_type_ids = self
+                .edge_type_ids_unclaimed_outside(&dataset_ids, &leaving)
+                .await?;
             if self.graph_db.is_some() {
                 graph_edges += self
                     .count_dataset_graph_edges(&targets.datasets_to_delete)
@@ -3065,6 +3071,13 @@ pub(crate) fn ledger_tenants<'a>(
 /// document. A delete removes such an edge only with an endpoint, never
 /// directly, and so never takes an edge another document still declares
 /// without a row of its own (SDK-1694 O6 review).
+///
+/// The price, a deliberate difference from Python's graph-provenance delete
+/// (SDK-1565): on a store holding such rows — nil-`data_id` rows,
+/// Python-written rows, Rust rows from before per-document ids — an edge only
+/// the deleted owner produced stays while both its endpoints do, until a later
+/// delete takes one of them. Removing it would risk an edge another document
+/// still states; leaving it is what every delete did before O6.
 pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
     !edge.data_id.is_nil()
         && tenants.iter().any(|tenant| {
@@ -3115,6 +3128,12 @@ pub(crate) fn removed_edges(
 /// semantic edge between two entities other documents keep goes with the last
 /// document that produced it. An edge with a deleted endpoint is gone with
 /// it already.
+///
+/// Only per-document rows ([`written_per_document`]) remove an edge here; an
+/// edge known only from older rows (nil `data_id`, Python-written, pre-O6)
+/// stays until an endpoint goes (SDK-1565). It relies on the trait's working
+/// default when a backend has no `delete_edge_triples` of its own, where
+/// Python's default raises.
 pub(crate) async fn delete_unowned_edges(
     graph_db: Option<&Arc<dyn GraphDBTrait>>,
     removed: &[GraphEdge],
