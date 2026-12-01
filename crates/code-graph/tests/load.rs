@@ -759,41 +759,113 @@ async fn the_sweep_leaves_other_repositories_alone() {
     assert!(other.1.is_subset(&edges));
 }
 
-/// A skipped load still records the snapshot under its owner, so a second
-/// owner (another dataset over the same graph) keeps the graph when the
-/// first owner is deleted.
-#[tokio::test]
-async fn a_skipped_load_still_claims_the_snapshot_for_its_owner() {
+/// A ledger over a fresh in-memory database, with one dataset per owner.
+async fn ledger_db(owners: &[CodeGraphOwner]) -> cognee_database::DatabaseConnection {
     let db = cognee_database::connect("sqlite::memory:").await.unwrap();
     cognee_database::initialize(&db).await.unwrap();
-    let user_id = Uuid::new_v4();
-    let owner = |dataset_id, data_id| CodeGraphOwner {
+    let mut datasets = HashSet::new();
+    for owner in owners {
+        if datasets.insert(owner.dataset_id) {
+            cognee_database::ops::datasets::create_dataset(
+                &db,
+                cognee_models::Dataset::new("code".into(), owner.user_id, None, owner.dataset_id),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    db
+}
+
+/// An owner of the code graph in `dataset_id`, under `pipeline_run_id`.
+fn owner_in(user_id: Uuid, dataset_id: Uuid, pipeline_run_id: Option<Uuid>) -> CodeGraphOwner {
+    CodeGraphOwner {
         tenant_id: None,
         user_id,
         dataset_id,
-        data_id,
-        pipeline_run_id: None,
-    };
-    let (first, second) = (
-        owner(Uuid::new_v4(), Uuid::new_v4()),
-        owner(Uuid::new_v4(), Uuid::new_v4()),
-    );
+        data_id: Uuid::new_v4(),
+        pipeline_run_id,
+    }
+}
+
+/// The ledger's node rows of `owner`: `slug -> pipeline_run_id`.
+async fn owned_nodes(
+    db: &cognee_database::DatabaseConnection,
+    owner: &CodeGraphOwner,
+) -> std::collections::BTreeMap<String, Option<Uuid>> {
+    cognee_database::ops::graph_storage::get_nodes_by_data(db, owner.data_id, owner.dataset_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.slug.to_string(), row.pipeline_run_id))
+        .collect()
+}
+
+/// The ledger's edge rows of `owner`: `(source, target, relationship) ->
+/// pipeline_run_id`.
+async fn owned_edges(
+    db: &cognee_database::DatabaseConnection,
+    owner: &CodeGraphOwner,
+) -> std::collections::BTreeMap<(String, String, String), Option<Uuid>> {
+    cognee_database::ops::graph_storage::get_edges_by_data(db, owner.data_id, owner.dataset_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                (
+                    row.source_node_id.to_string(),
+                    row.destination_node_id.to_string(),
+                    row.relationship_name.clone(),
+                ),
+                row.pipeline_run_id,
+            )
+        })
+        .collect()
+}
+
+/// Whether an edge is a structural one of the storage walk.
+fn is_structural(relationship: &str) -> bool {
+    matches!(relationship, "part_of" | "belongs_to_set")
+}
+
+/// A skipped load records nothing in the ledger, as Python's skip returns
+/// before any write (py: test_skipped_snapshot_short_circuits_downstream_tasks,
+/// test_an_unchanged_snapshot_streams_nothing_and_the_load_writes_nothing).
+/// A second owner over the same graph therefore claims none of it.
+#[tokio::test]
+async fn a_skipped_load_records_nothing_in_the_ledger() {
+    let user_id = Uuid::new_v4();
+    let first = owner_in(user_id, Uuid::new_v4(), Some(Uuid::new_v4()));
+    let second = owner_in(user_id, Uuid::new_v4(), Some(Uuid::new_v4()));
+    let db = ledger_db(&[first, second]).await;
+
+    let (_root, repo_path) = repo("snapshot:basic");
+    let graph = MockGraphDB::new();
     for owner in [first, second] {
-        cognee_database::ops::datasets::create_dataset(
-            &db,
-            cognee_models::Dataset::new("code".into(), user_id, None, owner.dataset_id),
+        load_code_graph(
+            &graph,
+            Some(&CodeGraphLedger { db: &db, owner }),
+            &config(),
+            &repo_path,
+            None,
+            None,
         )
         .await
         .unwrap();
     }
+    let first_nodes = owned_nodes(&db, &first).await;
+    assert!(!first_nodes.is_empty());
 
-    let (_root, repo_path) = repo("snapshot:basic");
-    let graph = MockGraphDB::new();
-    load_code_graph(
+    // The same owner again: skipped, nothing new.
+    let again = load_code_graph(
         &graph,
         Some(&CodeGraphLedger {
             db: &db,
-            owner: first,
+            owner: CodeGraphOwner {
+                pipeline_run_id: Some(Uuid::new_v4()),
+                ..first
+            },
         }),
         &config(),
         &repo_path,
@@ -802,50 +874,11 @@ async fn a_skipped_load_still_claims_the_snapshot_for_its_owner() {
     )
     .await
     .unwrap();
-    let skipped = load_code_graph(
-        &graph,
-        Some(&CodeGraphLedger {
-            db: &db,
-            owner: second,
-        }),
-        &config(),
-        &repo_path,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(skipped.skipped);
+    assert!(again.skipped);
+    assert_eq!(owned_nodes(&db, &first).await, first_nodes);
 
-    let (nodes, edges) = graph_shape(&graph).await;
-    let claimed: BTreeSet<String> = cognee_database::ops::graph_storage::get_nodes_by_data(
-        &db,
-        second.data_id,
-        second.dataset_id,
-    )
-    .await
-    .unwrap()
-    .iter()
-    .map(|row| row.slug.to_string())
-    .collect();
-    assert_eq!(claimed, nodes);
-    let claimed: EdgeKeySet = cognee_database::ops::graph_storage::get_edges_by_data(
-        &db,
-        second.data_id,
-        second.dataset_id,
-    )
-    .await
-    .unwrap()
-    .iter()
-    .map(|row| {
-        (
-            row.source_node_id.to_string(),
-            row.destination_node_id.to_string(),
-            row.relationship_name.clone(),
-        )
-    })
-    .collect();
-    assert_eq!(claimed, edges);
+    assert!(owned_nodes(&db, &second).await.is_empty());
+    assert!(owned_edges(&db, &second).await.is_empty());
 }
 
 #[tokio::test]
@@ -931,30 +964,141 @@ async fn the_ledger_records_every_node_and_edge_under_the_data_row() {
     assert_eq!(recorded, stored);
 }
 
-/// A second owner whose load finds every node already in the graph still
-/// records the whole snapshot, so deleting the first owner (what delete
-/// removes: the rows only it claims) leaves the graph the second one needs.
+/// A second owner whose load finds every fact node unchanged records only
+/// what it writes: the repository node (always rewritten), its node set and
+/// their structural edges, as Python's `add_code_graph_data_points` passes
+/// only `to_write` to `add_data_points` (py: test_delta_write_skips_unchanged_facts).
+/// The fact nodes and typed edges stay with the first owner, which alone
+/// claims them: node ownership goes to the first writer, as Python's
+/// `remember._store_repo` notes.
 #[tokio::test]
-async fn an_unchanged_load_claims_the_whole_snapshot_for_its_owner() {
-    let db = cognee_database::connect("sqlite::memory:").await.unwrap();
-    cognee_database::initialize(&db).await.unwrap();
+async fn an_unchanged_load_by_another_owner_records_only_what_it_writes() {
     let (user_id, dataset_id) = (Uuid::new_v4(), Uuid::new_v4());
-    cognee_database::ops::datasets::create_dataset(
-        &db,
-        cognee_models::Dataset::new("code".into(), user_id, None, dataset_id),
-    )
-    .await
-    .unwrap();
-    let owner = |data_id| CodeGraphOwner {
-        tenant_id: None,
-        user_id,
-        dataset_id,
-        data_id,
-        pipeline_run_id: None,
-    };
-    let (first, second) = (owner(Uuid::new_v4()), owner(Uuid::new_v4()));
+    let first = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let second = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let db = ledger_db(&[first, second]).await;
 
     let (_root, repo_path) = repo("snapshot:docs_and_flows");
+    let graph = MockGraphDB::new();
+    for owner in [first, second] {
+        // Tagged, so the second load is not skipped.
+        load_code_graph(
+            &graph,
+            Some(&CodeGraphLedger { db: &db, owner }),
+            &config(),
+            &repo_path,
+            Some(&tag()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let (nodes, edges) = graph.get_graph_data().await.unwrap();
+    let rewritten: BTreeSet<String> = nodes
+        .iter()
+        .filter(|(_, node)| {
+            matches!(
+                node.get("type").and_then(Value::as_str),
+                Some("CodeRepository" | "NodeSet")
+            )
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let repositories: BTreeSet<String> = nodes
+        .iter()
+        .filter(|(_, node)| node.get("type").and_then(Value::as_str) == Some("CodeRepository"))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let second_nodes: BTreeSet<String> = owned_nodes(&db, &second).await.into_keys().collect();
+    assert_eq!(second_nodes, rewritten);
+    let second_edges: EdgeKeySet = owned_edges(&db, &second).await.into_keys().collect();
+    let repository_edges: EdgeKeySet = edges
+        .iter()
+        .filter(|(source, _, _, _)| repositories.contains(source))
+        .map(|(source, target, relationship, _)| {
+            (source.clone(), target.clone(), relationship.clone())
+        })
+        .collect();
+    assert!(!repository_edges.is_empty());
+    assert_eq!(second_edges, repository_edges);
+
+    // What only the first owner claims: every node the second did not write,
+    // and every typed edge.
+    let only_first: BTreeSet<String> =
+        cognee_database::ops::graph_storage::get_unique_nodes_for_data(
+            &db,
+            first.data_id,
+            dataset_id,
+            ClaimantScope::SameDataset,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.slug.to_string())
+        .collect();
+    let all_nodes: BTreeSet<String> = nodes.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(
+        only_first,
+        all_nodes.difference(&rewritten).cloned().collect()
+    );
+}
+
+/// An unchanged reload by the same owner under a new run adds no ledger row
+/// and moves none to the new run: what it rewrites (the repository node and
+/// its node set) is already recorded, and an upsert keeps the run that
+/// created the row, so a rollback of the new run cannot take them.
+#[tokio::test]
+async fn an_unchanged_reload_writes_no_new_ledger_rows() {
+    let first = owner_in(Uuid::new_v4(), Uuid::new_v4(), Some(Uuid::new_v4()));
+    let reload = CodeGraphOwner {
+        pipeline_run_id: Some(Uuid::new_v4()),
+        ..first
+    };
+    let db = ledger_db(&[first]).await;
+
+    let (_root, repo_path) = repo("snapshot:docs_and_flows");
+    let graph = MockGraphDB::new();
+    for owner in [first, reload] {
+        load_code_graph(
+            &graph,
+            Some(&CodeGraphLedger { db: &db, owner }),
+            &config(),
+            &repo_path,
+            Some(&tag()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let nodes = owned_nodes(&db, &first).await;
+    let edges = owned_edges(&db, &first).await;
+    let (stored_nodes, stored_edges) = graph_shape(&graph).await;
+    assert_eq!(nodes.keys().cloned().collect::<BTreeSet<_>>(), stored_nodes);
+    assert_eq!(edges.keys().cloned().collect::<EdgeKeySet>(), stored_edges);
+    assert!(
+        nodes
+            .values()
+            .chain(edges.values())
+            .all(|run| *run == first.pipeline_run_id),
+        "a row moved to the reload's run"
+    );
+}
+
+/// Typed edges are recorded only when this load writes them, right after
+/// the write (py: test_every_written_batch_is_recorded_in_the_ledger,
+/// test_add_code_graph_edges_registers_edges_in_rollback_ledger); nodes only
+/// when written (new or changed `fact_hash`, plus the repository nodes).
+/// A second owner loading a changed snapshot therefore records exactly the
+/// delta.
+#[tokio::test]
+async fn a_changed_snapshot_records_only_the_new_typed_edges_and_written_nodes() {
+    let (user_id, dataset_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let second = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let db = ledger_db(&[first, second]).await;
+
+    let (_root, repo_path) = repo("snapshot:basic_v2");
     let graph = MockGraphDB::new();
     load_code_graph(
         &graph,
@@ -964,12 +1108,23 @@ async fn an_unchanged_load_claims_the_whole_snapshot_for_its_owner() {
         }),
         &config(),
         &repo_path,
-        Some(&tag()),
+        None,
         None,
     )
     .await
     .unwrap();
-    let reload = load_code_graph(
+    let (before_nodes, before_edges) = graph.get_graph_data().await.unwrap();
+    let before_hashes: std::collections::HashMap<String, Option<Value>> = before_nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), node.get("fact_hash").cloned()))
+        .collect();
+    let before_edges: EdgeKeySet = before_edges
+        .into_iter()
+        .map(|(source, target, relationship, _)| (source, target, relationship))
+        .collect();
+
+    switch_snapshot(&repo_path, "basic");
+    let load = load_code_graph(
         &graph,
         Some(&CodeGraphLedger {
             db: &db,
@@ -977,65 +1132,151 @@ async fn an_unchanged_load_claims_the_whole_snapshot_for_its_owner() {
         }),
         &config(),
         &repo_path,
-        Some(&tag()),
+        None,
         None,
     )
     .await
     .unwrap();
-    let delta = reload.delta.unwrap();
-    assert_eq!(delta["nodes_added"], json!(0));
-    assert_eq!(delta["edges_added"], json!(0));
+    let delta = load.delta.unwrap();
+    assert!(delta["edges_added"].as_u64().unwrap() > 0, "{delta:?}");
 
-    let (nodes, edges) = graph.get_graph_data().await.unwrap();
-    let second_nodes: BTreeSet<String> =
-        cognee_database::ops::graph_storage::get_nodes_by_data(&db, second.data_id, dataset_id)
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| row.slug.to_string())
-            .collect();
-    let stored: BTreeSet<String> = nodes.iter().map(|(id, _)| id.clone()).collect();
-    assert_eq!(second_nodes, stored);
-    let second_edges =
-        cognee_database::ops::graph_storage::get_edges_by_data(&db, second.data_id, dataset_id)
-            .await
-            .unwrap();
-    let second_edges: BTreeSet<(String, String, String)> = second_edges
-        .iter()
-        .map(|row| {
-            (
-                row.source_node_id.to_string(),
-                row.destination_node_id.to_string(),
-                row.relationship_name.clone(),
-            )
-        })
-        .collect();
-    let stored: BTreeSet<(String, String, String)> = edges
+    let (after_nodes, after_edges) = graph.get_graph_data().await.unwrap();
+    let new_typed: EdgeKeySet = after_edges
         .into_iter()
         .map(|(source, target, relationship, _)| (source, target, relationship))
+        .filter(|key| !is_structural(&key.2) && !before_edges.contains(key))
         .collect();
-    assert_eq!(second_edges, stored);
+    assert_eq!(
+        new_typed.len() as u64,
+        delta["edges_added"].as_u64().unwrap()
+    );
+    let second_edges: EdgeKeySet = owned_edges(&db, &second).await.into_keys().collect();
+    let second_typed: EdgeKeySet = second_edges
+        .iter()
+        .filter(|key| !is_structural(&key.2))
+        .cloned()
+        .collect();
+    assert_eq!(second_typed, new_typed);
 
-    for scope in [ClaimantScope::SameDataset, ClaimantScope::AnyDataset] {
-        let only_first = cognee_database::ops::graph_storage::get_unique_nodes_for_data(
-            &db,
-            first.data_id,
-            dataset_id,
-            scope,
-        )
-        .await
-        .unwrap();
-        assert!(only_first.is_empty(), "{only_first:?}");
-        let only_first = cognee_database::ops::graph_storage::get_unique_edges_for_data(
-            &db,
-            first.data_id,
-            dataset_id,
-            scope,
-        )
-        .await
-        .unwrap();
-        assert!(only_first.is_empty(), "{only_first:?}");
-    }
+    let written: BTreeSet<String> = after_nodes
+        .iter()
+        .filter(|(id, node)| {
+            node.get("type").and_then(Value::as_str) == Some("CodeRepository")
+                || before_hashes.get(id.as_str()) != Some(&node.get("fact_hash").cloned())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let second_nodes: BTreeSet<String> = owned_nodes(&db, &second).await.into_keys().collect();
+    assert_eq!(second_nodes, written);
+    assert!(second_nodes.len() < after_nodes.len());
+    // Every structural row is an edge of a written node.
+    assert!(
+        second_edges
+            .iter()
+            .filter(|key| is_structural(&key.2))
+            .all(|(source, _, _)| written.contains(source))
+    );
+}
+
+/// Structural edges an earlier failed load did not write are restored by
+/// the next load even for nodes it leaves unchanged (a Rust robustness step
+/// Python has no counterpart for). The restoring run writes them, so it
+/// records them, before the write, as it records the rest of its node write;
+/// the unchanged nodes themselves stay with the owner that wrote them.
+#[tokio::test]
+async fn restored_structural_edges_are_recorded_by_the_run_that_restores_them() {
+    let (user_id, dataset_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let first = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let second = owner_in(user_id, dataset_id, Some(Uuid::new_v4()));
+    let db = ledger_db(&[first, second]).await;
+
+    let (_root, repo_path) = repo("snapshot:basic");
+    let graph = MockGraphDB::new();
+    graph.set_add_edges_error("graph down");
+    load_code_graph(
+        &graph,
+        Some(&CodeGraphLedger {
+            db: &db,
+            owner: first,
+        }),
+        &config(),
+        &repo_path,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    graph.clear_add_edges_error();
+    let (_, no_edges) = graph_shape(&graph).await;
+    assert!(no_edges.is_empty());
+
+    load_code_graph(
+        &graph,
+        Some(&CodeGraphLedger {
+            db: &db,
+            owner: second,
+        }),
+        &config(),
+        &repo_path,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (nodes, edges) = graph.get_graph_data().await.unwrap();
+    let structural: EdgeKeySet = edges
+        .into_iter()
+        .map(|(source, target, relationship, _)| (source, target, relationship))
+        .filter(|key| is_structural(&key.2))
+        .collect();
+    assert!(!structural.is_empty());
+    let second_edges: EdgeKeySet = owned_edges(&db, &second).await.into_keys().collect();
+    assert!(structural.is_subset(&second_edges));
+    // Its node rows are the repository node only: every fact node was
+    // already written by the failed load.
+    let repositories: BTreeSet<String> = nodes
+        .iter()
+        .filter(|(_, node)| node.get("type").and_then(Value::as_str) == Some("CodeRepository"))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let second_nodes: BTreeSet<String> = owned_nodes(&db, &second).await.into_keys().collect();
+    assert_eq!(second_nodes, repositories);
+}
+
+/// Without a pipeline run the typed edges are not recorded, as Python's
+/// `add_code_graph_edges` ledgers only under a context with a
+/// `pipeline_run_id`; the node write still records its nodes and their
+/// structural edges, as Python's `add_data_points` does.
+#[tokio::test]
+async fn typed_edges_are_recorded_only_under_a_pipeline_run() {
+    let owner = owner_in(Uuid::new_v4(), Uuid::new_v4(), None);
+    let db = ledger_db(&[owner]).await;
+    let (_root, repo_path) = repo("snapshot:basic");
+    let graph = MockGraphDB::new();
+    load_code_graph(
+        &graph,
+        Some(&CodeGraphLedger { db: &db, owner }),
+        &config(),
+        &repo_path,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (stored_nodes, stored_edges) = graph_shape(&graph).await;
+    assert_eq!(
+        owned_nodes(&db, &owner)
+            .await
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        stored_nodes
+    );
+    let edges: EdgeKeySet = owned_edges(&db, &owner).await.into_keys().collect();
+    let structural: EdgeKeySet = stored_edges
+        .into_iter()
+        .filter(|key| is_structural(&key.2))
+        .collect();
+    assert_eq!(edges, structural);
 }
 
 /// The incremental load against Ladybug, whose nodes keep their properties

@@ -19,14 +19,42 @@
 //! looked up (`get_nodes`, `has_edges`), which decides the same writes
 //! without loading the rest of the graph.
 //!
-//! Every node and edge of the snapshot, written or left unchanged, is
-//! recorded in the relational provenance ledger (`node` / `edge` tables)
-//! under the owning `Data` row when a [`CodeGraphLedger`] is given, so
-//! deleting that row finds them, and deleting another row that also loaded
-//! them (an earlier owner of the same repository) leaves them in place. The
-//! inserts are idempotent upserts. The rows are written before the graph
-//! writes they describe, as cognify writes them, so a failed write can always
-//! be swept.
+//! What a load writes is recorded in the relational provenance ledger
+//! (`node` / `edge` tables) under the owning `Data` row when a
+//! [`CodeGraphLedger`] is given, as Python records it: the nodes the node
+//! write stores (new or changed facts and the repository nodes) and the
+//! structural edges of their storage walk, before the graph write (Python's
+//! `add_data_points`), so a failed write can always be swept; and the typed
+//! relations the graph did not have yet, right after they are written
+//! (Python's `add_code_graph_edges`), only under a pipeline run, as Python's
+//! guard requires. An unchanged node, an edge the graph already had and a
+//! skipped load record nothing. The inserts are idempotent upserts that keep
+//! the creating run's `pipeline_run_id`, so a failed run's rollback removes
+//! only what that run created.
+//!
+//! The typed-edge timing is deliberate Python parity, with two consequences.
+//! A crash between the edge write and its ledger write leaves typed edges
+//! that no rollback or delete can find. A load without a `pipeline_run_id`
+//! never records its typed edges, so deleting its owner leaves them.
+//!
+//! Known limitation, shared with Python: a node or edge belongs to the first
+//! owner that wrote it (`remember._store_repo` notes the same). If another
+//! dataset on the same graph store later loads the same repository, its load
+//! is skipped or finds everything unchanged and owns nothing, so deleting the
+//! repository from the first dataset removes the nodes the other relies on
+//! (`delete/tests/code_graph_shared_store.rs`). Python leaves the other
+//! dataset's stamps complete, so nothing rebuilds it. Rust adds one step: a
+//! data-item or dataset delete also marks for rebuild every other dataset
+//! whose rows name the same `repo_path`
+//! (`cognee_delete::code_repo_rebuild::datasets_naming_repo_paths`), so its
+//! next `cognify()` writes the graph again. A repository with the same name
+//! at another path still shares node ids and is not marked, and a memory-only
+//! forget marks no other dataset.
+//!
+//! The node write also restores structural edges an earlier load failed to
+//! write for nodes this snapshot leaves unchanged (Python has no such step).
+//! Restored edges, and the node sets they point to, are written by this run,
+//! so they are recorded with the rest of the node write.
 //!
 //! A re-added repository keeps its `Data` row (the manifest's pinned id), so
 //! a reload records its rows under the same owner as the load before it.
@@ -46,8 +74,9 @@
 //! nodes' own tags from the node write's pre-write read instead, as Python
 //! does, since the write replaces the tags of the nodes it rewrites.
 //!
-//! The sweep does not touch the ledger: a swept node's rows stay with their
-//! owner, as Python's do, and deleting that owner later deletes nothing more.
+//! The sweep does not touch the ledger: a swept node's rows stay with the
+//! owner that wrote it, as Python's do, so deleting that owner later also
+//! removes the node's vectors.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -518,24 +547,6 @@ pub async fn stored_repository_state(
     })
 }
 
-/// Record a snapshot's nodes and edges in the ledger without touching the
-/// graph: what a skipped load does for its owner, so the owner claims the
-/// graph it would have written (see [`load_code_graph`](crate::load_code_graph)).
-///
-/// # Errors
-///
-/// The ledger write failed.
-pub(crate) async fn record_snapshot_in_ledger(
-    ledger: &CodeGraphLedger<'_>,
-    data_points: &[CodeNode],
-    edges: &[CodeGraphEdge],
-) -> CodeGraphResult<()> {
-    let points: Vec<&CodeNode> = data_points.iter().collect();
-    let (nodes, mut structural) = storage_walk(&points)?;
-    structural.extend(edges.iter().map(typed_edge));
-    record_in_ledger(Some(ledger), &nodes, &structural).await
-}
-
 /// Store code nodes as a delta against the graph. Python's
 /// `add_code_graph_data_points`: graph-only (`graph_only=True`) when
 /// `vectors` is `None`, the default, which makes no embedding call.
@@ -650,12 +661,6 @@ async fn write_code_graph_data_points(
     // unchanged and does not rewrite them, so their edges are restored here.
     let all: Vec<&CodeNode> = data_points.iter().collect();
     let (all_nodes, all_edges) = storage_walk(&all)?;
-    // The ledger covers the whole snapshot, not only what is written: a node
-    // left unchanged still belongs to this owner, and without its row a
-    // delete of an earlier owner that wrote it would take it out of the graph.
-    if ledger.is_some() {
-        record_in_ledger(ledger, &all_nodes, &all_edges).await?;
-    }
     let missing_edges: Vec<EdgeData> = if all_edges.is_empty() {
         Vec::new()
     } else {
@@ -691,13 +696,45 @@ async fn write_code_graph_data_points(
         storage_walk(&to_write)?
     };
     let written_ids: HashSet<Uuid> = written.iter().map(|node| node.id).collect();
-    let node_rows: Vec<Value> = written
+    let written_nodes: Vec<WalkNode> = written
         .into_iter()
         .chain(all_nodes.into_iter().filter(|node| {
             node.class_name == "NodeSet"
                 && !written_ids.contains(&node.id)
                 && missing_targets.contains(node.id.to_string().as_str())
         }))
+        .collect();
+    // What this write stores: the written nodes' storage-walk edges, plus
+    // the restored edges they do not already cover.
+    let written_edge_keys: HashSet<EdgeKey> = written_edges
+        .iter()
+        .map(|(source, target, relationship, _)| {
+            (source.clone(), target.clone(), relationship.clone())
+        })
+        .collect();
+    let stored_edges: Vec<EdgeData> = written_edges
+        .into_iter()
+        .chain(
+            missing_edges
+                .iter()
+                .filter(|(source, target, relationship, _)| {
+                    !written_edge_keys.contains(&(
+                        source.clone(),
+                        target.clone(),
+                        relationship.clone(),
+                    ))
+                })
+                .cloned(),
+        )
+        .collect();
+    // The ledger records what this write stores, before it is stored, as
+    // Python's `add_data_points` does for `to_write`: the written nodes and
+    // their storage walk's edges, plus the restored edges (and their node
+    // sets), which this run writes too. An unchanged node is not recorded:
+    // it stays with the owner that wrote it.
+    record_in_ledger(ledger, &written_nodes, &stored_edges).await?;
+    let node_rows: Vec<Value> = written_nodes
+        .into_iter()
         .map(|node| node.properties)
         .collect();
     if !node_rows.is_empty() {
@@ -724,27 +761,8 @@ async fn write_code_graph_data_points(
                     && restored_sources.contains(point.id().to_string().as_str())
             }))
             .collect();
-        let mut index_edges = written_edges;
-        let written_edge_keys: HashSet<EdgeKey> = index_edges
-            .iter()
-            .map(|(source, target, relationship, _)| {
-                (source.clone(), target.clone(), relationship.clone())
-            })
-            .collect();
-        index_edges.extend(
-            missing_edges
-                .iter()
-                .filter(|(source, target, relationship, _)| {
-                    !written_edge_keys.contains(&(
-                        source.clone(),
-                        target.clone(),
-                        relationship.clone(),
-                    ))
-                })
-                .cloned(),
-        );
-        if !to_index.is_empty() || !index_edges.is_empty() {
-            index_code_graph_vectors(vectors, &to_index, &index_edges).await?;
+        if !to_index.is_empty() || !stored_edges.is_empty() {
+            index_code_graph_vectors(vectors, &to_index, &stored_edges).await?;
         }
     }
 
@@ -1387,9 +1405,6 @@ async fn write_edges_sweep_and_stamp(
         None => edges.iter().collect(),
     };
     let typed_edges: Vec<EdgeData> = writable.into_iter().map(typed_edge).collect();
-    // Every typed relation of the snapshot (of the member, for a member load)
-    // is this owner's, written now or already present (see the node write).
-    record_in_ledger(ledger, &[], &typed_edges).await?;
     let present: HashSet<EdgeKey> = if typed_edges.is_empty() {
         HashSet::new()
     } else {
@@ -1414,6 +1429,16 @@ async fn write_edges_sweep_and_stamp(
     );
     if !new_edges.is_empty() {
         graph.add_edges(&new_edges).await?;
+        // Only the edges just written, right after their write, and only
+        // under a pipeline run: deliberate parity with Python's
+        // `add_code_graph_edges`, which ledgers each batch after `add_edges`
+        // when the context has a run id. So a crash between the two writes
+        // leaves typed edges no rollback or delete can find, and a load
+        // without a run id never records them. An edge the graph already had
+        // stays with the owner that wrote it.
+        if let Some(ledger) = ledger.filter(|ledger| ledger.owner.pipeline_run_id.is_some()) {
+            record_in_ledger(Some(ledger), &[], &new_edges).await?;
+        }
     }
 
     // Insert-then-sweep: with the snapshot fully merged, remove what earlier
