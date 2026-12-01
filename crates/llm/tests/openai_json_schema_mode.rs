@@ -447,26 +447,24 @@ async fn remembers_the_demotion_per_schema() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_callers_share_one_probe() {
+async fn concurrent_callers_wait_for_one_succeeding_probe() {
     // Cognify extracts chunks concurrently through one shared adapter with one
     // shared schema. Without single-flighting the first probe, every task in the
-    // first wave reads "not yet tried" and walks its own ladder, so a refusing
-    // endpoint takes two rejections *per task* rather than two in total — and
-    // the per-schema claim in the docs would be false under the exact workload
-    // the feature is for.
+    // first wave reads "not yet tried" and sends its own probe at once.
     //
-    // The delay makes the race deterministic: it holds the first probe on the
-    // wire long enough that the other tasks are guaranteed to arrive while the
-    // reservation is held.
+    // With it, one task probes and the other five *wait* for its outcome, then
+    // send the rung it recorded (cognee-rs#510). They used to take the cascade
+    // instead, which fails outright on an endpoint that accepts `json_schema`
+    // and nothing else — see the LM Studio test at the bottom of this file.
     //
-    // The probe **succeeds** here rather than 501ing, which is what makes this a
-    // real test. Against a refusing endpoint, "one strict request" is also what
-    // six *serialised* calls would produce — the first records `Unsupported` and
-    // the rest skip — so the assertion would hold with no single-flighting at
-    // all. With a succeeding probe the three outcomes separate: six strict
-    // requests means no coordination (every task sent its own), one strict plus
-    // five cascade calls means the reservation held, and anything else means the
-    // tasks never actually overlapped.
+    // Request counts cannot tell the outcomes apart here, since every task ends
+    // up sending one strict request either way, so the test reads the timing
+    // the delay sets up: coordinated, the five follow-up requests go out only
+    // once the probe has answered (two delays end to end); uncoordinated, all
+    // six go out together (one delay); and six tasks that never overlapped at
+    // all take six delays. The upper bound only guards against that last,
+    // vacuous case, so it is far from the expected value.
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(500);
     let server = MockServer::start_async().await;
     let strict = server
         .mock_async(|when, then| {
@@ -476,7 +474,7 @@ async fn concurrent_callers_share_one_probe() {
                 .body_includes("\"strict\":true");
             then.status(200)
                 .header("content-type", "application/json")
-                .delay(std::time::Duration::from_millis(300))
+                .delay(DELAY)
                 .body(USABLE);
         })
         .await;
@@ -484,6 +482,7 @@ async fn concurrent_callers_share_one_probe() {
     let tools = tools_mock(&server, USABLE).await;
     let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::JsonSchema));
 
+    let started = std::time::Instant::now();
     let mut tasks = Vec::new();
     for _ in 0..6 {
         let llm = std::sync::Arc::clone(&llm);
@@ -499,38 +498,119 @@ async fn concurrent_callers_share_one_probe() {
             "every concurrent caller still gets an answer",
         );
     }
+    let elapsed = started.elapsed();
 
     assert_eq!(
         strict.calls_async().await,
-        1,
-        "exactly one task probes; six would mean no single-flighting",
+        6,
+        "the probe and, once it succeeded, every waiting task use constrained decoding",
     );
     assert_eq!(
         non_strict.calls_async().await,
         0,
-        "the probe succeeded, so the ladder never advanced",
+        "the ladder never advanced"
     );
     assert_eq!(
         tools.calls_async().await,
-        5,
-        "the rest of the first wave uses the cascade — this is the documented \
-         cost of reserving the probe, and it is paid once",
+        0,
+        "no task falls back to the cascade while a probe is in flight",
+    );
+    assert!(
+        elapsed >= DELAY * 2,
+        "the other tasks sent only after the probe answered; {elapsed:?} means they \
+         did not wait for it",
+    );
+    assert!(
+        elapsed < DELAY * 5,
+        "{elapsed:?} looks like the tasks ran one after another, so this run did not \
+         exercise concurrency at all",
     );
 
-    // Once the probe has landed, the answer is in the memo and every later call
-    // gets constrained decoding without coordinating.
+    // Once the probe has landed, the answer is in the memo and a later call
+    // sends strict straight away, without coordinating or waiting.
+    let later = std::time::Instant::now();
     llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
         .await
         .unwrap();
     assert_eq!(
         strict.calls_async().await,
-        2,
-        "a later call sends strict directly",
+        7,
+        "a later call sends strict directly"
     );
     assert_eq!(
         tools.calls_async().await,
-        5,
+        0,
         "and does not touch the cascade"
+    );
+    assert!(
+        later.elapsed() < DELAY * 2,
+        "a settled schema needs no reservation, so nothing to wait behind",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_callers_spare_a_refusing_endpoint_a_burst() {
+    // The other half of single-flighting, and the reason it exists: a refusing
+    // endpoint takes the probe's two rejections (strict, then non-strict) once,
+    // not two per task. The waiting tasks wake to `Unsupported` and go straight
+    // to the cascade without sending a constrained request of their own.
+    //
+    // The delay on the refusals holds the probe on the wire long enough that
+    // every other task arrives during it; without coordination each of them
+    // would read "not yet tried" and walk its own ladder, six strict and six
+    // non-strict requests in all. (Six *serial* calls would also produce one
+    // of each — `concurrent_callers_wait_for_one_succeeding_probe` is the test
+    // that proves the tasks overlap.)
+    let server = MockServer::start_async().await;
+    let refusal = |then: httpmock::Then| {
+        then.status(501)
+            .header("content-type", "application/json")
+            .delay(std::time::Duration::from_millis(300))
+            .body(r#"{"error":"Error making prediction"}"#);
+    };
+    let strict = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes("\"strict\":true");
+            refusal(then);
+        })
+        .await;
+    let non_strict = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_excludes("\"strict\":true");
+            refusal(then);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::JsonSchema));
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let llm = std::sync::Arc::clone(&llm);
+        tasks.push(tokio::spawn(async move {
+            llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+                .await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().unwrap(), json!({"foo": "bar"}));
+    }
+
+    assert_eq!(strict.calls_async().await, 1, "one strict probe in total");
+    assert_eq!(
+        non_strict.calls_async().await,
+        1,
+        "one non-strict probe in total"
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        6,
+        "every task is answered by the cascade"
     );
 }
 
@@ -574,7 +654,8 @@ async fn a_refusal_is_not_an_empty_answer_and_does_not_demote() {
     assert_eq!(
         strict.calls_async().await,
         2,
-        "the memo was left alone, so the next call still asks for strict",
+        "a refusal never demotes: it arrives as a 2xx, which records the shape as \
+         accepted, so the next call asks for strict directly",
     );
 }
 
@@ -589,7 +670,8 @@ async fn a_settled_schema_that_starts_being_refused_coordinates_its_second_rung(
     // until a request comes back refused. What the per-rung reservation buys is
     // that the burst is not then *doubled* on the way down the ladder — the
     // demotion moves the level into a discovering state, and from there exactly
-    // one caller continues while the rest fall through to the cascade.
+    // one caller continues down the ladder while the rest wait for it, then take
+    // the cascade once it records `Unsupported`.
     let server = MockServer::start_async().await;
     let accepting = strict_mock(&server, 200, USABLE).await;
     let tools = tools_mock(&server, USABLE).await;
@@ -772,3 +854,411 @@ async fn a_non_shape_error_does_not_demote() {
         "each call fell through to the cascade"
     );
 }
+
+/// GitHub #510: an endpoint that accepts `response_format: json_schema` but
+/// refuses every cascade shape (LM Studio). Forced `tool_choice` is a 400,
+/// `functions` answers 200 with no call, and `json_object` is a 400 naming the
+/// only two formats it takes.
+///
+/// While the first call for a schema holds the probe reservation, a concurrent
+/// call for the same schema gets `RungDecision::Deferred` and goes straight to
+/// the cascade — which cannot succeed here — so it fails even though the probe
+/// itself succeeds. Expected: the deferred call ends up using `json_schema`
+/// once the probe shows that it works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_deferred_during_a_successful_probe_does_not_fail_on_a_json_schema_only_endpoint() {
+    let server = MockServer::start_async().await;
+    // The probe succeeds, but slowly, so the second call is guaranteed to
+    // arrive while the reservation is held.
+    let strict = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"")
+                .body_includes("\"strict\":true");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(USABLE);
+        })
+        .await;
+    let non_strict = non_strict_mock(&server, 200, USABLE).await;
+    // LM Studio's answers to the three cascade shapes, as recorded in #510.
+    let tools = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"tools\"")
+                .body_excludes("\"json_schema\"");
+            then.status(400)
+                .header("content-type", "application/json")
+                .body(r#"{"error":"Invalid tool_choice type: 'object'"}"#);
+        })
+        .await;
+    let functions = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"functions\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+                        "choices":[{"index":0,"message":{"role":"assistant","content":""},
+                        "finish_reason":"stop"}]}"#,
+                );
+        })
+        .await;
+    let json_object = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("json_object");
+            then.status(400)
+                .header("content-type", "application/json")
+                .body(r#"{"error":"'response_format.type' must be 'json_schema' or 'text'"}"#);
+        })
+        .await;
+
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::Auto));
+    let mut tasks = Vec::new();
+    for i in 0..2 {
+        let llm = std::sync::Arc::clone(&llm);
+        tasks.push(tokio::spawn(async move {
+            // Stagger the second call so it is unambiguously the deferred one.
+            tokio::time::sleep(std::time::Duration::from_millis(50 * i)).await;
+            llm.create_structured_output_raw("input text", "system prompt", &schema(), None)
+                .await
+        }));
+    }
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.unwrap());
+    }
+
+    let wire = format!(
+        "strict={} non_strict={} tools={} functions={} json_object={}",
+        strict.calls_async().await,
+        non_strict.calls_async().await,
+        tools.calls_async().await,
+        functions.calls_async().await,
+        json_object.calls_async().await,
+    );
+    eprintln!("#510 wire counts: {wire}");
+    for (i, result) in results.iter().enumerate() {
+        eprintln!("#510 call {i}: {result:?}");
+    }
+
+    assert!(
+        results[0].is_ok(),
+        "the probing call succeeds: {:?} ({wire})",
+        results[0]
+    );
+    assert!(
+        results[1].is_ok(),
+        "the call deferred during the probe must not fail on a json_schema-only \
+         endpoint: {:?} ({wire})",
+        results[1],
+    );
+    assert_eq!(
+        json_object.calls_async().await,
+        0,
+        "nothing should reach the cascade once the probe has shown json_schema works ({wire})",
+    );
+}
+
+/// Matches a constrained request carrying the corrective instruction, i.e. a
+/// re-ask rather than a first ask.
+const CORRECTIVE: &str = "Your previous response";
+
+/// A constrained answer cut off at the output budget.
+const TRUNCATED: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant","content":"{\"foo\": \"b"},
+      "finish_reason":"length"}],
+    "usage":{"prompt_tokens":1,"completion_tokens":100,"total_tokens":101}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_truncated_probe_releases_its_waiters_before_its_second_generation() {
+    // The probe's first answer is a 2xx, so the shape is accepted — but it is
+    // truncated, and the owner re-asks with a raised budget. Discovery ended
+    // with the first answer, so the waiter must be released then, not after the
+    // owner's second generation (which on a local model is minutes).
+    //
+    // Owner and waiter send different text, so the mocks can answer them
+    // differently. The ordering assertion carries the test: released at the
+    // first answer, the waiter's own (instant) request finishes long before the
+    // owner's slow second generation; released only when the owner leaves the
+    // mode, it would finish after it.
+    let server = MockServer::start_async().await;
+    let _owner_first = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_excludes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(400))
+                .body(TRUNCATED);
+        })
+        .await;
+    let _owner_reask = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes(CORRECTIVE);
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(600))
+                .body(USABLE);
+        })
+        .await;
+    let waiter_mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(USABLE);
+        })
+        .await;
+    let llm = std::sync::Arc::new(
+        adapter(&server, StructuredOutputMode::Auto).with_structured_output_retries(3),
+    );
+    // No caller budget, so the owner's truncation may raise it.
+    let no_cap = || {
+        Some(cognee_llm::GenerationOptions {
+            max_tokens: None,
+            ..Default::default()
+        })
+    };
+
+    let owner = {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            let r = llm
+                .create_structured_output_raw("owner text", "system prompt", &schema(), no_cap())
+                .await;
+            (r, std::time::Instant::now())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let waiter = {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            let r = llm
+                .create_structured_output_raw("waiter text", "system prompt", &schema(), no_cap())
+                .await;
+            (r, std::time::Instant::now())
+        })
+    };
+    let (owner_result, owner_done) = owner.await.unwrap();
+    let (waiter_result, waiter_done) = waiter.await.unwrap();
+    assert_eq!(owner_result.unwrap(), json!({"foo": "bar"}));
+    assert_eq!(waiter_result.unwrap(), json!({"foo": "bar"}));
+    assert_eq!(
+        waiter_mock.calls_async().await,
+        1,
+        "the waiter used json_schema"
+    );
+    assert!(
+        waiter_done < owner_done,
+        "the waiter must be released by the probe's first (truncated) answer, not \
+         wait out the owner's second generation",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_deferral_takes_the_cascade_instead_of_queueing_again() {
+    // A probe that ends with nothing recorded — here an unrelated 400, which is
+    // no evidence about the shape — hands the reservation to one waiting call.
+    // The other waiter must not queue behind that one as well (a wave of calls
+    // would become a chain of serial generations); it takes the cascade.
+    let server = MockServer::start_async().await;
+    let _owner_probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes("\"json_schema\"");
+            then.status(400)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(r#"{"error":"context_length_exceeded"}"#);
+        })
+        .await;
+    let waiter_probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::Auto));
+
+    let call = |text: &'static str| {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            llm.create_structured_output_raw(text, "system prompt", &schema(), None)
+                .await
+        })
+    };
+    let owner = call("owner text");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let waiters = [call("waiter text"), call("waiter text")];
+    owner
+        .await
+        .unwrap()
+        .expect("the owner falls back to the cascade");
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), json!({"foo": "bar"}));
+    }
+    assert_eq!(
+        waiter_probe.calls_async().await,
+        1,
+        "exactly one waiter inherits the reservation and probes",
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        2,
+        "the owner and the other waiter (on its second deferral) use the cascade",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiter_gives_up_at_its_own_deadline() {
+    // The wait counts against the waiting call's own budget. The owner here has
+    // no deadline and a slow probe; the waiter (a clone, so it shares the memo)
+    // has a short one, and must fail with a timeout at it rather than wait out
+    // the probe — and must not have sent anything.
+    let server = MockServer::start_async().await;
+    let strict = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(2000))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let owner_llm = adapter(&server, StructuredOutputMode::Auto);
+    let waiter_llm = owner_llm
+        .clone()
+        .with_request_deadline(Some(std::time::Duration::from_millis(300)));
+
+    let owner = tokio::spawn(async move {
+        owner_llm
+            .create_structured_output_raw("input text", "system prompt", &schema(), None)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let error = waiter_llm
+        .create_structured_output_raw("input text", "system prompt", &schema(), None)
+        .await
+        .expect_err("the waiter's budget runs out during the wait");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1500),
+        "it gave up at its deadline, not when the probe ended ({:?})",
+        started.elapsed(),
+    );
+    assert!(
+        matches!(error, cognee_llm::LlmError::Timeout(_)),
+        "a timeout, naming the budget: {error:?}",
+    );
+    owner.await.unwrap().unwrap();
+    assert_eq!(
+        strict.calls_async().await,
+        1,
+        "only the owner's probe was sent"
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        0,
+        "the waiter sent nothing at all"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_probe_answer_still_releases_every_waiter_onto_json_schema() {
+    // The probe's answer is a 2xx the model fumbled (not JSON). The endpoint
+    // accepted the shape all the same, so it must be recorded as accepted
+    // before the answer is judged: otherwise the probe ends with nothing
+    // established, one waiter inherits the reservation, and every other waiter
+    // — already past its one wait — takes the cascade. On an endpoint that
+    // refuses the cascade (LM Studio) that is the #510 failure all over again.
+    let server = MockServer::start_async().await;
+    let _probe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("owner text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(300))
+                .body(NOT_JSON_ANSWER);
+        })
+        .await;
+    let waiters_json_schema = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/chat/completions")
+                .body_includes("waiter text")
+                .body_includes("\"json_schema\"");
+            then.status(200)
+                .header("content-type", "application/json")
+                .delay(std::time::Duration::from_millis(100))
+                .body(USABLE);
+        })
+        .await;
+    let tools = tools_mock(&server, USABLE).await;
+    let llm = std::sync::Arc::new(adapter(&server, StructuredOutputMode::Auto));
+
+    let call = |text: &'static str| {
+        let llm = std::sync::Arc::clone(&llm);
+        tokio::spawn(async move {
+            llm.create_structured_output_raw(text, "system prompt", &schema(), None)
+                .await
+        })
+    };
+    let owner = call("owner text");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let waiters: Vec<_> = (0..3).map(|_| call("waiter text")).collect();
+    owner
+        .await
+        .unwrap()
+        .expect("the owner's fumble falls back to the (working) cascade");
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), json!({"foo": "bar"}));
+    }
+    assert_eq!(
+        waiters_json_schema.calls_async().await,
+        3,
+        "every waiter was released onto json_schema by the fumbled-but-accepted probe",
+    );
+    assert_eq!(
+        tools.calls_async().await,
+        1,
+        "only the owner, whose own answer was unusable, used the cascade",
+    );
+}
+
+/// A constrained answer that is not JSON — the model fumbled a generation the
+/// endpoint accepted.
+const NOT_JSON_ANSWER: &str = r#"{"id":"x","object":"chat.completion","created":1,"model":"m",
+    "choices":[{"index":0,"message":{"role":"assistant",
+        "content":"Sure! Here is the object: {\"foo\": "},
+      "finish_reason":"stop"}]}"#;
