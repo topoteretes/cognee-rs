@@ -825,6 +825,40 @@ pub async fn get_cognify_completed_data_ids(
     dataset_id: Uuid,
     data_ids: &[Uuid],
 ) -> Result<BTreeSet<Uuid>, DatabaseError> {
+    read_pipeline_completed_data_ids(db, dataset_id, data_ids, COGNIFY_PIPELINE_STATUS_KEY).await
+}
+
+/// The subset of `data_ids` marked complete for `dataset_id` under the named
+/// pipeline's `pipeline_status` entry (e.g. `indexing_pipeline`): the reader
+/// of [`mark_pipeline_status_complete`], as
+/// [`get_cognify_completed_data_ids`] is of the cognify marker.
+#[instrument(
+    name = "cognee.db.relational.data.get_pipeline_completed_data_ids",
+    level = "info",
+    skip_all,
+    fields(
+        cognee.db.system = tracing::field::Empty,
+        cognee.db.row_count = tracing::field::Empty,
+        cognee.pipeline.name = pipeline_name,
+    ),
+    err,
+)]
+pub async fn get_pipeline_completed_data_ids(
+    db: &DatabaseConnection,
+    dataset_id: Uuid,
+    data_ids: &[Uuid],
+    pipeline_name: &str,
+) -> Result<BTreeSet<Uuid>, DatabaseError> {
+    read_pipeline_completed_data_ids(db, dataset_id, data_ids, pipeline_name).await
+}
+
+/// The body of both readers, recording on the caller's span.
+async fn read_pipeline_completed_data_ids(
+    db: &DatabaseConnection,
+    dataset_id: Uuid,
+    data_ids: &[Uuid],
+    pipeline_name: &str,
+) -> Result<BTreeSet<Uuid>, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let mut completed = BTreeSet::new();
     if data_ids.is_empty() {
@@ -853,7 +887,7 @@ pub async fn get_cognify_completed_data_ids(
             let parsed: serde_json::Value = serde_json::from_str(status_json)
                 .unwrap_or(serde_json::Value::Object(Default::default()));
             let marked = parsed
-                .get(COGNIFY_PIPELINE_STATUS_KEY)
+                .get(pipeline_name)
                 .map(|inner| {
                     dataset_keys.iter().any(|key| {
                         inner.get(key).and_then(serde_json::Value::as_str)
