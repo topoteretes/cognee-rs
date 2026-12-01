@@ -115,6 +115,7 @@ impl PipelineWatcher for ScopedRunWatcher {
                 status: core_to_db_status(&run.status),
                 run_info,
                 user_id: run.user_id,
+                parent_operation_id: None,
             })
             .await;
 
@@ -155,6 +156,7 @@ impl PipelineWatcher for ScopedRunWatcher {
                 status: DbStatus::Completed,
                 run_info,
                 user_id: run.user_id,
+                parent_operation_id: None,
             })
             .await;
 
@@ -201,6 +203,7 @@ impl PipelineWatcher for ScopedRunWatcher {
                 status: DbStatus::Errored,
                 run_info,
                 user_id: run.user_id,
+                parent_operation_id: None,
             })
             .await;
 

@@ -238,6 +238,9 @@ cognee-graph = { path = "../graph", features = ["testing"] }
 cognee-vector = { path = "../vector", features = ["testing"] }
 cognee-session = { path = "../session", features = ["fs"] }
 cognee-database = { path = "../database", features = ["sqlite"] }
+# Reads `pipeline_runs.parent_operation_id`, which the repository's read
+# model does not carry, in the improve memify-run tests.
+sea-orm = { version = "1.1", default-features = false }
 mockito = "1"
 # Decodes built Postgres URLs in config tests exactly as sqlx does.
 percent-encoding = "2"

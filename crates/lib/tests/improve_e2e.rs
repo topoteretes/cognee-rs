@@ -31,6 +31,8 @@ use cognee_core::DatasetLocks;
 use cognee_database::{
     DatabaseConnection, IngestDb, RelationalDb, StampedRun, connect, initialize,
 };
+// A `pipeline_runs` row's status as the table stores it.
+use cognee_database::entities::pipeline_run::PipelineRunStatus as RowStatus;
 use cognee_embedding::MockEmbeddingEngine;
 use cognee_graph::{GraphDBTrait, MockGraphDB};
 use cognee_ingestion::AddPipeline;
@@ -1724,6 +1726,326 @@ async fn an_improve_that_wrote_invalidates_the_index_and_a_host_row_does_not() {
         stage(&run(None).await.unwrap(), "global_context_index").status,
         StageStatus::Completed,
         "another improve is a change"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The `memify_pipeline` run each memify-backed stage records (SDK-1694 F6).
+// ---------------------------------------------------------------------------
+
+/// Each memify-backed stage that completes records one `memify_pipeline`
+/// run — a `STARTED` row, then a `COMPLETED` one — under the
+/// `pipeline_run_id` its `run` reports, on the run's dataset, as the
+/// triggering user (Python `run_memify_tasks` → `run_tasks`). The terminal
+/// rows name the improve operation as their parent, so leaving the operation
+/// out of the change check leaves out exactly those runs.
+#[tokio::test]
+async fn memify_stages_record_the_run_they_report() {
+    use cognee::api::improve::MEMIFY_PIPELINE_NAME;
+    use cognee_database::{PipelineRunStatus, RelationalDb};
+    let h = make_harness().await;
+    let config = CognifyConfig::default();
+    let session_id = "memify_rows_session";
+    let mut p = params(
+        &h,
+        &config,
+        "ds_memify_rows",
+        Some(vec![session_id.to_string()]),
+        schema_llm(false),
+    );
+    let owner = p.owner_id;
+    let dataset_id = create_dataset(&h, "ds_memify_rows", owner).await;
+    p.dataset_id = Some(dataset_id);
+    p.build_global_context_index = Some(true);
+    seed_qa(&h, owner, session_id).await;
+    h.session_manager
+        .add_agent_trace_step(
+            &owner.to_string(),
+            Some(session_id),
+            "search",
+            "success",
+            "",
+            "",
+            serde_json::json!({}),
+            None,
+            "",
+            false,
+        )
+        .await
+        .unwrap();
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let r = improve(p).await.unwrap();
+
+    let runs = Arc::clone(&h.db).pipeline_runs();
+    let rows = runs.list_recent(Some(dataset_id), 1000).await.unwrap();
+    let memify_stages = [
+        "feedback_weights",
+        "persist_session_qa",
+        "persist_agent_traces",
+        "global_context_index",
+    ];
+    for name in memify_stages {
+        let s = stage(&r, name);
+        assert_eq!(s.status, StageStatus::Completed, "{s:?}");
+        let run = s
+            .run
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} has no run"));
+        let latest = runs
+            .get_pipeline_run(run.pipeline_run_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name}'s run id names no row"));
+        assert_eq!(latest.pipeline_name, MEMIFY_PIPELINE_NAME, "{name}");
+        assert_eq!(latest.status, PipelineRunStatus::Completed, "{name}");
+        assert_eq!(latest.dataset_id, Some(dataset_id), "{name}");
+        assert_eq!(latest.user_id, Some(owner), "{name}");
+        let statuses: Vec<PipelineRunStatus> = rows
+            .iter()
+            .filter(|row| row.pipeline_run_id == run.pipeline_run_id)
+            .map(|row| row.status.clone())
+            .collect();
+        assert_eq!(statuses.len(), 2, "{name}: {statuses:?}");
+        assert!(
+            statuses.contains(&PipelineRunStatus::Started)
+                && statuses.contains(&PipelineRunStatus::Completed),
+            "{name}: {statuses:?}"
+        );
+        // Only the terminal row names the improve operation as its parent.
+        let parents: Vec<_> = run_rows(&h, run.pipeline_run_id)
+            .await
+            .into_iter()
+            .map(|(status, parent)| (status, parent.is_some()))
+            .collect();
+        assert_eq!(
+            parents,
+            [(RowStatus::Started, false), (RowStatus::Completed, true)],
+            "{name}"
+        );
+    }
+    // The stages that run no memify pipeline in Python record none.
+    let memify_rows = rows
+        .iter()
+        .filter(|row| row.pipeline_name == MEMIFY_PIPELINE_NAME)
+        .count();
+    assert_eq!(memify_rows, 2 * memify_stages.len());
+
+    // The improve operation row carries the parent id the memify runs name.
+    let operation = runs
+        .get_pipeline_run_by_dataset(dataset_id, IMPROVE_WRITE_PIPELINE_NAME)
+        .await
+        .unwrap()
+        .expect("the run records its improve operation");
+    let all = runs
+        .count_runs_created_after(before, Some(dataset_id), &[], &[])
+        .await
+        .unwrap();
+    let without_operation = runs
+        .count_runs_created_after(before, Some(dataset_id), &[], &[operation.pipeline_run_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        all - without_operation,
+        u64::try_from(memify_rows + 1).unwrap(),
+        "the operation's own row and every memify row it started"
+    );
+    for name in memify_stages {
+        let run_id = stage(&r, name).run.as_ref().unwrap().pipeline_run_id;
+        let terminal_parent = run_rows(&h, run_id).await.last().unwrap().1;
+        assert_eq!(terminal_parent, Some(operation.pipeline_run_id), "{name}");
+    }
+}
+
+/// `(status, parent_operation_id)` of every row of `run_id`, the `STARTED`
+/// row first (two rows may share a timestamp). The repository's read model
+/// does not carry the parent, so this reads the table.
+async fn run_rows(h: &Harness, run_id: Uuid) -> Vec<(RowStatus, Option<Uuid>)> {
+    use cognee_database::entities::pipeline_run;
+    use cognee_database::uuid_hex;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let mut rows: Vec<_> = pipeline_run::Entity::find()
+        .filter(pipeline_run::Column::PipelineRunId.eq(uuid_hex::to_hex(run_id)))
+        .all(&*h.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let parent = uuid_hex::from_hex_opt(row.parent_operation_id.as_deref()).unwrap();
+            (row.status, parent)
+        })
+        .collect();
+    rows.sort_by_key(|(status, _)| *status != RowStatus::Started);
+    rows
+}
+
+/// A dataset the run creates mid-run (judgement call 3 of F6):
+/// `feedback_weights` runs before anything creates it, so it records no
+/// memify run and reports `run: null`; `persist_session_qa` creates it and
+/// records both rows of its run once it exists, under the run id it reports.
+/// The `STARTED` row names no parent and the `COMPLETED` row names the
+/// improve operation (Python `run_tasks.py:379-389, 404-430`).
+#[tokio::test]
+async fn a_memify_run_on_a_dataset_created_mid_run_records_both_rows() {
+    use cognee::api::improve::MEMIFY_PIPELINE_NAME;
+    use cognee_database::RelationalDb;
+    let h = make_harness().await;
+    let config = CognifyConfig::default();
+    let session_id = "memify_late_session";
+    let p = params(
+        &h,
+        &config,
+        "ds_memify_late",
+        Some(vec![session_id.to_string()]),
+        schema_llm(false),
+    );
+    let owner = p.owner_id;
+    seed_qa(&h, owner, session_id).await;
+    assert!(
+        IngestDb::get_dataset_by_name_in_tenant(&*h.db, "ds_memify_late", owner, None)
+            .await
+            .unwrap()
+            .is_none(),
+        "the dataset does not exist before the run"
+    );
+    let r = improve(p).await.unwrap();
+
+    let dataset_id = IngestDb::get_dataset_by_name_in_tenant(&*h.db, "ds_memify_late", owner, None)
+        .await
+        .unwrap()
+        .expect("persist_session_qa created the dataset")
+        .id;
+    let feedback = stage(&r, "feedback_weights");
+    assert_eq!(feedback.status, StageStatus::Completed, "{feedback:?}");
+    assert!(feedback.run.is_none(), "no dataset, no run: {feedback:?}");
+
+    let persist = stage(&r, "persist_session_qa");
+    assert_eq!(persist.status, StageStatus::Completed, "{persist:?}");
+    let run = persist
+        .run
+        .as_ref()
+        .expect("persist_session_qa reports its run");
+    assert_eq!(run.dataset_id, dataset_id);
+
+    let runs = Arc::clone(&h.db).pipeline_runs();
+    let operation = runs
+        .get_pipeline_run_by_dataset(dataset_id, IMPROVE_WRITE_PIPELINE_NAME)
+        .await
+        .unwrap()
+        .expect("the run records its improve operation")
+        .pipeline_run_id;
+    assert_eq!(
+        run_rows(&h, run.pipeline_run_id).await,
+        [
+            (RowStatus::Started, None),
+            (RowStatus::Completed, Some(operation)),
+        ]
+    );
+    let latest = runs
+        .get_pipeline_run(run.pipeline_run_id)
+        .await
+        .unwrap()
+        .expect("the run id names rows");
+    assert_eq!(latest.pipeline_name, MEMIFY_PIPELINE_NAME);
+    assert_eq!(latest.dataset_id, Some(dataset_id));
+
+    // The only memify rows anywhere are persist_session_qa's two:
+    // feedback_weights wrote none, on any dataset.
+    let memify_rows = runs
+        .list_recent(None, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.pipeline_name == MEMIFY_PIPELINE_NAME)
+        .count();
+    assert_eq!(memify_rows, 2);
+}
+
+/// A memify-backed stage that errors closes its run as `ERRORED`, with the
+/// error, and reports no `run` (Python `log_pipeline_run_error`).
+#[tokio::test]
+async fn an_errored_memify_stage_records_an_errored_run() {
+    use cognee::api::improve::MEMIFY_PIPELINE_NAME;
+    use cognee_database::{PipelineRunStatus, RelationalDb};
+    let h = make_harness().await;
+    let config = CognifyConfig::default();
+    let owner = Uuid::new_v4();
+    let dataset_id = create_dataset(&h, "ds_memify_errored", owner).await;
+    seed_document(&h, dataset_id, owner, "Alice").await;
+    h.vector_db.set_index_error("boom");
+    let mut p = params(&h, &config, "ds_memify_errored", None, mock_llm());
+    p.owner_id = owner;
+    p.build_global_context_index = Some(true);
+    let r = improve(p).await.unwrap();
+    let gci = stage(&r, "global_context_index");
+    assert_eq!(gci.status, StageStatus::Errored, "{gci:?}");
+    assert!(gci.run.is_none());
+
+    let rows = Arc::clone(&h.db)
+        .pipeline_runs()
+        .list_recent(Some(dataset_id), 100)
+        .await
+        .unwrap();
+    let memify: Vec<_> = rows
+        .iter()
+        .filter(|row| row.pipeline_name == MEMIFY_PIPELINE_NAME)
+        .collect();
+    assert_eq!(memify.len(), 2, "{memify:?}");
+    let errored = memify
+        .iter()
+        .find(|row| row.status == PipelineRunStatus::Errored)
+        .expect("an ERRORED row");
+    let error = errored.run_info.as_ref().unwrap()["error"]
+        .as_str()
+        .unwrap();
+    assert!(error.contains("global context index failed"), "{error}");
+}
+
+/// Python's rerun rule for `global_context_index`: its change check counts
+/// every run since the stamp except the stamped operation's own runs. An
+/// improve without sessions runs no other memify stage, so a rerun reports
+/// `already_completed` though the index build itself recorded a run; an
+/// improve with `session_ids` runs `feedback_weights`, whose run (a later
+/// operation's) counts, so the rerun rebuilds, as in Python
+/// (`GlobalContextIndexStage.run`, `watermarks.py:128-143`).
+#[tokio::test]
+async fn global_context_index_reruns_after_sessions_and_not_without() {
+    let h = make_harness().await;
+    let config = CognifyConfig::default();
+    let owner = Uuid::new_v4();
+    create_dataset(&h, "ds_gci_rerun", owner).await;
+    let run = |sessions: Option<Vec<String>>| {
+        let mut p = params(&h, &config, "ds_gci_rerun", sessions, mock_llm());
+        p.owner_id = owner;
+        p.build_global_context_index = Some(true);
+        improve(p)
+    };
+    let gci = |r: &ImproveResult| stage(r, "global_context_index").status;
+    let sessions = || Some(vec!["gci_rerun_session".to_string()]);
+
+    assert_eq!(gci(&run(None).await.unwrap()), StageStatus::Completed);
+    assert_eq!(
+        gci(&run(None).await.unwrap()),
+        StageStatus::AlreadyCompleted,
+        "the index build's own run is not a change"
+    );
+
+    let first = run(sessions()).await.unwrap();
+    assert_eq!(
+        stage(&first, "feedback_weights").status,
+        StageStatus::Completed
+    );
+    assert!(stage(&first, "feedback_weights").run.is_some());
+    assert_eq!(gci(&first), StageStatus::Completed, "feedback_weights ran");
+    let second = run(sessions()).await.unwrap();
+    assert_eq!(
+        gci(&second),
+        StageStatus::Completed,
+        "this run's feedback_weights run is a change since the last stamp"
+    );
+    assert_eq!(
+        gci(&run(None).await.unwrap()),
+        StageStatus::AlreadyCompleted,
+        "the stamped run's own feedback_weights run is not"
     );
 }
 

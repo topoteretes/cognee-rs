@@ -61,6 +61,7 @@ async fn run_row(
         dataset_id: Set(uuid_hex::to_hex_opt(dataset_id)),
         run_info: Set(None),
         user_id: Set(uuid_hex::to_hex_opt(user_id)),
+        parent_operation_id: Set(None),
     }
     .insert(db)
     .await
@@ -219,6 +220,7 @@ async fn tie_break_suite(db: Arc<DatabaseConnection>) {
             dataset_id: Set(None),
             run_info: Set(None),
             user_id: Set(Some(uuid_hex::to_hex(user))),
+            parent_operation_id: Set(None),
         }
         .insert(db.as_ref())
         .await
@@ -255,6 +257,7 @@ async fn user_id_write_suite(db: Arc<DatabaseConnection>) {
         status: PipelineRunStatus::Started,
         run_info: None,
         user_id: Some(user),
+        parent_operation_id: None,
     })
     .await
     .unwrap();

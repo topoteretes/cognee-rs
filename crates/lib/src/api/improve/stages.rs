@@ -31,6 +31,7 @@ use cognee_vector::VectorDB;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::memify_run::MemifyRun;
 use super::result::{REASON_BACKEND_UNSUPPORTED, StageResult, StageRunInfo, StageStatus};
 use super::watermark::{
     REASON_NO_WRITES_SINCE_LAST_IMPROVE, StageStamp, has_dataset_changed_since_last_improve,
@@ -238,6 +239,10 @@ pub(crate) trait StageExecutor {
 
 /// The stages of one real `improve()` run, over the run's inputs.
 pub(crate) struct ImproveStages<'a> {
+    /// The run's `improve` operation id: the `pipeline_run_id` of the
+    /// operation row it records when it ends, and the parent of each
+    /// stage's `memify_pipeline` run.
+    pub operation_id: Uuid,
     pub dataset_name: String,
     pub owner_id: Uuid,
     pub tenant_id: Option<Uuid>,
@@ -354,6 +359,21 @@ fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// Whether any of `session_ids` holds Q&A for `owner_id` (Python's
+/// `has_new_session_qa` pre-check, with Rust's "any Q&A" for "new"). Fails
+/// open: a session that cannot be read counts, so the persist stage runs and
+/// reports the error itself.
+async fn any_session_qa(store: &dyn SessionStore, session_ids: &[String], owner_id: Uuid) -> bool {
+    let user_id = owner_id.to_string();
+    for session_id in session_ids {
+        match store.get_all_qa_entries(session_id, Some(&user_id)).await {
+            Ok(entries) if entries.is_empty() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 impl ImproveStages<'_> {
     fn sessions(&self) -> i64 {
         count(self.session_ids.len())
@@ -377,13 +397,22 @@ impl ImproveStages<'_> {
         Ok(self.dataset_id)
     }
 
-    /// The completed memify run a pipeline-backed stage reports (Python's
-    /// `StageResult.from_pipeline_run`), over the run's dataset. `None` while
-    /// the dataset does not exist: there is no dataset id to report.
-    async fn memify_run(&mut self) -> Option<StageRunInfo> {
+    /// A new `memify_pipeline` run for a memify-backed stage (Python's
+    /// `run_memify_tasks`; see [`MemifyRun`]).
+    fn memify_run(&self) -> MemifyRun {
+        MemifyRun::new(
+            self.operation_id,
+            self.owner_id,
+            self.db.clone().map(|db| db.pipeline_runs()),
+            self.cognify_config.run_ownership_dir.clone(),
+        )
+    }
+
+    /// The run's dataset id for a memify run's rows, `None` while it does
+    /// not exist (or cannot be looked up): such a run records nothing.
+    async fn memify_dataset(&mut self) -> Option<Uuid> {
         match self.dataset_id().await {
-            Ok(Some(id)) => Some(StageRunInfo::completed(id, self.dataset_name.clone())),
-            Ok(None) => None,
+            Ok(id) => id,
             Err(e) => {
                 warn!("improve: no stage run info, {e}");
                 None
@@ -391,12 +420,30 @@ impl ImproveStages<'_> {
         }
     }
 
+    /// Close `run` as completed and return the run the stage reports (Python's
+    /// `StageResult.from_pipeline_run`): `None` while the dataset does not
+    /// exist, there being no dataset id to report.
+    async fn complete_memify_run(&mut self, run: MemifyRun) -> Option<StageRunInfo> {
+        let dataset_id = self.memify_dataset().await;
+        run.complete(dataset_id, &self.dataset_name).await
+    }
+
+    /// Close `run` as errored with `error`.
+    async fn fail_memify_run(&mut self, run: MemifyRun, error: &str) {
+        let dataset_id = self.memify_dataset().await;
+        run.fail(dataset_id, error).await;
+    }
+
     /// Stage 1: move `feedback_weight` on the graph elements scored answers used.
     async fn feedback_weights(&mut self) -> StageResult {
         const STAGE: &str = StageKind::FeedbackWeights.name();
-        let (Some(store), Some(manager)) = (&self.session_store, &self.session_manager) else {
+        let (Some(store), Some(manager)) =
+            (self.session_store.clone(), self.session_manager.clone())
+        else {
             return StageResult::errored(STAGE, "session store and session manager are required");
         };
+        let mut run = self.memify_run();
+        run.start(self.dataset_id).await;
         let applied = maybe_with_dataset(
             self.dataset_id,
             apply_feedback_weights_pipeline(
@@ -404,8 +451,8 @@ impl ImproveStages<'_> {
                 self.owner_id,
                 self.feedback_alpha,
                 &*self.graph_db,
-                Arc::clone(store),
-                Arc::clone(manager),
+                store,
+                manager,
             ),
         )
         .await;
@@ -422,7 +469,7 @@ impl ImproveStages<'_> {
                     failed = r.elements_failed,
                     "improve: feedback weights applied"
                 );
-                let run = self.memify_run().await;
+                let run = self.complete_memify_run(run).await;
                 StageResult::completed(STAGE).with_run(run).with_counts([
                     ("sessions", self.sessions()),
                     ("entries_processed", count(r.processed)),
@@ -435,7 +482,11 @@ impl ImproveStages<'_> {
                     ("elements_failed", count(r.elements_failed)),
                 ])
             }
-            Err(e) => StageResult::errored(STAGE, e.to_string()),
+            Err(e) => {
+                let error = e.to_string();
+                self.fail_memify_run(run, &error).await;
+                StageResult::errored(STAGE, error)
+            }
         }
     }
 
@@ -455,21 +506,31 @@ impl ImproveStages<'_> {
             Ok(pool) => pool,
             Err(e) => return StageResult::errored(STAGE, e).into(),
         };
+        // Python's pre-check (`stages.py:177-178`): no session holds Q&A to
+        // persist, so no memify run, no row and no `run`. Rust has no Q&A
+        // persist watermark, so "new" here is any Q&A at all; a rerun over
+        // the same Q&A persists it again.
+        if !any_session_qa(store.as_ref(), &self.session_ids, self.owner_id).await {
+            return StageResult::already_completed(STAGE, REASON_NO_NEW_SESSION_ENTRIES).into();
+        }
+        let (store, database) = (Arc::clone(store), Arc::clone(database));
+        let mut run = self.memify_run();
+        run.start(self.dataset_id).await;
         let persisted = persist_sessions_in_knowledge_graph(
             &self.session_ids,
             &self.dataset_name,
             self.dataset_id,
             self.owner_id,
             self.tenant_id,
-            Arc::clone(store),
+            store,
             pipeline,
             Arc::clone(&self.llm),
             Arc::clone(&self.storage),
             Arc::clone(&self.graph_db),
             Arc::clone(&self.vector_db),
             Arc::clone(&self.embedding_engine),
-            Arc::clone(database),
-            Arc::clone(database).pipeline_runs(),
+            Arc::clone(&database),
+            database.pipeline_runs(),
             thread_pool,
             Arc::clone(&self.ontology_resolver),
             self.cognify_config,
@@ -488,19 +549,15 @@ impl ImproveStages<'_> {
                     ("sessions_persisted", count(r.sessions_persisted)),
                 ];
                 match r.last_error {
-                    Some(error) if r.sessions_failed > 0 => StageRun::with_budget(
-                        StageResult::errored(STAGE, error).with_counts(counts),
-                        r.budget_exhausted,
-                    ),
-                    // Python's pre-check (`stages.py:177-178`): no session
-                    // holds Q&A to persist, so no memify run and no `run`.
-                    // Rust has no Q&A persist watermark, so "new" here is any
-                    // Q&A at all; a rerun over the same Q&A persists it again.
-                    _ if r.sessions_persisted == 0 => {
-                        StageResult::already_completed(STAGE, REASON_NO_NEW_SESSION_ENTRIES).into()
+                    Some(error) if r.sessions_failed > 0 => {
+                        self.fail_memify_run(run, &error).await;
+                        StageRun::with_budget(
+                            StageResult::errored(STAGE, error).with_counts(counts),
+                            r.budget_exhausted,
+                        )
                     }
                     _ => {
-                        let run = self.memify_run().await;
+                        let run = self.complete_memify_run(run).await;
                         StageResult::completed(STAGE)
                             .with_run(run)
                             .with_counts(counts)
@@ -508,10 +565,11 @@ impl ImproveStages<'_> {
                     }
                 }
             }
-            Err(e) => StageRun::with_budget(
-                StageResult::errored(STAGE, e.to_string()),
-                e.is_budget_exhausted(),
-            ),
+            Err(e) => {
+                let error = e.to_string();
+                self.fail_memify_run(run, &error).await;
+                StageRun::with_budget(StageResult::errored(STAGE, error), e.is_budget_exhausted())
+            }
         }
     }
 
@@ -565,23 +623,29 @@ impl ImproveStages<'_> {
         }
 
         let counts = [("sessions", self.sessions()), ("windows", count(windows))];
+        // Python runs one memify run per pass; Rust's single pass is its last.
+        let mut run = self.memify_run();
+        run.start(self.dataset_id).await;
         match self.cognify_trace_texts(trace_texts.join("\n\n")).await {
             Ok(()) => {
                 info!(
                     trace_items = trace_texts.len(),
                     windows, "improve: agent trace feedback persisted"
                 );
-                let run = self.memify_run().await;
+                let run = self.complete_memify_run(run).await;
                 StageResult::completed(STAGE)
                     .with_run(run)
                     .with_counts(counts)
                     .into()
             }
-            Err(e) => StageRun {
-                result: StageResult::errored(STAGE, e.message).with_counts(counts),
-                budget_exhausted: e.budget_exhausted,
-                stamp: None,
-            },
+            Err(e) => {
+                self.fail_memify_run(run, &e.message).await;
+                StageRun {
+                    result: StageResult::errored(STAGE, e.message).with_counts(counts),
+                    budget_exhausted: e.budget_exhausted,
+                    stamp: None,
+                }
+            }
         }
     }
 
@@ -1051,6 +1115,8 @@ impl ImproveStages<'_> {
             owner_id: self.owner_id,
             tenant_id: self.tenant_id,
         };
+        let mut run = self.memify_run();
+        run.start(Some(dataset_id)).await;
         let method = cognee_cognify::GlobalContextIndexMethod::default();
         let build = cognee_cognify::build_global_context_index(&store, &self.llm, &method);
         match maybe_with_dataset(Some(dataset_id), build).await {
@@ -1059,18 +1125,19 @@ impl ImproveStages<'_> {
                     nodes = written.len(),
                     "improve: global context index updated"
                 );
-                let run = StageRunInfo::completed(dataset_id, self.dataset_name.clone());
+                let run = run.complete(Some(dataset_id), &self.dataset_name).await;
                 (
                     StageResult::completed(STAGE)
-                        .with_run(Some(run))
+                        .with_run(run)
                         .with_counts([("nodes_written", count(written.len()))]),
                     false,
                 )
             }
-            Err(e) => (
-                StageResult::errored(STAGE, format!("global context index failed: {e}")),
-                e.is_budget_exhausted(),
-            ),
+            Err(e) => {
+                let error = format!("global context index failed: {e}");
+                run.fail(Some(dataset_id), &error).await;
+                (StageResult::errored(STAGE, error), e.is_budget_exhausted())
+            }
         }
     }
 }

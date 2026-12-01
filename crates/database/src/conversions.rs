@@ -324,6 +324,9 @@ impl From<&PipelineRun> for pipeline_run::ActiveModel {
             // completion row passes `{}`, and every other caller passes `None`.
             run_info: Set(r.run_info.clone().map(sanitize_json)),
             user_id: Set(uuid_hex::to_hex_opt(r.user_id)),
+            // The domain row does not carry it; only
+            // `PipelineRunRepository::log_pipeline_run_entry` writes it.
+            parent_operation_id: Set(None),
         }
     }
 }

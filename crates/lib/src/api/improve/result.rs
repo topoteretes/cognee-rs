@@ -137,8 +137,9 @@ impl StageResult {
 /// `already_completed` before its pipeline ran, carry `null`. A memify run
 /// that fails raises out of the stage, which is then `errored` with
 /// `run: null`, so only a completed run is ever reported. Rust runs the same
-/// four stages without a pipeline and fills the same info once one of them
-/// completes on an existing dataset.
+/// four stages without a pipeline executor, records the same
+/// `memify_pipeline` rows around each (SDK-1694 F6) and fills the same info
+/// once one of them completes on an existing dataset.
 ///
 /// Only ids are kept (SDK-507). The wire shape is fixed by them: memify runs
 /// over one placeholder item (`data=[{}]`, not a `Data` row) without
@@ -150,8 +151,8 @@ impl StageResult {
 /// `data_location`, `data_label`) belongs to incremental runs over `Data`
 /// rows and never appears here.
 ///
-/// `pipeline_run_id` is fresh per stage run, as Python's `uuid4()` one;
-/// Rust records no `memify_pipeline` row under it.
+/// `pipeline_run_id` is fresh per stage run, as Python's `uuid4()` one, and
+/// names the stage's `memify_pipeline` rows in `pipeline_runs`.
 ///
 /// Only a completed memify-shaped run round-trips: `Deserialize` refuses a
 /// run whose `status` is not `PipelineRunCompleted` or whose `data_ids` is
@@ -169,7 +170,9 @@ pub struct StageRunInfo {
 const PIPELINE_RUN_COMPLETED: &str = "PipelineRunCompleted";
 
 impl StageRunInfo {
-    /// A completed run of one stage over `dataset_id`, under a fresh run id.
+    /// A completed run of one stage over `dataset_id`, under a fresh run id
+    /// that names no `pipeline_runs` row; [`super::improve`] reports the id
+    /// of the `memify_pipeline` run it records instead.
     pub fn completed(dataset_id: Uuid, dataset_name: impl Into<String>) -> Self {
         Self {
             pipeline_run_id: Uuid::new_v4(),

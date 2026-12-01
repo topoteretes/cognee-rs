@@ -18,6 +18,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Memify-backed improve stages record their `memify_pipeline` run in
+  `pipeline_runs`, as Python does (SDK-1694 F6).** `feedback_weights`,
+  `persist_session_qa`, `persist_agent_traces` and `global_context_index`
+  each write a `STARTED` row before their work and a `COMPLETED` or
+  `ERRORED` row after it, under the `pipeline_run_id` their stage `run`
+  reports (Python's `run_memify_tasks`). Before, the reported id named no
+  row. What changes for callers:
+  - the runs show up wherever `pipeline_runs` is read: the activity listing,
+    recall's graph-readiness probe (a completed memify run is a graph write,
+    as in Python), the per-dataset delete of runs, startup recovery (an
+    abandoned memify run is closed, not rolled back, when its `STARTED` row
+    names a `recovery_lock`: the marker directory is the improve's
+    `cognify_config.run_ownership_dir`, so a host that leaves it `None` gets
+    runs recovery cannot close);
+  - a stage reports its `run` only when the run's terminal row was written,
+    so the reported `pipeline_run_id` always names a row (`run: null` without
+    a relational database or after a failed write);
+  - `global_context_index`'s change check leaves out the stamping improve
+    run's own runs, as Python's does, so the index's own run never
+    invalidates it. An improve run with session ids always rebuilds the index
+    in that same run, even when no stage wrote anything: its
+    `feedback_weights` memify run (whenever that stage runs, on an existing
+    dataset) was written after the previous stamp and
+    belongs to a different operation than the stamped one. A following run
+    without session ids reports `already_completed`, since the stamping run's
+    own memify runs are left out. Rust used to report `already_completed` for
+    the run with session ids;
+  - `persist_session_qa` reads its sessions before persisting, as Python's
+    pre-check does, and reports `already_completed` / `no_new_entries` only
+    when none holds Q&A;
+  - new nullable column `pipeline_runs.parent_operation_id` (migration
+    `m20261201_000001_pipeline_runs_parent_operation_id`, Python's alembic
+    `a7f3c9e1b5d2` column and index, added only if missing), written on a
+    memify run's terminal row;
+  - `PipelineRunEntry` has a new field `parent_operation_id` (a struct
+    literal needs `parent_operation_id: None`);
+  - `PipelineRunRepository::count_runs_created_after`'s last argument is now
+    the operations to leave out (`exclude_operations`): their own rows and
+    the runs whose rows name them as parent. An implementation that
+    overrides it must leave those runs out too.
+
+  New: `cognee::api::improve::MEMIFY_PIPELINE_NAME`.
+
 - **cognify indexes chunks before extraction, on by default, as Python does
   (SDK-1694 F2, `early_chunk_indexing`).** Python's `cognify()` runs an
   `indexing_pipeline` before the cognify pipeline (`EARLY_CHUNK_INDEXING`,
