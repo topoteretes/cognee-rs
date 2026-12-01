@@ -92,7 +92,11 @@ pub struct SweepOutcome {
     /// removed: those of the scope's rows no row outside it claims that leave
     /// the graph — with a deleted endpoint, or directly because the scope held
     /// their last per-document row. The run-sweep counterpart of
-    /// [`DeleteResult::deleted_graph_edges`](crate::DeleteResult::deleted_graph_edges).
+    /// [`DeleteResult::deleted_graph_edges`](crate::DeleteResult::deleted_graph_edges),
+    /// narrower than it: the run's rows another scope still claims are not
+    /// read, so an edge such a row names that cascades with a node the sweep
+    /// deletes leaves the graph uncounted (a dataset delete counts its shared
+    /// rows with a deleted endpoint too).
     #[serde(default)]
     pub graph_edges_deleted: usize,
     pub vector_points_deleted: usize,

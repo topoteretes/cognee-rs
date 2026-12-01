@@ -238,10 +238,10 @@ pub struct DeletePreview {
     ///
     /// Unlike [`Self::graph_nodes_to_delete`] and
     /// [`Self::vector_points_to_delete`], this is also counted for a
-    /// data-item scope (`Data`, `DataInDataset`). It is exact for an item
-    /// deleted from one dataset. An item deleted from several datasets at
-    /// once may be under-counted: each link's selection is taken before any
-    /// of them runs, so the links claim each other's edges.
+    /// data-item scope (`Data`, `DataInDataset`): a data row belongs to one
+    /// dataset, so the item's one cleanup is selected as the run selects it.
+    /// Several datasets deleted together are counted one after the other, as
+    /// the run cleans them up.
     #[serde(default)]
     pub graph_edges_to_delete: usize,
     pub vector_points_to_delete: usize,
@@ -1596,10 +1596,15 @@ impl DeleteService {
     /// now. A pair whose dataset the delete also deletes counts nothing here:
     /// the dataset's cleanup, which runs first and is counted by
     /// [`Self::count_graph_vector_artifacts`], takes the item's rows with it.
+    /// Without a graph database the run removes no edge and neither does the
+    /// preview.
     async fn count_data_item_graph_edges(
         &self,
         targets: &ResolvedDeleteTargets,
     ) -> Result<usize, DeleteError> {
+        if self.graph_db.is_none() {
+            return Ok(0);
+        }
         let deleted: HashSet<Uuid> = targets.datasets_to_delete.iter().map(|d| d.id).collect();
         let mut count = 0usize;
         for (data_id, dataset_id) in self.data_item_cleanups(targets).await? {
@@ -2448,7 +2453,11 @@ impl DeleteService {
                 ),
                 &unique_nodes,
             );
-            graph_edges += graph_edge_count(&leaving);
+            if self.graph_db.is_some() {
+                graph_edges += self
+                    .count_dataset_graph_edges(&targets.datasets_to_delete)
+                    .await?;
+            }
             vector_points +=
                 edge_point_count(self.vector_db.as_ref(), &edge_type_ids, &leaving).await;
         }
@@ -2460,6 +2469,61 @@ impl DeleteService {
             provenance_nodes: prov_nodes,
             provenance_edges: prov_edges,
         })
+    }
+
+    /// The graph edges the shared-store cleanups of `datasets` report
+    /// (`cleanup_dataset`), for the preview: the same selection per dataset,
+    /// in the same order.
+    ///
+    /// The run removes each dataset's rows before it selects the next one's,
+    /// so a dataset's selection is what no row outside it and the datasets
+    /// before it claims: its rows among those the set up to it holds
+    /// unclaimed. Each dataset counts the edges its own rows name, under its
+    /// own tenant, as the run does; a set-wide selection would also count an
+    /// edge whose row is one dataset's and whose deleted endpoint another's.
+    async fn count_dataset_graph_edges(&self, datasets: &[Dataset]) -> Result<usize, DeleteError> {
+        let mut count = 0usize;
+        for (index, dataset) in datasets.iter().enumerate() {
+            let prefix: Vec<Uuid> = datasets[..=index].iter().map(|d| d.id).collect();
+            let edges = self
+                .database
+                .get_edges_by_dataset(dataset.id)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to count provenance edges for dataset {}: {e}",
+                        dataset.id
+                    ))
+                })?;
+            let in_dataset = |row_dataset: Uuid| row_dataset == dataset.id;
+            let unique_nodes: Vec<GraphNode> = self
+                .database
+                .get_unique_nodes_for_datasets(&prefix)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!("Failed to count unshared provenance nodes: {e}"))
+                })?
+                .into_iter()
+                .filter(|node| in_dataset(node.dataset_id))
+                .collect();
+            let unique_edges: Vec<GraphEdge> = self
+                .database
+                .get_unique_edges_for_datasets(&prefix)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!("Failed to count unshared provenance edges: {e}"))
+                })?
+                .into_iter()
+                .filter(|edge| in_dataset(edge.dataset_id))
+                .collect();
+            let removed = removed_edges(
+                &unique_edges,
+                &unique_nodes,
+                &ledger_tenants(std::iter::once(dataset)),
+            );
+            count += graph_edge_count(&triplet_edges(&edges, &removed, &unique_nodes));
+        }
+        Ok(count)
     }
 
     // ==================================================================
@@ -4543,6 +4607,130 @@ mod tests {
         let result = svc.execute(&request).await.expect("execute should succeed");
         assert_eq!(result.deleted_graph_edges, preview.graph_edges_to_delete);
         assert_eq!(before - graph_db.edge_count(), result.deleted_graph_edges);
+    }
+
+    /// A ledger edge row of `dataset` for `data`: per-document (as cognify
+    /// writes one since SDK-1694 O5a) or, with `legacy`, keyed as a row
+    /// written before then.
+    fn edge_row(
+        owner: Uuid,
+        dataset: Uuid,
+        data: Uuid,
+        (source, relationship, target): (Uuid, &str, Uuid),
+        legacy: bool,
+    ) -> GraphEdge {
+        let row = GraphEdge {
+            id: Uuid::new_v4(),
+            slug: Uuid::new_v4(),
+            user_id: owner,
+            data_id: data,
+            dataset_id: dataset,
+            pipeline_run_id: None,
+            source_node_id: source,
+            destination_node_id: target,
+            relationship_name: relationship.to_string(),
+            label: None,
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        };
+        if legacy { row } else { per_document_row(row) }
+    }
+
+    /// Add `nodes` and `edges` to the mock graph.
+    async fn seed_graph(graph_db: &MockGraphDB, nodes: &[Uuid], edges: &[(Uuid, &str, Uuid)]) {
+        for id in nodes {
+            graph_db
+                .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                .await
+                .unwrap();
+        }
+        for (source, relationship, target) in edges {
+            graph_db
+                .add_edge(&source.to_string(), &target.to_string(), relationship, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Two datasets deleted together are cleaned up one after the other, each
+    /// counting the edges its own rows name. A legacy row of the first whose
+    /// endpoint only the second names is not the first's to count (its
+    /// endpoint stays while the first is cleaned up) nor the second's (not
+    /// its row): the preview counts per dataset too, rather than over the
+    /// set.
+    #[tokio::test]
+    async fn a_two_dataset_delete_previews_what_each_dataset_reports() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (first, a1) = seed_dataset_with_data(&db, &storage, owner, "first_ds").await;
+        let (second, a2) = seed_dataset_with_data(&db, &storage, owner, "second_ds").await;
+        let (keeps, kept) = seed_dataset_with_data(&db, &storage, Uuid::new_v4(), "keeps").await;
+        let (shared, own) = (Uuid::new_v4(), Uuid::new_v4());
+        let edge = (shared, "mentions", own);
+        for (dataset, data, slug) in [
+            (first, a1, shared),
+            (keeps, kept, shared),
+            (second, a2, own),
+        ] {
+            seed_provenance_nodes(
+                &db,
+                dataset,
+                data,
+                owner,
+                &[slug],
+                "Entity",
+                serde_json::json!([]),
+            )
+            .await;
+        }
+        ops::graph_storage::upsert_edges(&db, &[edge_row(owner, first, a1, edge, true)])
+            .await
+            .unwrap();
+        seed_graph(&graph_db, &[shared, own], &[edge]).await;
+
+        let preview = svc
+            .preview_datasets_by_id(&[first, second])
+            .await
+            .expect("preview should succeed");
+        let result = svc
+            .execute_datasets_by_id(&[first, second], DeleteMode::Soft, false)
+            .await
+            .expect("execute should succeed");
+
+        assert_eq!(result.deleted_graph_edges, 0);
+        assert_eq!(preview.graph_edges_to_delete, result.deleted_graph_edges);
+    }
+
+    /// Without a graph database a delete removes no graph edge and reports
+    /// none; its preview predicts none either, for a dataset and an item.
+    #[tokio::test]
+    async fn without_a_graph_database_no_edge_is_previewed_or_reported() {
+        for item_scope in [false, true] {
+            let (svc, storage, db) = make_service().await;
+            let owner = Uuid::new_v4();
+            let (dataset_id, a1, _, _) =
+                seed_edge_count_graph(&db, &storage, &MockGraphDB::new(), owner, false).await;
+            let scope = if item_scope {
+                DeleteScope::DataInDataset {
+                    dataset_id,
+                    data_id: a1,
+                    delete_dataset_if_empty: false,
+                }
+            } else {
+                DeleteScope::DatasetById { dataset_id }
+            };
+            let request = DeleteRequest {
+                scope,
+                mode: DeleteMode::Soft,
+                memory_only: false,
+            };
+
+            let preview = svc.preview(&request).await.expect("preview should succeed");
+            let result = svc.execute(&request).await.expect("execute should succeed");
+
+            assert_eq!(result.deleted_graph_edges, 0, "item scope {item_scope}");
+            assert_eq!(preview.graph_edges_to_delete, 0, "item scope {item_scope}");
+        }
     }
 
     /// A memory-only forget of a dataset reports the edges its graph cleanup
