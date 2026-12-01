@@ -3792,9 +3792,10 @@ pub enum CodeRepoLoadMode {
 /// - each code-repo item loads its repository's code graph
 ///   ([`cognee_code_graph::extract_code_repo_graph`]): the stored manifest
 ///   names the repository, the row's `external_metadata["node_set"]` tags
-///   every code node, and every node and edge is recorded in the ownership
-///   ledger under the row and `pipeline_run_id`, so a failed run's sweep and
-///   a later delete find them. No LLM, no embedding. Under
+///   every code node, and every node and edge the load writes is recorded
+///   in the ownership ledger under the row and `pipeline_run_id` (Python's
+///   row set: unchanged nodes and edges the graph already had are not), so a
+///   failed run's sweep and a later delete find them. No LLM, no embedding. Under
 ///   [`CodeRepoLoadMode::Dataset`] a dataset of several repositories is
 ///   loaded as one enola cluster instead (see
 ///   `code_cluster::load_dataset_cluster`);

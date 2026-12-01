@@ -37,6 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the probe; the CLI and the bindings pass it. As in Python, only rewritten
   nodes are embedded: to embed a repository loaded earlier without vectors,
   forget it and remember it again with `index_vectors = true`.
+- **The code-graph ledger records only what a load writes, as Python's
+  does (SDK-1705, stage P3).** Rust recorded every node and edge of the
+  snapshot, unchanged ones included, before the graph write, and recorded
+  the snapshot on a skipped load too. It now records the nodes the node
+  write stores (new or changed facts and the repository nodes) with their
+  structural edges before the write (Python's `add_data_points`), the new
+  typed relations right after their write and only under a pipeline run
+  (Python's `add_code_graph_edges`), and nothing on a skipped load. A code
+  node therefore belongs to the first owner that wrote it: deleting that
+  owner removes it even when another `Data` row or dataset later loaded the
+  same snapshot. Structural edges Rust restores for unchanged nodes (no
+  Python counterpart) are recorded by the run that restores them.
 - **An improve stage's `run` carries its memify run info, as Python's does
   (SDK-1694, stage O11).** Python's `feedback_weights`,
   `persist_session_qa`, `persist_agent_traces` and `global_context_index`

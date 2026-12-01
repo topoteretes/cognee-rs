@@ -126,17 +126,34 @@ code node of a repository has a `part_of` edge to it, so that read holds them
 all, plus the node sets the repository belongs to and every edge among them.
 A code node that lost its `part_of` edge outside this crate is not seen.
 
-With a `CodeGraphLedger`, every node and edge of the snapshot, written or left
-unchanged, is recorded in the relational provenance ledger under the owning
-`Data` row, before the graph write it describes, so deleting the row (or
-rolling back the run) finds it. The row ids are the ones cognify uses
-(`cognee_database::provenance_ids`). A skipped load records its rows too
-(Python records none): its owner may be another dataset over the same graph,
-which deleting the first owner must not strip. The sweep leaves the ledger
-alone, as Python's does: a swept node's rows stay with their owner, and
-deleting the owner later finds nothing more to delete. Deleting a repository's
-`Data` row (`forget`) removes its code graph through these rows and leaves
-other repositories' nodes, and node sets they share, in place.
+With a `CodeGraphLedger`, what a load writes is recorded in the relational
+provenance ledger under the owning `Data` row, with the row set and timing
+Python uses: the nodes the node write stores (new or changed facts and the
+repository nodes) and the structural edges of their storage walk, before the
+graph write (Python's `add_data_points`); and the typed relations the graph
+did not have yet, right after they are written and only under a pipeline run
+(Python's `add_code_graph_edges`). Unchanged nodes, edges the graph already had
+and a skipped load record nothing. The row ids are the ones cognify uses
+(`cognee_database::provenance_ids`), and an upsert keeps the run id of the row
+it found, so rolling back a failed run removes only what that run created.
+
+A node therefore belongs to the first owner that wrote it, as in Python
+(`remember._store_repo` accepts the same): if a second owner (another
+`Data` row or dataset) loads the same snapshot, its load finds the nodes
+unchanged and records nothing, so deleting the first owner removes them.
+
+Rust also restores structural edges an earlier failed load did not write for
+nodes the snapshot leaves unchanged (Python has no such step); those edges and
+the node sets they point to are written by the run that restores them, so it
+records them. The sweep leaves the ledger alone, as Python's does: a swept
+node's rows stay with their owner, and deleting the owner later also removes
+the node's vectors. Deleting a repository's `Data` row (`forget`) removes the
+code graph it wrote through these rows and leaves other repositories' nodes,
+and node sets they share, in place.
+
+Python's graph-provenance mode (a graph marked for in-graph provenance skips
+the relational node ledger) has no Rust counterpart: Rust always uses the
+relational ledger.
 
 ## The CODE_REPO route
 
