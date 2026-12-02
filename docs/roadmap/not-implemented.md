@@ -129,11 +129,12 @@ Partial stages:
   `GRAPH_COMPLETION`, whose session guidance merges the user's durable preference lines into
   the `Preferences` section. Rust's `TripletRetriever` has no graph store to read preferences
   from, so its guidance carries the stored session entries only.
-- **`update_user_preferences`** — ported. Differences: the graph trait has no edge delete, so a
-  retired `prefers` edge is always rewritten as neutral (weight 0.5, turn 0) — Python's fallback
-  for backends without `delete_edge_triples` — and the node is always written in full (every
-  adapter's node write is an upsert). The feedback rows that infer ratings
-  (`referenced_qa_rating`) and the `preferences`-section entries that become the preference
+- **`update_user_preferences`** — ported. Differences: a retired `prefers` edge is always
+  deleted through `GraphDBTrait::delete_edge_triples` (every adapter has one, so Python's
+  neutral-rewrite fallback for backends without it is not ported); the prune still skips rows at
+  exactly neutral, as Python's does, so a neutral row an older build wrote stays (it carries no
+  ranking signal); and the node is always written in full (every adapter's node write is an upsert). The feedback rows
+  that infer ratings (`referenced_qa_rating`) and the `preferences`-section entries that become the preference
   text are written by the session-turn analysis (`prepare_session_turn`), which is ported
   (SDK-1045): generative session searches write them, and an explicit `feedback_score`
   (`add_feedback`) remains a rating source. Stored entries of either kind are honoured.

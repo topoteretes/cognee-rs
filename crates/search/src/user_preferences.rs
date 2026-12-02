@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-use cognee_graph::{EdgeData, GraphDBTrait, NodeData};
+use cognee_graph::{EdgeData, EdgeKey, GraphDBTrait, NodeData};
 use cognee_models::{DataPoint, UserPreference};
 use cognee_utils::id_generation::generate_node_id;
 use serde_json::{Value, json};
@@ -265,12 +265,16 @@ pub async fn write_prefers_edges(
     graph_db.add_edges(&edges).await
 }
 
-/// Retire the `prefers` edges to `target_ids` (Python's
-/// `delete_prefers_edges`). The graph trait has no edge delete, so this is
-/// Python's portable fallback: each edge is rewritten as neutral
-/// (weight 0.5, turn 0), which carries no ranking signal and never decays
-/// away from neutral. The update skips edges already at exactly neutral, so
-/// the rewrite happens once.
+/// Delete the `prefers` edges to `target_ids` (Python's
+/// `delete_prefers_edges`), keyed exactly as [`write_prefers_edges`] stores
+/// them: (preference node id, target id, `prefers`). Only the edges go —
+/// the preference node, its other `prefers` edges and the content nodes all
+/// survive.
+///
+/// Python falls back to rewriting each edge as neutral (weight 0.5, turn 0)
+/// when its adapter has no `delete_edge_triples`. Every Rust adapter has one
+/// (the trait default works through the per-node surface), so there is no
+/// fallback: a retired edge is always removed.
 pub async fn delete_prefers_edges(
     graph_db: &dyn GraphDBTrait,
     user_id: &str,
@@ -280,11 +284,18 @@ pub async fn delete_prefers_edges(
     if target_ids.is_empty() {
         return Ok(());
     }
-    let neutral: BTreeMap<String, f64> = target_ids
+    let source = preference_node_id(user_id, dataset_id).to_string();
+    let keys: Vec<EdgeKey> = target_ids
         .iter()
-        .map(|target| (target.clone(), NEUTRAL_WEIGHT))
+        .map(|target| {
+            (
+                source.clone(),
+                target.clone(),
+                PREFERS_RELATIONSHIP.to_string(),
+            )
+        })
         .collect();
-    write_prefers_edges(graph_db, user_id, dataset_id, &neutral, 0).await
+    graph_db.delete_edge_triples(&keys).await
 }
 
 /// The active user's preferences as retrieval reads them: the stated
@@ -569,34 +580,109 @@ mod tests {
         );
     }
 
-    // Python `test_delete_unsupported_neutralizes_edges` and
-    // `test_empty_targets_touch_nothing`.
-    #[tokio::test]
-    async fn retiring_an_edge_rewrites_it_as_neutral() {
-        let graph = MockGraphDB::new();
-        upsert_preference_node(&graph, "u", "d", "", 1, "")
+    /// Retire one of two `prefers` edges on `graph` and check that exactly
+    /// that edge is gone: the other edge, the preference node, its node-set
+    /// membership and both content nodes survive.
+    async fn assert_retiring_deletes_only_that_edge(graph: &dyn GraphDBTrait) {
+        let (user, dataset) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        let (gone, kept) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        for id in [&gone, &kept] {
+            graph
+                .add_node_raw(json!({"id": id, "type": "Entity", "name": id}))
+                .await
+                .unwrap();
+        }
+        upsert_preference_node(graph, &user, &dataset, "Be brief", 3, "")
             .await
             .unwrap();
-        content_node(&graph, "n1").await;
         write_prefers_edges(
-            &graph,
-            "u",
-            "d",
-            &BTreeMap::from([("n1".to_string(), 0.9)]),
-            1,
+            graph,
+            &user,
+            &dataset,
+            &BTreeMap::from([(gone.clone(), 0.9), (kept.clone(), 0.2)]),
+            3,
         )
         .await
         .unwrap();
-        delete_prefers_edges(&graph, "u", "d", &[]).await.unwrap();
-        delete_prefers_edges(&graph, "u", "d", &["n1".to_string()])
+        let source = preference_node_id(&user, &dataset).to_string();
+        let other_edges = |edges: Vec<EdgeData>| -> Vec<(String, String, String)> {
+            let mut other: Vec<_> = edges
+                .into_iter()
+                .filter(|(_, _, relationship, _)| relationship != PREFERS_RELATIONSHIP)
+                .map(|(s, t, r, _)| (s, t, r))
+                .collect();
+            other.sort();
+            other
+        };
+        let other_before = other_edges(graph.get_edges(&source).await.unwrap());
+
+        delete_prefers_edges(graph, &user, &dataset, &[])
             .await
             .unwrap();
-        let (_, weights) = load_preference_state(&graph, "u", "d")
+        delete_prefers_edges(graph, &user, &dataset, std::slice::from_ref(&gone))
+            .await
+            .unwrap();
+
+        let (node, weights) = load_preference_state(graph, &user, &dataset)
             .await
             .unwrap()
+            .expect("the preference node survives");
+        assert_eq!(node_turn_counter(&node), 3);
+        assert_eq!(
+            weights,
+            HashMap::from([(
+                kept.clone(),
+                StoredPreferenceWeight {
+                    weight: 0.2,
+                    updated_at_turn: 3
+                }
+            )]),
+            "the retired edge is deleted, not rewritten as neutral"
+        );
+        assert_eq!(
+            other_edges(graph.get_edges(&source).await.unwrap()),
+            other_before
+        );
+        for id in [&gone, &kept] {
+            assert!(graph.get_node(id).await.unwrap().is_some());
+        }
+        // Retiring an edge that is already gone is a no-op.
+        delete_prefers_edges(graph, &user, &dataset, std::slice::from_ref(&gone))
+            .await
             .unwrap();
-        assert_eq!(weights["n1"].weight, NEUTRAL_WEIGHT);
-        assert_eq!(weights["n1"].updated_at_turn, 0);
+        assert_eq!(
+            load_preference_state(graph, &user, &dataset)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+    }
+
+    // Python `test_delete_supported_deletes_and_never_rewrites` and
+    // `test_empty_targets_touch_nothing`.
+    #[tokio::test]
+    async fn retiring_an_edge_deletes_it() {
+        let graph = MockGraphDB::new();
+        assert_retiring_deletes_only_that_edge(&graph).await;
+        let log = graph.get_call_log();
+        // One delete per non-empty call; the empty call touches nothing.
+        assert_eq!(
+            log.iter().filter(|c| *c == "delete_edge_triples").count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_an_edge_deletes_it_on_ladybug() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = cognee_graph::LadybugAdapter::new(dir.path().join("graph").to_str().unwrap())
+            .await
+            .unwrap();
+        graph.initialize().await.unwrap();
+        assert_retiring_deletes_only_that_edge(&graph).await;
     }
 
     fn enabled() -> PreferenceConfig {
