@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Ontology grounding uses Python's term matching (SDK-1064 O4).** Two
+  rules from Python's `term_matching.py` now decide which extracted entities
+  an ontology grounds, so annotate-mode graphs change wherever they apply:
+  - a fuzzy match of a multi-word type or name must contain every content
+    word, or it is no match (`multiword_match_is_sound`):
+    `enterprise customer acme` no longer grounds as `EnterpriseCustomer`;
+  - an entity whose type matches no class, but whose name ends its head noun
+    phrase with a class, is typed by that class (`find_class_named_in`):
+    `credit exposure to acme`, typed `financial metric`, becomes a
+    `CreditExposure`, while `customer feedback form` is a `Form`, not a
+    `Customer`.
+  The helpers are public in `cognee_ontology::term_matching`, and
+  `OntologyResolver::lookup_keys` (default: none) exposes a category's lookup
+  keys to them.
+
 - **Stored ontologies use Python's layout (SDK-1064 O3).** `OntologyManager`
   now stores an upload as `<root>/<user_id>/<blake2s-128 hex of the key>.owl`,
   next to a `metadata.json` that Python's `OntologyService` reads and writes:
