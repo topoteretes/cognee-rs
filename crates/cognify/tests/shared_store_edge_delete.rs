@@ -573,6 +573,7 @@ async fn a_hard_delete_keeps_the_type_another_datasets_entity_still_has() {
 
                 store.delete(scope(&store, &a, target), mode.clone()).await;
 
+                assert!(store.has_node(city()).await, "{case}: B still claims city");
                 assert!(
                     store
                         .degree_one("EntityType")
@@ -580,7 +581,6 @@ async fn a_hard_delete_keeps_the_type_another_datasets_entity_still_has() {
                         .contains(&city().to_string()),
                     "{case}: city is a sweep candidate, the case under test"
                 );
-                assert!(store.has_node(city()).await, "{case}: B still claims city");
                 assert!(
                     store.has_point("EntityType", city()),
                     "{case}: and its point"
@@ -616,8 +616,8 @@ async fn a_hard_delete_sweeps_an_unledgered_node_of_another_dataset_and_soft_kee
                 let stray = store.add_unledgered_entity("Stray").await;
                 assert!(store.has_node(stray).await, "{case}");
                 assert!(store.has_point("Entity", stray), "{case}");
-                assert!(!store.ledger_slugs(&a).await.contains(&stray));
-                assert!(!store.ledger_slugs(&b).await.contains(&stray));
+                assert!(!store.ledger_slugs(&a).await.contains(&stray), "{case}");
+                assert!(!store.ledger_slugs(&b).await.contains(&stray), "{case}");
 
                 store.delete(scope(&store, &a, target), mode.clone()).await;
 

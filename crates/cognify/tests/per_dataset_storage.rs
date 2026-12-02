@@ -341,6 +341,10 @@ async fn a_hard_item_delete_keeps_a_type_the_datasets_other_document_claims() {
         .await
         .expect("delete the Paris document");
 
+    assert!(
+        graph.has_node(&city.to_string()).await.unwrap(),
+        "the Rome document still claims city"
+    );
     let candidates: Vec<String> = graph
         .get_degree_one_nodes("EntityType")
         .await
@@ -351,10 +355,6 @@ async fn a_hard_item_delete_keeps_a_type_the_datasets_other_document_claims() {
     assert!(
         candidates.contains(&city.to_string()),
         "city is a sweep candidate, the case under test: {candidates:?}"
-    );
-    assert!(
-        graph.has_node(&city.to_string()).await.unwrap(),
-        "the Rome document still claims city"
     );
     assert!(vectors.get_payload("EntityType", "name", city).is_some());
     assert!(graph.has_node(&rome.to_string()).await.unwrap());
