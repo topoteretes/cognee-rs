@@ -895,6 +895,8 @@ export interface CogneeDeleteResultDetail {
   deleted_data: number;
   deleted_storage_files: number;
   deleted_graph_nodes: number;
+  /** Distinct graph edges the delete removed (Python's receipt `deleted_edges`). */
+  deleted_graph_edges: number;
   deleted_vector_points: number;
   deleted_provenance_nodes: number;
   deleted_provenance_edges: number;

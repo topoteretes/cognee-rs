@@ -189,6 +189,7 @@ async fn recover_abandoned_runs(
                 recovered = report.recovered,
                 failed = report.failed,
                 graph_nodes_deleted = report.graph_nodes_deleted,
+                graph_edges_deleted = report.graph_edges_deleted,
                 vector_points_deleted = report.vector_points_deleted,
                 "recovered pipeline runs a previous process left in flight"
             );
