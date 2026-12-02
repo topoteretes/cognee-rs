@@ -647,10 +647,14 @@ class Cognee:
         model's JSON Schema, as a dict or a JSON string; alias ``graphModel``),
         ``graphSpec`` (the same model in the spec DSL, as a dict or a JSON
         string; see :func:`graph_spec_to_json_schema`),
-        ``chunkAttachment`` (``"direct"`` or ``"all"``) and
+        ``chunkAttachment`` (``"direct"`` or ``"all"``),
         ``earlyChunkIndexing`` (a boolean overriding the
         ``cognify.early_chunk_indexing`` setting for this call, as Python's
-        ``cognify(early_chunk_indexing=...)``). A wrongly-typed or
+        ``cognify(early_chunk_indexing=...)``) and ``ontologyMode``
+        (``"annotate"`` or ``"strict"``, overriding the ``ontology.mode``
+        setting for this call, as Python's
+        ``config["ontology_config"]["ontology_mode"]``; an unknown value runs
+        as ``"annotate"``). A wrongly-typed or
         invalid value raises ``CogneeValidationError``; an unknown key is
         logged as a warning.
         """

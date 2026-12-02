@@ -61,4 +61,15 @@ public final class CognifyOptions extends Options {
         put("earlyChunkIndexing", enabled);
         return this;
     }
+
+    /**
+     * How strictly the ontology applies to this run: {@code "annotate"} (enrich matched entities
+     * only) or {@code "strict"} (also drop every extracted entity the ontology does not ground,
+     * with its edges). Python's per-call {@code ontology_config["ontology_mode"]}; overrides the
+     * {@code ontology.mode} setting for this call. An unknown value runs as {@code "annotate"}.
+     */
+    public CognifyOptions ontologyMode(String mode) {
+        put("ontologyMode", mode);
+        return this;
+    }
 }

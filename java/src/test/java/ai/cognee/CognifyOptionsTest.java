@@ -37,6 +37,12 @@ class CognifyOptionsTest {
     }
 
     @Test
+    void ontologyModeSerializes() {
+        JsonNode n = Json.tree(new CognifyOptions().ontologyMode("strict").toJson());
+        assertEquals("strict", n.path("ontologyMode").asText());
+    }
+
+    @Test
     void graphSpecSerializes() {
         String spec = "{\"entities\":[{\"name\":\"Person\"}]}";
         JsonNode n = Json.tree(new CognifyOptions().graphSpec(spec).toJson());

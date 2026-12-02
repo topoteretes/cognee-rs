@@ -785,6 +785,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Per-call ontology mode (SDK-1064 O6).** Every binding's `cognify` /
+  `addAndCognify` takes an `ontologyMode` option (`"annotate"` or `"strict"`),
+  which overrides `ontology.mode` for one call. It is Python's per-call
+  `config["ontology_config"]["ontology_mode"]`, and an unknown value runs as
+  `"annotate"`. The option appears as:
+  - Python `opts={"ontology_mode": ...}`, or compat
+    `cognify(config={"ontology_config": {"ontology_mode": ...}})`;
+  - TypeScript `CognifyOptions.ontologyMode`;
+  - Java `CognifyOptions.ontologyMode(String)`;
+  - C `"ontologyMode"` in `opts_json`.
+
+  The mode applies to the configured ontology. Upstream Python uses no
+  ontology when `config` is passed without an `ontology_resolver`, so the
+  compat mapping deliberately differs: there strict mode drops nothing.
+
+  The CLI's `cognify`, `add-and-cognify`, `update` and `remember` take
+  `--ontology-mode annotate|strict`, a flag Python's CLI does not have.
+  `cognee-cli remember` now grounds in the configured ontology
+  (`ontology.file_path`), as Python's `remember()` does; it used to use none.
+
 - **`ontology.file_path` accepts a comma-separated list (SDK-1064 O2).**
   `ONTOLOGY_FILE_PATH=a.ttl,b.owl` (and the CLI's `--ontology-file`) loads
   every listed file into one ontology, each entry trimmed, as Python's

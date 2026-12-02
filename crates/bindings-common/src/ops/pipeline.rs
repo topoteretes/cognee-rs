@@ -96,6 +96,7 @@ pub const COGNIFY_OPT_KEYS: &[&str] = &[
     "graphSpec",
     "chunkAttachment",
     "earlyChunkIndexing",
+    "ontologyMode",
 ];
 
 /// The keys of a cognify `opts` object that nothing reads, sorted.
@@ -230,6 +231,17 @@ pub fn apply_cognify_opts(
         let attachment = cognee::cognify::ChunkAttachment::parse(text)
             .map_err(|e| SdkError::Validation(e.to_string()))?;
         cfg = cfg.with_chunk_attachment(attachment);
+    }
+    // Python's per-call `config["ontology_config"]["ontology_mode"]`: it
+    // overrides `ontology.mode` for this call, and like Python an unknown
+    // value warns and runs as `annotate` (`normalize_ontology_mode`).
+    if let Some(value) = opt_value(opts, "ontologyMode") {
+        let text = value.as_str().ok_or_else(|| {
+            SdkError::Validation(format!(
+                "`ontologyMode` must be \"annotate\" or \"strict\", got {value}"
+            ))
+        })?;
+        cfg = cfg.with_ontology_mode(cognee::cognify::OntologyMode::parse_lenient(text));
     }
     Ok(cfg)
 }

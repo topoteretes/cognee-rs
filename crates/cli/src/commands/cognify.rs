@@ -194,12 +194,15 @@ pub fn run(args: CognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError>
     let requested_datasets = args.datasets.clone();
 
     // Every flag-derived setting, validated before any component is built.
-    let flag_config = super::apply_graph_schema_args(
-        super::apply_chunker_arg(settings.cognify_config(), args.chunker)
-            .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
-            .with_max_parallel_extractions(effective_max_parallel),
-        &args.graph_schema,
-    )?;
+    let flag_config = super::apply_ontology_mode_arg(
+        super::apply_graph_schema_args(
+            super::apply_chunker_arg(settings.cognify_config(), args.chunker)
+                .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
+                .with_max_parallel_extractions(effective_max_parallel),
+            &args.graph_schema,
+        )?,
+        &args.ontology_mode,
+    );
 
     // `--extractor` is built only for a dataset with a standard item to
     // extract, so check it now: a typo fails even on a code-only run.

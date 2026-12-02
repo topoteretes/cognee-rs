@@ -38,13 +38,16 @@ pub fn run(args: AddAndCognifyArgs, cm: Arc<ComponentManager>) -> Result<(), Cli
     let tenant_id = super::parse_tenant_id(args.tenant_id.as_deref())?;
 
     // Every flag-derived setting, validated before anything is added.
-    let flag_config = super::apply_graph_schema_args(
-        super::apply_chunker_arg(settings.cognify_config(), args.chunker)
-            .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
-            .with_max_parallel_extractions(effective_max_parallel)
-            .with_summarization(!summarization_model.is_empty()),
-        &args.graph_schema,
-    )?;
+    let flag_config = super::apply_ontology_mode_arg(
+        super::apply_graph_schema_args(
+            super::apply_chunker_arg(settings.cognify_config(), args.chunker)
+                .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
+                .with_max_parallel_extractions(effective_max_parallel)
+                .with_summarization(!summarization_model.is_empty()),
+            &args.graph_schema,
+        )?,
+        &args.ontology_mode,
+    );
 
     crate::teardown::run_command(Arc::clone(&cm), async {
         // `graph_extraction.backend`, resolved before the add: an unregistered

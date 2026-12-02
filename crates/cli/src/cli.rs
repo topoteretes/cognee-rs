@@ -393,6 +393,9 @@ pub struct CognifyArgs {
     #[command(flatten)]
     pub graph_schema: GraphSchemaArgs,
 
+    #[command(flatten)]
+    pub ontology_mode: OntologyModeArgs,
+
     /// Graph extractor for this run: `auto` (the LLM when one is usable, else
     /// the local GLiNER extractor), `llm`, `gliner` (alias `gliner_demo`) or
     /// another registered kind. Overrides `GRAPH_EXTRACTOR`; Python's
@@ -454,6 +457,9 @@ pub struct AddAndCognifyArgs {
     #[command(flatten)]
     pub graph_schema: GraphSchemaArgs,
 
+    #[command(flatten)]
+    pub ontology_mode: OntologyModeArgs,
+
     /// Graph extractor for this run: `auto` (the LLM when one is usable, else
     /// the local GLiNER extractor), `llm`, `gliner` (alias `gliner_demo`) or
     /// another registered kind. Overrides `GRAPH_EXTRACTOR`; Python's
@@ -492,6 +498,37 @@ pub struct GraphSchemaArgs {
     /// `--graph-schema` or `--graph-spec`.
     #[arg(long = "chunk-attachment", value_enum)]
     pub chunk_attachment: Option<ChunkAttachmentArg>,
+}
+
+/// `--ontology-mode`, shared by `cognify`, `add-and-cognify`, `update` and
+/// `remember`. Python's CLI has no such flag; it is the per-call
+/// `ontology_config["ontology_mode"]` of Python's `cognify()`.
+#[derive(Debug, Default, Args)]
+pub struct OntologyModeArgs {
+    /// How strictly the ontology applies to this run: `annotate` enriches
+    /// matched entities only; `strict` also drops every extracted entity the
+    /// ontology does not ground, with its edges, and refuses an ontology that
+    /// loaded nothing. Overrides the `ontology.mode` setting.
+    #[arg(long = "ontology-mode", value_enum)]
+    pub ontology_mode: Option<OntologyModeArg>,
+}
+
+/// `--ontology-mode` values, Python's `ONTOLOGY_MODE` spellings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OntologyModeArg {
+    #[value(name = "annotate")]
+    Annotate,
+    #[value(name = "strict")]
+    Strict,
+}
+
+impl From<OntologyModeArg> for cognee::cognify::OntologyMode {
+    fn from(value: OntologyModeArg) -> Self {
+        match value {
+            OntologyModeArg::Annotate => Self::Annotate,
+            OntologyModeArg::Strict => Self::Strict,
+        }
+    }
 }
 
 /// `--chunk-attachment` values, Python's `chunk_attachment` spellings.
@@ -714,6 +751,9 @@ pub struct RememberArgs {
     #[arg(required = true)]
     pub data: Vec<String>,
 
+    #[command(flatten)]
+    pub ontology_mode: OntologyModeArgs,
+
     /// Dataset name; defaults to the `default_dataset_name` setting
     /// (`COGNEE_DEFAULT_DATASET_NAME`, default `main_dataset`).
     #[arg(long = "dataset-name", short = 'd')]
@@ -875,6 +915,9 @@ pub struct ForgetArgs {
 pub struct UpdateArgs {
     /// Inline text or a file path: the replacement content.
     pub data: String,
+
+    #[command(flatten)]
+    pub ontology_mode: OntologyModeArgs,
 
     /// The document to replace (UUID).
     #[arg(long = "data-id")]
