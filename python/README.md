@@ -348,11 +348,20 @@ Optional `opts` dict supports a `tenant` key.
 Run the four-stage session-graph bridge pipeline.
 
 ```python
-await cognee.improve({
+result = await cognee.improve({
     "dataset_name": "my-dataset",
     "session_ids": ["session-uuid"],
 })
 ```
+
+The result has camelCase keys (`datasetId`, `stages`, `status`, …) and one
+entry per stage (`stage`, `status`, `reason`, `error`, `counts`, `durationMs`,
+`run`). `run` is Python's `StageResult.run` with camelCase keys: the memify run
+of a completed `feedback_weights`, `persist_session_qa`,
+`persist_agent_traces` or `global_context_index` stage on an existing dataset
+(`status: "PipelineRunCompleted"`, `pipelineRunId`, `datasetId`,
+`datasetName`, `payload`, `dataIngestionInfo`, `dataIds`), else `None`. See
+`cognee_py.types.ImproveStageRun`.
 
 ### Datasets
 

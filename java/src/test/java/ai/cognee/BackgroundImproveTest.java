@@ -3,10 +3,12 @@ package ai.cognee;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.concurrent.CompletionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,6 +34,40 @@ class BackgroundImproveTest {
                     new WaitForBackgroundTasksOptions().timeoutSeconds(60)).join();
             assertTrue(waited.finished());
             assertEquals(0L, waited.pending());
+        }
+    }
+
+    /**
+     * A completed memify stage reports its run (Python's {@code StageResult.run}); every other
+     * stage reports none (SDK-1694 F7). No LLM is reached: the dataset holds one added item, the
+     * session stages skip without sessions and {@code global_context_index} builds from entities.
+     */
+    @Test
+    void completedMemifyStageReportsItsRun(@TempDir Path dir) {
+        try (Cognee cognee = new Cognee(TestConfig.underTempDir(dir))) {
+            cognee.add(List.of(DataInput.text("Ada Lovelace wrote the first program.")), "run_ds")
+                    .join();
+            ImproveResult result =
+                    cognee.improve(new ImproveOptions("run_ds").reviewConflicts(false)).join();
+            assertEquals(9, result.stages().size());
+            ImproveStageResult index = null;
+            for (ImproveStageResult stage : result.stages()) {
+                if (stage.stage().equals("global_context_index")) {
+                    index = stage;
+                } else {
+                    assertNull(stage.run(), stage.stage());
+                }
+            }
+            assertNotNull(index);
+            assertEquals("completed", index.status());
+            ImproveStageRun run = index.run();
+            assertNotNull(run);
+            assertEquals("PipelineRunCompleted", run.status());
+            assertNotNull(run.pipelineRunId());
+            assertEquals(result.datasetId(), run.datasetId());
+            assertEquals("run_ds", run.datasetName());
+            assertTrue(run.dataIds().isEmpty());
+            assertEquals(run.pipelineRunId(), run.dataIngestionInfo().get(0).runInfo().pipelineRunId());
         }
     }
 

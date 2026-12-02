@@ -203,6 +203,50 @@ async def test_improve_result_keys(tmp_path):
         assert key in result, f"missing key: {key}"
     assert isinstance(result["stages"], list)
     assert result["stages"][0]["stage"] == "feedback_weights"
+    assert all("run" in stage for stage in result["stages"])
+
+
+@SKIP_IF_NO_BASE
+@pytest.mark.asyncio
+async def test_improve_stage_run(tmp_path):
+    """A completed memify stage carries its run (Python's ``StageResult.run``,
+    camelCase keys); every other stage carries ``None`` (SDK-1694 F7).
+
+    No LLM is reached: the session stages skip without sessions and
+    ``global_context_index`` builds from entities.
+    """
+    c = await _make_cognee(tmp_path)
+    # No dataset yet: the index build completes with nothing to index, no run.
+    missing = await c.improve({"datasetName": "run_ds", "reviewConflicts": False})
+    assert all(stage["run"] is None for stage in missing["stages"])
+
+    await c.add({"type": "text", "text": "Ada Lovelace wrote the first program."}, "run_ds")
+    result = await c.improve({"datasetName": "run_ds", "reviewConflicts": False})
+    stages = {stage["stage"]: stage for stage in result["stages"]}
+    assert len(stages) == 9
+    for name, stage in stages.items():
+        if name != "global_context_index":
+            assert stage["run"] is None, stage
+    index = stages["global_context_index"]
+    assert index["status"] == "completed"
+    run = index["run"]
+    assert run["status"] == "PipelineRunCompleted"
+    assert isinstance(run["pipelineRunId"], str)
+    assert run["datasetId"] == result["datasetId"]
+    assert run["datasetName"] == "run_ds"
+    assert run["payload"] is None
+    assert run["dataIds"] == []
+    assert run["dataIngestionInfo"] == [{
+        "runInfo": {
+            "status": "PipelineRunCompleted",
+            "pipelineRunId": run["pipelineRunId"],
+            "datasetId": result["datasetId"],
+            "datasetName": "run_ds",
+            "payload": None,
+            "dataIngestionInfo": None,
+        },
+        "dataId": None,
+    }]
 
 
 # ---------------------------------------------------------------------------

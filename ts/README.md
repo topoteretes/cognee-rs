@@ -285,11 +285,16 @@ await c.remember({ type: "text", text: "…" }, "my-dataset", {
 Run the four-stage session-graph bridge pipeline.
 
 ```ts
-await c.improve({
+const result = await c.improve({
   datasetName: "my-dataset",
   sessionIds: ["session-uuid"],
 });
 ```
+
+Each of `result.stages` (`CogneeImproveStage`) carries `run`: Python's
+`StageResult.run` with camelCase keys (`CogneeImproveStageRun`), set when
+`feedback_weights`, `persist_session_qa`, `persist_agent_traces` or
+`global_context_index` completes on an existing dataset, else `null`.
 
 ### rememberEntry
 

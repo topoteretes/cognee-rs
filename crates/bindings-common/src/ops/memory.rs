@@ -91,13 +91,24 @@
 //! {"datasetId":"<uuid>"|null, "datasetName":"...", "sessionIds":["..."],
 //!  "stages":[{"stage":"feedback_weights", "status":"completed"|"already_completed"|
 //!             "skipped"|"errored", "reason":...|null, "error":...|null,
-//!             "counts":{"sessions":1}, "durationMs":N}, ...],
+//!             "counts":{"sessions":1}, "durationMs":N, "run":{...}|null}, ...],
 //!  "background":false, "finished":true, "error":null,
 //!  "status":"completed"|"errored"|"skipped"|"running"}
 //! ```
 //!
 //! `stages` holds one entry per improve stage, in registry order. A fatal
 //! `persist_session_qa` failure is an error, not a result.
+//!
+//! A stage's `run` is the memify run a pipeline-backed stage reports (Python's
+//! `StageResult.run`, a `PipelineRunCompleted`): the HTTP `/improve` shape of
+//! [`cognee::api::StageRunInfo`] with its keys in camelCase,
+//! `{"status":"PipelineRunCompleted", "pipelineRunId":"<uuid>",
+//! "datasetId":"<uuid>", "datasetName":"...", "payload":null,
+//! "dataIngestionInfo":[{"runInfo":{...the same run, "dataIngestionInfo":null},
+//! "dataId":null}], "dataIds":[]}`. `feedback_weights`, `persist_session_qa`,
+//! `persist_agent_traces` and `global_context_index` set it when they complete
+//! on an existing dataset; `pipelineRunId` names the stage's `memify_pipeline`
+//! rows in `pipeline_runs`. Every other stage and outcome has `"run": null`.
 
 use std::sync::Arc;
 
@@ -105,7 +116,7 @@ use serde_json::json;
 
 use cognee::api::{
     ImproveParams, ImproveResult, RememberCodeParams, RememberContentType, RememberOptionCheck,
-    remember_code, remember_entry, remember_with_params, validate_remember_options,
+    StageRunInfo, remember_code, remember_entry, remember_with_params, validate_remember_options,
 };
 use cognee::models::{FeedbackEntry, MemoryEntry, QAEntry, TraceEntry};
 
@@ -720,7 +731,7 @@ fn improve_error(error: cognee::api::ApiError) -> SdkError {
 
 /// Serialise an [`ImproveResult`] to the binding wire shape: Python's
 /// `ImproveResult` with camelCase keys, one entry per stage in registry order
-/// and the computed `status`.
+/// (each with its `run`, see [`stage_run_json`]) and the computed `status`.
 pub fn improve_result_json(result: &ImproveResult) -> serde_json::Value {
     let stages: Vec<serde_json::Value> = result
         .stages
@@ -733,6 +744,7 @@ pub fn improve_result_json(result: &ImproveResult) -> serde_json::Value {
                 "error": stage.error,
                 "counts": stage.counts,
                 "durationMs": stage.duration_ms,
+                "run": stage.run.as_ref().map(stage_run_json),
             })
         })
         .collect();
@@ -747,6 +759,35 @@ pub fn improve_result_json(result: &ImproveResult) -> serde_json::Value {
         "error": result.error,
         "status": result.status().as_str(),
     })
+}
+
+/// A stage's `run` in the binding wire shape: what HTTP `/improve` returns
+/// for it ([`StageRunInfo`]'s `Serialize`, Python's serialized
+/// `PipelineRunCompleted`) with every key in camelCase, nested ones included
+/// (`pipelineRunId`, `dataIngestionInfo[].runInfo`, `dataId`, `dataIds`).
+/// Python SDK callers read the same fields as the snake_case attributes of
+/// `StageResult.run`; the values are unchanged.
+pub fn stage_run_json(run: &StageRunInfo) -> serde_json::Value {
+    let run_info = |data_ingestion_info: serde_json::Value| {
+        json!({
+            "status": "PipelineRunCompleted",
+            "pipelineRunId": run.pipeline_run_id,
+            "datasetId": run.dataset_id,
+            "datasetName": run.dataset_name,
+            "payload": null,
+            "dataIngestionInfo": data_ingestion_info,
+        })
+    };
+    // The nested run info carries no per-item list, so, as in Python, it has
+    // no `dataIds`; the outer one lists none (memify runs over no `Data` row).
+    let mut wire = run_info(json!([{
+        "runInfo": run_info(serde_json::Value::Null),
+        "dataId": null,
+    }]));
+    if let Some(fields) = wire.as_object_mut() {
+        fields.insert("dataIds".to_string(), json!([]));
+    }
+    wire
 }
 
 #[cfg(test)]
@@ -840,13 +881,90 @@ mod tests {
                 "sessionIds": ["s1"],
                 "stages": [{"stage": "review_conflicts", "status": "skipped",
                             "reason": "turned_off", "error": null, "counts": {},
-                            "durationMs": 0}],
+                            "durationMs": 0, "run": null}],
                 "background": false,
                 "finished": true,
                 "error": null,
                 "status": "skipped",
             })
         );
+    }
+
+    // Python's `StageResult.run` on a completed memify stage: the HTTP shape
+    // of the run, every key camelCase; `null` on every other stage.
+    #[test]
+    fn improve_result_json_carries_each_stage_run_in_camel_case() {
+        let run = StageRunInfo {
+            pipeline_run_id: uuid::Uuid::from_u128(1),
+            dataset_id: uuid::Uuid::from_u128(2),
+            dataset_name: "docs".to_string(),
+        };
+        let mut result = ImproveResult::new("docs", vec![]);
+        result.dataset_id = Some(run.dataset_id);
+        result.stages = vec![
+            StageResult::skipped("feedback_weights", "no_session_ids"),
+            StageResult::completed("global_context_index")
+                .with_run(Some(run.clone()))
+                .with_counts([("nodes_written", 0)]),
+        ];
+        let wire = improve_result_json(&result);
+        let run_id = "00000000-0000-0000-0000-000000000001";
+        let dataset_id = "00000000-0000-0000-0000-000000000002";
+        assert_eq!(wire["stages"][0]["run"], serde_json::Value::Null);
+        assert_eq!(
+            wire["stages"][1]["run"],
+            json!({
+                "status": "PipelineRunCompleted",
+                "pipelineRunId": run_id,
+                "datasetId": dataset_id,
+                "datasetName": "docs",
+                "payload": null,
+                "dataIngestionInfo": [{
+                    "runInfo": {
+                        "status": "PipelineRunCompleted",
+                        "pipelineRunId": run_id,
+                        "datasetId": dataset_id,
+                        "datasetName": "docs",
+                        "payload": null,
+                        "dataIngestionInfo": null,
+                    },
+                    "dataId": null,
+                }],
+                "dataIds": [],
+            })
+        );
+        // The same run as HTTP `/improve` serialises it, only re-keyed.
+        let http = serde_json::to_value(&result.stages[1]).unwrap();
+        assert_eq!(
+            camel_case_keys(http["run"].clone()),
+            wire["stages"][1]["run"]
+        );
+    }
+
+    /// Re-key every object in `value` from snake_case to camelCase.
+    fn camel_case_keys(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(fields) => fields
+                .into_iter()
+                .map(|(key, value)| (snake_to_camel(&key), camel_case_keys(value)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            serde_json::Value::Array(items) => items.into_iter().map(camel_case_keys).collect(),
+            other => other,
+        }
+    }
+
+    fn snake_to_camel(key: &str) -> String {
+        let mut parts = key.split('_');
+        let mut out = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+        out
     }
 
     // Python `improve(dataset=<UUID>)`: the id is taken as given; a value that

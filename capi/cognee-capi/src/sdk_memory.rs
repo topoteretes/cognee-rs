@@ -171,7 +171,11 @@ pub unsafe extern "C" fn cg_sdk_remember_entry(
 ///   `{"datasetId":…,"datasetName":"…","sessionIds":[…],"stages":[…],
 ///     "background":bool,"finished":bool,"error":…,"status":"…"}`
 ///   with one `stages` entry per improve stage, in registry order, each `{"stage":"…","status":"…","reason":…,
-///   "error":…,"counts":{…},"durationMs":N}`.
+///   "error":…,"counts":{…},"durationMs":N,"run":…}`. `run` is the memify run of a completed
+///   `feedback_weights`, `persist_session_qa`, `persist_agent_traces` or `global_context_index`
+///   stage on an existing dataset (Python's `StageResult.run`, HTTP `/improve`'s shape in camelCase:
+///   `status`, `pipelineRunId`, `datasetId`, `datasetName`, `payload`, `dataIngestionInfo`,
+///   `dataIds`), else `null`; see `ImproveRun` in `cognee_sdk.h`.
 ///
 /// Async (D4, R1): callback fires on a tokio worker thread.
 ///
