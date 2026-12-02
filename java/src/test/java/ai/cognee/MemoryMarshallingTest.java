@@ -55,12 +55,19 @@ class MemoryMarshallingTest {
         assertEquals("r1", stageRun.pipelineRunId());
         assertEquals("d1", stageRun.datasetId());
         assertEquals("ds", stageRun.datasetName());
+        // JSON null binds to a JsonNode component as NullNode, not Java null.
+        assertNotNull(stageRun.payload());
+        assertTrue(stageRun.payload().isNull());
         assertTrue(stageRun.dataIds().isEmpty());
         assertEquals(1, stageRun.dataIngestionInfo().size());
         ImproveStageRun.Entry entry = stageRun.dataIngestionInfo().get(0);
         assertNull(entry.dataId());
-        assertEquals("r1", entry.runInfo().pipelineRunId());
-        assertNull(entry.runInfo().dataIngestionInfo());
+        ImproveStageRun.RunInfo info = entry.runInfo();
+        assertEquals("PipelineRunCompleted", info.status());
+        assertEquals("r1", info.pipelineRunId());
+        assertEquals("d1", info.datasetId());
+        assertEquals("ds", info.datasetName());
+        assertTrue(info.payload().isNull());
     }
 
     @Test

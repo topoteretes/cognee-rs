@@ -66,8 +66,14 @@ class BackgroundImproveTest {
             assertNotNull(run.pipelineRunId());
             assertEquals(result.datasetId(), run.datasetId());
             assertEquals("run_ds", run.datasetName());
+            assertTrue(run.payload().isNull());
             assertTrue(run.dataIds().isEmpty());
-            assertEquals(run.pipelineRunId(), run.dataIngestionInfo().get(0).runInfo().pipelineRunId());
+            assertEquals(1, run.dataIngestionInfo().size());
+            ImproveStageRun.Entry entry = run.dataIngestionInfo().get(0);
+            assertNull(entry.dataId());
+            assertEquals(run.pipelineRunId(), entry.runInfo().pipelineRunId());
+            assertEquals(run.datasetId(), entry.runInfo().datasetId());
+            assertTrue(entry.runInfo().payload().isNull());
         }
     }
 

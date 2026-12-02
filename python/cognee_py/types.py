@@ -393,14 +393,27 @@ class PruneResult(TypedDict):
     cache_pruned: bool
 
 
+class ImproveStageRunInfo(TypedDict):
+    """The ``runInfo`` of an :class:`ImproveStageRunEntry`: the same run as the
+    enclosing :class:`ImproveStageRun`, without ``dataIds`` and with
+    ``dataIngestionInfo: None``."""
+
+    status: str  # always "PipelineRunCompleted"
+    pipelineRunId: str
+    datasetId: str
+    datasetName: str
+    payload: None
+    dataIngestionInfo: None
+
+
 class ImproveStageRunEntry(TypedDict):
     """The one ``dataIngestionInfo`` entry of an :class:`ImproveStageRun`.
 
-    ``runInfo`` is the same run with ``dataIngestionInfo: None`` and no
-    ``dataIds``; ``dataId`` is ``None`` (memify runs over no ``Data`` row).
+    ``runInfo`` is the same run (see :class:`ImproveStageRunInfo`);
+    ``dataId`` is ``None`` (memify runs over no ``Data`` row).
     """
 
-    runInfo: dict[str, Any]
+    runInfo: ImproveStageRunInfo
     dataId: None
 
 
@@ -499,5 +512,6 @@ __all__ = [
     "ImproveStageResult",
     "ImproveStageRun",
     "ImproveStageRunEntry",
+    "ImproveStageRunInfo",
     "WaitForBackgroundTasksResult",
 ]

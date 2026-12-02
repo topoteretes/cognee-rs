@@ -361,7 +361,8 @@ of a completed `feedback_weights`, `persist_session_qa`,
 `persist_agent_traces` or `global_context_index` stage on an existing dataset
 (`status: "PipelineRunCompleted"`, `pipelineRunId`, `datasetId`,
 `datasetName`, `payload`, `dataIngestionInfo`, `dataIds`), else `None`. See
-`cognee_py.types.ImproveStageRun`.
+`cognee_py.types.ImproveStageRun` (its nested `runInfo` is an
+`ImproveStageRunInfo`).
 
 ### Datasets
 

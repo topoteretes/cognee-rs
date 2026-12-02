@@ -48,7 +48,8 @@ def test_all_result_typeddicts_present():
         "AddResult", "CognifyResult", "SearchResult", "RecallResult",
         "ForgetResult", "UpdateResult", "PruneResult",
         "ImproveResult", "ImproveStageResult", "ImproveStageRun",
-        "ImproveStageRunEntry", "WaitForBackgroundTasksResult",
+        "ImproveStageRunEntry", "ImproveStageRunInfo",
+        "WaitForBackgroundTasksResult",
     ]
     for name in expected:
         assert hasattr(t, name), f"missing: {name}"

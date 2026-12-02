@@ -125,7 +125,10 @@ plus typed accessors for the stable top-level fields.
 an existing dataset carries its memify run in `run()` (an `ImproveStageRun`,
 Python's `StageResult.run`: `status`, `pipelineRunId`, `datasetId`,
 `datasetName`, `payload`, `dataIngestionInfo`, `dataIds`); every other stage
-has `run() == null`.
+has `run() == null`. Each `dataIngestionInfo` entry's `runInfo()` is an
+`ImproveStageRun.RunInfo`, the same run without `dataIds` or
+`dataIngestionInfo`. `payload()` is always a Jackson `NullNode`
+(`payload().isNull()`), not Java `null`.
 
 ## Error model
 
