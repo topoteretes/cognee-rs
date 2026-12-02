@@ -6,6 +6,20 @@ It also owns the **run sweep** (`RunSweeper`): removing the graph nodes, vector 
 
 Every delete reports what it removed per store: graph nodes, graph edges (`deleted_graph_edges`, Python's receipt `deleted_edges`: the distinct `(source, target, relationship)` edges that leave the graph, with a deleted endpoint or removed directly), vector points, and ownership rows. `DeleteService::preview` predicts them with the same selection; for a data-item scope it predicts the graph edges but not yet the graph nodes or vector points (SDK-1383). Several datasets deleted together are previewed one after the other, as they run. Without a graph database no edge is removed, and none is previewed or reported. The run sweep reports `graph_edges_deleted` over its own unclaimed rows only: those no row outside the run names whose edge leaves the graph. Unlike a dataset delete, it does not count an edge whose row another run shares that cascades with a node the sweep deletes.
 
+## Graph edges between surviving entities
+
+In a shared store, an edge can lose its last owner while both of its endpoints stay, because another dataset or document still names them (dataset A says Alice works at Acme; dataset B names Alice and Acme, but not that relation). The dataset delete, the data delete and the run sweep remove such an edge directly (`delete_unowned_edges` → `GraphDBTrait::delete_edge_triples`) when the last *per-document* ledger row naming its triple goes, like Python's graph-provenance delete removes an edge with its last source ref (SDK-1694 O6, SDK-1565). Its `EdgeType` point goes with it unless a surviving row still produces the same text; an edge that stays in the graph keeps its point. The text weighed is the row's own and, for a row that records none (its document found the edge already in the graph, so cognify stamped no `edge_text` on it), the one the graph edge carries, read before the edge goes, as Python's `_cleanup_orphaned_edge_types` takes it from the edge.
+
+Deliberate differences from Python:
+
+- **Older ledger rows leave the edge until an endpoint goes.** Only a row cognify writes per producing document (a real `data_id`, folded into the row id: `written_per_document`) says who still holds an edge. These rows do not, so a delete removes their edge only together with an endpoint, never directly:
+  - rows with a nil `data_id` (hand-built or pre-O6 structural rows);
+  - rows Python wrote, keyed on the edge alone, so the first writer's row is the only one (`upsert_edges` with `on_conflict_do_nothing`);
+  - Rust rows from before per-document row ids, which kept one row per edge too.
+
+  On such a store the edge can outlive the dataset that produced it, as it did in every Rust delete before O6, until a later delete takes one of its endpoints.
+- **`delete_edge_triples` has a working default.** Python's interface default raises `UnsupportedProvenanceCapability`, because its callers fall back to the ledger delete path, which removes nodes only. Rust has one delete path, so the trait default deletes each source node, re-adds it and restores its other edges; every adapter shipped here overrides it with a direct delete. See the method's doc comment.
+
 Part of [cognee-rs](https://github.com/topoteretes/cognee-rs) — see the [project README](../../README.md) for an architecture overview and how the pieces fit together.
 
 ## License

@@ -5,11 +5,12 @@
 //! sweep is *told* a scope and executes it — every decision about which scope
 //! to hand it belongs to run orchestration, not here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use cognee_database::{GraphEdge, RelationalDb, RunScope};
 use cognee_graph::GraphDBTrait;
+use cognee_models::EdgeType;
 use cognee_vector::VectorDB;
 use serde::{Deserialize, Serialize};
 use tracing::{Span, error, instrument, warn};
@@ -499,10 +500,20 @@ impl RunSweeper {
             .into_iter()
             .collect();
 
-        Ok(edges
+        // A row that records no text weighs the text its graph edge carries
+        // too (see `graph_retrieval_texts`); the edges are still in the graph.
+        let graph_texts = crate::graph_retrieval_texts(Some(&self.graph_db), edges).await;
+        let ids: BTreeSet<Uuid> = edges
             .iter()
             .filter(|edge| !claimed.contains(&edge_retrieval_text(edge)))
             .filter_map(edge_type_vector_id)
-            .collect())
+            .chain(
+                graph_texts
+                    .iter()
+                    .filter(|text| !claimed.contains(*text))
+                    .map(|text| EdgeType::deterministic_id(text)),
+            )
+            .collect();
+        Ok(ids.into_iter().collect())
     }
 }

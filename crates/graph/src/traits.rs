@@ -346,6 +346,20 @@ pub trait GraphDBTrait: Send + Sync {
     /// incident edge), re-adds it and restores the incident edges that are not
     /// being deleted. Backends should override it with a direct delete.
     ///
+    /// **Deliberate difference from Python** (SDK-1565): Python's interface
+    /// default raises `UnsupportedProvenanceCapability`
+    /// (`graph_db_interface.py`), because its delete callers have somewhere
+    /// else to go — a backend without graph provenance takes the ledger delete
+    /// path, which removes nodes only, and the preference store falls back to
+    /// a neutral rewrite. Rust has a single delete path: the dataset delete,
+    /// the data delete, the run sweep (`delete_unowned_edges`), the preference
+    /// store and the code-graph sweep all call this method with no fallback,
+    /// so the default works instead of failing and every caller can rely on
+    /// it. No production adapter uses it — ladybug, pg (and evokoa through
+    /// it), the mock and the dataset router all override it — so it serves
+    /// third-party backends, slowly (a node rewrite per distinct source) but
+    /// correctly.
+    ///
     /// **A backend whose `get_edges` does not report the stored direction MUST
     /// override this method** (the default restores the edges it read, so a
     /// fabricated direction would be written back). Ladybug is such a backend,
