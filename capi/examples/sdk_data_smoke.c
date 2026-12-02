@@ -11,6 +11,9 @@
  *   7. cg_sdk_forget          — {"kind":"all"} — assert JSON with "target" key
  *   8. cg_sdk_prune_data      — assert result is "null"
  *   9. cg_sdk_prune_system    — assert JSON with "graphPruned" key
+ *  2a. cg_sdk_improve on the added dataset — the completed
+ *      global_context_index stage reports its memify run, the skipped
+ *      stages "run":null (SDK-1694 F7)
  *  2b. cg_sdk_improve with runInBackground — a "running" result; then
  *      cg_sdk_wait_for_background_tasks drains it; an unknown datasetId and a
  *      negative timeout are CG_ERR_SDK_VALIDATION (SDK-1051)
@@ -173,6 +176,33 @@ int main(void)
         assert_json_contains(add_result, "\"addedCount\"",
                              "add result must contain addedCount");
         printf("  add result: %.200s\n", add_result);
+    }
+
+    /* ── Step 2a: improve reports each stage's run ─────────────────────── */
+    printf("=== Step 2a: cg_sdk_improve stage run ===\n");
+    {
+        CgSdkWaiter *w = cg_sdk_waiter_new();
+        if (!w) { g_failures++; goto cleanup; }
+        /* No session ids: the session stages skip; global_context_index
+         * builds from entities (no LLM) and completes with its memify run. */
+        cg_sdk_improve(sdk,
+                       "{\"datasetName\":\"smoke6-dataset\",\"reviewConflicts\":false}",
+                       cg_sdk_waiter_callback, (void *)w);
+        char *result = NULL;
+        rc = waiter_wait_result(w, &result);
+        ASSERT_EQ(rc, CG_OK, "cg_sdk_improve must succeed");
+        if (result) {
+            assert_json_contains(result, "\"run\":null",
+                                 "a skipped stage must report \"run\":null");
+            assert_json_contains(result, "\"PipelineRunCompleted\"",
+                                 "the completed index stage must report its run");
+            assert_json_contains(result, "\"pipelineRunId\":\"",
+                                 "the run must carry its pipelineRunId");
+            assert_json_contains(result, "\"dataIngestionInfo\":[{",
+                                 "the run must carry its dataIngestionInfo entry");
+            printf("  improve result: %.300s\n", result);
+            cg_string_destroy(result);
+        }
     }
 
     /* ── Step 2b: background improve + wait_for_background_tasks ──────── */

@@ -122,6 +122,10 @@ describe("memory ops (Tier-A — no LLM)", () => {
         expect(Array.isArray(result.stages)).toBe(true);
         expect(result.datasetName).toBe("improve_test_ds");
         expect(result.status).toBe("skipped");
+        // No stage ran its memify pipeline, so none reports a run.
+        for (const stage of result.stages) {
+          expect(stage.run).toBeNull();
+        }
       } finally {
         cleanup(h.tmpDir);
       }
@@ -140,6 +144,57 @@ describe("memory ops (Tier-A — no LLM)", () => {
         expect(stage).toBeDefined();
         expect(stage?.status).not.toBe("skipped");
         expect(result.status).toBe("completed");
+        // The dataset does not exist, so the index build has no run.
+        expect(stage?.run).toBeNull();
+      } finally {
+        cleanup(h.tmpDir);
+      }
+    });
+
+    it("a completed memify stage reports its run, the others null", async () => {
+      const h = makeTempHandle("improve_run@example.com");
+      await native.cogneeWarm(h.handle);
+      try {
+        await native.cogneeAdd(
+          h.handle,
+          { type: "text", text: "Ada Lovelace wrote the first program." },
+          "improve_run_ds"
+        );
+        const result = await native.cogneeImprove(h.handle, {
+          datasetName: "improve_run_ds",
+          reviewConflicts: false,
+        });
+        expect(result.stages).toHaveLength(9);
+        for (const stage of result.stages) {
+          if (stage.stage !== "global_context_index") {
+            expect(stage.run).toBeNull();
+          }
+        }
+        const index = result.stages.find(
+          (s) => s.stage === "global_context_index"
+        );
+        expect(index?.status).toBe("completed");
+        const run = index?.run;
+        expect(run).not.toBeNull();
+        expect(run?.status).toBe("PipelineRunCompleted");
+        expect(typeof run?.pipelineRunId).toBe("string");
+        expect(run?.datasetId).toBe(result.datasetId);
+        expect(run?.datasetName).toBe("improve_run_ds");
+        expect(run?.payload).toBeNull();
+        expect(run?.dataIds).toEqual([]);
+        expect(run?.dataIngestionInfo).toEqual([
+          {
+            runInfo: {
+              status: "PipelineRunCompleted",
+              pipelineRunId: run?.pipelineRunId,
+              datasetId: result.datasetId,
+              datasetName: "improve_run_ds",
+              payload: null,
+              dataIngestionInfo: null,
+            },
+            dataId: null,
+          },
+        ]);
       } finally {
         cleanup(h.tmpDir);
       }

@@ -10,9 +10,13 @@ Environment requirements:
 - ``OPENAI_URL`` — required for tests that actually invoke the LLM
   (remember, remember_entry).
 
-Tests skip gracefully when the required env vars are absent.
+Tests skip gracefully when the required env vars are absent, except those
+built with ``_make_offline_cognee``, which set the mock embedding engine and a
+dummy LLM key in their settings and so always run.
 """
 
+import asyncio
+import json
 import os
 import pytest
 import cognee_py as cp
@@ -62,6 +66,44 @@ async def _make_cognee(tmp_path) -> cp.Cognee:
     c = cp.Cognee(settings)
     await c.warm()
     return c
+
+
+async def _make_offline_cognee(tmp_path) -> cp.Cognee:
+    """Like :func:`_make_cognee`, but needs nothing from the environment: the
+    mock embedding engine and a dummy LLM key come from the settings, so the
+    tests using it run in every ``python/scripts/check.sh`` (no LLM is reached).
+    """
+    settings = {
+        "relational_db_url": f"sqlite://{tmp_path / 'cognee.db'}?mode=rwc",
+        "data_root_directory": str(tmp_path / "data"),
+        "system_root_directory": str(tmp_path / "system"),
+        "embedding_provider": "mock",
+        "llm_api_key": "sk-test",
+    }
+    c = cp.Cognee(json.dumps(settings))
+    await c.warm()
+    return c
+
+
+@pytest.fixture
+def no_telemetry():
+    """Keep a test's product analytics off the network, restoring the
+    process-wide switch afterwards."""
+    was_enabled = cp.is_telemetry_enabled()
+    cp.set_telemetry_enabled(False)
+    try:
+        yield
+    finally:
+        cp.set_telemetry_enabled(was_enabled)
+
+
+# A generous per-call bound for the offline tests below: they finish in a
+# second or two, and a hang should fail with a timeout, not stall the job.
+OFFLINE_CALL_TIMEOUT_S = 120
+
+
+async def _bounded(awaitable):
+    return await asyncio.wait_for(awaitable, OFFLINE_CALL_TIMEOUT_S)
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +245,56 @@ async def test_improve_result_keys(tmp_path):
         assert key in result, f"missing key: {key}"
     assert isinstance(result["stages"], list)
     assert result["stages"][0]["stage"] == "feedback_weights"
+    assert all("run" in stage for stage in result["stages"])
+
+
+@pytest.mark.asyncio
+async def test_improve_stage_run(tmp_path, no_telemetry):
+    """A completed memify stage carries its run (Python's ``StageResult.run``,
+    camelCase keys); every other stage carries ``None`` (SDK-1694 F7).
+
+    No LLM is reached: the session stages skip without sessions and
+    ``global_context_index`` builds from entities. Self-contained (no env
+    gate), so it runs in every binding check.
+    """
+    c = await _bounded(_make_offline_cognee(tmp_path))
+    # No dataset yet: the index build completes with nothing to index, no run.
+    missing = await _bounded(
+        c.improve({"datasetName": "run_ds", "reviewConflicts": False})
+    )
+    assert all(stage["run"] is None for stage in missing["stages"])
+
+    await _bounded(
+        c.add({"type": "text", "text": "Ada Lovelace wrote the first program."}, "run_ds")
+    )
+    result = await _bounded(
+        c.improve({"datasetName": "run_ds", "reviewConflicts": False})
+    )
+    stages = {stage["stage"]: stage for stage in result["stages"]}
+    assert len(stages) == 9
+    for name, stage in stages.items():
+        if name != "global_context_index":
+            assert stage["run"] is None, stage
+    index = stages["global_context_index"]
+    assert index["status"] == "completed"
+    run = index["run"]
+    assert run["status"] == "PipelineRunCompleted"
+    assert isinstance(run["pipelineRunId"], str)
+    assert run["datasetId"] == result["datasetId"]
+    assert run["datasetName"] == "run_ds"
+    assert run["payload"] is None
+    assert run["dataIds"] == []
+    assert run["dataIngestionInfo"] == [{
+        "runInfo": {
+            "status": "PipelineRunCompleted",
+            "pipelineRunId": run["pipelineRunId"],
+            "datasetId": result["datasetId"],
+            "datasetName": "run_ds",
+            "payload": None,
+            "dataIngestionInfo": None,
+        },
+        "dataId": None,
+    }]
 
 
 # ---------------------------------------------------------------------------

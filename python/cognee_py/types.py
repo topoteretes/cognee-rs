@@ -393,11 +393,53 @@ class PruneResult(TypedDict):
     cache_pruned: bool
 
 
+class ImproveStageRunInfo(TypedDict):
+    """The ``runInfo`` of an :class:`ImproveStageRunEntry`: the same run as the
+    enclosing :class:`ImproveStageRun`, without ``dataIds`` and with
+    ``dataIngestionInfo: None``."""
+
+    status: str  # always "PipelineRunCompleted"
+    pipelineRunId: str
+    datasetId: str
+    datasetName: str
+    payload: None
+    dataIngestionInfo: None
+
+
+class ImproveStageRunEntry(TypedDict):
+    """The one ``dataIngestionInfo`` entry of an :class:`ImproveStageRun`.
+
+    ``runInfo`` is the same run (see :class:`ImproveStageRunInfo`);
+    ``dataId`` is ``None`` (memify runs over no ``Data`` row).
+    """
+
+    runInfo: ImproveStageRunInfo
+    dataId: None
+
+
+class ImproveStageRun(TypedDict):
+    """The memify run a completed pipeline-backed improve stage reports.
+
+    Python core's ``StageResult.run`` (a ``PipelineRunCompleted``) with
+    camelCase keys, the shape HTTP ``/improve`` returns in snake_case.
+    ``pipelineRunId`` names the stage's ``memify_pipeline`` rows in
+    ``pipeline_runs``.
+    """
+
+    status: str  # always "PipelineRunCompleted"
+    pipelineRunId: str
+    datasetId: str
+    datasetName: str
+    payload: None
+    dataIngestionInfo: list[ImproveStageRunEntry]
+    dataIds: list[str]  # always empty
+
+
 class ImproveStageResult(TypedDict):
     """What one improve stage did (Python core's ``StageResult``).
 
-    A nested record, so it keeps its wire keys (``durationMs``) in both the
-    native and the snake_case view.
+    A nested record, so it keeps its wire keys (``durationMs``, ``run``'s
+    keys) in both the native and the snake_case view.
     """
 
     stage: str
@@ -406,6 +448,10 @@ class ImproveStageResult(TypedDict):
     error: str | None
     counts: dict[str, int]
     durationMs: int
+    # Set by ``feedback_weights``, ``persist_session_qa``,
+    # ``persist_agent_traces`` and ``global_context_index`` when they complete
+    # on an existing dataset; ``None`` for every other stage and outcome.
+    run: ImproveStageRun | None
 
 
 class ImproveResult(TypedDict):
@@ -464,5 +510,8 @@ __all__ = [
     "PruneResult",
     "ImproveResult",
     "ImproveStageResult",
+    "ImproveStageRun",
+    "ImproveStageRunEntry",
+    "ImproveStageRunInfo",
     "WaitForBackgroundTasksResult",
 ]

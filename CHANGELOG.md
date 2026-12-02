@@ -18,6 +18,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
+  Every stage object the `improve` op returns (Python, TypeScript, Java, C,
+  through `cognee_bindings_common::ops::memory::improve_result_json`) has a new
+  `run` key: Python's `StageResult.run` as HTTP `/improve` returns it, with
+  camelCase keys (`status: "PipelineRunCompleted"`, `pipelineRunId`,
+  `datasetId`, `datasetName`, `payload: null`, one `dataIngestionInfo` entry
+  `{"runInfo": ..., "dataId": null}`, `dataIds: []`). `feedback_weights`,
+  `persist_session_qa`, `persist_agent_traces` and `global_context_index` set
+  it when they complete on an existing dataset, and its `pipelineRunId` names
+  the stage's `memify_pipeline` rows in `pipeline_runs`; every other stage and
+  outcome has `run: null`. The partial result an `IMPROVE_ABORTED` error
+  carries has it too. What changes for callers:
+  - Java's `ImproveStageResult` record gains a `run` component (an
+    `ImproveStageRun`), so its canonical constructor takes one more argument;
+  - code comparing a whole stage object for equality sees the extra key;
+  - new types: Python `ImproveStageRun` / `ImproveStageRunEntry` /
+    `ImproveStageRunInfo` (`cognee_py.types`), TypeScript
+    `CogneeImproveStageRun`, Java `ImproveStageRun` (with the nested
+    `ImproveStageRun.Entry` and `ImproveStageRun.RunInfo`, which has no
+    `dataIds`; `payload()` is a Jackson `NullNode`), and `stage_run_json` in
+    `cognee-bindings-common`. The TypeScript `CogneeRememberImprove` stage type
+    now declares the `run` the `remember` result already carried (snake_case).
+  - the Python binding test for it (`test_improve_stage_run`) needs no
+    environment: it sets the mock embedding engine and a dummy LLM key in its
+    settings, turns analytics off, and bounds each call with a timeout, so it
+    runs in every `python/scripts/check.sh` instead of skipping.
+
 - **Memify-backed improve stages record their `memify_pipeline` run in
   `pipeline_runs`, as Python does (SDK-1694 F6).** `feedback_weights`,
   `persist_session_qa`, `persist_agent_traces` and `global_context_index`

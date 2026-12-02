@@ -119,6 +119,17 @@ Structured results whose payloads are open-ended (`SearchResponse`,
 `RecallResult`, `ForgetResult`, …) expose the parsed Jackson tree via `raw()`
 plus typed accessors for the stable top-level fields.
 
+`improve(ImproveOptions)` returns an `ImproveResult` with one
+`ImproveStageResult` per stage. A completed `feedback_weights`,
+`persist_session_qa`, `persist_agent_traces` or `global_context_index` stage on
+an existing dataset carries its memify run in `run()` (an `ImproveStageRun`,
+Python's `StageResult.run`: `status`, `pipelineRunId`, `datasetId`,
+`datasetName`, `payload`, `dataIngestionInfo`, `dataIds`); every other stage
+has `run() == null`. Each `dataIngestionInfo` entry's `runInfo()` is an
+`ImproveStageRun.RunInfo`, the same run without `dataIds` or
+`dataIngestionInfo`. `payload()` is always a Jackson `NullNode`
+(`payload().isNull()`), not Java `null`.
+
 ## Error model
 
 Every failure surfaces as an unchecked `CogneeException` carrying a stable,

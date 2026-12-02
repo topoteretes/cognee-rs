@@ -743,6 +743,9 @@ export interface CogneeRememberImprove {
     error: string | null;
     counts: Record<string, number>;
     duration_ms: number;
+    /** The stage's memify run, as `CogneeImproveStage.run` but snake_case
+     * (`pipeline_run_id`, `data_ingestion_info`, …); null otherwise. */
+    run: Record<string, unknown> | null;
   }>;
   background: boolean;
   finished: boolean;
@@ -818,6 +821,30 @@ export interface CogneeWaitForBackgroundTasksResult {
   pending: number;
 }
 
+/**
+ * The memify run a completed pipeline-backed improve stage reports (Python's
+ * `StageResult.run`, a `PipelineRunCompleted`): the shape HTTP `/improve`
+ * returns, with camelCase keys. `pipelineRunId` names the stage's
+ * `memify_pipeline` rows in `pipeline_runs`.
+ */
+export interface CogneeImproveStageRun {
+  status: "PipelineRunCompleted";
+  pipelineRunId: string;
+  datasetId: string;
+  datasetName: string;
+  payload: null;
+  /** One entry: the same run (with `dataIngestionInfo: null` and no
+   * `dataIds`) and `dataId: null`, memify running over no `Data` row. */
+  dataIngestionInfo: Array<{
+    runInfo: Omit<CogneeImproveStageRun, "dataIngestionInfo" | "dataIds"> & {
+      dataIngestionInfo: null;
+    };
+    dataId: null;
+  }>;
+  /** Always empty. */
+  dataIds: string[];
+}
+
 /** What one improve stage did (Python's `StageResult`). */
 export interface CogneeImproveStage {
   stage: string;
@@ -830,6 +857,10 @@ export interface CogneeImproveStage {
   counts: Record<string, number>;
   /** Wall time of the stage's run; 0 for a stage its gate skipped. */
   durationMs: number;
+  /** The stage's memify run: set by `feedback_weights`, `persist_session_qa`,
+   * `persist_agent_traces` and `global_context_index` when they complete on an
+   * existing dataset; null for every other stage and outcome. */
+  run: CogneeImproveStageRun | null;
 }
 
 /** Result of `cogneeImprove` (Python's `ImproveResult`, camelCase keys). */

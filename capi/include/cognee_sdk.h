@@ -672,7 +672,20 @@ void cg_sdk_recall(const CgSdk*        sdk,
  *
  *   ImproveStage  — {"stage":"…","status":"completed"|"already_completed"|
  *                    "skipped"|"errored","reason":null|"…","error":null|"…",
- *                    "counts":{"…":N},"durationMs":N}
+ *                    "counts":{"…":N},"durationMs":N,"run":null|ImproveRun}
+ *
+ *   ImproveRun    — the memify run of a completed feedback_weights,
+ *                    persist_session_qa, persist_agent_traces or
+ *                    global_context_index stage on an existing dataset
+ *                    (Python's StageResult.run, HTTP /improve's shape in
+ *                    camelCase):
+ *                    {"status":"PipelineRunCompleted","pipelineRunId":"<uuid>",
+ *                     "datasetId":"<uuid>","datasetName":"…","payload":null,
+ *                     "dataIngestionInfo":[{"runInfo":{…the same run,
+ *                       "dataIngestionInfo":null},"dataId":null}],
+ *                     "dataIds":[]}
+ *                    pipelineRunId names the stage's memify_pipeline rows in
+ *                    pipeline_runs. null for every other stage and outcome.
  */
 
 /**

@@ -275,6 +275,14 @@ has `run: null`. `persist_session_qa` that finds no Q&A in any session is
 `already_completed` with reason `no_new_entries` and no run, as Python's
 pre-check reports it.
 
+Every binding's `improve` op returns the same `run` on each stage, with
+camelCase keys like the rest of its result (`pipelineRunId`, `datasetId`,
+`datasetName`, `dataIngestionInfo: [{"runInfo": ..., "dataId": null}]`,
+`dataIds`; `cognee_bindings_common::ops::memory::stage_run_json`), or `null`:
+Python's `TypedDict` `ImproveStageRun`, TypeScript's `CogneeImproveStageRun`,
+Java's `ImproveStageRun` and the C header's `ImproveRun`. A `remember`
+result's nested `improve` keeps the snake_case shape above.
+
 `distill_sessions` also publishes one structured summary per session
 (`session_summary_v1`, Python's `publish_session_summary`): one LLM call over
 the session's Q&A (the whole session up to 20 rows, else the first 5 and last

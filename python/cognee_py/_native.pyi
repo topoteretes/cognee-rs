@@ -856,7 +856,14 @@ class Cognee:
 
         Returns a dict with camelCase keys: ``datasetId``, ``datasetName``,
         ``sessionIds``, ``stages`` (one per improve stage, in order),
-        ``background``, ``finished``, ``error``, ``status``.
+        ``background``, ``finished``, ``error``, ``status``. Each stage holds
+        ``stage``, ``status``, ``reason``, ``error``, ``counts``,
+        ``durationMs`` and ``run``: the memify run of a completed
+        ``feedback_weights``, ``persist_session_qa``, ``persist_agent_traces``
+        or ``global_context_index`` stage on an existing dataset (Python's
+        ``StageResult.run``, camelCase: ``status``, ``pipelineRunId``,
+        ``datasetId``, ``datasetName``, ``payload``, ``dataIngestionInfo``,
+        ``dataIds``), else ``None``.
         """
         ...
 
