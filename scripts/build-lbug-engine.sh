@@ -135,10 +135,23 @@ openssl=()
 if [[ -n "${OPENSSL_ROOT_DIR:-}" ]]; then
     openssl=("-DOPENSSL_ROOT_DIR=$OPENSSL_ROOT_DIR")
 fi
+# The localization step partially links the archive with `ld -r
+# --force-group-allocation`, which only GNU ld implements. Hosts (CI with
+# setup-mold `make-default`) can point `ld` at mold, which rejects it, so name
+# GNU ld explicitly when it is there.
+linker=()
+if [[ "$localize" == TRUE ]]; then
+    for candidate in ld.bfd "$(uname -m)-linux-gnu-ld.bfd"; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            linker=("-DCMAKE_LINKER:FILEPATH=$(command -v "$candidate")")
+            break
+        fi
+    done
+fi
 jobs="${COGNEE_LBUG_ENGINE_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
 echo "build-lbug-engine: building Ladybug $rev (Release, localize=$localize, -j $jobs)"
-cmake -S "$src" -B "$build" "${generator[@]}" "${launcher[@]}" "${openssl[@]}" \
+cmake -S "$src" -B "$build" "${generator[@]}" "${launcher[@]}" "${openssl[@]}" "${linker[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$stage" \
     -DBUILD_SHELL=OFF \
