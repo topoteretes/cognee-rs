@@ -11,8 +11,10 @@
 //! call the pipelines make outside a dataset scope fails — exactly as in
 //! production — and every call inside one lands in that dataset's own store.
 //!
-//! Fully offline: `MockLlm`, `MockStorage`, `MockEmbeddingEngine` and in-memory
-//! SQLite.
+//! Fully offline: `MockLlm` (or the scripted `TypesLlm`), `MockStorage`,
+//! `MockEmbeddingEngine` and in-memory SQLite.
+
+mod token_graph_llm;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ use cognee_database::{
 use cognee_delete::{DeleteMode, DeleteRequest, DeleteScope, DeleteService};
 use cognee_embedding::MockEmbeddingEngine;
 use cognee_graph::GraphDBTrait;
-use cognee_models::{Data, Dataset};
+use cognee_models::{Data, Dataset, Entity, EntityType};
 use cognee_ontology::NoOpOntologyResolver;
 use cognee_storage::{MockStorage, StorageTrait};
 use cognee_test_utils::{MockLlm, PerDatasetMocks};
@@ -287,6 +289,77 @@ async fn deleting_an_item_cleans_its_dataset_store() {
         !left.contains("alice") && !left.contains("acme"),
         "{left:?}"
     );
+}
+
+/// SDK-1566: a hard item delete inside one dataset's own store. The
+/// dataset's two documents say Paris and Rome are cities. Deleting the first
+/// leaves `city` with only Rome's `is_a` edge, a candidate of the degree-one
+/// sweep, but the second document's ledger row still names it, so it stays
+/// with its vector point. Python never sweeps on a data delete.
+#[tokio::test]
+async fn a_hard_item_delete_keeps_a_type_the_datasets_other_document_claims() {
+    let fx = Fixture::new().await;
+    let a = fx.dataset("a").await;
+    let paris_doc = fx.add_file(a, "Paris:City").await;
+    let rome_doc = fx.add_file(a, "Rome:City").await;
+    cognify(
+        vec![paris_doc.clone(), rome_doc],
+        a,
+        Some(fx.owner_id),
+        None,
+        None,
+        Arc::new(token_graph_llm::TypesLlm),
+        Arc::clone(&fx.storage),
+        fx.stores.graph_db(),
+        fx.stores.vector_db(),
+        Arc::new(MockEmbeddingEngine::new(8)),
+        fx.db.clone(),
+        Arc::clone(&fx.repo),
+        Arc::new(cognee_core::RayonThreadPool::with_default_threads().unwrap()),
+        Arc::new(NoOpOntologyResolver::new()),
+        &config(),
+    )
+    .await
+    .expect("cognify under per-dataset storage");
+    let (graph, vectors) = (fx.stores.graph(a), fx.stores.vector(a));
+    let city = EntityType::id_for("city");
+    let (paris, rome) = (Entity::id_for("Paris"), Entity::id_for("Rome"));
+    assert!(graph.has_node(&city.to_string()).await.unwrap());
+    assert!(vectors.get_payload("EntityType", "name", city).is_some());
+
+    let request = DeleteRequest {
+        scope: DeleteScope::DataInDataset {
+            data_id: paris_doc.id,
+            dataset_id: a,
+            delete_dataset_if_empty: false,
+        },
+        mode: DeleteMode::Hard,
+        memory_only: false,
+    };
+    fx.delete_service()
+        .execute(&request)
+        .await
+        .expect("delete the Paris document");
+
+    let candidates: Vec<String> = graph
+        .get_degree_one_nodes("EntityType")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(
+        candidates.contains(&city.to_string()),
+        "city is a sweep candidate, the case under test: {candidates:?}"
+    );
+    assert!(
+        graph.has_node(&city.to_string()).await.unwrap(),
+        "the Rome document still claims city"
+    );
+    assert!(vectors.get_payload("EntityType", "name", city).is_some());
+    assert!(graph.has_node(&rome.to_string()).await.unwrap());
+    assert!(!graph.has_node(&paris.to_string()).await.unwrap());
+    assert!(vectors.get_payload("Entity", "name", paris).is_none());
 }
 
 /// The store-wide wipe drops every dataset's store.
