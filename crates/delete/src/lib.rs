@@ -1666,14 +1666,16 @@ impl DeleteService {
         // The item's edges no other owner claims, of those the ones that
         // leave the graph: with an endpoint, or removed directly because the
         // item held their last per-document row.
-        let tenants = self.ledger_tenants_of(&[dataset_id]).await;
+        let tenants = self.ledger_tenants_of(&[dataset_id]).await?;
         let edges = removed_edges(&unique_edges, &nodes, &tenants);
+        let foreign_tenant_warning = foreign_tenant_edges_warning(&unique_edges, &nodes, &tenants);
         let selected_edges = unique_edges.len();
         Ok(DataItemSelection {
             nodes,
             edges,
             selected_edges,
             structural_edges,
+            foreign_tenant_warning,
         })
     }
 
@@ -1879,8 +1881,13 @@ impl DeleteService {
                         "Failed to get unshared provenance edges for dataset {dataset_id}: {e}"
                     ))
                 })?;
-            let tenants = self.ledger_tenants_of(&dataset_ids).await;
+            let tenants = self.ledger_tenants_of(&dataset_ids).await?;
             let removed = removed_edges(&unique_edges, &unique_nodes, &tenants);
+            warnings.extend(foreign_tenant_edges_warning(
+                &unique_edges,
+                &unique_nodes,
+                &tenants,
+            ));
             // The edges that leave the graph: the removed rows, and the
             // dataset's other rows with a deleted endpoint.
             let leaving = triplet_edges(&edges, &removed, &unique_nodes);
@@ -2012,8 +2019,10 @@ impl DeleteService {
             nodes,
             edges,
             structural_edges,
+            foreign_tenant_warning,
             ..
         } = selection;
+        warnings.extend(foreign_tenant_warning);
 
         // The `EdgeType` points the leaving edges free, weighed before the
         // graph cleanup: a row that records no text is read from its edge.
@@ -2102,16 +2111,31 @@ impl DeleteService {
     /// are looked up, so the query reads the rows that could claim one of
     /// them rather than every edge row in the database.
     /// [`ledger_tenants`] of these datasets, as the database has them. A
-    /// dataset it cannot read contributes nothing, which only makes fewer
-    /// rows count as per-document: fewer edges are removed directly.
-    async fn ledger_tenants_of(&self, dataset_ids: &[Uuid]) -> Vec<Option<Uuid>> {
+    /// dataset that is gone contributes nothing; a failed lookup is an error,
+    /// not a silent narrowing of the candidates (SDK-1565 S4). It runs before
+    /// the cleanup of the dataset (or item) it serves removes anything, so
+    /// that cleanup can be retried. In a delete of several datasets
+    /// (`execute_datasets_by_id`) the datasets cleaned up before the failing
+    /// one stay deleted: the run stops with a [`DeleteError::Partial`] that
+    /// reports them, and a retry has only the rest to do.
+    async fn ledger_tenants_of(
+        &self,
+        dataset_ids: &[Uuid],
+    ) -> Result<Vec<Option<Uuid>>, DeleteError> {
         let mut datasets = Vec::new();
         for dataset_id in dataset_ids {
-            if let Ok(Some(dataset)) = self.database.get_dataset_by_id(*dataset_id).await {
-                datasets.push(dataset);
-            }
+            let dataset = self
+                .database
+                .get_dataset_by_id(*dataset_id)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to read dataset {dataset_id} for its ledger tenant: {e}"
+                    ))
+                })?;
+            datasets.extend(dataset);
         }
-        ledger_tenants(datasets.iter())
+        Ok(ledger_tenants(datasets.iter()))
     }
 
     /// The `EdgeType` retrieval texts a delete weighs for the rows `edges`
@@ -3077,7 +3101,8 @@ pub(crate) fn ledger_tenants<'a>(
 }
 
 /// Whether `edge` is a row cognify writes per producing document: a real
-/// `data_id`, folded into the row's id (`provenance_ids::provenance_edge_id`).
+/// `data_id`, folded into the row's id (`provenance_ids::provenance_edge_id`),
+/// on an edge that is not an ontology edge ([`is_ontology_edge_row`]).
 ///
 /// Only such a row says *who* still holds an edge: every document that
 /// produced the edge has one, so when the last of them goes, nothing else
@@ -3094,8 +3119,40 @@ pub(crate) fn ledger_tenants<'a>(
 /// the deleted owner produced stays while both its endpoints do, until a later
 /// delete takes one of them. Removing it would risk an edge another document
 /// still states; leaving it is what every delete did before O6.
+///
+/// # Ontology edges are never per-document here (SDK-1565 S4)
+///
+/// A row of an ontology edge (`ontology_valid` true in its attributes) is
+/// left to its endpoints, although cognify has written it per looking-up
+/// document since SDK-1694 O5a: its shape cannot tell it from the one row a
+/// store written before O5a holds. Before O5a no producer set covered an
+/// ontology edge, so its first write took the both-endpoints-agree heuristic
+/// (`entity_data_map`): a real `data_id` — keyed per document, like the rows
+/// above — whenever both endpoints were stamped by one document, and every
+/// later document whose ontology lookup produced the edge again got *no* row
+/// (`split_existing_edges` dropped an existing edge no chunk produced). On
+/// such a store, deleting that first document would match its row here and
+/// remove an edge the later documents still produce. So an ontology edge
+/// stays until an endpoint goes, on every store: on one written since O5a,
+/// an edge only the deleted document's lookup produced outlives it while both
+/// endpoints stay — over-retention, never the loss of another document's edge.
+/// (Python attaches a source ref per looking-up document and removes the edge
+/// with the last.)
+///
+/// One shape stays out of reach: before O5a, an edge a document *extracted*
+/// and a later document only produced through its ontology lookup has the
+/// extracting document's row alone, and that row does not say ontology. A
+/// delete of the extracting document removes it.
+///
+/// # Tenants
+///
+/// A row's tenant is folded into its id but not stored, so the candidate
+/// `tenants` ([`ledger_tenants`]) are tried in turn. A row written under any
+/// other tenant does not match and its edge stays;
+/// [`foreign_tenant_edges_warning`] reports it.
 pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
     !edge.data_id.is_nil()
+        && !is_ontology_edge_row(edge)
         && tenants.iter().any(|tenant| {
             cognee_database::provenance_ids::provenance_edge_id(
                 *tenant,
@@ -3107,6 +3164,82 @@ pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -
                 edge.destination_node_id,
             ) == edge.id
         })
+}
+
+/// Whether `edge` is the row of an ontology edge: cognify stamps
+/// `ontology_valid` `"true"` on an edge the ontology lookup brought in and
+/// `"false"` on an extracted one, and keeps the properties as the row's
+/// attributes. See [`written_per_document`].
+fn is_ontology_edge_row(edge: &GraphEdge) -> bool {
+    edge.attributes
+        .as_ref()
+        .and_then(|attributes| attributes.get("ontology_valid"))
+        .is_some_and(|valid| match valid {
+            serde_json::Value::Bool(valid) => *valid,
+            serde_json::Value::String(valid) => valid.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+}
+
+/// Whether `edge` is keyed on the edge alone, under one of `tenants`: Python's
+/// `upsert_edges` id (`provenance_ids::per_edge_provenance_edge_id`), which
+/// Rust wrote too before per-document ids. Such a row is expected not to be
+/// per-document ([`written_per_document`]).
+fn written_per_edge(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
+    tenants.iter().any(|tenant| {
+        cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            *tenant,
+            edge.user_id,
+            edge.dataset_id,
+            edge.source_node_id,
+            &edge.relationship_name,
+            edge.destination_node_id,
+        ) == edge.id
+    })
+}
+
+/// The warning for the edges among `edges` (rows no surviving owner claims)
+/// that stay in the graph because their rows match no candidate tenant, or
+/// `None` when there are none (SDK-1565 S4).
+///
+/// Such a row names a document (a real `data_id`) but its id is neither the
+/// per-document key nor the per-edge key under any of `tenants` — none, or a
+/// dataset's own ([`ledger_tenants`]): it was written under another tenant,
+/// which the row does not store. [`removed_edges`] cannot treat it as
+/// per-document, so its edge stays until a delete takes an endpoint. Counted
+/// once per graph edge, and only for an edge nothing else removes: one with
+/// an endpoint among `deleted_nodes`, or with another per-document row, goes
+/// anyway. Ontology rows are left out: their edges stay by design.
+pub(crate) fn foreign_tenant_edges_warning(
+    edges: &[GraphEdge],
+    deleted_nodes: &[GraphNode],
+    tenants: &[Option<Uuid>],
+) -> Option<String> {
+    let removed: BTreeSet<cognee_graph::EdgeKey> = removed_edges(edges, deleted_nodes, tenants)
+        .iter()
+        .map(graph_edge_key)
+        .collect();
+    let kept: BTreeSet<cognee_graph::EdgeKey> = edges
+        .iter()
+        .filter(|edge| {
+            !edge.data_id.is_nil()
+                && !is_ontology_edge_row(edge)
+                && !written_per_document(edge, tenants)
+                && !written_per_edge(edge, tenants)
+        })
+        .map(graph_edge_key)
+        .filter(|key| !removed.contains(key))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} graph edge(s) no remaining document holds were kept: their ledger rows were \
+         written under a tenant other than the dataset's (a row does not record its tenant), \
+         so their ids match neither the per-document nor the per-edge key the delete removes \
+         an edge by. Each stays until a delete removes one of its endpoints.",
+        kept.len()
+    ))
 }
 
 /// The rows among `edges` (rows no surviving owner claims) whose edge leaves
@@ -3225,6 +3358,8 @@ struct DataItemSelection {
     selected_edges: usize,
     /// The legacy nil-`data_id` structural rows attributed to the item.
     structural_edges: Vec<GraphEdge>,
+    /// [`foreign_tenant_edges_warning`] for the item's unclaimed rows.
+    foreign_tenant_warning: Option<String>,
 }
 
 impl DataItemSelection {
@@ -4427,7 +4562,14 @@ mod tests {
         let is_a = row(apple, "is_a", None, per_document(apple, "is_a"));
         let likes = row(apple, "likes", Some("likes"), per_document(apple, "likes"));
         // A Python-shaped row: no `data_id` in its id.
-        let python = row(pear, "is_a", Some("is_a"), Uuid::new_v4());
+        let python = row(
+            pear,
+            "is_a",
+            Some("is_a"),
+            cognee_database::provenance_ids::per_edge_provenance_edge_id(
+                None, owner, dataset_id, pear, "is_a", fruit,
+            ),
+        );
         ops::graph_storage::upsert_edges(&db, &[is_a, likes, python])
             .await
             .unwrap();
@@ -4438,18 +4580,24 @@ mod tests {
                 .unwrap();
         }
 
-        svc.execute(&DeleteRequest {
-            scope: DeleteScope::Dataset {
-                owner_id: owner,
-                dataset_name: "edges_ds".to_string(),
-                tenant_id: None,
-            },
-            mode: DeleteMode::Soft,
-            memory_only: false,
-        })
-        .await
-        .expect("execute should succeed");
+        let result = svc
+            .execute(&DeleteRequest {
+                scope: DeleteScope::Dataset {
+                    owner_id: owner,
+                    dataset_name: "edges_ds".to_string(),
+                    tenant_id: None,
+                },
+                mode: DeleteMode::Soft,
+                memory_only: false,
+            })
+            .await
+            .expect("execute should succeed");
 
+        assert!(
+            result.warnings.is_empty(),
+            "a Python-shaped row is expected to stay: {:?}",
+            result.warnings
+        );
         assert_eq!(
             graph_db.node_count(),
             3,
@@ -4465,6 +4613,292 @@ mod tests {
             BTreeSet::from([(pear.to_string(), "is_a".to_string())]),
             "the dataset's own edges go; the one a Python-shaped row names stays"
         );
+    }
+
+    /// A ledger row of `source -relationship-> target` for `data` in `dataset`,
+    /// keyed per document under `tenant`.
+    fn tenant_row(
+        tenant: Option<Uuid>,
+        owner: Uuid,
+        dataset: Uuid,
+        data: Uuid,
+        (source, relationship, target): (Uuid, &str, Uuid),
+    ) -> GraphEdge {
+        GraphEdge {
+            id: cognee_database::provenance_ids::provenance_edge_id(
+                tenant,
+                owner,
+                dataset,
+                data,
+                source,
+                relationship,
+                target,
+            ),
+            slug: Uuid::new_v4(),
+            user_id: owner,
+            data_id: data,
+            dataset_id: dataset,
+            pipeline_run_id: None,
+            source_node_id: source,
+            destination_node_id: target,
+            relationship_name: relationship.to_string(),
+            label: Some(relationship.to_string()),
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn graph_node_row(slug: Uuid) -> GraphNode {
+        GraphNode {
+            id: Uuid::new_v4(),
+            slug,
+            user_id: Uuid::nil(),
+            data_id: Uuid::nil(),
+            dataset_id: Uuid::nil(),
+            pipeline_run_id: None,
+            label: None,
+            node_type: "Entity".to_string(),
+            indexed_fields: serde_json::json!([]),
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// SDK-1565 S4: a row written under a tenant the delete does not try
+    /// matches neither key, so its edge stays — reported once per graph edge,
+    /// not per row. Rows it can place say nothing: per-document rows (whose
+    /// edge goes), Python-shaped rows, nil rows, ontology rows, and a foreign
+    /// row whose edge goes anyway (an endpoint is deleted, or another row of
+    /// the edge is per-document).
+    #[test]
+    fn a_row_of_another_tenant_is_reported_once_per_edge() {
+        let (owner, dataset, data) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (other_data, foreign) = (Uuid::new_v4(), Some(Uuid::new_v4()));
+        let (alice, acme, bob) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tenants = [None];
+        let works_at = (alice, "works_at", acme);
+
+        let row = |tenant, data, edge| tenant_row(tenant, owner, dataset, data, edge);
+        let mut python = row(None, data, (alice, "likes", acme));
+        python.id = cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            None, owner, dataset, alice, "likes", acme,
+        );
+        let mut nil = row(None, Uuid::nil(), (acme, "owns", alice));
+        nil.id = Uuid::new_v4();
+        let mut ontology = row(foreign, data, (acme, "is_a", alice));
+        ontology.attributes = Some(serde_json::json!({ "ontology_valid": "true" }));
+        let quiet = [
+            row(None, data, works_at),
+            python,
+            nil,
+            ontology,
+            // Its edge goes with `bob`.
+            row(foreign, data, (bob, "knows", alice)),
+        ];
+        let bob_node = [graph_node_row(bob)];
+        assert_eq!(
+            foreign_tenant_edges_warning(&quiet, &bob_node, &tenants),
+            None
+        );
+        // Another document's per-document row takes the edge anyway.
+        let taken = [
+            row(foreign, data, works_at),
+            row(None, other_data, works_at),
+        ];
+        assert_eq!(foreign_tenant_edges_warning(&taken, &[], &tenants), None);
+
+        let kept = [
+            row(foreign, data, works_at),
+            row(foreign, other_data, works_at),
+            row(foreign, data, (alice, "founded", acme)),
+        ];
+        let warning = foreign_tenant_edges_warning(&kept, &[], &tenants)
+            .expect("the foreign rows' edges stay");
+        assert!(warning.starts_with("2 graph edge(s)"), "{warning}");
+        // Under the right tenant they are per-document and go.
+        assert_eq!(
+            foreign_tenant_edges_warning(&kept, &[], &[None, foreign]),
+            None
+        );
+        assert_eq!(removed_edges(&kept, &[], &[None, foreign]).len(), 3);
+    }
+
+    /// SDK-1565 S4: an ontology edge's row is never per-document, although
+    /// its id is the per-document key: a store from before SDK-1694 O5a holds
+    /// one such row for an edge later documents also produced without a row.
+    #[test]
+    fn an_ontology_edge_row_is_not_per_document() {
+        let (owner, dataset, data) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let edge = (Uuid::new_v4(), "subclass_of", Uuid::new_v4());
+        for (valid, per_document) in [
+            (serde_json::json!("true"), false),
+            (serde_json::json!(true), false),
+            (serde_json::json!("True"), false),
+            (serde_json::json!("false"), true),
+        ] {
+            let mut row = tenant_row(None, owner, dataset, data, edge);
+            row.attributes = Some(serde_json::json!({ "ontology_valid": valid }));
+            assert_eq!(written_per_document(&row, &[None]), per_document, "{valid}");
+        }
+    }
+
+    /// SDK-1565 S4, the ontology hazard end to end on hand-built rows shaped
+    /// as a store from before SDK-1694 O5a holds them: dataset A's document
+    /// wrote an ontology edge's only row (the both-endpoints-agree heuristic
+    /// gave it a real `data_id`, keyed per document); dataset B's document
+    /// produced the same edge through its own ontology lookup but, the edge
+    /// being in the graph already, got no row. Deleting A keeps the edge B
+    /// still produces, and keeps quiet about it.
+    #[tokio::test]
+    async fn a_dataset_delete_keeps_an_ontology_edge_another_lookup_produced() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (dataset_id, data_id) = seed_dataset_with_data(&db, &storage, owner, "a_ds").await;
+        let (other_dataset, other_data) =
+            seed_dataset_with_data(&db, &storage, owner, "b_ds").await;
+        let (fruit, food) = (Uuid::new_v4(), Uuid::new_v4());
+        for (dataset, data) in [(dataset_id, data_id), (other_dataset, other_data)] {
+            seed_provenance_nodes(
+                &db,
+                dataset,
+                data,
+                owner,
+                &[fruit, food],
+                "EntityType",
+                serde_json::json!([]),
+            )
+            .await;
+        }
+        for id in [fruit, food] {
+            graph_db
+                .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                .await
+                .unwrap();
+        }
+        let mut row = tenant_row(None, owner, dataset_id, data_id, (fruit, "is_a", food));
+        row.attributes = Some(serde_json::json!({
+            "ontology_valid": "true",
+            "relationship_name": "is_a",
+        }));
+        ops::graph_storage::upsert_edges(&db, &[row]).await.unwrap();
+        graph_db
+            .add_edge(&fruit.to_string(), &food.to_string(), "is_a", None)
+            .await
+            .unwrap();
+
+        let request = DeleteRequest {
+            scope: DeleteScope::Dataset {
+                owner_id: owner,
+                dataset_name: "a_ds".to_string(),
+                tenant_id: None,
+            },
+            mode: DeleteMode::Soft,
+            memory_only: false,
+        };
+        let preview = svc.preview(&request).await.expect("preview");
+        let result = svc.execute(&request).await.expect("execute");
+
+        let (_, edges) = graph_db.get_graph_data().await.unwrap();
+        assert_eq!(edges.len(), 1, "B's ontology edge stays: {edges:?}");
+        assert_eq!(result.deleted_graph_edges, 0);
+        assert_eq!(preview.graph_edges_to_delete, 0);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    /// SDK-1565 S4: a row a document of a tenant-less dataset wrote under a
+    /// tenant (the writer's, which the row does not record) matches no
+    /// candidate key; its edge stays, and both the dataset and the data
+    /// delete say so instead of leaving it silently.
+    #[tokio::test]
+    async fn a_delete_reports_the_edges_of_rows_from_another_tenant() {
+        for data_scope in [false, true] {
+            let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+            let owner = Uuid::new_v4();
+            let (dataset_id, data_id) =
+                seed_dataset_with_data(&db, &storage, owner, "edges_ds").await;
+            let (other_dataset, other_data) =
+                seed_dataset_with_data(&db, &storage, owner, "keeps_ds").await;
+            let (alice, acme) = (Uuid::new_v4(), Uuid::new_v4());
+            for (dataset, data) in [(dataset_id, data_id), (other_dataset, other_data)] {
+                seed_provenance_nodes(
+                    &db,
+                    dataset,
+                    data,
+                    owner,
+                    &[alice, acme],
+                    "Entity",
+                    serde_json::json!([]),
+                )
+                .await;
+            }
+            for id in [alice, acme] {
+                graph_db
+                    .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                    .await
+                    .unwrap();
+            }
+            let writer_tenant = Some(Uuid::new_v4());
+            let rows = [
+                tenant_row(
+                    writer_tenant,
+                    owner,
+                    dataset_id,
+                    data_id,
+                    (alice, "works_at", acme),
+                ),
+                tenant_row(None, owner, dataset_id, data_id, (alice, "likes", acme)),
+            ];
+            ops::graph_storage::upsert_edges(&db, &rows).await.unwrap();
+            for relationship in ["works_at", "likes"] {
+                graph_db
+                    .add_edge(&alice.to_string(), &acme.to_string(), relationship, None)
+                    .await
+                    .unwrap();
+            }
+
+            let scope = if data_scope {
+                DeleteScope::DataInDataset {
+                    dataset_id,
+                    data_id,
+                    delete_dataset_if_empty: false,
+                }
+            } else {
+                DeleteScope::Dataset {
+                    owner_id: owner,
+                    dataset_name: "edges_ds".to_string(),
+                    tenant_id: None,
+                }
+            };
+            let result = svc
+                .execute(&DeleteRequest {
+                    scope,
+                    mode: DeleteMode::Soft,
+                    memory_only: false,
+                })
+                .await
+                .expect("execute should succeed");
+
+            let (_, edges) = graph_db.get_graph_data().await.unwrap();
+            let left: Vec<String> = edges.into_iter().map(|(_, _, rel, _)| rel).collect();
+            assert_eq!(left, ["works_at"], "data scope {data_scope}");
+            assert_eq!(result.deleted_graph_edges, 1, "data scope {data_scope}");
+            let reported: Vec<&String> = result
+                .warnings
+                .iter()
+                .filter(|w| w.contains("under a tenant other than the dataset's"))
+                .collect();
+            assert_eq!(
+                reported.len(),
+                1,
+                "data scope {data_scope}: {:?}",
+                result.warnings
+            );
+            assert!(
+                reported[0].starts_with("1 graph edge(s)"),
+                "{}",
+                reported[0]
+            );
+        }
     }
 
     /// The graph of the edge-count tests (SDK-1565), seeded into a shared

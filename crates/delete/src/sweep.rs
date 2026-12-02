@@ -110,7 +110,17 @@ pub struct SweepOutcome {
     /// common case. An item whose clear failed is reported in `warnings`
     /// instead of counted here.
     pub data_items_unmarked: usize,
+    /// What went wrong: a failed phase, an artifact that could not be
+    /// removed, a marker that could not be cleared. Startup recovery leaves a
+    /// run whose sweep reports any of these `STARTED`, for a later retry.
     pub warnings: Vec<String>,
+    /// What the sweep did right but an operator should know about: the edges
+    /// of rows written under a tenant other than the dataset's, which it
+    /// leaves in the graph ([`crate::foreign_tenant_edges_warning`],
+    /// SDK-1565 S4). Not a failure: retrying would change nothing, so
+    /// recovery closes the run as usual.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// Removes one pipeline run's contribution to one dataset.
@@ -379,13 +389,25 @@ impl RunSweeper {
         //     an endpoint the sweep deletes, and those whose last per-document
         //     row the sweep takes, removed below (SDK-1694 O6 review). An edge
         //     that stays keeps its point.
-        let tenants =
-            match cognee_database::DeleteDb::get_dataset_by_id(&*self.database, scope.dataset_id)
+        //     The dataset's tenant is a candidate for the rows' ids
+        //     (`ledger_tenants`). A failed lookup fails the sweep, as every
+        //     other ledger read of this phase does: nothing has been removed
+        //     yet, so the run's rows stay for a retry, where falling back to
+        //     no tenant would leave a tenant dataset's edges behind silently
+        //     (SDK-1565 S4). A dataset that is gone has no tenant to try.
+        let dataset =
+            cognee_database::DeleteDb::get_dataset_by_id(&*self.database, scope.dataset_id)
                 .await
-            {
-                Ok(dataset) => crate::ledger_tenants(dataset.iter()),
-                Err(_) => crate::ledger_tenants(std::iter::empty()),
-            };
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to read dataset {} for its ledger tenant: {e}",
+                        scope.dataset_id
+                    ))
+                })?;
+        let tenants = crate::ledger_tenants(dataset.iter());
+        outcome.notices.extend(crate::foreign_tenant_edges_warning(
+            &edges, &nodes, &tenants,
+        ));
         let edges = crate::removed_edges(&edges, &nodes, &tenants);
         let edge_type_ids = self.deletable_edge_type_ids(&run_scope, &edges).await?;
 

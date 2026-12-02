@@ -405,7 +405,7 @@ impl RunContext<'_> {
             data_items_unmarked = outcome.data_items_unmarked,
             "cognify: run sweep finished"
         );
-        for warning in &outcome.warnings {
+        for warning in outcome.warnings.iter().chain(&outcome.notices) {
             warn!(pipeline_run_id = %pipeline_run_id, "cognify: {warning}");
         }
     }
