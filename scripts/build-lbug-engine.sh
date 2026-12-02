@@ -43,6 +43,8 @@
 #                             `.lbug-engine/` (a container build that points
 #                             LBUG_LIBRARY_DIR / LBUG_INCLUDE_DIR at the cache
 #                             itself, as e2e-cross-sdk/build-rust-binaries.sh).
+#   COGNEE_LBUG_ENGINE_LD     GNU ld for the symbol localization (Linux), when
+#                             `ld.bfd` / `ld` on PATH are not GNU ld.
 #   OPENSSL_ROOT_DIR, CC, CXX are passed through to CMake.
 # Needs git, cmake (>= 3.15), a C++20 compiler (GCC 13+ / recent clang), Python
 # 3.9+, OpenSSL 3 headers, and ninja when available (make otherwise). Linux
@@ -136,17 +138,25 @@ if [[ -n "${OPENSSL_ROOT_DIR:-}" ]]; then
     openssl=("-DOPENSSL_ROOT_DIR=$OPENSSL_ROOT_DIR")
 fi
 # The localization step partially links the archive with `ld -r
-# --force-group-allocation`, which only GNU ld implements. Hosts (CI with
-# setup-mold `make-default`) can point `ld` at mold, which rejects it, so name
-# GNU ld explicitly when it is there.
+# --force-group-allocation`, which only GNU ld implements. A host can make
+# `ld` (and even `ld.bfd`) mold: CI's setup-mold `make-default` overwrites the
+# file `ld` resolves to. So take the first candidate that reports GNU ld:
+# COGNEE_LBUG_ENGINE_LD, then ld.bfd, then ld; fail clearly if none does.
 linker=()
 if [[ "$localize" == TRUE ]]; then
-    for candidate in ld.bfd "$(uname -m)-linux-gnu-ld.bfd"; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            linker=("-DCMAKE_LINKER:FILEPATH=$(command -v "$candidate")")
+    for candidate in "${COGNEE_LBUG_ENGINE_LD:-}" ld.bfd "$(uname -m)-linux-gnu-ld.bfd" ld; do
+        [[ -n "$candidate" ]] || continue
+        path="$(command -v "$candidate" 2>/dev/null || true)"
+        if [[ -n "$path" ]] && "$path" --version 2>/dev/null | head -1 | grep -q "GNU ld"; then
+            linker=("-DCMAKE_LINKER:FILEPATH=$path")
             break
         fi
     done
+    if [[ ${#linker[@]} -eq 0 ]]; then
+        echo "build-lbug-engine: no GNU ld found (ld is not GNU ld, e.g. mold); point" >&2
+        echo "COGNEE_LBUG_ENGINE_LD at one (binutils' ld.bfd)" >&2
+        exit 2
+    fi
 fi
 jobs="${COGNEE_LBUG_ENGINE_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 
