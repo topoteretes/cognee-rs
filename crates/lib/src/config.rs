@@ -579,6 +579,10 @@ impl Settings {
         } else {
             cognee_cognify::EndpointScope::Chunk
         });
+        // `ontology.mode`: an unknown value warns and runs as `annotate`.
+        cfg = cfg.with_ontology_mode(cognee_ontology::OntologyMode::parse_lenient(
+            &self.ontology().mode,
+        ));
         // 0 counts as 1: a window of none would admit no document.
         cfg = cfg.with_max_unsaved_documents((cognify.max_unsaved_documents as usize).max(1));
         // Run-ownership markers live under the system root, as Python's
@@ -2847,6 +2851,27 @@ mod tests {
         unsafe { std::env::remove_var("ONTOLOGY_MATCHING_STRATEGY") };
 
         assert_eq!(s.ontology().matching_strategy, "exact");
+    }
+
+    #[test]
+    fn ontology_mode_reaches_the_cognify_config() {
+        let cm = ConfigManager::new(Settings::default());
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Annotate
+        );
+        cm.set("ontology.mode", serde_json::json!("strict"))
+            .unwrap();
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Strict
+        );
+        // The Python alias, and an unknown value falling back to annotate.
+        cm.set("ontology_mode", serde_json::json!("bogus")).unwrap();
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Annotate
+        );
     }
 
     #[test]

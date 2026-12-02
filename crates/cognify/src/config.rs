@@ -13,6 +13,7 @@ use cognee_chunking::{
 };
 use cognee_embedding::engine::EmbeddingEngine;
 use cognee_llm::{Llm, Transcriber};
+pub use cognee_ontology::OntologyMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -280,6 +281,19 @@ pub struct CognifyConfig {
     /// `cognify.cross_chunk_endpoints`.
     #[serde(default)]
     pub endpoint_scope: EndpointScope,
+
+    /// How strictly the run's ontology shapes the extracted graph (Python's
+    /// `ONTOLOGY_MODE`, or a per-call `ontology_config["ontology_mode"]`):
+    /// [`OntologyMode::Annotate`] enriches matched entities only;
+    /// [`OntologyMode::Strict`] also drops every extracted entity the
+    /// ontology does not ground — no class match for its type (or for a class
+    /// named in its name) and no individual match for its name — with its
+    /// edges, and refuses a run over an ontology that loaded nothing. It has
+    /// no effect without an ontology. Chunks are stored and embedded either
+    /// way, so chunk searches still see dropped entities' text. Set from
+    /// `ontology.mode`.
+    #[serde(default)]
+    pub ontology_mode: OntologyMode,
 
     /// How many documents may be in progress and not yet saved at once
     /// (SDK-1694 O4b). The cognify pipeline saves each document as soon as
@@ -793,6 +807,7 @@ impl Default for CognifyConfig {
 
             chunks_per_batch: DEFAULT_CHUNKS_PER_BATCH,
             endpoint_scope: EndpointScope::default(),
+            ontology_mode: OntologyMode::default(),
             max_unsaved_documents: DEFAULT_MAX_UNSAVED_DOCUMENTS,
             max_parallel_extractions: DEFAULT_MAX_PARALLEL_EXTRACTIONS,
             custom_extraction_prompt: None,
@@ -910,6 +925,13 @@ impl CognifyConfig {
     /// [`Self::endpoint_scope`]).
     pub fn with_endpoint_scope(mut self, scope: EndpointScope) -> Self {
         self.endpoint_scope = scope;
+        self
+    }
+
+    /// Set how strictly the run's ontology applies (see
+    /// [`Self::ontology_mode`]).
+    pub fn with_ontology_mode(mut self, mode: OntologyMode) -> Self {
+        self.ontology_mode = mode;
         self
     }
 

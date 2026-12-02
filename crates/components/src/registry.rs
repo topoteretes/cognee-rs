@@ -914,6 +914,9 @@ impl ComponentRegistry {
                 &self.ontology_resolvers(),
             ))
         })?;
+        // Strict mode over an empty ontology is refused by the run, which
+        // knows its own mode (`CognifyConfig::ontology_mode` may override
+        // `ontology.mode`), before any work.
         factory.build(ctx, path).await
     }
 
@@ -2062,6 +2065,23 @@ pub(crate) mod tests {
                 .is_some(),
             "the second file is loaded"
         );
+    }
+
+    // The resolver is built whatever `ontology.mode` says: a run that
+    // overrides the mode decides, and refuses strict mode over an empty
+    // ontology itself (`ensure_ontology_usable_in_strict_mode`).
+    #[tokio::test]
+    #[allow(clippy::expect_used, reason = "test module: fail loudly")]
+    async fn build_ontology_resolver_leaves_strict_mode_to_the_run() {
+        let reg = ComponentRegistry::with_builtins();
+        let mut ctx = ontology_ctx("rdflib", "/no/such/ontology.owl");
+        ctx.sections
+            .insert("ontology.mode".to_string(), serde_json::json!("strict"));
+        let built = reg
+            .build_ontology_resolver(&ctx, None)
+            .await
+            .expect("built; the run refuses it under strict");
+        assert_eq!(built.lookup_is_empty(), Some(true));
     }
 
     // An unknown resolver id with a path is a config error naming the key.

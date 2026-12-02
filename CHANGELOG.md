@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`expand_extracted_graphs_by_unit` takes the ontology mode (SDK-1064 O5).**
+  It takes an `ontology_mode: OntologyMode` after `endpoint_scope`, for strict
+  ontology mode (see Added). Pass `OntologyMode::Annotate` to keep what it did.
+
 - **Ontology grounding uses Python's term matching (SDK-1064 O4).** Two
   rules from Python's `term_matching.py` now decide which extracted entities
   an ontology grounds, so annotate-mode graphs change wherever they apply:
@@ -789,6 +793,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `add-and-cognify` and `update` refuse to start when a listed file is
   missing (`Ontology file not found: …`, exit code 1, as Python's CLI).
   `cognee::ontology_file_paths` splits such a list.
+
+- **Strict ontology mode (SDK-1064 O5).** `ontology.mode` / `ONTOLOGY_MODE`
+  (`annotate`, the default, or `strict`; an unknown value warns and runs as
+  `annotate`), Python's `ONTOLOGY_MODE`. In strict mode cognify drops every
+  extracted entity the ontology does not ground, meaning no class match for its
+  type (or for a class its name names) and no individual match for its name,
+  together with its edges, and warns once per run with the counts
+  (`EdgeResolutionStats::strict_*`). Strict mode refuses a run over an ontology
+  that loaded nothing, before any work
+  (`CognifyError::EmptyOntologyInStrictMode`,
+  `OntologyError::EmptyInStrictMode`, Python's message). With no ontology it has
+  no effect. Other additions:
+  - `CognifyConfig::ontology_mode` / `with_ontology_mode` sets the mode per run;
+  - `cognee_ontology::OntologyMode` and `ensure_ontology_usable_in_strict_mode`
+    are new;
+  - `OntologyResolver::lookup_is_empty` defaults to "not checked".
 
 - **More ontology formats and Python's format detection (SDK-1064 O1).**
   `cognee-ontology` now reads N3 (with the Turtle parser), TriG and N-Quads
