@@ -210,6 +210,12 @@ pub async fn cleanup_unused_data(
                 data_id: data.id,
                 delete_dataset_if_empty: false,
             },
+            // Hard on purpose, a Rust-only difference (SDK-1566 D3). Python's
+            // `cleanup_unused_data` passes `mode="hard"`, but its
+            // `delete_data` ignores the mode and always deletes soft. Rust
+            // keeps Hard because collecting what the unused documents leave
+            // behind is what cleanup is for, and since cognee-rs #496 the
+            // degree-one sweep removes only nodes no ledger row names.
             mode: DeleteMode::Hard,
             memory_only: false,
         };

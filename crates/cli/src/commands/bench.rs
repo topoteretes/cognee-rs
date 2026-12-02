@@ -955,16 +955,11 @@ async fn phase_search_retrievers(
 /// `datasets_api.empty_dataset(dataset.id, user)`. Both sides delete the
 /// dataset's relational rows, graph nodes/edges and vectors.
 ///
-/// They are NOT byte-for-byte the same unit of work, so do not read a small
-/// `dataset_delete_time_s` gap as an SDK difference. Rust's
-/// `DatasetManager::empty_dataset` hardcodes `DeleteMode::Hard`, which makes
-/// `DeleteService::execute` additionally run `sweep_orphan_nodes` /
-/// `sweep_orphan_edge_types`; Python's `empty_dataset` has no equivalent (its
-/// degree-one sweep lives in `legacy_delete`, off the `delete_data` path). The
-/// sweep runs after this dataset's own nodes are already deleted, so on a
-/// single-dataset bench it scans a near-empty graph and costs a small
-/// near-constant amount rather than scaling with the corpus — but it is
-/// Rust-side-only overhead, so compare the two series by trend, not level.
+/// Both run without a degree-one orphan sweep: Rust's
+/// `DatasetManager::empty_dataset` deletes in `DeleteMode::Soft` (SDK-1566),
+/// and Python's `empty_dataset` calls only `delete_dataset_nodes_and_edges`.
+/// The Rust `dataset_delete_time_s` series no longer carries the store-wide
+/// sweep it had while this ran `DeleteMode::Hard`.
 async fn phase_dataset_delete(
     cm: &Arc<ComponentManager>,
     owner_id: Uuid,

@@ -18,6 +18,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`DatasetManager::empty_dataset` and `delete_all` delete soft, as Python
+  does (SDK-1566 S2).** They ran `DeleteMode::Hard`, whose degree-one sweep
+  went over the whole store after the dataset's own artifacts were gone and
+  removed every degree-one `Entity` / `EntityType` node no ledger row names —
+  in a shared store, other datasets' nodes too. Python's `empty_dataset`
+  calls only `delete_dataset_nodes_and_edges`. What changes for callers:
+  - the dataset's own graph nodes, edges and vector points still go, but a
+    degree-one node no ledger row names (old data, leftovers of a failed
+    delete, nodes written from outside cognee) now stays, with its point;
+  - their `DeleteResult`s report `deleted_orphan_entities` and
+    `deleted_orphan_entity_types` as 0;
+  - to collect such nodes, delete with `DeleteMode::Hard` through
+    `DeleteService` or `DatasetManager::delete_data`, or run
+    `cleanup_unused_data`, which stays hard on purpose (a Rust-only
+    difference: Python's cleanup passes `mode="hard"`, which its
+    `delete_data` ignores).
+
 - **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
   Every stage object the `improve` op returns (Python, TypeScript, Java, C,
   through `cognee_bindings_common::ops::memory::improve_result_json`) has a new
