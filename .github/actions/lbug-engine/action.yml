@@ -1,0 +1,59 @@
+name: Ladybug engine (pinned LadybugDB commit)
+description: >-
+  Temporary (SDK-1694 F5). Restore, or build from source and cache, the
+  Ladybug engine the repo's .cargo/config.toml pins through LBUG_LIBRARY_DIR
+  (.lbug-engine/<commit>/lib), with scripts/build-lbug-engine.sh. A no-op once
+  that entry is gone and LBUG_VERSION pins a release prebuilt again. Needs the
+  repo checked out earlier in the job. Linux and macOS runners only. The first
+  build of a commit takes long on a 4-vCPU runner (about 1,100 C++ units);
+  later jobs and runs restore it from the cache.
+
+inputs:
+  repo-root:
+    description: The directory whose .cargo/config.toml pins the engine.
+    default: '.'
+  script:
+    description: Path of build-lbug-engine.sh (the closed repo passes the submodule's).
+    default: 'scripts/build-lbug-engine.sh'
+
+runs:
+  using: composite
+  steps:
+    - name: Read the pinned Ladybug commit
+      id: pin
+      shell: bash
+      run: |
+        rev="$(sed -nE 's#^[[:space:]]*LBUG_LIBRARY_DIR[[:space:]]*=.*\.lbug-engine/([0-9a-f]{40})/lib.*#\1#p' \
+          "${{ inputs.repo-root }}/.cargo/config.toml" | head -1)"
+        echo "rev=$rev" >> "$GITHUB_OUTPUT"
+        echo "Pinned Ladybug engine: ${rev:-none (release prebuilt)}"
+
+    - name: Cache the Ladybug engine
+      if: steps.pin.outputs.rev != ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/cognee/lbug-engine/${{ steps.pin.outputs.rev }}
+        key: lbug-engine-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.rev }}
+
+    - name: Build or link the Ladybug engine
+      if: steps.pin.outputs.rev != ''
+      shell: bash
+      run: |
+        if ! command -v ninja >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get install -y --no-install-recommends ninja-build >/dev/null || true
+        fi
+        # setup-mold `make-default` overwrites the GNU ld binary itself with
+        # mold, and the engine's symbol localization needs GNU ld
+        # (`ld -r --force-group-allocation`). Unpack a private copy of
+        # binutils' ld.bfd (it links the still-installed libbfd) for it.
+        if [ "$(uname -s)" = Linux ] && ! ld.bfd --version 2>/dev/null | head -1 | grep -q "^GNU ld"; then
+          gnu_ld_dir="$RUNNER_TEMP/gnu-ld"
+          mkdir -p "$gnu_ld_dir"
+          pkg="binutils-$(uname -m | tr _ -)-linux-gnu"
+          (cd "$gnu_ld_dir" && { apt-get download "$pkg" 2>/dev/null \
+            || { sudo apt-get update -qq && apt-get download "$pkg"; }; } \
+            && dpkg-deb -x ./*.deb root)
+          export COGNEE_LBUG_ENGINE_LD="$(ls "$gnu_ld_dir"/root/usr/bin/*-linux-gnu-ld.bfd | head -1)"
+          "$COGNEE_LBUG_ENGINE_LD" --version | head -1
+        fi
+        "${{ inputs.script }}" "${{ inputs.repo-root }}"

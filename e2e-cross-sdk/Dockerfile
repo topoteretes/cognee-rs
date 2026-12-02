@@ -60,7 +60,11 @@ FROM ${HARNESS_BASE} AS rust-build-env
 # libssl/libcrypto. git: cargo git dependencies. curl: lbug's build.rs fetches
 # its pinned prebuilt engine (LBUG_VERSION in .cargo/config.toml) with curl;
 # without it lbug silently falls back to a source build, whose exported zstd
-# symbols then clash with LanceDB's zstd-sys at link time.
+# symbols then clash with LanceDB's zstd-sys at link time. (Temporary,
+# SDK-1694 F5: while .cargo/config.toml pins a LadybugDB commit instead,
+# build-rust-binaries.sh builds that engine in this stage with
+# scripts/build-lbug-engine.sh, which needs cmake, git, g++, libssl-dev and
+# the base image's python3, and makes those symbols local.)
 # No mold: since Rust 1.90, x86_64-unknown-linux-gnu links with the
 # toolchain's own rust-lld, so the system linker is not on the Rust link path.
 RUN apt-get update && apt-get install -y --no-install-recommends \

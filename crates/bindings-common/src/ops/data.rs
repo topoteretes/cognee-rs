@@ -314,15 +314,17 @@ pub async fn prune_system(
             .unwrap_or(defaults.cache),
     };
 
-    // An lbug 0.12-0.14 Ladybug store is refused before opening (unless the
-    // override is on), so the engines below could not be built to wipe it.
-    // The graph is discarded anyway: remove such a store first, if nothing in
-    // this process or another has it open (SDK-1694 O12). Only for a call
+    // A version-40 Ladybug store with a pending lbug 0.12-0.17 WAL is refused
+    // before opening (the engine would drop the WAL's commits), so the engines below could
+    // not be built to wipe it. The graph is discarded anyway: remove such a
+    // store first, if nothing in this process or another has it open
+    // (SDK-1694 O12, F5). Every other store opens and is wiped through the
+    // engine. Only for a call
     // that is otherwise valid, so an invalid one deletes nothing: the handle
     // passes the cheap checks first. Only the shared store: under per-dataset
     // storage (`ENABLE_BACKEND_ACCESS_CONTROL`) the prune drops each
     // dataset's own stores and never touches the shared `<system root>/graph`,
-    // so neither does this (per-dataset 0.14 stores are out of scope; the
+    // so neither does this (per-dataset refused stores are out of scope; the
     // library still refuses a graph-only prune there).
     #[cfg(feature = "ladybug")]
     if target.graph {

@@ -18,7 +18,8 @@ prints the install line for your platform.
 | **`protoc`** | LanceDB's Protobuf schemas | `lancedb` → `lance` → `prost-build` |
 | **OpenSSL 3** (`libssl`/`libcrypto`; headers too for a source build) | Ladybug links it dynamically into every binary with `ladybug` | `lbug` ≥ 0.22 |
 | **Network + `curl` at build time** | `lbug` downloads its pinned prebuilt engine from GitHub releases (a failed download silently falls back to a source build that fails to link next to LanceDB) | the `ladybug` feature |
-| **Python 3** (interpreter only) | Ladybug *source* builds only (Android, `LBUG_BUILD_FROM_SOURCE`) | `lbug` 0.23 |
+| **The pinned Ladybug engine, built once per machine** (temporary, SDK-1694 F5) | Until a Ladybug release contains the 0.14-store fixes, `.cargo/config.toml` pins a LadybugDB `main` commit: run `scripts/build-lbug-engine.sh` once (git, cmake, GCC 13+, Python 3, OpenSSL 3 headers; ~15 min on 16 cores) before the first build; `check_all.sh` does. See [Linking a Ladybug main commit](lbug-rebuilds.md#linking-a-ladybug-main-commit) | the `ladybug` feature |
+| **Python 3** (interpreter only) | Ladybug *source* builds only (Android, `LBUG_BUILD_FROM_SOURCE`, `scripts/build-lbug-engine.sh`) | `lbug` 0.23 |
 | **Network at build time** | `ort-sys` downloads an ONNX Runtime build | the `onnx` feature |
 
 Point `ORT_CACHE_DIR` at a writable, persistent path to reuse that download
