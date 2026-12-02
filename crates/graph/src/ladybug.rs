@@ -292,43 +292,143 @@ fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBErr
 /// the active WAL and the WAL a checkpoint froze.
 const WAL_SIDECAR_SUFFIXES: [&str; 2] = [".wal", ".wal.checkpoint"];
 
-/// The first non-empty WAL sidecar ([`WAL_SIDECAR_SUFFIXES`]) next to the
-/// store at `db_path`, with its size. Follows links, as the engine does.
-fn pending_wal(db_path: &str) -> Option<(String, u64)> {
+/// Offset of the checksum flag in a WAL header, after the 16-byte database
+/// id (`WAL::writeHeader`: `FileDBIDUtils::writeDatabaseID`, then
+/// `enableChecksums` as one byte).
+const WAL_CHECKSUM_FLAG_OFFSET: usize = 16;
+
+/// The checksum (`u64`) the engine's `ChecksumWriter` appends to every entry,
+/// the header included, when checksums are on (the default).
+const WAL_CHECKSUM_LEN: usize = 8;
+
+/// WAL record types a WAL file of lbug 0.18+ starts with (lbug
+/// `WALRecordType`): every commit is flushed from a local WAL that begins
+/// with `BEGIN_TRANSACTION_RECORD`, and a checkpoint writes a lone
+/// `CHECKPOINT_RECORD`.
+const WAL_FIRST_RECORD_TYPES: [u8; 2] = [1, 254];
+
+/// A bound on the first record's length in the lbug 0.18+ format (one
+/// transaction's records stay far below 4 GiB). The `u64` a checksummed lbug
+/// 0.12-0.17 WAL has there is above 2^60.
+const WAL_MAX_FIRST_RECORD_LEN: u64 = 1 << 32;
+
+/// How many leading bytes of a WAL [`wal_has_record_lengths`] reads: the
+/// header with its checksum, the first record's length and its type byte.
+const WAL_PREFIX_LEN: usize = WAL_CHECKSUM_FLAG_OFFSET + 1 + WAL_CHECKSUM_LEN + 8 + 1;
+
+/// What the start of a WAL file says about whether the linked engine can
+/// replay it.
+#[derive(Debug, PartialEq, Eq)]
+enum WalRecords {
+    /// No complete record: nothing to replay or to lose.
+    None,
+    /// The first record is length-prefixed, the format lbug 0.18 introduced
+    /// (`WALRecord::serializeWithLength`, upstream commit `21b4ad5cd`, "Store
+    /// WAL record lengths") and the linked engine reads.
+    WithLengths,
+    /// Anything else, in practice the format lbug 0.12-0.17 wrote: each
+    /// record starts with its type byte, so the checksummed first record of
+    /// lbug 0.14.1-0.16.1 begins `01 08 9d e3 02 ...` where a length is
+    /// expected.
+    Other,
+}
+
+/// Classify a WAL file from its first [`WAL_PREFIX_LEN`] bytes (`prefix`) and
+/// its size (`len`). The WAL header carries no writer or format version, so
+/// the first record decides: in the 0.18+ format it is a little-endian `u64`
+/// length below [`WAL_MAX_FIRST_RECORD_LEN`], then a type in
+/// [`WAL_FIRST_RECORD_TYPES`]. A checksummed lbug 0.12-0.17 record reads as
+/// a length above 2^60 there, so it never passes. Such a first record that
+/// the file cuts short holds no commit ([`WalRecords::None`]).
+fn wal_has_record_lengths(prefix: &[u8], len: u64) -> WalRecords {
+    let Some(&flag) = prefix.get(WAL_CHECKSUM_FLAG_OFFSET) else {
+        return WalRecords::None;
+    };
+    let checksum = match flag {
+        0 => 0,
+        1 => WAL_CHECKSUM_LEN,
+        _ => return WalRecords::Other,
+    };
+    let header = WAL_CHECKSUM_FLAG_OFFSET + 1 + checksum;
+    // The smallest record: its length, its type, and the entry's checksum.
+    if len < (header + 8 + 1 + checksum) as u64 {
+        return WalRecords::None;
+    }
+    let (Some(length), Some(record_type)) = (
+        prefix.get(header..header + 8),
+        prefix.get(header + 8).copied(),
+    ) else {
+        return WalRecords::Other;
+    };
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(length);
+    let length = u64::from_le_bytes(bytes);
+    if !(1..WAL_MAX_FIRST_RECORD_LEN).contains(&length)
+        || !WAL_FIRST_RECORD_TYPES.contains(&record_type)
+    {
+        return WalRecords::Other;
+    }
+    if length + ((header + 8 + checksum) as u64) <= len {
+        WalRecords::WithLengths
+    } else {
+        // A torn first record (power loss mid-write): no commit to replay.
+        WalRecords::None
+    }
+}
+
+/// The first WAL sidecar ([`WAL_SIDECAR_SUFFIXES`]) next to the store at
+/// `db_path` whose records the linked engine cannot replay
+/// ([`WalRecords::Other`]), with its size. Follows links, as the engine does.
+/// An empty WAL, one without a complete record, and one in the 0.18+ format
+/// are no reason to refuse: the engine replays the last in full, also next
+/// to a version-40 header. A WAL that cannot be read counts as unreplayable.
+fn unreplayable_wal(db_path: &str) -> Option<(String, u64)> {
+    use std::io::Read;
     WAL_SIDECAR_SUFFIXES.iter().find_map(|suffix| {
         let wal = format!("{db_path}{suffix}");
         let len = std::fs::metadata(&wal).ok().filter(|m| m.is_file())?.len();
-        (len > 0).then_some((wal, len))
+        if len == 0 {
+            return None;
+        }
+        let mut prefix = Vec::with_capacity(WAL_PREFIX_LEN);
+        let read = std::fs::File::open(&wal)
+            .and_then(|file| file.take(WAL_PREFIX_LEN as u64).read_to_end(&mut prefix));
+        let records = match read {
+            Ok(_) => wal_has_record_lengths(&prefix, len),
+            Err(_) => WalRecords::Other,
+        };
+        (records == WalRecords::Other).then_some((wal, len))
     })
 }
 
-/// The error for a storage-version-40 store (lbug 0.12-0.16) next to a
-/// non-empty WAL ([`pending_wal`]): `wal` holds `len` bytes of commits the
-/// engine would drop. [`LadybugAdapter::with_options`] refuses such a store
-/// before opening it.
+/// The error for a storage-version-40 store (lbug 0.12-0.16) next to a WAL
+/// the linked engine cannot replay ([`unreplayable_wal`]): `wal` holds `len`
+/// bytes of commits the engine would drop. [`LadybugAdapter::with_options`]
+/// refuses such a store before opening it.
 ///
 /// The WAL header names no writer or format version, so the engine replays a
-/// WAL by reading its records, and records lbug 0.12-0.16 wrote do not read:
-/// it opens the store without error, drops every commit the WAL holds,
-/// deletes it, and rewrites the store as the current version at its first
-/// checkpoint (`throwOnWalReplayFailure` at its default does not stop it).
-/// lbug 0.14.1 itself
-/// replays the same WAL in full, and a version-47 or -53 store's WAL replays
-/// in full on this engine. Measured with stores the `real_ladybug==0.14.1`
-/// wheel wrote through the adapter's schema and a killed process: 300
-/// checkpointed nodes plus 50 in the WAL reopened with 300; a store never
-/// checkpointed (everything in the WAL) reopened empty; a `ladybug==0.16.1`
-/// store lost its WAL the same way (as it does under lbug 0.23).
+/// WAL by reading its records, and records lbug 0.12-0.17 wrote do not read
+/// (0.18 put a length before every record): it opens the store without
+/// error, drops every commit the WAL holds, deletes it, and rewrites the
+/// store as the current version at its first checkpoint
+/// (`throwOnWalReplayFailure` at its default does not stop it). lbug 0.14.1
+/// itself replays the same WAL in full, and a version-47 or -53 store's WAL
+/// replays in full on this engine. Measured with stores the
+/// `real_ladybug==0.14.1` wheel wrote through the adapter's schema and a
+/// killed process: 300 checkpointed nodes plus 50 in the WAL reopened with
+/// 300; a store never checkpointed (everything in the WAL) reopened empty; a
+/// `ladybug==0.16.1` store lost its WAL the same way (as it does under lbug
+/// 0.23).
 ///
 /// A WAL is only left behind by a process that did not close the store
 /// (killed, crashed, or an Android app the system stopped in the
-/// background): a clean close checkpoints it and deletes it. The engine does
-/// replay a WAL it wrote itself next to a version-40 header, but this build
-/// never leaves one: the adapter checkpoints a version-40 store as soon as it
-/// opens it ([`upgrade_version_40_header`]), before anything is written, so a
-/// version-40 header next to a WAL is an older writer's. (A cognee build that
-/// linked lbug 0.23 and opened a 0.14 store with the old override can leave
-/// one too; it is refused like the others.)
+/// background): a clean close checkpoints it and deletes it. A version-40
+/// header can also sit next to a WAL in the 0.18+ format, which is not
+/// refused: lbug 0.18-0.23 (cognee-rs builds on lbug 0.23, Python cognee on
+/// ladybug 0.23) keep an older store's header until their first checkpoint,
+/// and a process killed inside the checkpoint this build runs at the open
+/// ([`upgrade_version_40_header`]) leaves its WAL and `.shadow` before the
+/// header is rewritten. The engine replays both.
 fn refuse_version_40_wal(db_path: &str, wal: &str, len: u64) -> GraphDBError {
     let current = LBUG_STORAGE_VERSION;
     GraphDBError::InitializationError(format!(
@@ -336,14 +436,15 @@ fn refuse_version_40_wal(db_path: &str, wal: &str, len: u64) -> GraphDBError {
          (written by lbug 0.12-0.16: cognee-rs releases before the Ladybug 0.23 upgrade, \
          or Python cognee v1.0.4-v1.4.x) and a write-ahead log {wal} ({len} bytes) whose \
          commits were never checkpointed into it: the process that wrote them did not \
-         close the store. This build's Ladybug engine (storage version {current}) cannot \
-         replay a version-{STORAGE_VERSION_LBUG_0_14} WAL; it would open the store without \
-         those commits, delete the log and upgrade the store, so the store was refused \
-         before opening and nothing was modified. Either: (1) open and close the store \
-         once with the build that wrote it (lbug 0.14 for a cognee-rs store; the ladybug \
-         0.15/0.16 that Python cognee used), which checkpoints the log into the store, \
-         then open it here; (2) delete {db_path}.wal and {db_path}.wal.checkpoint to \
-         accept losing those commits; or (3) rebuild the graph: delete {db_path} and \
+         close the store. The log is not in the record format of lbug 0.18 and later, so \
+         it was written by lbug 0.12-0.17, and this build's Ladybug engine (storage \
+         version {current}) cannot replay a WAL in that format; it would open the store \
+         without those commits, delete the log and upgrade the store, so the store was \
+         refused before opening and nothing was modified. Either: (1) open and close the \
+         store once with the build that wrote it (lbug 0.14 for a cognee-rs store; the \
+         ladybug 0.15/0.16 that Python cognee used), which checkpoints the log into the \
+         store, then open it here; (2) delete {db_path}.wal and {db_path}.wal.checkpoint \
+         to accept losing those commits; or (3) rebuild the graph: delete {db_path} and \
          every {db_path}.* sidecar next to it and run cognify again on its datasets \
          (prune_system with the graph does that for the shared store). See \
          {LBUG_014_STORES_DOC}"
@@ -352,11 +453,12 @@ fn refuse_version_40_wal(db_path: &str, wal: &str, len: u64) -> GraphDBError {
 
 /// Checkpoint a store the engine has just opened at storage version 40, so
 /// its header is rewritten to [`LBUG_STORAGE_VERSION`] before anything is
-/// written. Otherwise a process killed before its first checkpoint would
-/// leave a version-40 header next to this engine's WAL, which
-/// [`LadybugAdapter::with_options`] could not tell from an lbug 0.12-0.16 WAL
-/// (see [`refuse_version_40_wal`]). The upgrade is one-way either way: the
-/// first checkpoint used to do the same, later.
+/// written, and the store no longer opens in lbug 0.12-0.16 from then on.
+/// The upgrade is one-way either way: the first checkpoint used to do the
+/// same, later. A process killed inside this checkpoint leaves the version-40
+/// header next to the engine's WAL and `.shadow`; that WAL is in the 0.18+
+/// format, so the next open lets it through and the engine completes the
+/// checkpoint (see [`refuse_version_40_wal`]).
 ///
 /// # Errors
 /// [`GraphDBError::InitializationError`] if the checkpoint fails.
@@ -373,10 +475,11 @@ fn upgrade_version_40_header(db: &Database, db_path: &str) -> GraphDBResult<()> 
 
 /// Delete the Ladybug store at `db_path`, and its sidecar files, if and only
 /// if [`LadybugAdapter::with_options`] refuses to open it: storage version 40
-/// (lbug 0.12-0.16) next to a non-empty WAL, whose commits the linked engine
-/// would drop (see `refuse_version_40_wal`). Also removes what an
-/// interrupted removal left: an empty (0-byte) store that still has sidecars
-/// next to it. Any other store, a version-40 one without a pending WAL
+/// (lbug 0.12-0.16) next to a WAL in the lbug 0.12-0.17 format, whose
+/// commits the linked engine would drop (see `refuse_version_40_wal`). Also
+/// removes what an interrupted removal left: an empty (0-byte) store that
+/// still has sidecars next to it. Any other store, a version-40 one without
+/// a WAL or with one the engine replays (lbug 0.18+, this engine's own)
 /// included, opens, and is wiped through the engine instead.
 ///
 /// For callers that are about to discard the graph anyway, such as
@@ -395,7 +498,8 @@ fn upgrade_version_40_header(db: &Database, db_path: &str) -> GraphDBResult<()> 
 ///    another process" and delete nothing. Closing this descriptor later is
 ///    safe: after step 1 the store is not open anywhere in this process.
 /// 3. Read the header through that locked descriptor. Only a version-40
-///    store with a non-empty `.wal` or `.wal.checkpoint`, or an empty file
+///    store with a `.wal` or `.wal.checkpoint` the engine cannot replay
+///    (`unreplayable_wal`), or an empty file
 ///    with at least one sidecar
 ///    ([`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)) next to
 ///    it, goes on; anything else is left alone (`Ok(false)`).
@@ -485,13 +589,13 @@ fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
         )));
     }
     // 3. The header, through the locked descriptor: a version-40 store with
-    //    a pending WAL, or the empty leftover of one whose sidecars are still
-    //    there.
+    //    a WAL the engine cannot replay, or the empty leftover of one whose
+    //    sidecars are still there.
     let header = read_header_prefix(&mut file).map_err(|e| {
         GraphDBError::DatabaseError(format!("could not read the graph store {resolved}: {e}"))
     })?;
     let leftover = if header_storage_version(&header) == Some(STORAGE_VERSION_LBUG_0_14)
-        && pending_wal(resolved).is_some()
+        && unreplayable_wal(resolved).is_some()
     {
         false
     } else if header.is_empty() && has_sidecar(resolved) {
@@ -927,19 +1031,21 @@ impl LadybugAdapter {
     /// get an actionable error (see `open_error`).
     ///
     /// One exception is refused before the engine sees it: a version-40
-    /// store next to a non-empty WAL, whose commits the engine would drop
-    /// silently (see `refuse_version_40_wal`). The store and its sidecars
-    /// are left untouched; [`remove_legacy_store`] (and `prune_system` with
-    /// the graph) removes it. A version-40 store that opens is checkpointed
-    /// at once, which upgrades its header before anything is written (see
-    /// `upgrade_version_40_header`).
+    /// store next to a WAL lbug 0.12-0.17 wrote, whose commits the engine
+    /// would drop silently (see `refuse_version_40_wal`). The store and its
+    /// sidecars are left untouched; [`remove_legacy_store`] (and
+    /// `prune_system` with the graph) removes it. A WAL in the lbug 0.18+
+    /// format, this engine's own included, is replayed. A version-40 store
+    /// that opens is checkpointed at once, which upgrades its header before
+    /// anything is written (see `upgrade_version_40_header`).
     ///
     /// # Errors
     /// [`GraphDBError::StoreInUse`] if this process already has `db_path` open
     /// (an earlier adapter that is not closed yet, or a closed one whose last
     /// in-flight query has not finished); see [`OpenDatabase`].
     /// [`GraphDBError::InitializationError`] if the store is a refused
-    /// version-40 store with a pending WAL, or if database creation fails.
+    /// version-40 store with an lbug 0.12-0.17 WAL, or if database creation
+    /// fails.
     pub async fn with_options(db_path: &str, options: LadybugOpenOptions) -> GraphDBResult<Self> {
         let max_db_size = options.max_db_size;
         #[allow(deprecated, reason = "read only to warn that it is ignored")]
@@ -975,7 +1081,7 @@ impl LadybugAdapter {
         let version_40 = claim.is_some()
             && read_store_storage_version(std::path::Path::new(db_path))
                 == Some(STORAGE_VERSION_LBUG_0_14);
-        if version_40 && let Some((wal, len)) = pending_wal(db_path) {
+        if version_40 && let Some((wal, len)) = unreplayable_wal(db_path) {
             return Err(refuse_version_40_wal(db_path, &wal, len));
         }
         let config = SystemConfig::default().max_db_size(max_db_size);
@@ -3644,6 +3750,99 @@ mod tests {
     /// [`open_error_with`] for a header without the 0.15+ format byte.
     fn open_error_for(version: Option<u64>, engine_error: &str) -> String {
         open_error_with(version, 0, engine_error)
+    }
+
+    /// A WAL header (database id, checksum `flag`, and a zero checksum when
+    /// the flag is set) followed by `body`.
+    fn wal_bytes(flag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xab; WAL_CHECKSUM_FLAG_OFFSET];
+        bytes.push(flag);
+        if flag == 1 {
+            bytes.extend_from_slice(&[0; WAL_CHECKSUM_LEN]);
+        }
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// [`wal_has_record_lengths`] on a whole file's bytes.
+    fn classify(bytes: &[u8]) -> WalRecords {
+        let prefix = &bytes[..bytes.len().min(WAL_PREFIX_LEN)];
+        wal_has_record_lengths(prefix, bytes.len() as u64)
+    }
+
+    /// A record in the lbug 0.18+ format: its length, its type and `payload`
+    /// zero bytes, then the entry's checksum when `flag` is set.
+    fn record_with_length(flag: u8, record_type: u8, payload: usize) -> Vec<u8> {
+        let mut record = ((1 + payload) as u64).to_le_bytes().to_vec();
+        record.push(record_type);
+        record.extend(std::iter::repeat_n(0, payload));
+        if flag == 1 {
+            record.extend_from_slice(&[0; WAL_CHECKSUM_LEN]);
+        }
+        record
+    }
+
+    #[test]
+    fn wal_records_tell_the_lbug_0_18_format_from_older_ones() {
+        // The WALs lbug 0.14.1 and ladybug 0.15.3 left (checksummed, each
+        // record led by its type): the engine drops them.
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug");
+        for name in [
+            "lbug-0.14.1-pending-wal.lbug.wal",
+            "lbug-0.15.3-pending-wal.lbug.wal",
+        ] {
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            assert_eq!(classify(&bytes), WalRecords::Other, "{name}");
+        }
+        // The linked engine's own WAL from an interrupted upgrade checkpoint
+        // (a lone CHECKPOINT record), and ladybug 0.23.0's after five commits.
+        for name in [
+            "lbug-0.14.1-clean.lbug.upgrade-killed.wal",
+            "lbug-0.15.3-clean.lbug.upgrade-killed.wal",
+            "lbug-0.15.3-clean.lbug.lbug-0.23.0.wal",
+        ] {
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            assert_eq!(classify(&bytes), WalRecords::WithLengths, "{name}");
+        }
+
+        for flag in [0, 1] {
+            for record_type in WAL_FIRST_RECORD_TYPES {
+                let wal = wal_bytes(flag, &record_with_length(flag, record_type, 16));
+                assert_eq!(
+                    classify(&wal),
+                    WalRecords::WithLengths,
+                    "{flag} {record_type}"
+                );
+                // Cut inside the first record: no commit in it.
+                assert_eq!(
+                    classify(&wal[..wal.len() - 1]),
+                    WalRecords::None,
+                    "{flag} {record_type} torn"
+                );
+            }
+            // Another first record type, a zero length, a huge length.
+            let wal = wal_bytes(flag, &record_with_length(flag, 2, 16));
+            assert_eq!(classify(&wal), WalRecords::Other, "{flag}: COMMIT first");
+            for length in [0, WAL_MAX_FIRST_RECORD_LEN] {
+                let mut wal = wal_bytes(flag, &length.to_le_bytes());
+                wal.extend_from_slice(&[1; 64]);
+                assert_eq!(classify(&wal), WalRecords::Other, "{flag}: {length}");
+            }
+            // A header and less than a record.
+            assert_eq!(classify(&wal_bytes(flag, &[1; 8])), WalRecords::None);
+        }
+        // An lbug 0.12-0.17 WAL without checksums: BEGIN_TRANSACTION, then
+        // the next record's type and payload, read as a length.
+        let mut legacy = wal_bytes(0, &[1, 3]);
+        legacy.extend_from_slice(&[0x40; 64]);
+        assert_eq!(classify(&legacy), WalRecords::Other);
+        // Shorter than the header, or an unknown checksum flag.
+        assert_eq!(classify(&[0xab; 10]), WalRecords::None);
+        assert_eq!(
+            classify(&wal_bytes(2, &record_with_length(1, 1, 16))),
+            WalRecords::Other
+        );
     }
 
     /// The engine's catalog-read failures, as it words them (upstream

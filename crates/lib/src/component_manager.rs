@@ -258,8 +258,8 @@ impl ComponentManager {
     }
 
     /// Delete the shared Ladybug graph store if the adapter refuses it (a
-    /// storage-version-40 store next to a non-empty WAL, whose commits the
-    /// engine would drop) and no process has it open (SDK-1694 O12, F5),
+    /// storage-version-40 store next to a WAL lbug 0.12-0.17 wrote, whose
+    /// commits the engine would drop) and no process has it open (SDK-1694 O12, F5),
     /// without opening it.
     ///
     /// Such a store is refused before opening, so it cannot be opened to be

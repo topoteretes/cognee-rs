@@ -10,8 +10,8 @@
 //! header marker) before the engine opened it, so prune removed it first,
 //! without opening it. The linked engine now opens and upgrades it in place
 //! (SDK-1694 F5), so prune wipes it through the engine like any other store.
-//! The one version-40 store still refused is one next to a non-empty WAL,
-//! whose commits the engine would drop: prune removes that one first, as
+//! The one version-40 store still refused is one next to a WAL lbug
+//! 0.12-0.17 wrote, whose commits the engine would drop: prune removes that one first, as
 //! before. A store some process has open keeps lbug's file lock through a
 //! prune, and an invalid or per-dataset prune does not touch the shared
 //! store.
@@ -112,7 +112,7 @@ async fn prune_removes_a_store_refused_for_its_pending_wal_and_the_next_warm_sta
     };
     assert!(
         err.detailed_message()
-            .contains("cannot replay a version-40 WAL"),
+            .contains("cannot replay a WAL in that format"),
         "{}",
         err.detailed_message()
     );

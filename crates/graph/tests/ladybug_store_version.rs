@@ -44,9 +44,22 @@
 //! - `lbug-0.15.3-pending-wal.lbug` with its `.wal`: the same with the
 //!   `ladybug==0.15.3` wheel (version 40 with the header marker), which also
 //!   replays it in full itself.
+//! - `lbug-0.14.1-clean.lbug.upgrade-killed.wal` and `.shadow`, and the same
+//!   for `lbug-0.15.3-clean.lbug`: what this adapter's open-time upgrade
+//!   checkpoint left when its process was killed (`strace -e
+//!   inject=pwrite64:signal=SIGKILL`) at the first write to the main file,
+//!   after the engine had written and synced its 58-byte WAL (one
+//!   `CHECKPOINT` record) and its `.shadow`. The main file was still byte for
+//!   byte the clean fixture, so only the sidecars are checked in.
+//! - `lbug-0.15.3-clean.lbug.lbug-0.23.0.wal` (1.4 KiB): the `ladybug==0.23.0`
+//!   wheel opened a copy of `lbug-0.15.3-clean.lbug`, committed five `Node`
+//!   rows (`x100`..`x104`) and was killed; lbug 0.23 keeps an older store's
+//!   header until its first checkpoint, so the main file was unchanged.
 //!
-//! The linked engine does not replay a version-40 WAL (it drops it), so the
-//! adapter refuses a version-40 store next to a non-empty WAL before opening.
+//! The linked engine does not replay a WAL lbug 0.12-0.17 wrote (it drops
+//! it), so the adapter refuses a version-40 store next to one before
+//! opening. It replays the length-prefixed WAL format of lbug 0.18 and later,
+//! its own included, also next to a version-40 header.
 //!
 //! "clean" refers to the catalog tail only. The 0.15.3 file also carries
 //! about 1 KiB of stale writer memory on page 0, heap pointers and hashes
@@ -671,7 +684,7 @@ async fn the_linked_engine_drops_a_version_40_wal() {
     // Why the adapter refuses these stores: opened by the engine directly,
     // each one opens without error, without the commits its WAL holds (lbug
     // 0.14.1 and ladybug 0.15.3 reopen them with three nodes), and the WAL is
-    // gone. If this fails, the engine replays a version-40 WAL now: drop the
+    // gone. If this fails, the engine replays an lbug 0.12-0.17 WAL now: drop the
     // refusal (`refuse_version_40_wal`) and update CHANGELOG.md and
     // docs/build/lbug-rebuilds.md.
     for name in PENDING_WAL_FIXTURES {
@@ -692,11 +705,9 @@ async fn the_linked_engine_drops_a_version_40_wal() {
 
 #[tokio::test]
 async fn opening_a_version_40_store_upgrades_it_before_anything_is_written() {
-    // The engine replays a WAL it wrote itself even next to a version-40
-    // header, but the adapter could not tell that WAL from an lbug 0.14 one.
-    // So the open checkpoints at once: a process killed after writing, before
-    // any later checkpoint, leaves a current header that is not refused, and
-    // its commits replay.
+    // The open checkpoints at once, so a process killed after writing, before
+    // any later checkpoint, leaves a current header next to its WAL, and its
+    // commits replay.
     for name in [LBUG_014_FIXTURES[0], "lbug-0.15.3-clean.lbug"] {
         let (_dir, path) = copy_fixture(name);
         let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
@@ -757,7 +768,8 @@ async fn a_version_40_store_with_a_pending_wal_is_refused_and_left_untouched() {
                 for needle in [
                     "has storage version 40",
                     &format!("{path_str}{wal_suffix}"),
-                    "cannot replay a version-40 WAL",
+                    "not in the record format of lbug 0.18 and later",
+                    "cannot replay a WAL in that format",
                     "refused before opening and nothing was modified",
                     "open and close the store once with the build that wrote it",
                     &format!("delete {path_str}.wal and {path_str}.wal.checkpoint"),
@@ -823,6 +835,88 @@ async fn deleting_the_wal_accepts_the_loss_and_an_empty_wal_is_no_reason_to_refu
     let adapter = LadybugAdapter::new(copy.to_str().unwrap()).await.unwrap();
     assert!(adapter.get_node("carol").await.unwrap().is_some());
     adapter.close().await.unwrap();
+}
+
+/// [`copy_fixture`] of the store `name`, with each sidecar fixture
+/// `<name><fixture_suffix>` copied next to it as `<path><suffix>`.
+fn copy_fixture_with_sidecars(
+    name: &str,
+    sidecars: &[(&str, &str)],
+) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = copy_fixture(name);
+    for (fixture_suffix, suffix) in sidecars {
+        std::fs::copy(
+            fixture(&format!("{name}{fixture_suffix}")),
+            format!("{}{suffix}", path.display()),
+        )
+        .unwrap();
+    }
+    (dir, path)
+}
+
+#[tokio::test]
+async fn a_store_left_by_an_interrupted_upgrade_checkpoint_opens() {
+    // The open-time upgrade checkpoint writes and syncs the engine's WAL and
+    // `.shadow` before it rewrites the main file. A process killed between
+    // the two leaves a version-40 header next to a WAL in the engine's own
+    // format: neither refused nor removed, and the engine completes the
+    // checkpoint.
+    for name in [LBUG_014_FIXTURES[0], "lbug-0.15.3-clean.lbug"] {
+        let (dir, path) = copy_fixture_with_sidecars(
+            name,
+            &[
+                (".upgrade-killed.wal", ".wal"),
+                (".upgrade-killed.shadow", ".shadow"),
+            ],
+        );
+        for lock in [".checkpoint.intent.lock", ".checkpoint.apply.lock"] {
+            std::fs::write(format!("{}{lock}", path.display()), b"").unwrap();
+        }
+        let path_str = path.to_str().unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(STORAGE_VERSION_0_14)
+        );
+        let before = dir_contents(dir.path());
+        assert!(!remove_legacy_store(path_str).unwrap(), "{name}: kept");
+        assert_eq!(dir_contents(dir.path()), before, "{name}: untouched");
+
+        open_and_upgrade(&path, name).await;
+        assert_eq!(
+            catalog(&path),
+            (vec!["EDGE".to_string(), "Node".to_string()], Vec::new()),
+            "{name}"
+        );
+        assert_eq!(dir_entries(dir.path()), ["graph"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_version_40_store_with_a_wal_lbug_0_23_wrote_opens_with_its_commits() {
+    // lbug 0.18-0.23 keep an older store's header until their first
+    // checkpoint, so a cognee-rs build on lbug 0.23 or Python cognee on
+    // ladybug 0.23 killed before it leaves a version-40 header next to a WAL
+    // in the format the engine replays.
+    let (dir, path) =
+        copy_fixture_with_sidecars("lbug-0.15.3-clean.lbug", &[(".lbug-0.23.0.wal", ".wal")]);
+    let path_str = path.to_str().unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(STORAGE_VERSION_0_14)
+    );
+    assert!(!remove_legacy_store(path_str).unwrap(), "kept");
+
+    let adapter = LadybugAdapter::new(path_str).await.unwrap();
+    let (nodes, _) = adapter.get_graph_data().await.unwrap();
+    let mut ids: Vec<String> = nodes.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    assert_eq!(ids, ["x100", "x101", "x102", "x103", "x104"]);
+    adapter.close().await.unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(LBUG_STORAGE_VERSION)
+    );
+    assert_eq!(dir_entries(dir.path()), ["graph"]);
 }
 
 #[tokio::test]

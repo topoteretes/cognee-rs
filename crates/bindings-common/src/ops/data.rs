@@ -314,8 +314,8 @@ pub async fn prune_system(
             .unwrap_or(defaults.cache),
     };
 
-    // A version-40 Ladybug store with a pending WAL is refused before opening
-    // (the engine would drop the WAL's commits), so the engines below could
+    // A version-40 Ladybug store with a pending lbug 0.12-0.17 WAL is refused
+    // before opening (the engine would drop the WAL's commits), so the engines below could
     // not be built to wipe it. The graph is discarded anyway: remove such a
     // store first, if nothing in this process or another has it open
     // (SDK-1694 O12, F5). Every other store opens and is wiped through the

@@ -33,8 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build, `check_all.sh` does). The `lbug` crate stays `=0.23.0`. Android builds
   are refused until a release is pinned again. See
   [docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md#linking-a-ladybug-main-commit).
-  - **No refusal before opening, unless a WAL is pending.** A store with
-    storage version 40 and no 0.15+ header-format byte (cognee-rs releases
+  - **No refusal before opening, unless an lbug 0.12-0.17 WAL is pending.**
+    A store with storage version 40 and no 0.15+ header-format byte (cognee-rs releases
     before the lbug 0.23 upgrade) is no longer refused: the engine reads
     exactly the catalog 0.14 wrote, whatever stale bytes follow it. The
     adapter checkpoints any version-40 store as soon as it opens it, which
@@ -42,16 +42,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     version 40 without the lbug 0.15+ header marker … refused before opening"
     error is gone. Rebuilding such a store is still advised for the 0.14.1
     edge corruption below.
-  - **A version-40 store with a pending WAL is refused before opening.** The
-    engine does not replay a WAL lbug 0.12-0.16 wrote: it would open the store
-    without error, drop every commit in `<graph>.wal` (or
-    `<graph>.wal.checkpoint`), delete the log and upgrade the store. Such a
-    WAL exists only when the writing process did not close the store (killed,
-    crashed, an Android app stopped in the background). So a version-40 store
-    (with or without the header marker, Python cognee v1.0.4-v1.4.x stores
-    included) next to a non-empty WAL is refused with an
-    `InitializationError` that says "cannot replay a version-40 WAL", names
-    the WAL and its size, and leaves every file untouched. Choose one: open
+  - **A version-40 store with a pending lbug 0.12-0.17 WAL is refused before
+    opening.** The engine does not replay a WAL lbug 0.12-0.17 wrote: it
+    would open the store without error, drop every commit in `<graph>.wal`
+    (or `<graph>.wal.checkpoint`), delete the log and upgrade the store. Such
+    a WAL exists only when the writing process did not close the store
+    (killed, crashed, an Android app stopped in the background). So a
+    version-40 store (with or without the header marker, Python cognee
+    v1.0.4-v1.4.x stores included) next to a WAL whose first record is not in
+    the length-prefixed format of lbug 0.18+ is refused with an
+    `InitializationError` that says the log "is not in the record format of
+    lbug 0.18 and later" and the engine "cannot replay a WAL in that format",
+    names the WAL and its size, and leaves every file untouched. A WAL in the
+    0.18+ format next to a version-40 header is replayed, not refused: the
+    one this build leaves when it is killed inside the upgrade checkpoint it
+    runs at the open (the WAL and `.shadow` are synced before the header is
+    rewritten), and the one lbug 0.18-0.23 (cognee-rs builds on lbug 0.23,
+    Python cognee on ladybug 0.23) leave when killed before their first
+    checkpoint on a 0.15/0.16 store. Choose one: open
     and close the store once with the build that wrote it (lbug 0.14, or the
     ladybug 0.15/0.16 that Python cognee used), which checkpoints the log;
     delete `<graph>.wal` and `<graph>.wal.checkpoint` to accept the loss; or
@@ -82,13 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     effect** (env `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`, and the now
     `#[deprecated]` field `LadybugOpenOptions::allow_unsafe_legacy_store`). It
     still loads; `true` logs a warning, once per process. It does not open a
-    store refused for its pending WAL.
+    store refused for its pending lbug 0.12-0.17 WAL.
   - **`cognee_graph::remove_legacy_store`,
     `ComponentManager::remove_legacy_graph_store` and the prune reset in the
     bindings' `prune_system` now match only the stores the adapter refuses**:
-    a version-40 store next to a non-empty WAL. Every other version-40 store
-    opens, so `prune_system` with the graph wipes it through the engine. They
-    never matched the residual cases.
+    a version-40 store next to an lbug 0.12-0.17 WAL. Every other version-40
+    store opens, so `prune_system` with the graph wipes it through the
+    engine. They never matched the residual cases.
   - **One-way upgrade to storage version 54.** Any store this build opens
     (stores lbug 0.23 wrote, version 53, included) is rewritten to 54 at its
     first checkpoint (opening and closing it is enough); cognee builds on lbug
