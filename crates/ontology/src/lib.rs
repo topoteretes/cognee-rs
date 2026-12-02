@@ -10,7 +10,7 @@
 //! The crate is built around the [`OntologyResolver`] trait providing:
 //! - **Fuzzy entity matching**: Find ontology entities that match LLM-extracted names
 //! - **Subgraph extraction**: BFS traversal to extract hierarchical relationships
-//! - **Format support**: Turtle, RDF/XML, N-Triples, JSON-LD
+//! - **Format support**: RDF/XML, Turtle, N3, N-Triples, JSON-LD, TriG, N-Quads
 //!
 //! # Default Behavior (No-Op)
 //!
@@ -52,6 +52,12 @@
 //! - **RDF/XML** (.rdf, .owl, .xml) - Most common for OWL ontologies
 //! - **N-Triples** (.nt) - Simple line-based format
 //! - **JSON-LD** (.jsonld) - JSON-based RDF
+//! - **N3** (.n3) - read as Turtle (no rules or formulae)
+//! - **TriG** (.trig) and **N-Quads** (.nq) - default graph only
+//!
+//! File paths are parsed in the format their extension implies (Turtle when
+//! it implies none); file objects try their stored format, filename, content
+//! type, then [`RdfFormat::FALLBACK`]. See [`loader`].
 //!
 //! # Integration with Cognify Pipeline
 //!
@@ -76,7 +82,7 @@ pub mod rdflib;
 pub mod traits;
 
 pub use error::{OntologyError, OntologyResult};
-pub use loader::OntologyFileInput;
+pub use loader::{OntologyFileInput, OntologySource, RdfFormat, normalize_content_type};
 pub use manager::{OntologyManager, OntologyMetadata};
 pub use matching::{FuzzyMatchingStrategy, MatchingStrategy};
 pub use models::{
