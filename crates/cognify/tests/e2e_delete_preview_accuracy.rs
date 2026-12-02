@@ -244,6 +244,11 @@ async fn test_delete_preview_counts_match_execution() {
         "preview should find vector points to delete, got {}",
         preview.vector_points_to_delete,
     );
+    assert!(
+        preview.graph_edges_to_delete > 0,
+        "preview should find graph edges to delete, got {}",
+        preview.graph_edges_to_delete,
+    );
 
     // ── Step 5: Execute with the SAME request ───────────────────────────────
     let result = delete_service
@@ -283,6 +288,11 @@ async fn test_delete_preview_counts_match_execution() {
         preview.vector_points_to_delete, result.deleted_vector_points,
         "vector_points_to_delete ({}) != deleted_vector_points ({})",
         preview.vector_points_to_delete, result.deleted_vector_points,
+    );
+    assert_eq!(
+        preview.graph_edges_to_delete, result.deleted_graph_edges,
+        "graph_edges_to_delete ({}) != deleted_graph_edges ({})",
+        preview.graph_edges_to_delete, result.deleted_graph_edges,
     );
     assert_eq!(
         preview.provenance_nodes_to_delete, result.deleted_provenance_nodes,

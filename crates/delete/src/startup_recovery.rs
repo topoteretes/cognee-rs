@@ -105,6 +105,7 @@ pub struct RecoveryReport {
     /// later recovery retries them.
     pub failed: usize,
     pub graph_nodes_deleted: usize,
+    pub graph_edges_deleted: usize,
     pub vector_points_deleted: usize,
 }
 
@@ -249,6 +250,7 @@ pub async fn recover_stale_pipeline_runs(
                 .sweep_run_keeping_logging_failure(current.pipeline_run_id, dataset_id, &kept)
                 .await;
             report.graph_nodes_deleted += outcome.graph_nodes_deleted;
+            report.graph_edges_deleted += outcome.graph_edges_deleted;
             report.vector_points_deleted += outcome.vector_points_deleted;
             if !outcome.warnings.is_empty() {
                 // Python lets the handler's exception abort this run's

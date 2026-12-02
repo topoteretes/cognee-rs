@@ -454,6 +454,11 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
             .expect("sweep");
 
         assert_eq!(outcome.provenance_edges_deleted, 1);
+        assert_eq!(
+            outcome.graph_edges_deleted,
+            usize::from(per_document),
+            "only an edge that leaves the graph counts (per_document {per_document})"
+        );
         let points = if per_document { 0 } else { 1 };
         assert_eq!(outcome.vector_points_deleted, 2 - 2 * points);
         assert_eq!(
@@ -539,6 +544,98 @@ async fn a_swept_node_takes_its_incident_graph_edges_with_it() {
         "an edge between two survivors is not collateral",
     );
     assert_eq!(f.graph.edge_count(), 1);
+}
+
+/// `graph_edges_deleted` counts the distinct graph edges the sweep removed, as
+/// the ledger knows them (SDK-1565): one that cascades with a swept endpoint,
+/// one removed directly because the run held its last per-document rows —
+/// written by two documents, so two rows for one edge, counted once — and not
+/// one another run still claims. The count matches what left the graph.
+#[tokio::test]
+async fn a_sweep_counts_the_graph_edges_it_removes() {
+    let f = Fixture::new().await;
+    let dataset = f.dataset("ds").await;
+    let (a, b) = (
+        f.data(dataset, "a.txt").await,
+        f.data(dataset, "b.txt").await,
+    );
+    let (run, other_run) = (Uuid::new_v4(), Uuid::new_v4());
+
+    // `mine` is the run's alone and goes; `alice` and `acme` another run
+    // also names, so they stay.
+    let (mine, alice, acme) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    f.seed_nodes(&[
+        f.node(dataset, a, Some(run), mine),
+        f.node(dataset, a, Some(run), alice),
+        f.node(dataset, a, Some(run), acme),
+        f.node(dataset, a, Some(other_run), alice),
+        f.node(dataset, a, Some(other_run), acme),
+    ])
+    .await;
+    f.seed_artifacts(&[mine, alice, acme]).await;
+
+    let row = |data: Uuid, run: Uuid, source: Uuid, relationship: &str, target: Uuid| {
+        let mut edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+        edge.source_node_id = source;
+        edge.destination_node_id = target;
+        edge.relationship_name = relationship.to_string();
+        edge.id = cognee_database::provenance_ids::provenance_edge_id(
+            None,
+            f.owner,
+            dataset,
+            data,
+            source,
+            relationship,
+            target,
+        );
+        edge
+    };
+    f.seed_edges(&[
+        // Cascades with `mine`.
+        row(a, run, mine, "knows", alice),
+        // Both endpoints stay; two documents of the run produced it.
+        row(a, run, alice, "works_at", acme),
+        row(b, run, alice, "works_at", acme),
+        // Another run still holds it.
+        row(a, run, acme, "employs", alice),
+        row(a, other_run, acme, "employs", alice),
+    ])
+    .await;
+    for (source, relationship, target) in [
+        (mine, "knows", alice),
+        (alice, "works_at", acme),
+        (acme, "employs", alice),
+    ] {
+        f.graph
+            .add_edge(&source.to_string(), &target.to_string(), relationship, None)
+            .await
+            .expect("graph edge");
+    }
+    let before = f.graph.edge_count();
+
+    let outcome = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect("sweep");
+
+    assert_eq!(outcome.graph_nodes_deleted, 1);
+    assert_eq!(
+        outcome.graph_edges_deleted, 2,
+        "the cascaded and the directly removed edge, each once"
+    );
+    assert_eq!(
+        before - f.graph.edge_count(),
+        outcome.graph_edges_deleted,
+        "the count is what left the graph"
+    );
+    assert!(
+        f.graph
+            .has_edge(&acme.to_string(), &alice.to_string(), "employs")
+            .await
+            .expect("has_edge"),
+        "the edge another run holds stays"
+    );
 }
 
 // ---------------------------------------------------------------------------

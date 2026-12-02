@@ -233,6 +233,17 @@ pub struct DeletePreview {
     pub data_to_delete: usize,
     pub storage_files_to_delete: usize,
     pub graph_nodes_to_delete: usize,
+    /// The graph edges the delete would remove: the count
+    /// [`DeleteResult::deleted_graph_edges`] reports, selected the same way.
+    ///
+    /// Unlike [`Self::graph_nodes_to_delete`] and
+    /// [`Self::vector_points_to_delete`], this is also counted for a
+    /// data-item scope (`Data`, `DataInDataset`): a data row belongs to one
+    /// dataset, so the item's one cleanup is selected as the run selects it.
+    /// Several datasets deleted together are counted one after the other, as
+    /// the run cleans them up.
+    #[serde(default)]
+    pub graph_edges_to_delete: usize,
     pub vector_points_to_delete: usize,
     pub provenance_nodes_to_delete: usize,
     pub provenance_edges_to_delete: usize,
@@ -247,6 +258,31 @@ pub struct DeleteResult {
     pub deleted_data: usize,
     pub deleted_storage_files: usize,
     pub deleted_graph_nodes: usize,
+    /// The graph edges the delete removed, as the ownership ledger knows them
+    /// — Python's delete receipt `deleted_edges` (`DeleteDataReceiptDTO`, the
+    /// edge triples `execute_source_ref_removal` hard-deletes).
+    ///
+    /// Counted as distinct graph edges `(source, target, relationship)` (the
+    /// relationship being the row's `label`, else its `relationship_name`,
+    /// the key `GraphDBTrait::delete_edge_triples` takes), over the ledger
+    /// rows of the deleted scope whose edge leaves the graph:
+    ///
+    /// - the rows no surviving owner claims that have a deleted endpoint (the
+    ///   edge cascades with the node);
+    /// - the per-document rows no surviving owner claims whose endpoints both
+    ///   survive (removed directly with `delete_edge_triples`, SDK-1694 O6);
+    /// - the scope's other rows with a deleted endpoint (a dataset's shared
+    ///   rows, a data item's legacy nil-`data_id` structural rows).
+    ///
+    /// A dataset dropped whole under per-dataset storage counts every distinct
+    /// edge its rows name; the store-wide `All` counts what its preview
+    /// counts. Edges the Hard-mode orphan sweeps cascade (with the degree-one
+    /// entities they remove) are **not** counted here, as
+    /// [`Self::deleted_graph_nodes`] does not count those nodes either
+    /// ([`Self::deleted_orphan_entities`]). Without a graph database nothing
+    /// is removed and 0 is reported, as for nodes.
+    #[serde(default)]
+    pub deleted_graph_edges: usize,
     pub deleted_vector_points: usize,
     pub deleted_provenance_nodes: usize,
     pub deleted_provenance_edges: usize,
@@ -321,6 +357,7 @@ impl std::ops::AddAssign for DeleteResult {
             deleted_data,
             deleted_storage_files,
             deleted_graph_nodes,
+            deleted_graph_edges,
             deleted_vector_points,
             deleted_provenance_nodes,
             deleted_provenance_edges,
@@ -339,6 +376,7 @@ impl std::ops::AddAssign for DeleteResult {
         self.deleted_data += deleted_data;
         self.deleted_storage_files += deleted_storage_files;
         self.deleted_graph_nodes += deleted_graph_nodes;
+        self.deleted_graph_edges += deleted_graph_edges;
         self.deleted_vector_points += deleted_vector_points;
         self.deleted_provenance_nodes += deleted_provenance_nodes;
         self.deleted_provenance_edges += deleted_provenance_edges;
@@ -366,6 +404,7 @@ impl std::ops::AddAssign for DeletePreview {
             data_to_delete,
             storage_files_to_delete,
             graph_nodes_to_delete,
+            graph_edges_to_delete,
             vector_points_to_delete,
             provenance_nodes_to_delete,
             provenance_edges_to_delete,
@@ -377,6 +416,7 @@ impl std::ops::AddAssign for DeletePreview {
         self.data_to_delete += data_to_delete;
         self.storage_files_to_delete += storage_files_to_delete;
         self.graph_nodes_to_delete += graph_nodes_to_delete;
+        self.graph_edges_to_delete += graph_edges_to_delete;
         self.vector_points_to_delete += vector_points_to_delete;
         self.provenance_nodes_to_delete += provenance_nodes_to_delete;
         self.provenance_edges_to_delete += provenance_edges_to_delete;
@@ -397,6 +437,35 @@ struct ResolvedDeleteTargets {
     datasets_to_delete: Vec<Dataset>,
     links_to_detach: Vec<(Uuid, Uuid)>,
     candidate_data_ids: Vec<Uuid>,
+}
+
+/// What the graph/vector phase of a delete removed (or, previewed, would
+/// remove) from the stores and the ownership ledger.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ArtifactCounts {
+    graph_nodes: usize,
+    /// See [`DeleteResult::deleted_graph_edges`].
+    graph_edges: usize,
+    vector_points: usize,
+    provenance_nodes: usize,
+    provenance_edges: usize,
+}
+
+impl std::ops::AddAssign for ArtifactCounts {
+    fn add_assign(&mut self, rhs: Self) {
+        let ArtifactCounts {
+            graph_nodes,
+            graph_edges,
+            vector_points,
+            provenance_nodes,
+            provenance_edges,
+        } = rhs;
+        self.graph_nodes += graph_nodes;
+        self.graph_edges += graph_edges;
+        self.vector_points += vector_points;
+        self.provenance_nodes += provenance_nodes;
+        self.provenance_edges += provenance_edges;
+    }
 }
 
 pub struct DeleteService {
@@ -551,8 +620,12 @@ impl DeleteService {
             | DeleteScope::DataInDataset { .. }
             | DeleteScope::DatasetById { .. } => 0,
         };
-        self.preview_targets(targets, search_queries_to_delete)
-            .await
+        self.preview_targets(
+            targets,
+            search_queries_to_delete,
+            request.scope.is_data_item(),
+        )
+        .await
     }
 
     /// Preview deleting the datasets `dataset_ids` **together**, by id,
@@ -572,7 +645,7 @@ impl DeleteService {
             datasets.push(self.dataset_by_id(*id).await?);
         }
         let targets = self.resolve_dataset_list(datasets).await?;
-        self.preview_targets(targets, 0).await
+        self.preview_targets(targets, 0, false).await
     }
 
     /// The ids of the datasets `owner_id` owns in `tenant_id` (strict
@@ -738,18 +811,26 @@ impl DeleteService {
         }
     }
 
+    /// `data_item_scope`: the request is a data-item delete
+    /// ([`DeleteScope::is_data_item`]), whose run also cleans up each
+    /// deletable item's artifacts (see [`Self::count_data_item_graph_edges`]).
     async fn preview_targets(
         &self,
         targets: ResolvedDeleteTargets,
         search_queries_to_delete: usize,
+        data_item_scope: bool,
     ) -> Result<DeletePreview, DeleteError> {
         let data_to_delete = self
             .count_data_that_would_be_deleted(&targets.candidate_data_ids, &targets.links_to_detach)
             .await?;
 
         // Count graph nodes, vector points, and provenance rows from tables
-        let (graph_node_count, vector_point_count, prov_node_count, prov_edge_count) =
-            self.count_graph_vector_artifacts(&targets).await?;
+        let counts = self.count_graph_vector_artifacts(&targets).await?;
+        let graph_edges = if data_item_scope {
+            counts.graph_edges + self.count_data_item_graph_edges(&targets).await?
+        } else {
+            counts.graph_edges
+        };
 
         tracing::Span::current().record("cognee.result.count", data_to_delete);
 
@@ -757,8 +838,9 @@ impl DeleteService {
             datasets = targets.datasets_to_delete.len(),
             links = targets.links_to_detach.len(),
             data = data_to_delete,
-            graph_nodes = graph_node_count,
-            vector_points = vector_point_count,
+            graph_nodes = counts.graph_nodes,
+            graph_edges,
+            vector_points = counts.vector_points,
             "delete preview computed"
         );
 
@@ -767,10 +849,11 @@ impl DeleteService {
             dataset_links_to_delete: targets.links_to_detach.len(),
             data_to_delete,
             storage_files_to_delete: data_to_delete,
-            graph_nodes_to_delete: graph_node_count,
-            vector_points_to_delete: vector_point_count,
-            provenance_nodes_to_delete: prov_node_count,
-            provenance_edges_to_delete: prov_edge_count,
+            graph_nodes_to_delete: counts.graph_nodes,
+            graph_edges_to_delete: graph_edges,
+            vector_points_to_delete: counts.vector_points,
+            provenance_nodes_to_delete: counts.provenance_nodes,
+            provenance_edges_to_delete: counts.provenance_edges,
             search_queries_to_delete,
             // Orphaned EdgeType count is only known at execution time (after
             // graph nodes are deleted and edges disappear), so preview reports 0.
@@ -841,10 +924,6 @@ impl DeleteService {
         let mut deleted_datasets = 0usize;
         let mut deleted_data = 0usize;
         let mut deleted_storage = 0usize;
-        let mut deleted_graph_nodes = 0usize;
-        let mut deleted_vector_points = 0usize;
-        let mut deleted_provenance_nodes = 0usize;
-        let mut deleted_provenance_edges = 0usize;
         let mut deleted_pipeline_runs = 0usize;
         let mut cleared_pipeline_statuses = 0usize;
 
@@ -891,51 +970,19 @@ impl DeleteService {
         // Phase 1: Graph/vector cleanup (before relational provenance is gone)
         // ------------------------------------------------------------------
 
-        let is_all_scope = matches!(request.scope, DeleteScope::All);
-
-        if is_all_scope {
-            // Fast-path: wipe entire graph and all vector collections
-            let (gn, vp, pn, pe) = self.count_graph_vector_artifacts(&targets).await?;
-            let (_, _, _, _, gv_warnings) = self.cleanup_all().await?;
-            deleted_graph_nodes += gn;
-            deleted_vector_points += vp;
-            deleted_provenance_nodes += pn;
-            deleted_provenance_edges += pe;
-            warnings.extend(gv_warnings);
-        } else {
-            // Dataset-scoped cleanup
-            for dataset in &targets.datasets_to_delete {
-                let (gn, vp, pn, pe, gv_warnings) = self.cleanup_dataset(dataset.id).await?;
-                deleted_graph_nodes += gn;
-                deleted_vector_points += vp;
-                deleted_provenance_nodes += pn;
-                deleted_provenance_edges += pe;
-                warnings.extend(gv_warnings);
-            }
-
-            // Data-scoped cleanup (for single data item deletion)
-            if request.scope.is_data_item() {
-                // Compute which data IDs will actually be deleted
-                let deletable_data_ids = self.compute_deletable_data_ids(&targets).await?;
-
-                for data_id in &deletable_data_ids {
-                    for (dataset_id, did) in &targets.links_to_detach {
-                        if did == data_id {
-                            let (gn, vp, pn, pe, gv_warnings) =
-                                self.cleanup_data(*data_id, *dataset_id).await?;
-                            deleted_graph_nodes += gn;
-                            deleted_vector_points += vp;
-                            deleted_provenance_nodes += pn;
-                            deleted_provenance_edges += pe;
-                            warnings.extend(gv_warnings);
-                        }
-                    }
-                }
-            }
-        }
+        let (artifacts, gv_warnings) = self.cleanup_graph_vector(request, &targets).await?;
+        warnings.extend(gv_warnings);
+        let ArtifactCounts {
+            graph_nodes: deleted_graph_nodes,
+            graph_edges: deleted_graph_edges,
+            vector_points: deleted_vector_points,
+            provenance_nodes: deleted_provenance_nodes,
+            provenance_edges: deleted_provenance_edges,
+        } = artifacts;
 
         info!(
             deleted_graph_nodes,
+            deleted_graph_edges,
             deleted_vector_points,
             deleted_provenance_nodes,
             deleted_provenance_edges,
@@ -1287,6 +1334,7 @@ impl DeleteService {
             deleted_data,
             deleted_storage_files: deleted_storage,
             deleted_graph_nodes,
+            deleted_graph_edges,
             deleted_vector_points,
             deleted_provenance_nodes,
             deleted_provenance_edges,
@@ -1307,50 +1355,15 @@ impl DeleteService {
         request: &DeleteRequest,
         targets: &ResolvedDeleteTargets,
     ) -> Result<DeleteResult, DeleteError> {
-        let mut warnings = Vec::new();
-        let mut deleted_graph_nodes = 0usize;
-        let mut deleted_vector_points = 0usize;
-        let mut deleted_provenance_nodes = 0usize;
-        let mut deleted_provenance_edges = 0usize;
-
         // Phase 1: Graph/vector cleanup only (same logic as normal execute).
-        let is_all_scope = matches!(request.scope, DeleteScope::All);
-
-        if is_all_scope {
-            let (gn, vp, pn, pe) = self.count_graph_vector_artifacts(targets).await?;
-            let (_, _, _, _, gv_warnings) = self.cleanup_all().await?;
-            deleted_graph_nodes += gn;
-            deleted_vector_points += vp;
-            deleted_provenance_nodes += pn;
-            deleted_provenance_edges += pe;
-            warnings.extend(gv_warnings);
-        } else {
-            for dataset in &targets.datasets_to_delete {
-                let (gn, vp, pn, pe, gv_warnings) = self.cleanup_dataset(dataset.id).await?;
-                deleted_graph_nodes += gn;
-                deleted_vector_points += vp;
-                deleted_provenance_nodes += pn;
-                deleted_provenance_edges += pe;
-                warnings.extend(gv_warnings);
-            }
-
-            if request.scope.is_data_item() {
-                let deletable_data_ids = self.compute_deletable_data_ids(targets).await?;
-                for data_id in &deletable_data_ids {
-                    for (dataset_id, did) in &targets.links_to_detach {
-                        if did == data_id {
-                            let (gn, vp, pn, pe, gv_warnings) =
-                                self.cleanup_data(*data_id, *dataset_id).await?;
-                            deleted_graph_nodes += gn;
-                            deleted_vector_points += vp;
-                            deleted_provenance_nodes += pn;
-                            deleted_provenance_edges += pe;
-                            warnings.extend(gv_warnings);
-                        }
-                    }
-                }
-            }
-        }
+        let (artifacts, warnings) = self.cleanup_graph_vector(request, targets).await?;
+        let ArtifactCounts {
+            graph_nodes: deleted_graph_nodes,
+            graph_edges: deleted_graph_edges,
+            vector_points: deleted_vector_points,
+            provenance_nodes: deleted_provenance_nodes,
+            provenance_edges: deleted_provenance_edges,
+        } = artifacts;
 
         // The edges the evidence rows describe are gone, so the rows are stale;
         // the next cognify recaptures them under its own run. Non-fatal, as
@@ -1440,6 +1453,7 @@ impl DeleteService {
             deleted_data: 0,
             deleted_storage_files: 0,
             deleted_graph_nodes,
+            deleted_graph_edges,
             deleted_vector_points,
             deleted_provenance_nodes,
             deleted_provenance_edges,
@@ -1518,23 +1532,164 @@ impl DeleteService {
     // Graph/vector cleanup helpers
     // ==================================================================
 
+    /// Phase 1 of an executed delete, shared by the full and the memory-only
+    /// run: the graph/vector cleanup of the resolved `targets` — the whole
+    /// store for `All`, else each deleted dataset, then (for a data-item
+    /// scope) each deletable item in each dataset it is detached from.
+    async fn cleanup_graph_vector(
+        &self,
+        request: &DeleteRequest,
+        targets: &ResolvedDeleteTargets,
+    ) -> Result<(ArtifactCounts, Vec<String>), DeleteError> {
+        if matches!(request.scope, DeleteScope::All) {
+            // Fast-path: wipe entire graph and all vector collections; the
+            // ledger, read first, sizes the report.
+            let counts = self.count_graph_vector_artifacts(targets).await?;
+            return Ok((counts, self.cleanup_all().await?));
+        }
+
+        let mut counts = ArtifactCounts::default();
+        let mut warnings = Vec::new();
+
+        // Dataset-scoped cleanup
+        for dataset in &targets.datasets_to_delete {
+            let (dataset_counts, gv_warnings) = self.cleanup_dataset(dataset.id).await?;
+            counts += dataset_counts;
+            warnings.extend(gv_warnings);
+        }
+
+        // Data-scoped cleanup (for single data item deletion), of the data
+        // ids that will actually be deleted.
+        if request.scope.is_data_item() {
+            for (data_id, dataset_id) in self.data_item_cleanups(targets).await? {
+                let (data_counts, gv_warnings) = self.cleanup_data(data_id, dataset_id).await?;
+                counts += data_counts;
+                warnings.extend(gv_warnings);
+            }
+        }
+        Ok((counts, warnings))
+    }
+
+    /// The `(data_id, dataset_id)` pairs a data-item delete of `targets`
+    /// cleans up, in the order it does: each deletable item
+    /// ([`Self::compute_deletable_data_ids`]) in each dataset it is detached
+    /// from.
+    async fn data_item_cleanups(
+        &self,
+        targets: &ResolvedDeleteTargets,
+    ) -> Result<Vec<(Uuid, Uuid)>, DeleteError> {
+        let deletable_data_ids = self.compute_deletable_data_ids(targets).await?;
+        let mut pairs = Vec::new();
+        for data_id in &deletable_data_ids {
+            for (dataset_id, did) in &targets.links_to_detach {
+                if did == data_id {
+                    pairs.push((*data_id, *dataset_id));
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// The graph edges a data-item delete of `targets` removes in its
+    /// data-scoped cleanup (`cleanup_data`), for the preview: the same
+    /// selection per `(data_id, dataset_id)` pair, from the ledger as it is
+    /// now. A pair whose dataset the delete also deletes counts nothing here:
+    /// the dataset's cleanup, which runs first and is counted by
+    /// [`Self::count_graph_vector_artifacts`], takes the item's rows with it.
+    /// Without a graph database the run removes no edge and neither does the
+    /// preview.
+    async fn count_data_item_graph_edges(
+        &self,
+        targets: &ResolvedDeleteTargets,
+    ) -> Result<usize, DeleteError> {
+        if self.graph_db.is_none() {
+            return Ok(0);
+        }
+        let deleted: HashSet<Uuid> = targets.datasets_to_delete.iter().map(|d| d.id).collect();
+        let mut count = 0usize;
+        for (data_id, dataset_id) in self.data_item_cleanups(targets).await? {
+            if deleted.contains(&dataset_id) {
+                continue;
+            }
+            let selection = self.data_item_selection(data_id, dataset_id).await?;
+            count += graph_edge_count(&selection.graph_edges());
+        }
+        Ok(count)
+    }
+
+    /// The ledger rows a data-scoped delete of `data_id` in `dataset_id`
+    /// acts on (see `cleanup_data_in_scope`).
+    async fn data_item_selection(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+    ) -> Result<DataItemSelection, DeleteError> {
+        let nodes = self
+            .database
+            .get_unique_nodes_for_data(data_id, dataset_id, self.claimant_scope())
+            .await
+            .map_err(|e| {
+                DeleteError::Runtime(format!(
+                    "Failed to get unique provenance nodes for data {data_id}: {e}"
+                ))
+            })?;
+
+        let unique_edges = self
+            .database
+            .get_unique_edges_for_data(data_id, dataset_id, self.claimant_scope())
+            .await
+            .map_err(|e| {
+                DeleteError::Runtime(format!(
+                    "Failed to get unique provenance edges for data {data_id}: {e}"
+                ))
+            })?;
+
+        // Structural edges (`is_part_of`, `contains`, `is_a`, ...) have one
+        // row per producing document since SDK-1694 O5a, and since O6 no
+        // nil-`data_id` row beside them: the query above selects the item's own
+        // by triple, like any of its edges. A database written before then
+        // holds nil rows instead, which no `data_id` names; find those through
+        // their endpoints. Each has an endpoint in `nodes`, so its edge leaves
+        // the graph with it: its `EdgeType` text is weighed and its legacy
+        // `Triplet_text` point goes (Rust's cognify never wrote one for a
+        // structural edge, but Python's did, for every graph edge).
+        let structural_edges = self
+            .database
+            .get_structural_edges_for_data(data_id, dataset_id, self.claimant_scope())
+            .await
+            .map_err(|e| {
+                DeleteError::Runtime(format!(
+                    "Failed to get structural provenance edges for data {data_id}: {e}"
+                ))
+            })?;
+
+        // The item's edges no other owner claims, of those the ones that
+        // leave the graph: with an endpoint, or removed directly because the
+        // item held their last per-document row.
+        let tenants = self.ledger_tenants_of(&[dataset_id]).await;
+        let edges = removed_edges(&unique_edges, &nodes, &tenants);
+        let selected_edges = unique_edges.len();
+        Ok(DataItemSelection {
+            nodes,
+            edges,
+            selected_edges,
+            structural_edges,
+        })
+    }
+
     /// Fast-path for `DeleteScope::All`: wipe entire graph and all vector
-    /// collections. Returns `(graph_nodes_deleted, vector_points_deleted,
-    /// provenance_nodes_deleted, provenance_edges_deleted, warnings)`.
-    ///
-    /// Note: provenance counts are 0 because the dataset cascade in phase 2
-    /// handles provenance row deletion.
-    async fn cleanup_all(&self) -> Result<(usize, usize, usize, usize, Vec<String>), DeleteError> {
+    /// collections, and return the warnings. What goes is counted from the
+    /// ledger beforehand (`count_graph_vector_artifacts`), since the wipe
+    /// cannot say; the dataset cascade in phase 2 removes the ledger rows.
+    async fn cleanup_all(&self) -> Result<Vec<String>, DeleteError> {
         if let Some(storage) = &self.dataset_storage {
             // Every dataset's own databases; there is no shared store to wipe.
             storage.drop_all_dataset_storage().await.map_err(|e| {
                 DeleteError::GraphCleanup(format!("Failed to drop per-dataset storage: {e}"))
             })?;
-            return Ok((0, 0, 0, 0, Vec::new()));
+            return Ok(Vec::new());
         }
         let mut warnings = Vec::new();
-        let graph_nodes = 0usize;
-        let vector_points = 0usize;
 
         // --- Graph ---
         if let Some(graph_db) = &self.graph_db {
@@ -1542,7 +1697,6 @@ impl DeleteService {
                 .delete_graph()
                 .await
                 .map_err(|e| DeleteError::GraphCleanup(format!("Failed to delete graph: {e}")))?;
-            // We don't know exact count after delete_graph(); report 0 as "wiped".
         } else {
             warnings
                 .push("Graph DB not configured; graph artifacts were not cleaned up.".to_string());
@@ -1595,7 +1749,7 @@ impl DeleteService {
             );
         }
 
-        Ok((graph_nodes, vector_points, 0, 0, warnings))
+        Ok(warnings)
     }
 
     /// Every `(data_type, field_name)` collection a provenance node row names
@@ -1650,15 +1804,15 @@ impl DeleteService {
     }
 
     /// Dataset-scoped cleanup: remove graph nodes and vector points based on
-    /// the provenance `nodes`/`edges` tables. Returns `(graph_nodes_deleted,
-    /// vector_points_deleted, provenance_nodes_deleted, provenance_edges_deleted,
-    /// warnings)`.
+    /// the provenance `nodes`/`edges` tables. Returns what it removed and the
+    /// warnings.
     async fn cleanup_dataset(
         &self,
         dataset_id: Uuid,
-    ) -> Result<(usize, usize, usize, usize, Vec<String>), DeleteError> {
+    ) -> Result<(ArtifactCounts, Vec<String>), DeleteError> {
         let mut warnings = Vec::new();
         let mut graph_node_count = 0usize;
+        let mut graph_edge_total = 0usize;
         let mut vector_point_count = 0usize;
 
         let edges = self
@@ -1692,13 +1846,14 @@ impl DeleteService {
             // preview counts the same way.
             let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
             graph_node_count += gn;
+            graph_edge_total += graph_edge_count(&edges);
             vector_point_count += vp;
         } else {
             // Only the count of the dataset's node rows is needed here: what
             // leaves the stores is the unshared subset, selected below.
             prov_node_count = self.dataset_node_count(dataset_id).await?;
             if prov_node_count == 0 && edges.is_empty() {
-                return Ok((0, 0, 0, 0, warnings));
+                return Ok((ArtifactCounts::default(), warnings));
             }
 
             // One shared store: only what no other dataset's row claims
@@ -1729,6 +1884,9 @@ impl DeleteService {
                 .await?;
             let tenants = self.ledger_tenants_of(&dataset_ids).await;
             let removed = removed_edges(&unique_edges, &unique_nodes, &tenants);
+            // The edges that leave the graph: the removed rows, and the
+            // dataset's other rows with a deleted endpoint.
+            let leaving = triplet_edges(&edges, &removed, &unique_nodes);
 
             // --- Graph cleanup ---
             let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &unique_nodes).await?;
@@ -1737,12 +1895,15 @@ impl DeleteService {
             warnings.extend(
                 delete_unowned_edges(self.graph_db.as_ref(), &removed, &unique_nodes).await?,
             );
+            if self.graph_db.is_some() {
+                graph_edge_total += graph_edge_count(&leaving);
+            }
 
             // --- Vector cleanup ---
             let (vp, vw) = delete_vector_artifacts(
                 self.vector_db.as_ref(),
                 &unique_nodes,
-                &triplet_edges(&edges, &removed, &unique_nodes),
+                &leaving,
                 &edge_type_ids,
             )
             .await?;
@@ -1772,28 +1933,29 @@ impl DeleteService {
             })?;
 
         Ok((
-            graph_node_count,
-            vector_point_count,
-            prov_node_count,
-            prov_edge_count,
+            ArtifactCounts {
+                graph_nodes: graph_node_count,
+                graph_edges: graph_edge_total,
+                vector_points: vector_point_count,
+                provenance_nodes: prov_node_count,
+                provenance_edges: prov_edge_count,
+            },
             warnings,
         ))
     }
 
     /// Data-scoped cleanup: remove graph nodes and vector points for a single
     /// data item, using only the slugs no other owner claims
-    /// ([`Self::claimant_scope`]). Returns `(graph_nodes_deleted,
-    /// vector_points_deleted, provenance_nodes_deleted, provenance_edges_deleted,
-    /// warnings)`.
+    /// ([`Self::claimant_scope`]). Returns what it removed and the warnings.
     ///
-    /// Note: `provenance_nodes_deleted` and `provenance_edges_deleted` count ALL
-    /// provenance rows for this `(data_id, dataset_id)` pair, not just the
-    /// unique ones used for graph/vector cleanup.
+    /// Note: the provenance counts are ALL provenance rows for this
+    /// `(data_id, dataset_id)` pair, not just the unique ones used for
+    /// graph/vector cleanup.
     async fn cleanup_data(
         &self,
         data_id: Uuid,
         dataset_id: Uuid,
-    ) -> Result<(usize, usize, usize, usize, Vec<String>), DeleteError> {
+    ) -> Result<(ArtifactCounts, Vec<String>), DeleteError> {
         // In the dataset's scope: under per-dataset storage the item's
         // artifacts live in that dataset's own databases.
         with_dataset(dataset_id, self.cleanup_data_in_scope(data_id, dataset_id)).await
@@ -1803,49 +1965,13 @@ impl DeleteService {
         &self,
         data_id: Uuid,
         dataset_id: Uuid,
-    ) -> Result<(usize, usize, usize, usize, Vec<String>), DeleteError> {
+    ) -> Result<(ArtifactCounts, Vec<String>), DeleteError> {
         let mut warnings = Vec::new();
         let mut graph_node_count = 0usize;
+        let mut graph_edge_total = 0usize;
         let mut vector_point_count = 0usize;
 
-        let nodes = self
-            .database
-            .get_unique_nodes_for_data(data_id, dataset_id, self.claimant_scope())
-            .await
-            .map_err(|e| {
-                DeleteError::Runtime(format!(
-                    "Failed to get unique provenance nodes for data {data_id}: {e}"
-                ))
-            })?;
-
-        let edges = self
-            .database
-            .get_unique_edges_for_data(data_id, dataset_id, self.claimant_scope())
-            .await
-            .map_err(|e| {
-                DeleteError::Runtime(format!(
-                    "Failed to get unique provenance edges for data {data_id}: {e}"
-                ))
-            })?;
-
-        // Structural edges (`is_part_of`, `contains`, `is_a`, ...) have one
-        // row per producing document since SDK-1694 O5a, and since O6 no
-        // nil-`data_id` row beside them: the query above selects the item's own
-        // by triple, like any of its edges. A database written before then
-        // holds nil rows instead, which no `data_id` names; find those through
-        // their endpoints. Each has an endpoint in `nodes`, so its edge leaves
-        // the graph with it: its `EdgeType` text is weighed below and its
-        // legacy `Triplet_text` point goes (Rust's cognify never wrote one for a
-        // structural edge, but Python's did, for every graph edge).
-        let structural_edges = self
-            .database
-            .get_structural_edges_for_data(data_id, dataset_id, self.claimant_scope())
-            .await
-            .map_err(|e| {
-                DeleteError::Runtime(format!(
-                    "Failed to get structural provenance edges for data {data_id}: {e}"
-                ))
-            })?;
+        let selection = self.data_item_selection(data_id, dataset_id).await?;
 
         // Count ALL provenance rows (not just unique) before deletion, because
         // we delete all rows for this (data_id, dataset_id) pair.
@@ -1868,37 +1994,38 @@ impl DeleteService {
                 ))
             })?;
 
-        if nodes.is_empty()
-            && edges.is_empty()
-            && structural_edges.is_empty()
+        if selection.nodes.is_empty()
+            && selection.selected_edges == 0
+            && selection.structural_edges.is_empty()
             && all_prov_nodes == 0
             && all_prov_edges == 0
         {
-            return Ok((0, 0, 0, 0, warnings));
+            return Ok((ArtifactCounts::default(), warnings));
         }
+        let leaving = selection.graph_edges();
+        let DataItemSelection {
+            nodes,
+            edges,
+            structural_edges,
+            ..
+        } = selection;
 
         // --- Graph cleanup ---
         let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &nodes).await?;
         graph_node_count += gn;
         warnings.extend(gw);
-        // The item's edges no other owner claims, of those the ones that
-        // leave the graph: with an endpoint, or removed below because the item
-        // held their last per-document row.
-        let tenants = self.ledger_tenants_of(&[dataset_id]).await;
-        let edges = removed_edges(&edges, &nodes, &tenants);
         warnings.extend(delete_unowned_edges(self.graph_db.as_ref(), &edges, &nodes).await?);
+        if self.graph_db.is_some() {
+            graph_edge_total += graph_edge_count(&leaving);
+        }
 
         // --- Vector cleanup ---
         let edge_type_ids = self
             .edge_type_ids_to_delete(data_id, dataset_id, &edges, &structural_edges)
             .await?;
-        let (vp, vw) = delete_vector_artifacts(
-            self.vector_db.as_ref(),
-            &nodes,
-            &triplet_edges(&structural_edges, &edges, &nodes),
-            &edge_type_ids,
-        )
-        .await?;
+        let (vp, vw) =
+            delete_vector_artifacts(self.vector_db.as_ref(), &nodes, &leaving, &edge_type_ids)
+                .await?;
         vector_point_count += vp;
         warnings.extend(vw);
 
@@ -1946,10 +2073,13 @@ impl DeleteService {
             })?;
 
         Ok((
-            graph_node_count,
-            vector_point_count,
-            all_prov_nodes,
-            all_prov_edges,
+            ArtifactCounts {
+                graph_nodes: graph_node_count,
+                graph_edges: graph_edge_total,
+                vector_points: vector_point_count,
+                provenance_nodes: all_prov_nodes,
+                provenance_edges: all_prov_edges,
+            },
             warnings,
         ))
     }
@@ -2242,13 +2372,14 @@ impl DeleteService {
         Ok((count, warnings))
     }
 
-    /// Count graph nodes, vector points, and provenance rows that would be
-    /// affected. Returns `(graph_nodes, vector_points, prov_nodes, prov_edges)`.
+    /// Count graph nodes and edges, vector points, and provenance rows the
+    /// deletion of `targets.datasets_to_delete` would affect.
     async fn count_graph_vector_artifacts(
         &self,
         targets: &ResolvedDeleteTargets,
-    ) -> Result<(usize, usize, usize, usize), DeleteError> {
+    ) -> Result<ArtifactCounts, DeleteError> {
         let mut graph_nodes = 0usize;
+        let mut graph_edges = 0usize;
         let mut vector_points = 0usize;
         let mut prov_nodes = 0usize;
         let mut prov_edges = 0usize;
@@ -2280,6 +2411,7 @@ impl DeleteService {
                 prov_nodes += nodes.len();
                 let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
                 graph_nodes += gn;
+                graph_edges += graph_edge_count(&edges);
                 vector_points += vp;
             }
         }
@@ -2310,23 +2442,88 @@ impl DeleteService {
             let edge_type_ids = self
                 .edge_type_ids_unclaimed_outside(&dataset_ids, &shared_edges)
                 .await?;
-            vector_points += edge_point_count(
-                self.vector_db.as_ref(),
-                &edge_type_ids,
-                &triplet_edges(
-                    &shared_edges,
-                    &removed_edges(
-                        &unique_edges,
-                        &unique_nodes,
-                        &ledger_tenants(targets.datasets_to_delete.iter()),
-                    ),
+            // The edges that leave the graph, as `cleanup_dataset` selects
+            // them.
+            let leaving = triplet_edges(
+                &shared_edges,
+                &removed_edges(
+                    &unique_edges,
                     &unique_nodes,
+                    &ledger_tenants(targets.datasets_to_delete.iter()),
                 ),
-            )
-            .await;
+                &unique_nodes,
+            );
+            if self.graph_db.is_some() {
+                graph_edges += self
+                    .count_dataset_graph_edges(&targets.datasets_to_delete)
+                    .await?;
+            }
+            vector_points +=
+                edge_point_count(self.vector_db.as_ref(), &edge_type_ids, &leaving).await;
         }
 
-        Ok((graph_nodes, vector_points, prov_nodes, prov_edges))
+        Ok(ArtifactCounts {
+            graph_nodes,
+            graph_edges,
+            vector_points,
+            provenance_nodes: prov_nodes,
+            provenance_edges: prov_edges,
+        })
+    }
+
+    /// The graph edges the shared-store cleanups of `datasets` report
+    /// (`cleanup_dataset`), for the preview: the same selection per dataset,
+    /// in the same order.
+    ///
+    /// The run removes each dataset's rows before it selects the next one's,
+    /// so a dataset's selection is what no row outside it and the datasets
+    /// before it claims: its rows among those the set up to it holds
+    /// unclaimed. Each dataset counts the edges its own rows name, under its
+    /// own tenant, as the run does; a set-wide selection would also count an
+    /// edge whose row is one dataset's and whose deleted endpoint another's.
+    async fn count_dataset_graph_edges(&self, datasets: &[Dataset]) -> Result<usize, DeleteError> {
+        let mut count = 0usize;
+        for (index, dataset) in datasets.iter().enumerate() {
+            let prefix: Vec<Uuid> = datasets[..=index].iter().map(|d| d.id).collect();
+            let edges = self
+                .database
+                .get_edges_by_dataset(dataset.id)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to count provenance edges for dataset {}: {e}",
+                        dataset.id
+                    ))
+                })?;
+            let in_dataset = |row_dataset: Uuid| row_dataset == dataset.id;
+            let unique_nodes: Vec<GraphNode> = self
+                .database
+                .get_unique_nodes_for_datasets(&prefix)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!("Failed to count unshared provenance nodes: {e}"))
+                })?
+                .into_iter()
+                .filter(|node| in_dataset(node.dataset_id))
+                .collect();
+            let unique_edges: Vec<GraphEdge> = self
+                .database
+                .get_unique_edges_for_datasets(&prefix)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!("Failed to count unshared provenance edges: {e}"))
+                })?
+                .into_iter()
+                .filter(|edge| in_dataset(edge.dataset_id))
+                .collect();
+            let removed = removed_edges(
+                &unique_edges,
+                &unique_nodes,
+                &ledger_tenants(std::iter::once(dataset)),
+            );
+            count += graph_edge_count(&triplet_edges(&edges, &removed, &unique_nodes));
+        }
+        Ok(count)
     }
 
     // ==================================================================
@@ -2929,18 +3126,7 @@ pub(crate) async fn delete_unowned_edges(
         .filter(|edge| {
             !deleted.contains(&edge.source_node_id) && !deleted.contains(&edge.destination_node_id)
         })
-        .map(|edge| {
-            (
-                edge.source_node_id.to_string(),
-                edge.destination_node_id.to_string(),
-                // The graph keys an edge on its relationship name; a row keys
-                // a `contains` (and a semantic) edge on its text and keeps the
-                // name as the label.
-                edge.label
-                    .clone()
-                    .unwrap_or_else(|| edge.relationship_name.clone()),
-            )
-        })
+        .map(graph_edge_key)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -2960,6 +3146,57 @@ pub(crate) async fn delete_unowned_edges(
         None => Ok(vec![
             "Graph DB not configured; edges no document holds were not removed.".to_string(),
         ]),
+    }
+}
+
+/// The graph's key of the edge a ledger row names: `(source, target,
+/// relationship)`, as [`GraphDBTrait::delete_edge_triples`] takes it.
+pub(crate) fn graph_edge_key(edge: &GraphEdge) -> cognee_graph::EdgeKey {
+    (
+        edge.source_node_id.to_string(),
+        edge.destination_node_id.to_string(),
+        // The graph keys an edge on its relationship name; a row keys a
+        // `contains` (and a semantic) edge on its text and keeps the name as
+        // the label.
+        edge.label
+            .clone()
+            .unwrap_or_else(|| edge.relationship_name.clone()),
+    )
+}
+
+/// How many distinct graph edges ([`graph_edge_key`]) the ledger rows
+/// `edges` name: several rows (one per producing document or dataset) can
+/// stand for one graph edge. What a delete reports as
+/// [`DeleteResult::deleted_graph_edges`] and previews as
+/// [`DeletePreview::graph_edges_to_delete`].
+pub(crate) fn graph_edge_count(edges: &[GraphEdge]) -> usize {
+    edges
+        .iter()
+        .map(graph_edge_key)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// What a data-scoped delete selects from the ledger for one
+/// `(data_id, dataset_id)` pair ([`DeleteService::data_item_selection`]).
+struct DataItemSelection {
+    /// The item's node rows no other owner claims: their nodes go.
+    nodes: Vec<GraphNode>,
+    /// Of the item's edge rows no other owner claims, those whose edge leaves
+    /// the graph ([`removed_edges`]).
+    edges: Vec<GraphEdge>,
+    /// How many edge rows no other owner claims were selected, before the
+    /// [`removed_edges`] filter.
+    selected_edges: usize,
+    /// The legacy nil-`data_id` structural rows attributed to the item.
+    structural_edges: Vec<GraphEdge>,
+}
+
+impl DataItemSelection {
+    /// The rows whose edge leaves the graph: [`Self::edges`] and the
+    /// structural rows with an endpoint among [`Self::nodes`].
+    fn graph_edges(&self) -> Vec<GraphEdge> {
+        triplet_edges(&self.structural_edges, &self.edges, &self.nodes)
     }
 }
 
@@ -4127,6 +4364,448 @@ mod tests {
             BTreeSet::from([(pear.to_string(), "is_a".to_string())]),
             "the dataset's own edges go; the one a Python-shaped row names stays"
         );
+    }
+
+    /// The graph of the edge-count tests (SDK-1565), seeded into a shared
+    /// store. The deleted dataset's item `a1` names `alice`, `acme` and `bob`,
+    /// the dataset `keeps_ds` names `alice` and `acme`, so only `bob` leaves
+    /// the graph. `a1`'s per-document rows:
+    ///
+    /// - `bob -knows-> alice`: cascades with `bob`;
+    /// - `alice -works_at-> acme`: both endpoints stay, removed directly;
+    /// - `alice -employs-> acme`, which `keeps_ds` also holds: stays.
+    ///
+    /// With `second_item`, a second item `a2` of the dataset also produced
+    /// `alice -works_at-> acme` (a second row for the same graph edge).
+    ///
+    /// Returns the deleted dataset's id, `a1`, `a2` (if any) and the
+    /// `(source, relationship, target)` edges seeded into the graph.
+    async fn seed_edge_count_graph(
+        db: &cognee_database::DatabaseConnection,
+        storage: &MockStorage,
+        graph_db: &MockGraphDB,
+        owner: Uuid,
+        second_item: bool,
+    ) -> (Uuid, Uuid, Option<Uuid>, [(Uuid, &'static str, Uuid); 3]) {
+        let (dataset_id, a1) = seed_dataset_with_data(db, storage, owner, "edges_ds").await;
+        let (keeps, k1) = seed_dataset_with_data(db, storage, owner, "keeps_ds").await;
+        let a2 = if second_item {
+            let a2 = Uuid::new_v4();
+            let location = storage.store(b"other content", "a2.txt").await.unwrap();
+            let data = Data::builder(
+                a2,
+                "a2.txt",
+                location,
+                "file://a2.txt",
+                "txt",
+                "text/plain",
+                "hash_a2",
+                owner,
+            )
+            .build();
+            ops::data::create_data(db, data).await.unwrap();
+            ops::datasets::attach_data_to_dataset(db, dataset_id, a2)
+                .await
+                .unwrap();
+            Some(a2)
+        } else {
+            None
+        };
+        let (alice, acme, bob) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        seed_provenance_nodes(
+            db,
+            dataset_id,
+            a1,
+            owner,
+            &[alice, acme, bob],
+            "Entity",
+            serde_json::json!([]),
+        )
+        .await;
+        seed_provenance_nodes(
+            db,
+            keeps,
+            k1,
+            owner,
+            &[alice, acme],
+            "Entity",
+            serde_json::json!([]),
+        )
+        .await;
+        let row = |dataset: Uuid, data: Uuid, source: Uuid, relationship: &str, target: Uuid| {
+            per_document_row(GraphEdge {
+                id: Uuid::new_v4(),
+                slug: Uuid::new_v4(),
+                user_id: owner,
+                data_id: data,
+                dataset_id: dataset,
+                pipeline_run_id: None,
+                source_node_id: source,
+                destination_node_id: target,
+                relationship_name: relationship.to_string(),
+                label: None,
+                attributes: None,
+                created_at: chrono::Utc::now(),
+            })
+        };
+        let mut rows = vec![
+            row(dataset_id, a1, bob, "knows", alice),
+            row(dataset_id, a1, alice, "works_at", acme),
+            row(dataset_id, a1, alice, "employs", acme),
+            row(keeps, k1, alice, "employs", acme),
+        ];
+        if let Some(a2) = a2 {
+            rows.push(row(dataset_id, a2, alice, "works_at", acme));
+        }
+        ops::graph_storage::upsert_edges(db, &rows).await.unwrap();
+        for id in [alice, acme, bob] {
+            graph_db
+                .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                .await
+                .unwrap();
+        }
+        let edges = [
+            (bob, "knows", alice),
+            (alice, "works_at", acme),
+            (alice, "employs", acme),
+        ];
+        for (source, relationship, target) in edges {
+            graph_db
+                .add_edge(&source.to_string(), &target.to_string(), relationship, None)
+                .await
+                .unwrap();
+        }
+        (dataset_id, a1, a2, edges)
+    }
+
+    /// Whether the graph still holds `(source, relationship, target)`.
+    async fn graph_holds(graph_db: &MockGraphDB, edge: (Uuid, &str, Uuid)) -> bool {
+        let (source, relationship, target) = edge;
+        graph_db
+            .has_edge(&source.to_string(), &target.to_string(), relationship)
+            .await
+            .unwrap()
+    }
+
+    /// A dataset delete reports the graph edges it removed and its preview
+    /// predicts the same number (SDK-1565): the edge cascading with `bob`
+    /// and the one removed directly although both endpoints stay — counted
+    /// once though two items' rows name it — but not the one another dataset
+    /// holds. The count is what left the graph.
+    #[tokio::test]
+    async fn a_dataset_delete_counts_and_previews_the_graph_edges_it_removes() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (_, _, _, [knows, works_at, employs]) =
+            seed_edge_count_graph(&db, &storage, &graph_db, owner, true).await;
+        let request = DeleteRequest {
+            scope: DeleteScope::Dataset {
+                owner_id: owner,
+                dataset_name: "edges_ds".to_string(),
+                tenant_id: None,
+            },
+            mode: DeleteMode::Soft,
+            memory_only: false,
+        };
+
+        let preview = svc.preview(&request).await.expect("preview should succeed");
+        assert_eq!(preview.graph_edges_to_delete, 2);
+        let before = graph_db.edge_count();
+        let result = svc.execute(&request).await.expect("execute should succeed");
+
+        assert_eq!(result.deleted_graph_edges, preview.graph_edges_to_delete);
+        assert_eq!(before - graph_db.edge_count(), result.deleted_graph_edges);
+        assert!(!graph_holds(&graph_db, knows).await);
+        assert!(!graph_holds(&graph_db, works_at).await);
+        assert!(graph_holds(&graph_db, employs).await);
+    }
+
+    /// The same for a data-item delete, in both scopes: the item's edges that
+    /// leave the graph are counted, previewed and executed alike. Its
+    /// dataset's other item `a2` still holds `works_at`, so only the edge
+    /// cascading with `bob` goes; without `a2`, `works_at` goes too.
+    #[tokio::test]
+    async fn a_data_delete_counts_and_previews_the_graph_edges_it_removes() {
+        for second_item in [false, true] {
+            for by_id in [false, true] {
+                let (svc, storage, db, graph_db, _vector_db) =
+                    make_service_with_graph_vector().await;
+                let owner = Uuid::new_v4();
+                let (dataset_id, a1, _, [knows, works_at, employs]) =
+                    seed_edge_count_graph(&db, &storage, &graph_db, owner, second_item).await;
+                let scope = if by_id {
+                    DeleteScope::DataInDataset {
+                        dataset_id,
+                        data_id: a1,
+                        delete_dataset_if_empty: false,
+                    }
+                } else {
+                    DeleteScope::Data {
+                        owner_id: owner,
+                        data_id: a1,
+                        dataset_name: Some("edges_ds".to_string()),
+                        delete_dataset_if_empty: false,
+                        tenant_id: None,
+                    }
+                };
+                let request = DeleteRequest {
+                    scope,
+                    mode: DeleteMode::Soft,
+                    memory_only: false,
+                };
+                let case = format!("second_item {second_item}, by_id {by_id}");
+
+                let preview = svc.preview(&request).await.expect("preview should succeed");
+                let expected = if second_item { 1 } else { 2 };
+                assert_eq!(preview.graph_edges_to_delete, expected, "{case}");
+                let before = graph_db.edge_count();
+                let result = svc.execute(&request).await.expect("execute should succeed");
+
+                assert_eq!(
+                    result.deleted_graph_edges, preview.graph_edges_to_delete,
+                    "{case}"
+                );
+                assert_eq!(
+                    before - graph_db.edge_count(),
+                    result.deleted_graph_edges,
+                    "{case}"
+                );
+                assert!(!graph_holds(&graph_db, knows).await, "{case}");
+                assert_eq!(
+                    graph_holds(&graph_db, works_at).await,
+                    second_item,
+                    "{case}"
+                );
+                assert!(graph_holds(&graph_db, employs).await, "{case}");
+            }
+        }
+    }
+
+    /// A data-item delete that also deletes the emptied dataset counts each
+    /// edge once: the dataset's cleanup takes the item's rows, and the
+    /// item's own cleanup then finds none.
+    #[tokio::test]
+    async fn a_data_delete_that_empties_its_dataset_counts_each_edge_once() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (dataset_id, a1, _, _) =
+            seed_edge_count_graph(&db, &storage, &graph_db, owner, false).await;
+        let request = DeleteRequest {
+            scope: DeleteScope::DataInDataset {
+                dataset_id,
+                data_id: a1,
+                delete_dataset_if_empty: true,
+            },
+            mode: DeleteMode::Soft,
+            memory_only: false,
+        };
+
+        let preview = svc.preview(&request).await.expect("preview should succeed");
+        assert_eq!(preview.datasets_to_delete, 1);
+        assert_eq!(preview.graph_edges_to_delete, 2);
+        let before = graph_db.edge_count();
+        let result = svc.execute(&request).await.expect("execute should succeed");
+        assert_eq!(result.deleted_graph_edges, preview.graph_edges_to_delete);
+        assert_eq!(before - graph_db.edge_count(), result.deleted_graph_edges);
+    }
+
+    /// A ledger edge row of `dataset` for `data`: per-document (as cognify
+    /// writes one since SDK-1694 O5a) or, with `legacy`, keyed as a row
+    /// written before then.
+    fn edge_row(
+        owner: Uuid,
+        dataset: Uuid,
+        data: Uuid,
+        (source, relationship, target): (Uuid, &str, Uuid),
+        legacy: bool,
+    ) -> GraphEdge {
+        let row = GraphEdge {
+            id: Uuid::new_v4(),
+            slug: Uuid::new_v4(),
+            user_id: owner,
+            data_id: data,
+            dataset_id: dataset,
+            pipeline_run_id: None,
+            source_node_id: source,
+            destination_node_id: target,
+            relationship_name: relationship.to_string(),
+            label: None,
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        };
+        if legacy { row } else { per_document_row(row) }
+    }
+
+    /// Add `nodes` and `edges` to the mock graph.
+    async fn seed_graph(graph_db: &MockGraphDB, nodes: &[Uuid], edges: &[(Uuid, &str, Uuid)]) {
+        for id in nodes {
+            graph_db
+                .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                .await
+                .unwrap();
+        }
+        for (source, relationship, target) in edges {
+            graph_db
+                .add_edge(&source.to_string(), &target.to_string(), relationship, None)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Two datasets deleted together are cleaned up one after the other, each
+    /// counting the edges its own rows name. A legacy row of the first whose
+    /// endpoint only the second names is not the first's to count (its
+    /// endpoint stays while the first is cleaned up) nor the second's (not
+    /// its row): the preview counts per dataset too, rather than over the
+    /// set.
+    #[tokio::test]
+    async fn a_two_dataset_delete_previews_what_each_dataset_reports() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (first, a1) = seed_dataset_with_data(&db, &storage, owner, "first_ds").await;
+        let (second, a2) = seed_dataset_with_data(&db, &storage, owner, "second_ds").await;
+        let (keeps, kept) = seed_dataset_with_data(&db, &storage, Uuid::new_v4(), "keeps").await;
+        let (shared, own) = (Uuid::new_v4(), Uuid::new_v4());
+        let edge = (shared, "mentions", own);
+        for (dataset, data, slug) in [
+            (first, a1, shared),
+            (keeps, kept, shared),
+            (second, a2, own),
+        ] {
+            seed_provenance_nodes(
+                &db,
+                dataset,
+                data,
+                owner,
+                &[slug],
+                "Entity",
+                serde_json::json!([]),
+            )
+            .await;
+        }
+        ops::graph_storage::upsert_edges(&db, &[edge_row(owner, first, a1, edge, true)])
+            .await
+            .unwrap();
+        seed_graph(&graph_db, &[shared, own], &[edge]).await;
+
+        let preview = svc
+            .preview_datasets_by_id(&[first, second])
+            .await
+            .expect("preview should succeed");
+        let result = svc
+            .execute_datasets_by_id(&[first, second], DeleteMode::Soft, false)
+            .await
+            .expect("execute should succeed");
+
+        assert_eq!(result.deleted_graph_edges, 0);
+        assert_eq!(preview.graph_edges_to_delete, result.deleted_graph_edges);
+    }
+
+    /// Without a graph database a delete removes no graph edge and reports
+    /// none; its preview predicts none either, for a dataset and an item.
+    #[tokio::test]
+    async fn without_a_graph_database_no_edge_is_previewed_or_reported() {
+        for item_scope in [false, true] {
+            let (svc, storage, db) = make_service().await;
+            let owner = Uuid::new_v4();
+            let (dataset_id, a1, _, _) =
+                seed_edge_count_graph(&db, &storage, &MockGraphDB::new(), owner, false).await;
+            let scope = if item_scope {
+                DeleteScope::DataInDataset {
+                    dataset_id,
+                    data_id: a1,
+                    delete_dataset_if_empty: false,
+                }
+            } else {
+                DeleteScope::DatasetById { dataset_id }
+            };
+            let request = DeleteRequest {
+                scope,
+                mode: DeleteMode::Soft,
+                memory_only: false,
+            };
+
+            let preview = svc.preview(&request).await.expect("preview should succeed");
+            let result = svc.execute(&request).await.expect("execute should succeed");
+
+            assert_eq!(result.deleted_graph_edges, 0, "item scope {item_scope}");
+            assert_eq!(preview.graph_edges_to_delete, 0, "item scope {item_scope}");
+        }
+    }
+
+    /// A memory-only forget of a dataset reports the edges its graph cleanup
+    /// removed, like the full delete.
+    #[tokio::test]
+    async fn a_memory_only_forget_counts_the_graph_edges_it_removes() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        seed_edge_count_graph(&db, &storage, &graph_db, owner, false).await;
+        let request = DeleteRequest {
+            scope: DeleteScope::Dataset {
+                owner_id: owner,
+                dataset_name: "edges_ds".to_string(),
+                tenant_id: None,
+            },
+            mode: DeleteMode::Soft,
+            memory_only: true,
+        };
+
+        let preview = svc.preview(&request).await.expect("preview should succeed");
+        let before = graph_db.edge_count();
+        let result = svc.execute(&request).await.expect("execute should succeed");
+        assert_eq!(result.deleted_graph_edges, 2);
+        assert_eq!(result.deleted_graph_edges, preview.graph_edges_to_delete);
+        assert_eq!(before - graph_db.edge_count(), result.deleted_graph_edges);
+    }
+
+    /// The edge count survives a [`DeleteError::Partial`]: the completed
+    /// datasets' sum carries it.
+    #[test]
+    fn the_result_sum_carries_the_graph_edge_count() {
+        let mut total = DeleteResult {
+            deleted_graph_edges: 2,
+            ..DeleteResult::default()
+        };
+        total += DeleteResult {
+            deleted_graph_edges: 3,
+            ..DeleteResult::default()
+        };
+        assert_eq!(total.deleted_graph_edges, 5);
+        let mut preview = DeletePreview {
+            graph_edges_to_delete: 1,
+            ..DeletePreview::default()
+        };
+        preview += DeletePreview {
+            graph_edges_to_delete: 4,
+            ..DeletePreview::default()
+        };
+        assert_eq!(preview.graph_edges_to_delete, 5);
+    }
+
+    /// A result or preview serialized before the edge counts existed still
+    /// deserializes, with 0 edges.
+    #[test]
+    fn a_result_without_the_edge_count_deserializes() {
+        let result: DeleteResult = serde_json::from_value(serde_json::json!({
+            "deleted_datasets": 1, "deleted_dataset_links": 0, "deleted_data": 0,
+            "deleted_storage_files": 0, "deleted_graph_nodes": 0,
+            "deleted_vector_points": 0, "deleted_provenance_nodes": 0,
+            "deleted_provenance_edges": 0, "deleted_orphan_entities": 0,
+            "deleted_orphan_entity_types": 0, "deleted_orphan_edge_types": 0,
+            "deleted_pipeline_runs": 0, "cleared_pipeline_statuses": 0,
+            "deleted_search_queries": 0, "pruned_sessions": false, "warnings": []
+        }))
+        .unwrap();
+        assert_eq!(result.deleted_graph_edges, 0);
+        let preview: DeletePreview = serde_json::from_value(serde_json::json!({
+            "datasets_to_delete": 1, "dataset_links_to_delete": 0, "data_to_delete": 0,
+            "storage_files_to_delete": 0, "graph_nodes_to_delete": 0,
+            "vector_points_to_delete": 0, "provenance_nodes_to_delete": 0,
+            "provenance_edges_to_delete": 0, "search_queries_to_delete": 0,
+            "orphaned_edge_types_to_delete": 0
+        }))
+        .unwrap();
+        assert_eq!(preview.graph_edges_to_delete, 0);
     }
 
     #[tokio::test]

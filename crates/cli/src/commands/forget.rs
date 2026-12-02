@@ -83,6 +83,7 @@ pub fn run(args: ForgetArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
             deleted_data = dr.deleted_data,
             deleted_storage = dr.deleted_storage_files,
             deleted_graph_nodes = dr.deleted_graph_nodes,
+            deleted_graph_edges = dr.deleted_graph_edges,
             deleted_vector_points = dr.deleted_vector_points,
             "forget completed"
         );

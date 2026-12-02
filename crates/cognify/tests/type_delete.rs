@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use cognee_database::ops::graph_storage::{upsert_edges, upsert_nodes};
 use cognee_database::{DeleteDb, GraphEdge, GraphNode};
-use cognee_delete::{DeleteMode, DeleteRequest, DeleteScope, DeleteService};
+use cognee_delete::{DeleteMode, DeleteRequest, DeleteResult, DeleteScope, DeleteService};
 use cognee_graph::GraphDBTrait;
 use cognee_llm::{LlmResult, Message, MessageRole};
 use cognee_models::{EdgeType, Entity, EntityType};
@@ -113,14 +113,17 @@ async fn cognified(first: &str, second: &str) -> (Harness, Uuid, Uuid) {
     (harness, a, b)
 }
 
-async fn delete(harness: &Harness, data_id: Uuid, mode: DeleteMode) {
-    DeleteService::new(
+/// Delete `data_id` from the harness's dataset, checking that the preview
+/// predicted the graph edges the delete reports (SDK-1565), and return the
+/// result.
+async fn delete(harness: &Harness, data_id: Uuid, mode: DeleteMode) -> DeleteResult {
+    let service = DeleteService::new(
         Arc::clone(&harness.storage),
         harness.db.clone() as Arc<dyn DeleteDb>,
     )
     .with_graph_db(Arc::clone(&harness.graph_db) as Arc<dyn GraphDBTrait>)
-    .with_vector_db(Arc::clone(&harness.vector_db) as Arc<dyn VectorDB>)
-    .execute(&DeleteRequest {
+    .with_vector_db(Arc::clone(&harness.vector_db) as Arc<dyn VectorDB>);
+    let request = DeleteRequest {
         scope: DeleteScope::DataInDataset {
             dataset_id: harness.dataset_id,
             data_id,
@@ -128,9 +131,19 @@ async fn delete(harness: &Harness, data_id: Uuid, mode: DeleteMode) {
         },
         mode,
         memory_only: false,
-    })
-    .await
-    .expect("delete succeeds");
+    };
+    let preview = service.preview(&request).await.expect("preview succeeds");
+    let result = service.execute(&request).await.expect("delete succeeds");
+    assert_eq!(
+        preview.graph_edges_to_delete, result.deleted_graph_edges,
+        "the preview predicts the graph edges the delete removes"
+    );
+    result
+}
+
+/// How many edges the graph holds.
+async fn graph_edge_count(harness: &Harness) -> usize {
+    harness.graph_db.get_graph_data().await.unwrap().1.len()
 }
 
 fn type_id(name: &str) -> Uuid {
@@ -563,7 +576,8 @@ async fn a_semantic_edge_goes_with_its_last_producing_document() {
             edges_named(&harness, "knows").await,
             BTreeSet::from([(alice, bob)])
         );
-        if sweep {
+        let before = graph_edge_count(&harness).await;
+        let removed = if sweep {
             let run_a = harness
                 .ledger_edges()
                 .await
@@ -578,10 +592,21 @@ async fn a_semantic_edge_goes_with_its_last_producing_document() {
             )
             .sweep(&SweepScope::whole_run(run_a, harness.dataset_id))
             .await
-            .unwrap();
+            .unwrap()
+            .graph_edges_deleted
         } else {
-            delete(&harness, a, DeleteMode::Soft).await;
-        }
+            delete(&harness, a, DeleteMode::Soft)
+                .await
+                .deleted_graph_edges
+        };
+        // SDK-1565: the reported count is what left the graph — `knows` and
+        // the edges cascading with A's own nodes — and never 0 here.
+        assert!(removed > 0, "sweep {sweep}");
+        assert_eq!(
+            before - graph_edge_count(&harness).await,
+            removed,
+            "sweep {sweep}: the count is what left the graph"
+        );
         assert!(has_node(&harness, alice).await && has_node(&harness, bob).await);
         assert!(
             edges_named(&harness, "knows").await.is_empty(),
