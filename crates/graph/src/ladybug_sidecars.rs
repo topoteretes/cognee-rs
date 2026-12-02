@@ -5,9 +5,9 @@
 /// Suffixes of every sidecar lbug 0.23.0 checks at open, or that cognee's use
 /// of it can leave, next to a store at `<path>`, each appended to the store's
 /// path as is (`<path>.wal`, ...). Delete the
-/// store and all of these together: the per-dataset
-/// `LadybugDatasetHandler::delete_dataset` in `cognee-components` uses this
-/// list. The engine pinned since SDK-1694 F5 (LadybugDB `main`, storage
+/// store and all of these together: `remove_legacy_store` (with the `ladybug`
+/// feature) and the per-dataset `LadybugDatasetHandler::delete_dataset` in
+/// `cognee-components` both use this list. The engine pinned since SDK-1694 F5 (LadybugDB `main`, storage
 /// version 54) has the same set.
 ///
 /// From lbug 0.23.0's `src/include/storage/storage_utils.h` (with the

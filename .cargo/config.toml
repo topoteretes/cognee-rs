@@ -48,8 +48,11 @@ CCACHE_NOHASHDIR = "true"
 # once before the first cargo build; without it, lbug's build.rs fails to
 # find `lbug.hpp`. lbug's build.rs takes LBUG_LIBRARY_DIR + LBUG_INCLUDE_DIR
 # ahead of any download or bundled build. The `lbug` crate stays the
-# crates.io 0.23.0 binding, which was published from the same ladybug-rust
-# commit (17e2fa2a) this Ladybug commit references as tools/rust_api.
+# crates.io 0.23.0 binding; its .cargo_vcs_info.json names the ladybug-rust
+# commit (17e2fa2a) this Ladybug commit references as tools/rust_api, marked
+# "dirty" (published with local changes), so it matches that commit only
+# approximately. Its C++ bridge compiles against the pinned engine's
+# lbug.hpp, so an API mismatch fails the build.
 #
 # When a Ladybug release contains the fixes, swap back (see
 # docs/build/lbug-rebuilds.md, "Linking a Ladybug main commit"): delete the

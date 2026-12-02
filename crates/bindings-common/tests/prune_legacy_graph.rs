@@ -9,10 +9,12 @@
 //! Earlier builds refused such a store (storage version 40 without the 0.15+
 //! header marker) before the engine opened it, so prune removed it first,
 //! without opening it. The linked engine now opens and upgrades it in place
-//! (SDK-1694 F5), so prune wipes it through the engine like any other store,
-//! and nothing deletes the file behind the engine's back. A store some
-//! process has open keeps lbug's file lock through a prune, and an invalid or
-//! per-dataset prune does not touch the shared store.
+//! (SDK-1694 F5), so prune wipes it through the engine like any other store.
+//! The one version-40 store still refused is one next to a non-empty WAL,
+//! whose commits the engine would drop: prune removes that one first, as
+//! before. A store some process has open keeps lbug's file lock through a
+//! prune, and an invalid or per-dataset prune does not touch the shared
+//! store.
 #![cfg(feature = "ladybug")]
 
 use std::path::Path;
@@ -94,16 +96,71 @@ async fn prune_wipes_an_lbug_014_store_through_the_engine() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn prune_removes_a_store_refused_for_its_pending_wal_and_the_next_warm_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = dir.path().join("sys").join("graph");
+    let wal = dir.path().join("sys").join("graph.wal");
+    std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../graph/tests/fixtures/ladybug");
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug"), &graph).unwrap();
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug.wal"), &wal).unwrap();
+
+    let handle = handle_under(dir.path());
+    let err = match handle.services().await {
+        Ok(_) => panic!("a version-40 store with a pending WAL must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        err.detailed_message()
+            .contains("cannot replay a version-40 WAL"),
+        "{}",
+        err.detailed_message()
+    );
+    assert!(graph.exists() && wal.exists(), "a refused open leaves both");
+
+    // Prune with the graph: the store and its WAL go, and the engines then
+    // build on a fresh store.
+    let result = prune_system(&handle, &serde_json::json!({ "pruneGraph": true }))
+        .await
+        .expect("prune resets a refused store");
+    assert_eq!(result["graphPruned"], serde_json::json!(true), "{result}");
+    assert!(!wal.exists());
+    handle.close().await;
+    assert_eq!(
+        cognee::cognee_graph::read_store_storage_version(&graph),
+        Some(cognee::cognee_graph::LBUG_STORAGE_VERSION),
+        "the next open created a current store"
+    );
+
+    // Without the graph in the target, a refused store is left alone.
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug"), &graph).unwrap();
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug.wal"), &wal).unwrap();
+    let handle = handle_under(dir.path());
+    assert!(
+        prune_system(&handle, &serde_json::json!({ "pruneGraph": false }))
+            .await
+            .is_err(),
+        "the engines still cannot be built"
+    );
+    assert_eq!(
+        cognee::cognee_graph::read_store_storage_version(&graph),
+        Some(40),
+        "left alone"
+    );
+    assert!(wal.exists(), "with its WAL");
+    handle.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_invalid_prune_call_deletes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("sys").join("graph");
+    let wal = dir.path().join("sys").join("graph.wal");
     std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
-        &graph,
-    )
-    .unwrap();
+    // A store prune would remove, if the call were valid.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../graph/tests/fixtures/ladybug");
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug"), &graph).unwrap();
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug.wal"), &wal).unwrap();
 
     // A closed handle fails its cheap checks before anything is touched.
     let handle = handle_under(dir.path());
@@ -112,7 +169,7 @@ async fn an_invalid_prune_call_deletes_nothing() {
         .await
         .expect_err("a closed handle cannot prune");
     assert!(err.to_string().contains("closed"), "{err}");
-    assert!(graph.exists(), "nothing deleted");
+    assert!(graph.exists() && wal.exists(), "nothing deleted");
 }
 
 #[cfg(unix)]

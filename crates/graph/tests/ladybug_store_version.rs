@@ -35,6 +35,18 @@
 //! - `lbug-0.23.0-cognee.lbug` (176 KiB): lbug 0.23.0 (storage version 53, what
 //!   cognee wrote before this engine), the adapter schema with two `Node`
 //!   rows (`alice`, `bob`) and one `EDGE` (`knows`), checkpointed.
+//! - `lbug-0.14.1-pending-wal.lbug` with `lbug-0.14.1-pending-wal.lbug.wal`
+//!   (16 KiB + 1.4 KiB): the `real_ladybug==0.14.1` wheel created the adapter
+//!   schema and closed the store (checkpointed), then a second process
+//!   committed three `Node` rows (`n0`..`n2`) and two `EDGE`s and was killed
+//!   with `SIGKILL`, so the commits are only in the WAL. lbug 0.14.1 reopens
+//!   it with all three nodes and both edges.
+//! - `lbug-0.15.3-pending-wal.lbug` with its `.wal`: the same with the
+//!   `ladybug==0.15.3` wheel (version 40 with the header marker), which also
+//!   replays it in full itself.
+//!
+//! The linked engine does not replay a version-40 WAL (it drops it), so the
+//! adapter refuses a version-40 store next to a non-empty WAL before opening.
 //!
 //! "clean" refers to the catalog tail only. The 0.15.3 file also carries
 //! about 1 KiB of stale writer memory on page 0, heap pointers and hashes
@@ -48,14 +60,22 @@
 use std::path::{Path, PathBuf};
 
 use cognee_graph::{
-    GraphDBError, GraphDBTrait, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugOpenOptions,
-    is_lbug_014_store, read_store_header_format, read_store_storage_version,
+    GraphDBError, GraphDBTrait, LADYBUG_SIDECAR_SUFFIXES, LBUG_STORAGE_VERSION, LadybugAdapter,
+    LadybugOpenOptions, is_lbug_014_store, read_store_header_format, read_store_storage_version,
+    remove_legacy_store,
 };
 
 /// The fixtures lbug 0.14.1 wrote: version 40 without the 0.15+ marker.
 const LBUG_014_FIXTURES: [&str; 2] = [
     "lbug-0.14.1-clean.lbug",
     "lbug-0.14.1-stale-catalog-tail.lbug",
+];
+
+/// Version-40 stores left with commits only in their `.wal` (a killed
+/// process), one per writer: lbug 0.14.1 and ladybug 0.15.3.
+const PENDING_WAL_FIXTURES: [&str; 2] = [
+    "lbug-0.14.1-pending-wal.lbug",
+    "lbug-0.15.3-pending-wal.lbug",
 ];
 
 /// The store lbug 0.23.0 wrote through the adapter's schema.
@@ -81,6 +101,18 @@ fn copy_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("graph");
     std::fs::copy(fixture(name), &path).unwrap();
+    (dir, path)
+}
+
+/// [`copy_fixture`] of a [`PENDING_WAL_FIXTURES`] store with its WAL next to
+/// it, at `<path>{wal_suffix}`.
+fn copy_fixture_with_wal(name: &str, wal_suffix: &str) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = copy_fixture(name);
+    std::fs::copy(
+        fixture(&format!("{name}.wal")),
+        format!("{}{wal_suffix}", path.display()),
+    )
+    .unwrap();
     (dir, path)
 }
 
@@ -153,8 +185,9 @@ async fn the_storage_version_constant_matches_what_the_linked_engine_writes() {
 
 /// The `lbug` crate is pinned exactly, and the engine linked into this test
 /// is the one `.cargo/config.toml` pins: the LadybugDB commit built by
-/// `scripts/build-lbug-engine.sh` while `LBUG_LIBRARY_DIR` is set there, or
-/// the release prebuilt `LBUG_VERSION` names once it is gone.
+/// `scripts/build-lbug-engine.sh` while `LBUG_LIBRARY_DIR` is set there (its
+/// `.complete` stamp names that commit), or the release prebuilt
+/// `LBUG_VERSION` names once it is gone.
 #[test]
 fn the_linked_engine_is_the_pinned_one() {
     let manifest = include_str!("../../../Cargo.toml");
@@ -181,6 +214,27 @@ fn the_linked_engine_is_the_pinned_one() {
                 "linked {} instead of the pinned {dir}: run scripts/build-lbug-engine.sh and \
                  do not override LBUG_LIBRARY_DIR",
                 lbug::LBUG_LIBRARY_DIR
+            );
+            // The directory's name is only a name: the build script writes the
+            // commit it built into `<engine>/.complete`, so a stale or
+            // hand-made directory under the right name does not pass.
+            let commit = dir
+                .trim_end_matches("/lib")
+                .rsplit('/')
+                .next()
+                .expect("LBUG_LIBRARY_DIR ends in <commit>/lib");
+            let complete = Path::new(lbug::LBUG_LIBRARY_DIR).join("../.complete");
+            let built = std::fs::read_to_string(&complete).unwrap_or_else(|e| {
+                panic!(
+                    "{}: {e}; rebuild the engine with scripts/build-lbug-engine.sh",
+                    complete.display()
+                )
+            });
+            assert_eq!(
+                built.trim(),
+                commit,
+                "{} names another commit than the pin",
+                complete.display()
             );
         }
         None => {
@@ -508,8 +562,9 @@ async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
 
-    // A healthy version-40 store another process has open: the refusal is
-    // the file lock, and the store must not be called broken.
+    // A healthy store another process has open (a version-40 one, which the
+    // child's open upgrades at once): the refusal is the file lock, and the
+    // store must not be called broken.
     let (_dir, path) = copy_fixture("lbug-0.14.1-clean.lbug");
     let path_str = path.to_str().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -532,8 +587,8 @@ async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
     assert!(locked, "the child process never opened the store");
     assert_eq!(
         read_store_storage_version(&path),
-        Some(STORAGE_VERSION_0_14),
-        "the store must still carry version 40 while the child holds it"
+        Some(LBUG_STORAGE_VERSION),
+        "the child's open checkpoints a version-40 store at once"
     );
 
     let result = LadybugAdapter::new(path_str).await;
@@ -598,4 +653,498 @@ async fn a_store_from_a_newer_engine_is_named_as_such_without_delete_advice() {
         bytes,
         "the store must be untouched"
     );
+}
+
+/// Every file in `dir` with its bytes, sorted by name.
+fn dir_contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    dir_entries(dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_linked_engine_drops_a_version_40_wal() {
+    // Why the adapter refuses these stores: opened by the engine directly,
+    // each one opens without error, without the commits its WAL holds (lbug
+    // 0.14.1 and ladybug 0.15.3 reopen them with three nodes), and the WAL is
+    // gone. If this fails, the engine replays a version-40 WAL now: drop the
+    // refusal (`refuse_version_40_wal`) and update CHANGELOG.md and
+    // docs/build/lbug-rebuilds.md.
+    for name in PENDING_WAL_FIXTURES {
+        let (dir, path) = copy_fixture_with_wal(name, ".wal");
+        assert_eq!(
+            engine_rows(&path, "MATCH (n:Node) RETURN count(n)"),
+            ["0"],
+            "{name}: the WAL's three nodes"
+        );
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION),
+            "{name}: and the store is upgraded"
+        );
+        assert_eq!(dir_entries(dir.path()), ["graph"], "{name}: WAL deleted");
+    }
+}
+
+#[tokio::test]
+async fn opening_a_version_40_store_upgrades_it_before_anything_is_written() {
+    // The engine replays a WAL it wrote itself even next to a version-40
+    // header, but the adapter could not tell that WAL from an lbug 0.14 one.
+    // So the open checkpoints at once: a process killed after writing, before
+    // any later checkpoint, leaves a current header that is not refused, and
+    // its commits replay.
+    for name in [LBUG_014_FIXTURES[0], "lbug-0.15.3-clean.lbug"] {
+        let (_dir, path) = copy_fixture(name);
+        let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION),
+            "{name}: upgraded at the open"
+        );
+        adapter
+            .add_nodes_raw(vec![
+                serde_json::json!({"id": "carol", "name": "Carol", "type": "Person"}),
+            ])
+            .await
+            .unwrap();
+        // What a killed process leaves: the store and its WAL as they are now.
+        let killed = tempfile::tempdir().unwrap();
+        let copy = killed.path().join("graph");
+        std::fs::copy(&path, &copy).unwrap();
+        let wal = std::fs::read(format!("{}.wal", path.display())).unwrap();
+        assert!(!wal.is_empty(), "{name}: the write is only in the WAL");
+        std::fs::write(format!("{}.wal", copy.display()), wal).unwrap();
+        adapter.close().await.unwrap();
+
+        let reopened = LadybugAdapter::new(copy.to_str().unwrap())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            reopened.get_node("carol").await.unwrap().is_some(),
+            "{name}: the WAL's commit replays"
+        );
+        reopened.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_version_40_store_with_a_pending_wal_is_refused_and_left_untouched() {
+    #[allow(deprecated, reason = "the deprecated override must change nothing")]
+    let old_override = LadybugOpenOptions {
+        allow_unsafe_legacy_store: true,
+        ..LadybugOpenOptions::default()
+    };
+    for name in PENDING_WAL_FIXTURES {
+        for wal_suffix in [".wal", ".wal.checkpoint"] {
+            let (dir, path) = copy_fixture_with_wal(name, wal_suffix);
+            let path_str = path.to_str().unwrap();
+            let before = dir_contents(dir.path());
+            for open in [
+                LadybugAdapter::new(path_str).await,
+                LadybugAdapter::with_options(path_str, old_override).await,
+            ] {
+                let err = match open {
+                    Ok(_) => panic!("{name} {wal_suffix}: must be refused"),
+                    Err(e) => e,
+                };
+                let GraphDBError::InitializationError(message) = &err else {
+                    panic!("expected InitializationError, got {err:?}");
+                };
+                for needle in [
+                    "has storage version 40",
+                    &format!("{path_str}{wal_suffix}"),
+                    "cannot replay a version-40 WAL",
+                    "refused before opening and nothing was modified",
+                    "open and close the store once with the build that wrote it",
+                    &format!("delete {path_str}.wal and {path_str}.wal.checkpoint"),
+                    "run cognify again",
+                    "prune_system",
+                    "lbug-rebuilds.md#stores-written-by-lbug-014",
+                ] {
+                    assert!(
+                        message.contains(needle),
+                        "{name} {wal_suffix}: missing {needle:?}: {message}"
+                    );
+                }
+            }
+            assert_eq!(
+                dir_contents(dir.path()),
+                before,
+                "{name} {wal_suffix}: the store and its WAL are untouched"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_wal_accepts_the_loss_and_an_empty_wal_is_no_reason_to_refuse() {
+    for name in PENDING_WAL_FIXTURES {
+        // The documented way to accept the loss: delete the WAL.
+        let (dir, path) = copy_fixture_with_wal(name, ".wal");
+        std::fs::remove_file(format!("{}.wal", path.display())).unwrap();
+        open_and_upgrade(&path, name).await;
+        assert_eq!(dir_entries(dir.path()), ["graph"], "{name}");
+
+        // An empty WAL holds no commits.
+        let (_dir, path) = copy_fixture(name);
+        std::fs::write(format!("{}.wal", path.display()), b"").unwrap();
+        open_and_upgrade(&path, name).await;
+    }
+
+    // A non-empty WAL next to a store of another version is the engine's to
+    // replay: a copy of a 0.23 store and its WAL, taken while the writer still
+    // had them open (as a killed process leaves them), opens with the WAL's
+    // commit.
+    let (_dir, path) = copy_fixture(LBUG_023_FIXTURE);
+    let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+    adapter
+        .add_nodes_raw(vec![
+            serde_json::json!({"id": "carol", "name": "Carol", "type": "Person"}),
+        ])
+        .await
+        .unwrap();
+    let killed = tempfile::tempdir().unwrap();
+    let copy = killed.path().join("graph");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::copy(
+        format!("{}.wal", path.display()),
+        format!("{}.wal", copy.display()),
+    )
+    .unwrap();
+    adapter.close().await.unwrap();
+    assert_eq!(
+        read_store_storage_version(&copy),
+        Some(STORAGE_VERSION_0_23)
+    );
+    let adapter = LadybugAdapter::new(copy.to_str().unwrap()).await.unwrap();
+    assert!(adapter.get_node("carol").await.unwrap().is_some());
+    adapter.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_legacy_store_deletes_only_a_refused_store_nobody_holds() {
+    // Version-40 stores without a pending WAL open, so they are not removed.
+    for name in ["lbug-0.15.3-clean.lbug", LBUG_014_FIXTURES[0]] {
+        let (_d, path) = copy_fixture(name);
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            !remove_legacy_store(path.to_str().unwrap()).unwrap(),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{name}");
+    }
+
+    // A refused store and its sidecars go; the path then opens fresh.
+    for name in PENDING_WAL_FIXTURES {
+        let (dir, path) = copy_fixture_with_wal(name, ".wal");
+        let path_str = path.to_str().unwrap();
+        for suffix in LADYBUG_SIDECAR_SUFFIXES {
+            if suffix != ".wal" {
+                std::fs::write(format!("{path_str}{suffix}"), b"x").unwrap();
+            }
+        }
+        assert!(
+            LadybugAdapter::new(path_str).await.is_err(),
+            "{name}: refused"
+        );
+        assert!(remove_legacy_store(path_str).unwrap(), "{name}");
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "{name}: everything removed"
+        );
+        let fresh = LadybugAdapter::new(path_str).await.unwrap();
+        fresh.close().await.unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION)
+        );
+
+        // A current store is never removed.
+        assert!(!remove_legacy_store(path_str).unwrap(), "{name}: kept");
+        assert!(path.exists());
+    }
+
+    // Nothing there: nothing to do.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!remove_legacy_store(dir.path().join("none").to_str().unwrap()).unwrap());
+}
+
+#[cfg(unix)]
+/// Env var naming the store `lock_probe_child` tries to open.
+const LOCK_PROBE_PATH: &str = "COGNEE_TEST_LADYBUG_LOCK_PROBE_PATH";
+
+#[cfg(unix)]
+/// Not a test of its own: the child process of [`probe_from_another_process`].
+/// It tries to open the store and prints what happened.
+#[tokio::test]
+#[ignore = "child process of probe_from_another_process"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn lock_probe_child() {
+    let Ok(path) = std::env::var(LOCK_PROBE_PATH) else {
+        return;
+    };
+    match LadybugAdapter::new(&path).await {
+        Ok(adapter) => {
+            println!("PROBE:OPENED");
+            adapter.close().await.unwrap();
+        }
+        Err(e) if e.to_string().contains("Could not set lock") => println!("PROBE:LOCKED_OUT"),
+        Err(e) => println!("PROBE:OTHER {e}"),
+    }
+}
+
+#[cfg(unix)]
+/// Whether another process can open the store at `path`: `PROBE:OPENED`,
+/// `PROBE:LOCKED_OUT` (lbug's file lock is held), or `PROBE:OTHER …`.
+fn probe_from_another_process(path: &Path) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_probe_child", "--ignored", "--nocapture"])
+        .env(LOCK_PROBE_PATH, path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find(|l| l.starts_with("PROBE:"))
+        .unwrap_or_else(|| panic!("the probe printed nothing: {stdout}"))
+        .to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_never_drops_the_lock_of_a_store_this_process_has_open() {
+    // A store this process has open, with writes in its WAL. Removal must
+    // not open and close a descriptor on it, or POSIX drops lbug's fcntl
+    // lock and a second process could open the store next to ours.
+    let (_d, path) = copy_fixture(LBUG_014_FIXTURES[0]);
+    let path_str = path.to_str().unwrap();
+    let adapter = LadybugAdapter::new(path_str).await.unwrap();
+    adapter
+        .add_nodes_raw(vec![
+            serde_json::json!({"id": "a", "name": "A", "type": "T"}),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(probe_from_another_process(&path), "PROBE:LOCKED_OUT");
+
+    assert!(!remove_legacy_store(path_str).unwrap());
+    assert_eq!(
+        probe_from_another_process(&path),
+        "PROBE:LOCKED_OUT",
+        "the lock must survive remove_legacy_store"
+    );
+    assert!(adapter.get_node("a").await.unwrap().is_some());
+    adapter.close().await.unwrap();
+    assert!(path.exists(), "left to its engine");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_leaves_a_store_another_process_holds() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let (_dir, path) = copy_fixture(LBUG_014_FIXTURES[0]);
+    let path_str = path.to_str().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lock_holder_child", "--ignored", "--nocapture"])
+        .env(LOCK_HOLDER_PATH, path_str)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 && !line.contains("LOCKED") {
+        line.clear();
+    }
+    assert!(line.contains("LOCKED"), "the child never opened the store");
+    let before = std::fs::read(&path).unwrap();
+
+    let result = remove_legacy_store(path_str);
+    // Compared while the child still holds the store: on close its engine
+    // checkpoints and rewrites the header.
+    let after = std::fs::read(&path).unwrap();
+
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "child failed: {rest}");
+
+    let err = result.expect_err("a store another process holds must not be removed");
+    assert!(
+        err.to_string().contains("in use by another process"),
+        "{err}"
+    );
+    assert_eq!(after, before, "nothing deleted or truncated");
+    assert!(path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_refuses_a_symlinked_refused_store() {
+    let (dir, target) = copy_fixture_with_wal(PENDING_WAL_FIXTURES[0], ".wal");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::fs::copy(
+        format!("{}.wal", target.display()),
+        format!("{}.wal", link.display()),
+    )
+    .unwrap();
+    let err = remove_legacy_store(link.to_str().unwrap()).expect_err("a link is refused");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert!(link.exists() && target.exists(), "nothing deleted");
+
+    // A link to a current store is simply not a refused store.
+    let fresh = dir.path().join("fresh");
+    let adapter = LadybugAdapter::new(fresh.to_str().unwrap()).await.unwrap();
+    adapter.close().await.unwrap();
+    let link54 = dir.path().join("link54");
+    std::os::unix::fs::symlink(&fresh, &link54).unwrap();
+    assert!(!remove_legacy_store(link54.to_str().unwrap()).unwrap());
+    assert!(link54.exists() && fresh.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remove_legacy_store_leaves_a_read_only_refused_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, path) = copy_fixture_with_wal(PENDING_WAL_FIXTURES[0], ".wal");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Not openable read-write (unless the test runs as root, which ignores
+    // the mode): nothing this can lock, so it is left for a manual delete.
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return;
+    }
+    assert!(!remove_legacy_store(path.to_str().unwrap()).unwrap());
+    assert!(path.exists());
+}
+
+#[cfg(unix)]
+/// A `.wal` another database wrote: the WAL of a store at a different path,
+/// copied while its writes were still un-checkpointed.
+async fn foreign_wal() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other");
+    let adapter = LadybugAdapter::new(path.to_str().unwrap()).await.unwrap();
+    adapter.initialize().await.unwrap();
+    let nodes: Vec<_> = (0..200)
+        .map(|i| serde_json::json!({"id": format!("n{i}"), "name": "N", "type": "T"}))
+        .collect();
+    adapter.add_nodes_raw(nodes).await.unwrap();
+    let wal = std::fs::read(format!("{}.wal", path.display())).unwrap();
+    adapter.close().await.unwrap();
+    assert!(!wal.is_empty(), "the writes must still be in the WAL");
+    wal
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_sidecar_removal_keeps_the_store_and_a_rerun_finishes() {
+    // The sidecars go before the store is touched, and the WAL ones last:
+    // when one cannot be removed, the store still matches, so the rerun
+    // recognises it again.
+    for name in PENDING_WAL_FIXTURES {
+        let (dir, path) = copy_fixture_with_wal(name, ".wal");
+        let path_str = path.to_str().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // A non-empty directory where `.shadow` should be: unlink fails.
+        let shadow = PathBuf::from(format!("{path_str}.shadow"));
+        std::fs::create_dir(&shadow).unwrap();
+        std::fs::write(shadow.join("blocker"), b"x").unwrap();
+
+        let err = remove_legacy_store(path_str).expect_err("the sidecar cannot be removed");
+        assert!(err.to_string().contains(".shadow"), "{name}: {err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{name}: the store is untouched until every sidecar is gone"
+        );
+        assert!(
+            Path::new(&format!("{path_str}.wal")).exists(),
+            "{name}: the WAL goes last"
+        );
+
+        // Fix the cause and run it again: everything goes.
+        std::fs::remove_dir_all(&shadow).unwrap();
+        assert!(remove_legacy_store(path_str).unwrap(), "{name}: the rerun");
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "{name}: the store and every sidecar removed: {:?}",
+            dir_entries(dir.path())
+        );
+        let fresh = LadybugAdapter::new(path_str).await.unwrap();
+        fresh.close().await.unwrap();
+        assert_eq!(
+            read_store_storage_version(&path),
+            Some(LBUG_STORAGE_VERSION),
+            "{name}: the next open creates a current store"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_store_left_with_sidecars_is_removed() {
+    // What an interrupted removal can leave: an empty store next to old
+    // sidecars. The engine cannot open it (it refuses a WAL another database
+    // wrote), so the removal treats it as what is left of a refused store.
+    let wal = foreign_wal().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph");
+    let path_str = path.to_str().unwrap();
+    std::fs::write(&path, b"").unwrap();
+    std::fs::write(format!("{path_str}.wal"), &wal).unwrap();
+    std::fs::write(format!("{path_str}.shadow"), b"x").unwrap();
+
+    assert!(remove_legacy_store(path_str).unwrap());
+    assert!(
+        dir_entries(dir.path()).is_empty(),
+        "{:?}",
+        dir_entries(dir.path())
+    );
+    let fresh = LadybugAdapter::new(path_str).await.unwrap();
+    fresh.close().await.unwrap();
+    assert_eq!(
+        read_store_storage_version(&path),
+        Some(LBUG_STORAGE_VERSION)
+    );
+
+    // Without the cleanup, that foreign WAL is what wedges the path.
+    let wedged_dir = tempfile::tempdir().unwrap();
+    let wedged = wedged_dir.path().join("graph");
+    std::fs::write(format!("{}.wal", wedged.display()), &wal).unwrap();
+    let Err(err) = LadybugAdapter::new(wedged.to_str().unwrap()).await else {
+        panic!("the engine refuses a WAL another database wrote");
+    };
+    assert!(err.to_string().contains("does not match"), "{err}");
+
+    // An empty file with no sidecars is not ours to remove: the engine
+    // initialises it as a fresh store.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty = empty_dir.path().join("graph");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(!remove_legacy_store(empty.to_str().unwrap()).unwrap());
+    assert!(empty.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_symlinked_store_with_sidecars_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::fs::write(format!("{}.wal", link.display()), b"x").unwrap();
+    let err = remove_legacy_store(link.to_str().unwrap()).expect_err("a link is refused");
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(dir_entries(dir.path()), ["link", "link.wal", "target"]);
 }

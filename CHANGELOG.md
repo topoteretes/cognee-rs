@@ -33,30 +33,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build, `check_all.sh` does). The `lbug` crate stays `=0.23.0`. Android builds
   are refused until a release is pinned again. See
   [docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md#linking-a-ladybug-main-commit).
-  - **No refusal before opening.** A store with storage version 40 and no
-    0.15+ header-format byte (cognee-rs releases before the lbug 0.23
-    upgrade) is no longer refused: the engine reads exactly the catalog 0.14
-    wrote, whatever stale bytes follow it, and rewrites the header to 54 at
-    the first checkpoint. The "has storage version 40 without the lbug 0.15+
-    header marker … refused before opening" error is gone. Rebuilding such a
-    store is still advised for the 0.14.1 edge corruption below.
+  - **No refusal before opening, unless a WAL is pending.** A store with
+    storage version 40 and no 0.15+ header-format byte (cognee-rs releases
+    before the lbug 0.23 upgrade) is no longer refused: the engine reads
+    exactly the catalog 0.14 wrote, whatever stale bytes follow it. The
+    adapter checkpoints any version-40 store as soon as it opens it, which
+    rewrites the header to 54 before anything is written. The "has storage
+    version 40 without the lbug 0.15+ header marker … refused before opening"
+    error is gone. Rebuilding such a store is still advised for the 0.14.1
+    edge corruption below.
+  - **A version-40 store with a pending WAL is refused before opening.** The
+    engine does not replay a WAL lbug 0.12-0.16 wrote: it would open the store
+    without error, drop every commit in `<graph>.wal` (or
+    `<graph>.wal.checkpoint`), delete the log and upgrade the store. Such a
+    WAL exists only when the writing process did not close the store (killed,
+    crashed, an Android app stopped in the background). So a version-40 store
+    (with or without the header marker, Python cognee v1.0.4-v1.4.x stores
+    included) next to a non-empty WAL is refused with an
+    `InitializationError` that says "cannot replay a version-40 WAL", names
+    the WAL and its size, and leaves every file untouched. Choose one: open
+    and close the store once with the build that wrote it (lbug 0.14, or the
+    ladybug 0.15/0.16 that Python cognee used), which checkpoints the log;
+    delete `<graph>.wal` and `<graph>.wal.checkpoint` to accept the loss; or
+    rebuild the graph (`prune_system` with the graph does that for the
+    shared store). Earlier builds refused every lbug 0.14 store before
+    opening, so for those this loss path is new with the engine; a 0.15/0.16
+    store's WAL was already dropped by lbug 0.23.
   - **Residual cases get an actionable error.** A version-40 store whose
     header has the format byte but whose catalog has no `graphs` set (a 0.14
     store whose uninitialised byte 44 is 0x02 by chance, or one lbug 0.15/0.16
     opened and checkpointed without a catalog change) now fails cleanly in
-    the engine, with the store unmodified; `LadybugAdapter::new` reports "has
-    storage version 40 with the lbug 0.15+ header marker", names both cases,
-    and gives the rebuild advice. In fuzzing, 1 tail in 1,500 still opened with
-    a phantom graph entry; none crashed or exhausted memory.
+    the engine (`Corrupted data: read a length of … at offset …, but only …
+    bytes remain.` or `Corrupted catalog: unknown catalog entry type N.`),
+    with the store unmodified; `LadybugAdapter::new` reports "has storage
+    version 40 with the lbug 0.15+ header marker", names both cases, and
+    gives the rebuild advice. Some such stores still open with phantom
+    catalog entries, which the upgrade keeps: 1 in 1,500 uniformly random
+    tails, but more for tails that look like catalog entries (3 in 1,500 with
+    a plausible set prefix, 97 in 1,500 with valid entry types, and every
+    well-formed `GRAPH` entry tried). None crashed or exhausted memory.
+  - **Open errors are explained only when the engine failed to read the
+    catalog.** Every other engine error (a `Buffer manager exception` from a
+    `graph.ladybug.max_db_size` below the engine's minimum, "The database
+    may be checkpointing", an `IO exception`) is passed through as is,
+    without the residual explanation or the advice to delete the store,
+    whatever the store's version.
   - **`graph.ladybug.allow_unsafe_legacy_store` is deprecated and has no
     effect** (env `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`, and the now
     `#[deprecated]` field `LadybugOpenOptions::allow_unsafe_legacy_store`). It
-    still loads; `true` logs a warning.
-  - **Removed: `cognee_graph::remove_legacy_store`,
-    `ComponentManager::remove_legacy_graph_store`, and the prune reset** in the
-    bindings' `prune_system`. Every store they matched now opens, so
-    `prune_system` with the graph wipes it through the engine; they never
-    matched the residual cases.
+    still loads; `true` logs a warning, once per process. It does not open a
+    store refused for its pending WAL.
+  - **`cognee_graph::remove_legacy_store`,
+    `ComponentManager::remove_legacy_graph_store` and the prune reset in the
+    bindings' `prune_system` now match only the stores the adapter refuses**:
+    a version-40 store next to a non-empty WAL. Every other version-40 store
+    opens, so `prune_system` with the graph wipes it through the engine. They
+    never matched the residual cases.
   - **One-way upgrade to storage version 54.** Any store this build opens
     (stores lbug 0.23 wrote, version 53, included) is rewritten to 54 at its
     first checkpoint (opening and closing it is enough); cognee builds on lbug
@@ -329,8 +361,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     written by an earlier release.
   - **Breaking: Ladybug stores lbug 0.12-0.14 wrote are refused before
     opening** (SDK-1694, stage O12; superseded by F5 above: such stores now
-    open and are upgraded in place, the override is a no-op and the prune
-    reset is gone): storage version 40 without the
+    open and are upgraded in place unless a WAL is pending, the override is a
+    no-op, and the prune reset removes only a store refused for its WAL): storage version 40 without the
     header-format byte (0x02 at offset 44) lbug 0.15+ writes, that is the
     stores of cognee-rs releases before this upgrade (lbug 0.14).
     `LadybugAdapter::new`, `with_max_db_size` and the Ladybug graph factory

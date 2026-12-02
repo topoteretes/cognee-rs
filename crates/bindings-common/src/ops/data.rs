@@ -314,6 +314,29 @@ pub async fn prune_system(
             .unwrap_or(defaults.cache),
     };
 
+    // A version-40 Ladybug store with a pending WAL is refused before opening
+    // (the engine would drop the WAL's commits), so the engines below could
+    // not be built to wipe it. The graph is discarded anyway: remove such a
+    // store first, if nothing in this process or another has it open
+    // (SDK-1694 O12, F5). Every other store opens and is wiped through the
+    // engine. Only for a call
+    // that is otherwise valid, so an invalid one deletes nothing: the handle
+    // passes the cheap checks first. Only the shared store: under per-dataset
+    // storage (`ENABLE_BACKEND_ACCESS_CONTROL`) the prune drops each
+    // dataset's own stores and never touches the shared `<system root>/graph`,
+    // so neither does this (per-dataset refused stores are out of scope; the
+    // library still refuses a graph-only prune there).
+    #[cfg(feature = "ladybug")]
+    if target.graph {
+        state.preflight()?;
+        if !state.cm.settings().enable_access_control {
+            state
+                .cm
+                .remove_legacy_graph_store()
+                .map_err(|e| SdkError::Runtime(format!("prune_system failed: {e}")))?;
+        }
+    }
+
     let svc = state.services().await?;
 
     let dataset_storage = svc

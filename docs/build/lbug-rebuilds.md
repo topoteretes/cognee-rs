@@ -352,10 +352,14 @@ that path: `scripts/build-lbug-engine.sh`, the CI action
 `.github/actions/lbug-engine`, `e2e-cross-sdk/build-rust-binaries.sh`, and
 the test `the_linked_engine_is_the_pinned_one`
 (`crates/graph/tests/ladybug_store_version.rs`), which fails when the test
-binary linked anything else. The `lbug` crate is still `lbug = "=0.23.0"` from
-crates.io: it was published from ladybug-rust commit `17e2fa2a`, which is the
-`tools/rust_api` submodule commit of the pinned Ladybug commit, so the binding
-matches the engine's headers. (A git dependency on ladybug-rust would not
+binary linked anything else, or when the engine directory's `.complete` stamp
+(written by the build script) names another commit. The `lbug` crate is still
+`lbug = "=0.23.0"` from crates.io. Its `.cargo_vcs_info.json` names
+ladybug-rust commit `17e2fa2a`, the `tools/rust_api` submodule commit of the
+pinned Ladybug commit, but marks it `"dirty": true` (published with local
+changes), so it matches that commit only approximately. What makes the
+binding agree with the engine is the build: its C++ bridge compiles against
+the pinned engine's `lbug.hpp`, so an API mismatch fails to compile. (A git dependency on ladybug-rust would not
 help: that repository has no engine source, and its `build.rs` then downloads
 `main` or a release tarball, unpinned.)
 
@@ -369,7 +373,10 @@ installs `liblbug.a`, `lbug.hpp` and `lbug.h` into
 to it. It runs once per machine and commit (about 15 minutes on 16 cores, a
 51 MiB archive); after that it only re-creates the link, so every worktree
 and both other workspaces (`capi/`, `bindings/`, which inherit the root
-config) share one build. `scripts/check_all.sh` runs it first. Without it,
+config) share one build. Concurrent runs for one commit take a per-commit
+`flock` on `<cache>/.lock-<commit>`: the second waits and then finds the
+engine built (without `flock(1)`, as on stock macOS, each run builds in a
+work directory of its own and the first to finish installs). `scripts/check_all.sh` runs it first. Without it,
 `lbug`'s `build.rs` fails to compile its bridge with `lbug.hpp: No such file
 or directory`.
 
@@ -477,7 +484,9 @@ bad length is an exception instead of an allocation without bound;
 engine writes. A 0.14 store then reads exactly the catalog 0.14 wrote,
 whatever stale bytes follow it, and its header is rewritten to version 54
 (with the format byte) at the first checkpoint, after which earlier engines
-cannot open it.
+cannot open it. The adapter runs that checkpoint as soon as it opens any
+version-40 store, before anything is written (see *Pending WAL* below for
+why).
 
 Measured (`ladybug_store_version.rs`): both 0.14.1 fixtures, the stale-tail
 one lbug 0.23 failed on with `std::bad_alloc` included, and each with a junk
@@ -485,6 +494,53 @@ byte 44 other than 0x02, open, hold the adapter's two tables and no graph
 (exactly what the 0.15.3 store gives after the same upgrade), and reopen as
 version 54. On the clean fixture with 1,500 random catalog tails, all 1,500
 opened with no graph.
+
+**Pending WAL: refused before opening.** The engine does not replay a WAL
+that lbug 0.12-0.16 wrote. The WAL header names no writer or format version,
+so the engine reads the records, those records do not read, and the replay
+drops them without an error (also with `throwOnWalReplayFailure` at its
+default): the store opens without those commits, the `.wal` is deleted, and
+the store is upgraded to version 54. A WAL is left behind only when the
+writing process did not close the store: killed, crashed, or an Android app
+stopped in the background. Measured with stores the `real_ladybug==0.14.1`
+wheel wrote through the adapter's schema, then a `SIGKILL`:
+
+| Store | lbug 0.14.1 reopens it with | The pinned engine opens it with |
+|---|---|---|
+| 300 nodes / 299 edges checkpointed, 50 / 49 more committed | 350 / 348 | 300 / 299, `.wal` gone, version 54 |
+| schema plus 40 / 39, never checkpointed (4 KiB file, all in the WAL) | 40 / 39 | 0 / 0 |
+| the same kill, written by ladybug 0.23.0 (version 53) or 0.21.2 (47) | — | 350 / 348 (replayed) |
+| the same kill, written by ladybug 0.16.1 (version 40 with the marker) | — | WAL dropped the same way (lbug 0.23.0 drops it too) |
+
+So `LadybugAdapter::new` refuses a storage-version-40 store (with or
+without the marker) next to a non-empty `<graph>.wal` or
+`<graph>.wal.checkpoint`, before the engine sees it, and leaves every file
+untouched. The `InitializationError` says "cannot replay a version-40 WAL",
+names the WAL and its size, and offers three ways out:
+
+1. open and close the store once with the build that wrote it (lbug 0.14 for
+   a cognee-rs store; the ladybug 0.15/0.16 that Python cognee v1.0.4-v1.4.x
+   used): a clean close checkpoints the log into the store and deletes it,
+   and the store then opens here;
+2. delete `<graph>.wal` and `<graph>.wal.checkpoint` to accept losing those
+   commits;
+3. rebuild the graph: delete the store and every `<graph>.*` sidecar and run
+   `cognify` again. `prune_system` with the graph does that for the shared
+   store: it removes a refused store first (`remove_legacy_store`), and the
+   engines then build on a fresh one.
+
+The engine does replay a WAL it wrote itself next to a version-40 header
+(the records read). The adapter still could not tell that WAL from a 0.14
+one, which is why it checkpoints a version-40 store right after opening it:
+this build never leaves a version-40 header next to its own WAL. (A cognee
+build that linked lbug 0.23 and opened a 0.14 store with the old override,
+then was killed, can leave one; it is refused like the others, and option 1
+means that build.) An empty WAL holds no commits and is no reason to refuse.
+The fixtures `lbug-0.14.1-pending-wal.lbug` and `lbug-0.15.3-pending-wal.lbug`
+(each with its `.wal`) and the test `the_linked_engine_drops_a_version_40_wal`
+pin the engine's behaviour: when an engine replays such a WAL, that test
+fails and the refusal can go. Worth an upstream issue (a version-40 WAL is
+retired silently); not filed from here.
 
 Earlier builds (O12) refused these stores before the engine opened them,
 because lbug 0.23 read the `graphs` set unconditionally and, depending on the
@@ -510,55 +566,81 @@ when
    (those releases had parsed the same bytes as a `graphs` set to open it, so
    only a store that happened to parse got that far).
 
-Such a store with a stale tail now fails cleanly while its catalog is read,
-before anything is written, with an engine `Runtime exception: Corrupted data:
-read a length of … but only … bytes remain`. cognee reports it as an
-`InitializationError` that says "has storage version 40 with the lbug 0.15+
-header marker", names both cases, says "the store was not modified", and gives
-the rebuild advice; match on that text. Measured on the clean fixture with
-byte 44 set to 0x02 and 1,500 random catalog tails: 1,497 failed with that
-error, 2 opened with no graph (their tails parsed as an empty set), 1 opened
-with a phantom graph entry; none crashed or ran out of memory under a 3 GiB
-cap. A residual store whose tail is zeros (a clean 0.14 store that 0.16
-checkpointed) opens normally.
+Such a store with a stale tail usually fails cleanly while its catalog is
+read, before anything is written, with one of two engine errors:
+`Runtime exception: Corrupted data: read a length of … at offset …, but only
+… bytes remain.` (the bounded deserializer) or `Runtime exception: Corrupted
+catalog: unknown catalog entry type N.` (a tail that starts like a catalog
+set). cognee reports either as an `InitializationError` that says "has
+storage version 40 with the lbug 0.15+ header marker", names both cases, says
+"the store was not modified", and gives the rebuild advice; match on that
+text. Some such stores open instead, with phantom catalog entries that the
+upgrade then keeps. How many depends on what the tail looks like; measured on
+the clean fixture with byte 44 set to 0x02, under a 3 GiB cap:
+
+| 1,500 tails each, unless noted | Failed | Opened with no graph | Opened with a phantom graph |
+|---|---|---|---|
+| uniformly random (two runs) | 1,497 and 1,500 (`Corrupted data`) | 2 and 0 | 1 and 0 |
+| a plausible set prefix, random entry type | 1,497 (1,449 `Corrupted catalog`, 48 `Corrupted data`) | — | 3 |
+| valid entry types | — | — | 97 |
+| 600 well-formed `GRAPH` entries | 0 | — | 600 |
+
+None crashed or ran out of memory. A residual store whose tail is zeros (a
+clean 0.14 store that 0.16 checkpointed) opens normally.
 
 **Other open errors**, explained by the header's storage version
-(`LadybugAdapter::new`):
+(`LadybugAdapter::new`) only when the engine failed to read the catalog
+(`Corrupted data:` or `Corrupted catalog:`):
 
-- **40 without the format byte, 41–53**: an older Ladybug wrote it, the
-  engine still failed; if cognee wrote it, delete it and run `cognify` again,
-  linking here. (The engine reads these; a failure is not a known format
-  issue, so no claim is made about the cause or the file.)
+- **40 without the format byte, 41–53**: an older Ladybug wrote it and the
+  engine could not read its catalog; if cognee wrote it, delete it and run
+  `cognify` again, linking here. (The engine reads these; a failure is not a
+  known format issue, so no claim is made about the cause or the file.)
 - **above 54**: a newer Ladybug wrote it; upgrade cognee or use a build that
-  links a matching Ladybug. No delete advice.
-- An engine `IO exception` (for example the file lock another process holds)
-  is reported as is, whatever the version.
+  links a matching Ladybug. No delete advice. Said for any engine error but
+  an `IO exception`.
+- Every other engine error is reported as is, whatever the version: an `IO
+  exception` (for example the file lock another process holds), a `Buffer
+  manager exception` (a `graph.ladybug.max_db_size` below the engine's 8 MiB
+  minimum), "The database may be checkpointing; please retry later" (a
+  truncated store). None of them says anything about the format, and a
+  healthy store must not be called broken over a configuration error.
 
 **Decisions (F5):**
 
-- **No refusal before opening.** The engine reads exactly what lbug 0.14
-  wrote whenever the header says 0.14, which is the case the refusal guarded
-  against; refusing would only block stores that now open correctly.
+- **No refusal of the format before opening.** The engine reads exactly
+  what lbug 0.14 wrote whenever the header says 0.14, which is the case the
+  O12 refusal guarded against; refusing would only block stores that now
+  open correctly. The one refusal left is the pending WAL above, which is
+  about the WAL and not the catalog, and covers 0.15/0.16 stores too.
 - **`graph.ladybug.allow_unsafe_legacy_store` is a deprecated no-op** (env
   `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`; in Rust
   `LadybugOpenOptions::allow_unsafe_legacy_store`, `#[deprecated]`). There is
   nothing left to override, and the residual cases fail inside the engine,
-  which no flag of cognee's can change. The key still loads, so a
-  configuration or environment that sets it keeps working; `true` logs a
-  warning. It goes in a later release.
-- **`remove_legacy_store` and the prune reset are removed**
-  (`cognee_graph::remove_legacy_store`,
+  which no flag of cognee's can change. Nor does it open a store refused for
+  its pending WAL: the ways out above lose nothing silently, and opening it
+  anyway would. The key still loads, so a configuration or environment that
+  sets it keeps working; `true` logs a warning, once per process (per-dataset
+  storage opens one store per dataset). It goes in a later release.
+- **`remove_legacy_store` and the prune reset stay, for the refused stores
+  only** (`cognee_graph::remove_legacy_store`,
   `ComponentManager::remove_legacy_graph_store`, the reset in the bindings'
-  `prune_system`). They existed because a refused store could not be opened
-  to be wiped. Every store they matched (version 40 without the byte) now
-  opens, so `prune_system` with the graph wipes it through the engine like
-  any other store, without deleting files behind it. They never matched the
-  residual cases (those carry the byte), so nothing that worked is lost: a
+  `prune_system`). They exist because a refused store cannot be opened to be
+  wiped. They now match a version-40 store next to a non-empty WAL (and the
+  empty leftover of an interrupted removal); every other version-40 store
+  opens, so `prune_system` with the graph wipes it through the engine,
+  without deleting files behind it. The removal takes lbug's own `fcntl`
+  lock first (a store another process holds is an error), never opens a
+  descriptor on a store this process holds, refuses a symbolic link, and
+  removes the WAL sidecars last, so a failed removal can be rerun. They never
+  matched the residual cases (those open, or fail in the catalog), so a
   residual store still has to be deleted by hand, as before.
 
 **Upgrade path:** none needed for the store format: run the new build and the
 store is upgraded at its first checkpoint (one-way, see
-[Storage version](#which-engine-gets-linked)). For the residual cases, and
+[Storage version](#which-engine-gets-linked)). Close every process that has a
+store open with the old build first, so no WAL is pending; a store left with
+one is refused (see *Pending WAL*). For the residual cases, and
 for the 0.14.1 edge corruption above: delete the graph file and every
 `<graph>.*` sidecar next to it (`.wal`, `.wal.checkpoint`, `.shadow`,
 `.pinned.tmp`, `.tmp`, `.checkpoint.intent.lock`, `.checkpoint.apply.lock`;
@@ -581,7 +663,7 @@ log), `<graph>.wal.checkpoint` (the WAL a checkpoint froze),
 pinned-checkpoint marker), `<graph>.tmp`, and the checkpoint lock files
 `<graph>.checkpoint.intent.lock` / `<graph>.checkpoint.apply.lock`; the
 pinned engine (SDK-1694 F5) has the same set. Delete them with the store,
-whether by hand or by the per-dataset handler's `delete_dataset`. Not in that list:
+whether by hand, by `remove_legacy_store`, or by the per-dataset handler's `delete_dataset`. Not in that list:
 `<graph>.pk_validator.<N>.tmp`, the spill file of a primary-key check during
 a `COPY` into a table without an index, which cognee never runs and lbug
 never reads back at open; deleting `<graph>.*` by hand covers it too.
@@ -601,5 +683,6 @@ graph provider is affected; Postgres graphs are not.
 The fixtures and tests are in `crates/graph/tests/ladybug_store_version.rs`.
 When the engine is bumped, re-check them (an engine that reads the residual
 stale-tail store makes `the_residual_0_14_case_is_a_clean_actionable_error`
-fail on purpose), `LBUG_STORAGE_VERSION` (tested against
+fail on purpose, and one that replays a version-40 WAL makes
+`the_linked_engine_drops_a_version_40_wal` fail), `LBUG_STORAGE_VERSION` (tested against
 `lbug::get_storage_version()`) and this section.

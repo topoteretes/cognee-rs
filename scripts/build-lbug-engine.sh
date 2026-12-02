@@ -110,7 +110,26 @@ case "$(uname -s)" in
 esac
 
 mkdir -p "$cache_root"
-work="$cache_root/.work-$rev"
+# Two cold-cache runs for one commit (two worktrees, or the OSS and closed
+# check_all.sh started together) must not share a source and CMake tree.
+# With flock(1), the second waits for the first and then finds the engine
+# built; without it (macOS has none by default), each run builds in a work
+# directory of its own and the first to finish installs.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$cache_root/.lock-$rev"
+    if ! flock -n 9; then
+        echo "build-lbug-engine: another run is building Ladybug $rev; waiting for it"
+        flock 9
+    fi
+    if [[ -f "$engine/.complete" ]]; then
+        link_engine
+        echo "build-lbug-engine: Ladybug $rev already built at $engine"
+        exit 0
+    fi
+    work="$cache_root/.work-$rev"
+else
+    work="$cache_root/.work-$rev.$$"
+fi
 src="$work/src"
 build="$work/build"
 stage="$work/install"
@@ -193,8 +212,14 @@ if [[ "$localize" == TRUE ]] && nm -g --defined-only "$out/lib/liblbug.a" 2>/dev
 fi
 printf '%s\n' "$rev" >"$out/.complete"
 
-rm -rf "$engine"
-mv "$out" "$engine"
+# Under the lock nothing else installs this commit; without it, a run that
+# finished first wins and this build is discarded.
+if [[ -f "$engine/.complete" ]]; then
+    rm -rf "$out"
+else
+    rm -rf "$engine"
+    mv "$out" "$engine"
+fi
 if [[ "${COGNEE_LBUG_ENGINE_KEEP_BUILD:-0}" != 1 ]]; then
     rm -rf "$work"
 fi

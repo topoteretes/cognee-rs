@@ -66,7 +66,8 @@ pub use types::{EdgeData, GraphEdge, GraphNode, NodeData, parse_audit_timestamp}
 #[cfg(feature = "ladybug")]
 pub use ladybug::{
     DEFAULT_MAX_DB_SIZE, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugConfig, LadybugOpenOptions,
-    is_lbug_014_store, read_store_header_format, read_store_storage_version, resolve_store_path,
+    is_lbug_014_store, read_store_header_format, read_store_storage_version, remove_legacy_store,
+    resolve_store_path,
 };
 
 #[cfg(feature = "postgres")]

@@ -55,7 +55,7 @@ cognee-models = { path = "../models", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 
 [features]
-ladybug = ["dep:lbug", "dep:dirs"]
+ladybug = ["dep:lbug", "dep:dirs", "dep:libc"]
 postgres = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures"]
 testing = []
 
@@ -127,6 +127,10 @@ required-features = ["postgres"]
 name = "pg_graph_integration"
 path = "tests/pg_graph_integration.rs"
 required-features = ["postgres"]
+
+# The `fcntl` lock `remove_legacy_store` takes, the one lbug takes (ladybug.rs).
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
