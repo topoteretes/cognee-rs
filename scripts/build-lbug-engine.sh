@@ -142,12 +142,13 @@ fi
 # `ld` (and even `ld.bfd`) mold: CI's setup-mold `make-default` overwrites the
 # file `ld` resolves to. So take the first candidate that reports GNU ld:
 # COGNEE_LBUG_ENGINE_LD, then ld.bfd, then ld; fail clearly if none does.
+# (mold prints "mold … (compatible with GNU ld)", hence the anchor.)
 linker=()
 if [[ "$localize" == TRUE ]]; then
     for candidate in "${COGNEE_LBUG_ENGINE_LD:-}" ld.bfd "$(uname -m)-linux-gnu-ld.bfd" ld; do
         [[ -n "$candidate" ]] || continue
         path="$(command -v "$candidate" 2>/dev/null || true)"
-        if [[ -n "$path" ]] && "$path" --version 2>/dev/null | head -1 | grep -q "GNU ld"; then
+        if [[ -n "$path" ]] && "$path" --version 2>/dev/null | head -1 | grep -q "^GNU ld"; then
             linker=("-DCMAKE_LINKER:FILEPATH=$path")
             break
         fi

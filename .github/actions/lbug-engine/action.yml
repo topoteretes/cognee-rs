@@ -46,7 +46,7 @@ runs:
         # mold, and the engine's symbol localization needs GNU ld
         # (`ld -r --force-group-allocation`). Unpack a private copy of
         # binutils' ld.bfd (it links the still-installed libbfd) for it.
-        if [ "$(uname -s)" = Linux ] && ! ld.bfd --version 2>/dev/null | head -1 | grep -q "GNU ld"; then
+        if [ "$(uname -s)" = Linux ] && ! ld.bfd --version 2>/dev/null | head -1 | grep -q "^GNU ld"; then
           gnu_ld_dir="$RUNNER_TEMP/gnu-ld"
           mkdir -p "$gnu_ld_dir"
           pkg="binutils-$(uname -m | tr _ -)-linux-gnu"
