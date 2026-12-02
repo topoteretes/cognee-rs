@@ -139,6 +139,18 @@ export ANDROID_NDK="${ANDROID_NDK_HOME}"
 # linked too; android-default does not include LanceDB.)
 export LBUG_BUILD_FROM_SOURCE=1
 
+# Temporary (SDK-1694 F5): while .cargo/config.toml pins a LadybugDB commit
+# through LBUG_LIBRARY_DIR (a host build of that commit), lbug's build.rs
+# takes that directory ahead of LBUG_BUILD_FROM_SOURCE and would link the
+# host's engine. Android builds wait for the Ladybug release that contains the
+# fixes; see docs/build/lbug-rebuilds.md ("Linking a Ladybug main commit").
+if grep -qE '^[[:space:]]*LBUG_LIBRARY_DIR[[:space:]]*=' "${PROJECT_DIR}/.cargo/config.toml"; then
+    echo "ERROR: .cargo/config.toml pins a LadybugDB commit (LBUG_LIBRARY_DIR), built for" >&2
+    echo "       the host; Android builds are not supported until that pin is a release" >&2
+    echo "       again (docs/build/lbug-rebuilds.md)." >&2
+    exit 1
+fi
+
 # lbug 0.23's CMake requires OpenSSL 3 (find_package honours OPENSSL_ROOT_DIR
 # from the environment) and its build.rs links libssl/libcrypto dynamically,
 # taking the library dir from the same variable.

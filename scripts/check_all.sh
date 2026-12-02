@@ -29,6 +29,12 @@ if command -v sccache > /dev/null 2>&1; then
     export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
 fi
 
+# Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB commit
+# built from source (.cargo/config.toml, LBUG_LIBRARY_DIR). Built once per
+# machine and commit, then only linked; a no-op once a release prebuilt is
+# pinned again.
+bash "$REPO_ROOT/scripts/build-lbug-engine.sh" "$REPO_ROOT"
+
 # Native build tools. Unlike the sccache probe above -- which degrades
 # gracefully -- these are hard requirements for the default feature set this
 # script checks: `cmake` drives Ladybug's and AWS-LC's bundled C++ builds, and

@@ -159,6 +159,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       # Lint has its own Swatinem key (workspace-lint-v7) separate from the
       # test job (workspace-test-v7). The lint job runs only `cargo check` /
       # `cargo clippy`, which produce .rmeta but NOT .rlib files. Sharing a
@@ -435,6 +440,11 @@ jobs:
           max-size: 1G
           save: false
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       - name: Cache cargo/target (msrv)
         uses: Swatinem/rust-cache@v2
         with:
@@ -609,6 +619,11 @@ jobs:
           max-size: 1G
           save: false
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       # The test job has its own Swatinem key (workspace-test-v7) separate from
       # lint (workspace-lint-v7). The test job runs `cargo nextest` which
       # compiles everything to .rlib for linking. On the first run this is a
@@ -743,6 +758,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       # Restore the test job's cache read-only (it has the compiled rlibs the
       # doc/feature builds reuse). save-if:false so this parallel job never races
@@ -912,6 +932,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       # Restore-only: this lane runs one small `cargo test -p cognee-vector`,
       # fully covered by the `test` job's debug build of the same key. Saving
@@ -1094,6 +1119,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -1308,6 +1338,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       # Restore-only for the same reason as `pgvector-postgres`: this lane builds
       # one crate with a non-default feature set, so saving under the shared key
@@ -1566,6 +1601,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
       # This save was previously disabled outright. The reasoning was sound at
       # the time: the capi cache is the largest in the repo (~3 GB), saving it
       # kept the repo over the 10 GB quota, and the resulting LRU rotation left
@@ -1691,6 +1731,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
       # Restore-only share of workspace-test-v7: `maturin develop` (python/scripts/
       # check.sh) builds in DEBUG, so it reuses the test job's debug dep rlibs —
       # maturin then only compiles the PyO3 extension + workspace crates. A
@@ -1762,6 +1807,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
       # Dedicated key, NOT shared workspace-test-v7: the Neon module build
       # differs from the debug test cache, so sharing churned/polluted it. Its
       # own key caches the binding build across runs.
@@ -1820,6 +1870,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
       # Dedicated cache key for the bindings/ workspace (mirrors ts-check).
       # Same workspace, different key on purpose: ts-check builds it --release
       # and java-check builds it dev, so the two caches hold disjoint trees.

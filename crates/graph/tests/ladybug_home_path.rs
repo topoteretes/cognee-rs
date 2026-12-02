@@ -7,17 +7,16 @@
 //! A Ladybug store path with a leading `~` (SDK-1694 O12).
 //!
 //! lbug expands a leading `~` to the home directory itself. The adapter must
-//! expand it first, the same way, so the store claim, the storage-version
-//! check and the engine all see the same file; checking the literal path let
-//! a version-40 store under `~` open unguarded. Its own test binary, because
-//! it changes `$HOME` for the whole process.
+//! expand it first, the same way, so the store claim, the header the open
+//! error reads and the engine all see the same file. Its own test binary,
+//! because it changes `$HOME` for the whole process.
 #![cfg(all(feature = "ladybug", unix))]
 
 use std::path::Path;
 
 use cognee_graph::{
-    GraphDBError, LBUG_STORAGE_VERSION, LadybugAdapter, LadybugOpenOptions,
-    read_store_storage_version, remove_legacy_store, resolve_store_path,
+    GraphDBError, LBUG_STORAGE_VERSION, LadybugAdapter, read_store_storage_version,
+    resolve_store_path,
 };
 
 #[tokio::test]
@@ -36,34 +35,40 @@ async fn a_tilde_path_is_checked_claimed_and_opened_as_one_file() {
     assert_eq!(resolve_store_path("/a/~b").unwrap(), "/a/~b");
     assert_eq!(resolve_store_path(":memory:").unwrap(), ":memory:");
 
-    // A version-40 store under `~` is refused, naming the real file.
+    // A store the engine cannot read under `~`: the error explains it from
+    // the header of the real file, and names it. The residual lbug 0.14 case
+    // (stale catalog tail, header byte 44 = 0x02) is one.
     let store = home.path().join("tilde-graph");
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
-        &store,
+    let mut bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ladybug/lbug-0.14.1-stale-catalog-tail.lbug"),
     )
     .unwrap();
+    bytes[44] = 0x02;
+    std::fs::write(&store, &bytes).unwrap();
     let err = match LadybugAdapter::new("~/tilde-graph").await {
-        Ok(_) => panic!("a version-40 store under `~` must be refused"),
+        Ok(_) => panic!("the residual lbug 0.14 store must not open"),
         Err(e) => e,
     };
     let GraphDBError::InitializationError(message) = &err else {
         panic!("expected InitializationError, got {err:?}");
     };
-    assert!(message.contains("refused before opening"), "{message}");
+    assert!(
+        message.contains("with the lbug 0.15+ header marker"),
+        "{message}"
+    );
     assert!(message.contains(store.to_str().unwrap()), "{message}");
-    assert_eq!(read_store_storage_version(&store), Some(40), "untouched");
+    assert_eq!(std::fs::read(&store).unwrap(), bytes, "untouched");
 
     // One claim for one store, whichever spelling opens it.
-    let unsafe_open = LadybugOpenOptions {
-        allow_unsafe_legacy_store: true,
-        ..LadybugOpenOptions::default()
-    };
-    let adapter = LadybugAdapter::with_options("~/tilde-graph", unsafe_open)
-        .await
-        .unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+        &store,
+    )
+    .unwrap();
+    let adapter = LadybugAdapter::new("~/tilde-graph").await.unwrap();
     assert!(matches!(
-        LadybugAdapter::with_options(store.to_str().unwrap(), unsafe_open).await,
+        LadybugAdapter::new(store.to_str().unwrap()).await,
         Err(GraphDBError::StoreInUse(_))
     ));
     adapter.close().await.unwrap();
@@ -72,13 +77,4 @@ async fn a_tilde_path_is_checked_claimed_and_opened_as_one_file() {
         Some(LBUG_STORAGE_VERSION),
         "the engine opened the file under $HOME"
     );
-
-    // remove_legacy_store resolves `~` the same way.
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
-        &store,
-    )
-    .unwrap();
-    assert!(remove_legacy_store("~/tilde-graph").unwrap());
-    assert!(!store.exists());
 }

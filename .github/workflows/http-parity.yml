@@ -195,6 +195,25 @@ jobs:
         shell: bash
         run: bash cognee-rust/ci/ort/ensure-cache-usable.sh cognee-rust/target/ort-cache
 
+      # Temporary (SDK-1694 F5): while .cargo/config.toml pins a LadybugDB
+      # commit instead of a release prebuilt, build-rust-binaries.sh builds
+      # that engine in the harness base too, into target/lbug-engine-harness.
+      # Its own cache, saved from any branch: the rust-cache above saves on
+      # main only, and the engine is the slowest part of a cold build.
+      - name: Read the pinned Ladybug commit
+        id: lbug
+        shell: bash
+        run: |
+          rev="$(sed -nE 's#^[[:space:]]*LBUG_LIBRARY_DIR[[:space:]]*=.*\.lbug-engine/([0-9a-f]{40})/lib.*#\1#p' \
+            cognee-rust/.cargo/config.toml | head -1)"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - name: Cache the harness-built Ladybug engine
+        if: steps.lbug.outputs.rev != ''
+        uses: actions/cache@v4
+        with:
+          path: cognee-rust/target/lbug-engine-harness/${{ steps.lbug.outputs.rev }}
+          key: lbug-engine-harness-v1-${{ steps.lbug.outputs.rev }}
+
       - name: Build release binaries (in the harness base) and check they load there
         env:
           # ort-sys downloads the ONNX Runtime static library here; keeping it

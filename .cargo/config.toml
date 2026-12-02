@@ -35,15 +35,34 @@ CCACHE_BASEDIR = { value = ".", relative = true }
 # object may carry another OUT_DIR's comp_dir in its debug info; source paths
 # themselves stay correct (absolute cargo-registry paths).
 CCACHE_NOHASHDIR = "true"
-# Link the official prebuilt Ladybug engine of exactly the pinned `lbug`
-# version. Unset, lbug's build.rs downloads the *latest* GitHub release (not
-# the crate's version), so the linked engine, and with it the on-disk storage
-# version shared with the Python SDK, would drift with upstream releases.
-# The prebuilt, not a source build, because upstream's release archive keeps
-# its bundled zstd/lz4 symbols local; a source build exports them and fails
-# to link next to LanceDB's zstd-sys/lz4-sys (different versions, so this
-# cannot be papered over). See docs/build/lbug-rebuilds.md.
-LBUG_VERSION = { value = "0.23.0", force = false }
+# The Ladybug engine cognee links. THE ONE PLACE THE ENGINE IS PINNED.
+#
+# Temporary (SDK-1694 F5): a LadybugDB `main` commit built from source,
+# because no release contains the pre-0.15 catalog fixes yet
+# (https://github.com/LadybugDB/ladybug/pull/1743,
+# https://github.com/LadybugDB/ladybug/pull/1744). The commit is the
+# `.lbug-engine/<commit>` component below; `scripts/build-lbug-engine.sh`
+# reads it from here, builds that commit (with its bundled zstd/lz4 made
+# local, as upstream's release archive does, so it links next to LanceDB's
+# zstd-sys/lz4-sys) and links the result to `.lbug-engine/<commit>`. Run it
+# once before the first cargo build; without it, lbug's build.rs fails to
+# find `lbug.hpp`. lbug's build.rs takes LBUG_LIBRARY_DIR + LBUG_INCLUDE_DIR
+# ahead of any download or bundled build. The `lbug` crate stays the
+# crates.io 0.23.0 binding, which was published from the same ladybug-rust
+# commit (17e2fa2a) this Ladybug commit references as tools/rust_api.
+#
+# When a Ladybug release contains the fixes, swap back (see
+# docs/build/lbug-rebuilds.md, "Linking a Ladybug main commit"): delete the
+# two LBUG_*_DIR lines, restore
+#   LBUG_VERSION = { value = "<release>", force = false }
+# set `lbug = "=<release>"` in Cargo.toml, and delete
+# scripts/build-lbug-engine.sh and its callers.
+#
+# A release prebuilt is chosen by LBUG_VERSION: unset, lbug's build.rs
+# downloads the *latest* GitHub release, so the linked engine (and the on-disk
+# storage version shared with the Python SDK) would drift with upstream.
+LBUG_LIBRARY_DIR = { value = ".lbug-engine/e076487472c8024df9d3ea4f4d5fb4cbf18f9c6c/lib", relative = true, force = false }
+LBUG_INCLUDE_DIR = { value = ".lbug-engine/e076487472c8024df9d3ea4f4d5fb4cbf18f9c6c/include", relative = true, force = false }
 CC_aarch64_linux_android = "aarch64-linux-android21-clang"
 CXX_aarch64_linux_android = "aarch64-linux-android21-clang++"
 AR_aarch64_linux_android = "llvm-ar"

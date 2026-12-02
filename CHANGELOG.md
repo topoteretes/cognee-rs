@@ -18,6 +18,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Ladybug stores lbug 0.12-0.14 wrote open and are upgraded in place;
+  the engine moves to storage version 54 (SDK-1694 F5).** The Ladybug engine
+  is now LadybugDB `main` commit `e0764874`
+  ([LadybugDB/ladybug](https://github.com/LadybugDB/ladybug)), which carries
+  the upstream fixes for these stores
+  ([#1743](https://github.com/LadybugDB/ladybug/pull/1743) with the commits of
+  [#1742](https://github.com/LadybugDB/ladybug/pull/1742),
+  [#1744](https://github.com/LadybugDB/ladybug/pull/1744)) and storage
+  version 54 ([#1722](https://github.com/LadybugDB/ladybug/pull/1722)).
+  Temporary: no release contains the fixes yet, so it is built from source,
+  once per machine, by `scripts/build-lbug-engine.sh` (pinned in one place,
+  `LBUG_LIBRARY_DIR` in `.cargo/config.toml`; run the script before the first
+  build, `check_all.sh` does). The `lbug` crate stays `=0.23.0`. Android builds
+  are refused until a release is pinned again. See
+  [docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md#linking-a-ladybug-main-commit).
+  - **No refusal before opening.** A store with storage version 40 and no
+    0.15+ header-format byte (cognee-rs releases before the lbug 0.23
+    upgrade) is no longer refused: the engine reads exactly the catalog 0.14
+    wrote, whatever stale bytes follow it, and rewrites the header to 54 at
+    the first checkpoint. The "has storage version 40 without the lbug 0.15+
+    header marker … refused before opening" error is gone. Rebuilding such a
+    store is still advised for the 0.14.1 edge corruption below.
+  - **Residual cases get an actionable error.** A version-40 store whose
+    header has the format byte but whose catalog has no `graphs` set (a 0.14
+    store whose uninitialised byte 44 is 0x02 by chance, or one lbug 0.15/0.16
+    opened and checkpointed without a catalog change) now fails cleanly in
+    the engine, with the store unmodified; `LadybugAdapter::new` reports "has
+    storage version 40 with the lbug 0.15+ header marker", names both cases,
+    and gives the rebuild advice. In fuzzing, 1 tail in 1,500 still opened with
+    a phantom graph entry; none crashed or exhausted memory.
+  - **`graph.ladybug.allow_unsafe_legacy_store` is deprecated and has no
+    effect** (env `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE`, and the now
+    `#[deprecated]` field `LadybugOpenOptions::allow_unsafe_legacy_store`). It
+    still loads; `true` logs a warning.
+  - **Removed: `cognee_graph::remove_legacy_store`,
+    `ComponentManager::remove_legacy_graph_store`, and the prune reset** in the
+    bindings' `prune_system`. Every store they matched now opens, so
+    `prune_system` with the graph wipes it through the engine; they never
+    matched the residual cases.
+  - **One-way upgrade to storage version 54.** Any store this build opens
+    (stores lbug 0.23 wrote, version 53, included) is rewritten to 54 at its
+    first checkpoint (opening and closing it is enough); cognee builds on lbug
+    0.23 and Python cognee on ladybug 0.23 can no longer open it, and there
+    is no downgrade. Copy a store and its `<graph>.*` sidecars first to keep a
+    way back. A store shared with Python cognee needs a Python release whose
+    ladybug writes 54.
+  - Error messages name the engine by its storage version, not by the `lbug`
+    crate version.
+
 - **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
   Every stage object the `improve` op returns (Python, TypeScript, Java, C,
   through `cognee_bindings_common::ops::memory::improve_result_json`) has a new
@@ -279,7 +328,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     wrong after the upgrade; rebuild (re-cognify) any Ladybug store that was
     written by an earlier release.
   - **Breaking: Ladybug stores lbug 0.12-0.14 wrote are refused before
-    opening** (SDK-1694, stage O12): storage version 40 without the
+    opening** (SDK-1694, stage O12; superseded by F5 above: such stores now
+    open and are upgraded in place, the override is a no-op and the prune
+    reset is gone): storage version 40 without the
     header-format byte (0x02 at offset 44) lbug 0.15+ writes, that is the
     stores of cognee-rs releases before this upgrade (lbug 0.14).
     `LadybugAdapter::new`, `with_max_db_size` and the Ladybug graph factory

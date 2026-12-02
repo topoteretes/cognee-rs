@@ -3,15 +3,16 @@
     clippy::expect_used,
     reason = "test code — panics are acceptable failures"
 )]
-//! `prune_system` resets a Ladybug store lbug 0.12-0.14 wrote (SDK-1694 O12).
+//! `prune_system` with the graph on a Ladybug store lbug 0.12-0.14 wrote
+//! (SDK-1694 O12, F5).
 //!
-//! Such a store (storage version 40 without the 0.15+ header marker) is
-//! refused before the engine opens it, so nothing that needs the engines can
-//! wipe it. Prune discards the graph anyway: it removes such a store first,
-//! when no process has it open, and the next warm creates a fresh one. For
-//! an embedded or mobile app this is the only way to reach a file in
-//! app-private storage. A store some process has open keeps lbug's file
-//! lock through a prune.
+//! Earlier builds refused such a store (storage version 40 without the 0.15+
+//! header marker) before the engine opened it, so prune removed it first,
+//! without opening it. The linked engine now opens and upgrades it in place
+//! (SDK-1694 F5), so prune wipes it through the engine like any other store,
+//! and nothing deletes the file behind the engine's back. A store some
+//! process has open keeps lbug's file lock through a prune, and an invalid or
+//! per-dataset prune does not touch the shared store.
 #![cfg(feature = "ladybug")]
 
 use std::path::Path;
@@ -56,64 +57,40 @@ fn handle_under_with(dir: &Path, access_control: bool) -> Arc<HandleState> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn prune_removes_a_refused_legacy_graph_store_and_the_next_warm_starts_fresh() {
+async fn prune_wipes_an_lbug_014_store_through_the_engine() {
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("sys").join("graph");
     std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
+    // The stale-tail store: the one lbug 0.23 failed to open.
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-stale-catalog-tail.lbug"),
         &graph,
     )
     .unwrap();
-    std::fs::write(dir.path().join("sys").join("graph.wal"), b"stale").unwrap();
-
-    let handle = handle_under(dir.path());
-    let err = match handle.services().await {
-        Ok(_) => panic!("the version-40 store must be refused"),
-        Err(e) => e,
-    };
-    assert!(
-        err.detailed_message().contains("refused before opening"),
-        "{}",
-        err.detailed_message()
+    assert_eq!(
+        cognee::cognee_graph::read_store_storage_version(&graph),
+        Some(40)
     );
-    assert!(graph.exists(), "a refused open leaves the store in place");
 
-    // Prune with the graph: the store and its sidecar go, and the engines
-    // then build on a fresh store.
+    // The engines build on it: the store is opened, not refused.
+    let handle = handle_under(dir.path());
+    handle
+        .services()
+        .await
+        .unwrap_or_else(|e| panic!("an lbug 0.14 store opens: {}", e.detailed_message()));
+
     let result = prune_system(&handle, &serde_json::json!({ "pruneGraph": true }))
         .await
-        .expect("prune resets a refused store");
+        .expect("prune wipes the store through the engine");
     assert_eq!(result["graphPruned"], serde_json::json!(true), "{result}");
-    assert!(!dir.path().join("sys").join("graph.wal").exists());
+    assert!(graph.exists(), "wiped through the engine, not deleted");
     handle.close().await;
     assert_eq!(
         cognee::cognee_graph::read_store_storage_version(&graph),
         Some(cognee::cognee_graph::LBUG_STORAGE_VERSION),
-        "the next open created a current store"
+        "upgraded in place"
     );
-
-    // Without the graph in the target, a refused store is left alone.
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
-        &graph,
-    )
-    .unwrap();
-    let handle = handle_under(dir.path());
-    assert!(
-        prune_system(&handle, &serde_json::json!({ "pruneGraph": false }))
-            .await
-            .is_err(),
-        "the engines still cannot be built"
-    );
-    assert_eq!(
-        cognee::cognee_graph::read_store_storage_version(&graph),
-        Some(40),
-        "left alone"
-    );
-    handle.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,7 +105,7 @@ async fn an_invalid_prune_call_deletes_nothing() {
     )
     .unwrap();
 
-    // A closed handle fails its cheap checks before anything is removed.
+    // A closed handle fails its cheap checks before anything is touched.
     let handle = handle_under(dir.path());
     handle.close().await;
     let err = prune_system(&handle, &serde_json::json!({ "pruneGraph": true }))
@@ -207,8 +184,8 @@ async fn prune_on_a_warm_handle_keeps_the_graph_lock() {
 #[tokio::test(flavor = "multi_thread")]
 async fn under_per_dataset_storage_a_graph_only_prune_deletes_nothing() {
     // Per-dataset storage prunes a dataset's graph and vector together and
-    // refuses one without the other; that refused call must not remove the
-    // shared legacy store first.
+    // refuses one without the other; that refused call must not touch the
+    // shared store.
     let dir = tempfile::tempdir().unwrap();
     let graph = dir.path().join("sys").join("graph");
     std::fs::create_dir_all(graph.parent().unwrap()).unwrap();
