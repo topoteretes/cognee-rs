@@ -531,13 +531,14 @@ Which entry points run hard:
   node a ledger row names.
 - An explicit request: `DeleteMode::Hard` passed to `DeleteService` or
   `DatasetManager::delete_data`, the CLI's `delete --mode hard`, and a binding
-  `delete_data` called without `softDelete: true`.
+  `delete_data` called with `softDelete: false`.
 
 Everything else deletes soft, as Python does: `forget`,
 `DatasetManager::empty_dataset` and `DatasetManager::delete_all` (whose
 datasets Python's `empty_dataset` removes with
 `delete_dataset_nodes_and_edges` and no sweep; both were hard before
-SDK-1566), and the deletes `update` runs.
+SDK-1566), a binding `delete_data` without `softDelete` (hard before
+SDK-1566 S3), and the deletes `update` runs.
 
 ## Lower-level pipeline
 

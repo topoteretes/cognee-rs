@@ -172,7 +172,8 @@ impl PyCogneeDatasets {
     /// ``opts`` is an optional dict with boolean keys (both ``snake_case`` and
     /// ``camelCase`` accepted):
     ///
-    /// - ``soft_delete`` / ``softDelete`` — bool (default ``False``)
+    /// - ``soft_delete`` / ``softDelete`` — bool (default ``True``, as Python;
+    ///   ``False`` requests a hard delete with the degree-one orphan sweep)
     /// - ``delete_dataset_if_empty`` / ``deleteDatasetIfEmpty`` — bool (default ``False``)
     ///
     /// Returns a delete result dict.

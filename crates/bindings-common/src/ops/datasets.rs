@@ -171,11 +171,24 @@ pub async fn empty_dataset(
         .map_err(|e| SdkError::Runtime(format!("failed to serialize DeleteResult: {e}")))
 }
 
+/// The [`DeleteMode`] a binding `delete_data` call runs, from its `opts`.
+///
+/// Soft unless `"softDelete"` is explicitly `false`: Python's
+/// `datasets.delete_data` always deletes soft, so an absent (or non-boolean)
+/// `softDelete` runs Soft too (SDK-1566). `"softDelete": false` is an explicit
+/// hard request and runs [`DeleteMode::Hard`], with its degree-one sweep.
+fn delete_mode(opts: &serde_json::Value) -> DeleteMode {
+    match opts.get("softDelete").and_then(|v| v.as_bool()) {
+        Some(false) => DeleteMode::Hard,
+        Some(true) | None => DeleteMode::Soft,
+    }
+}
+
 /// Delete a specific data item from a dataset.
 ///
 /// `dataset_id_str` and `data_id_str` are UUID strings. `opts` is a JSON object
 /// with optional boolean fields (camelCase keys):
-/// - `"softDelete"` (default `false`)
+/// - `"softDelete"` (default `true`; see [`delete_mode`])
 /// - `"deleteDatasetIfEmpty"` (default `false`)
 ///
 /// Returns a `DeleteResult` JSON object.
@@ -189,19 +202,11 @@ pub async fn delete_data(
         .map_err(|e| SdkError::Validation(format!("invalid dataset id UUID: {e}")))?;
     let data_id = Uuid::parse_str(data_id_str)
         .map_err(|e| SdkError::Validation(format!("invalid data id UUID: {e}")))?;
-    let soft_delete = opts
-        .get("softDelete")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let delete_dataset_if_empty = opts
         .get("deleteDatasetIfEmpty")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mode = if soft_delete {
-        DeleteMode::Soft
-    } else {
-        DeleteMode::Hard
-    };
+    let mode = delete_mode(opts);
 
     let svc = state.services().await?;
     let owner_id = state.owner_id().await?;
@@ -243,4 +248,31 @@ pub async fn delete_all_datasets(state: &HandleState) -> Result<serde_json::Valu
 
     serde_json::to_value(&results)
         .map_err(|e| SdkError::Runtime(format!("failed to serialize DeleteResult[]: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn delete_data_mode_defaults_to_soft() {
+        assert!(matches!(delete_mode(&json!({})), DeleteMode::Soft));
+        assert!(matches!(
+            delete_mode(&serde_json::Value::Null),
+            DeleteMode::Soft
+        ));
+        assert!(matches!(
+            delete_mode(&json!({"deleteDatasetIfEmpty": true})),
+            DeleteMode::Soft
+        ));
+        assert!(matches!(
+            delete_mode(&json!({"softDelete": true})),
+            DeleteMode::Soft
+        ));
+        assert!(matches!(
+            delete_mode(&json!({"softDelete": false})),
+            DeleteMode::Hard
+        ));
+    }
 }

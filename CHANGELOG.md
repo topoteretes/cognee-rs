@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   So a resolver built from a broken ontology now fails instead of grounding
   nothing.
 
+- **A binding `delete_data` without `softDelete` deletes soft, as Python does
+  (SDK-1566 S3).** `cognee_bindings_common::ops::datasets::delete_data` (and
+  so Python `datasets.delete_data`, TypeScript `datasets.deleteData`, Java
+  `DeleteDataOptions`, C `cg_sdk_delete_data`) defaulted `softDelete` to
+  `false` and ran `DeleteMode::Hard`; Python's `datasets.delete_data` always
+  deletes soft. What changes for callers:
+  - an absent (or non-boolean) `softDelete` now runs `DeleteMode::Soft`: the
+    data item's own nodes, edges and points still go, but no degree-one
+    sweep runs and the `DeleteResult` reports zero orphan counts;
+  - `softDelete: true` is unchanged (soft);
+  - pass `softDelete: false` (`soft_delete=False` in Python) to keep the
+    previous hard delete with its sweep.
+
 - **`DatasetManager::empty_dataset` and `delete_all` delete soft, as Python
   does (SDK-1566 S2).** They ran `DeleteMode::Hard`, whose degree-one sweep
   went over the whole store after the dataset's own artifacts were gone and
