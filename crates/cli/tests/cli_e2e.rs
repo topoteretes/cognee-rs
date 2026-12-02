@@ -497,6 +497,155 @@ fn cognify_refuses_a_missing_ontology_file() {
         ));
 }
 
+/// A workdir whose SQLite database and data root live under it, for the
+/// offline ontology tests below.
+fn offline_ontology_workdir(config_home: &TempDir) -> TempDir {
+    let workdir = TempDir::new().expect("temp dir should be created");
+    let db_file_path = workdir.path().join("cognee.db");
+    std::fs::File::create(&db_file_path).expect("sqlite database file should be created");
+    config_set(
+        config_home,
+        workdir.path(),
+        "relational_db_url",
+        &format!("\"sqlite://{}\"", db_file_path.display()),
+    );
+    config_set(
+        config_home,
+        workdir.path(),
+        "data_root_directory",
+        &format!("\"{}\"", workdir.path().join("cognee_data").display()),
+    );
+    workdir
+}
+
+/// A command that cannot reach an LLM: the key is a dummy aimed at a closed
+/// local port, and embeddings are mocked. `ontology.mode` is left at its
+/// default (`annotate`) and `ontology.file_path` is `ontology_file_path`.
+fn offline_ontology_cmd(
+    config_home: &TempDir,
+    workdir: &Path,
+    ontology_file_path: &Path,
+) -> Command {
+    let mut cmd = make_cmd_in(config_home, workdir);
+    for var in [
+        "OPENAI_TOKEN",
+        "OPENAI_URL",
+        "EMBEDDING_API_KEY",
+        "LLM_PROVIDER",
+        "MOCK_LLM",
+        "COGNEE_SKIP_PREFLIGHT",
+        "COGNEE_SKIP_CONNECTION_TEST",
+        "ONTOLOGY_RESOLVER",
+        "ONTOLOGY_MODE",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GRAPH_EXTRACTOR", "llm")
+        .env("LLM_API_KEY", "sk-test")
+        .env("LLM_ENDPOINT", "http://127.0.0.1:9/v1")
+        .env("LLM_MAX_RETRIES", "1")
+        .env("LLM_NETWORK_RETRIES", "1")
+        .env("LLM_MIN_RETRY_SECONDS", "0")
+        .env("MOCK_EMBEDDING", "true")
+        .env("ONTOLOGY_FILE_PATH", ontology_file_path);
+    cmd
+}
+
+/// `cognee-cli remember` grounds in the configured ontology
+/// (`ontology.file_path`), as Python's `remember()` does (SDK-1064 O6). An
+/// existing file that does not parse fails the run when the resolver is
+/// built; a remember that built no resolver would not read the file at all.
+/// The resolver is built before any LLM or embedding call, and a regression
+/// fails on the unreachable LLM without leaving the machine.
+#[test]
+fn remember_builds_the_configured_ontology() {
+    let config_home = TempDir::new().expect("temp dir should be created");
+    let workdir = offline_ontology_workdir(&config_home);
+    let broken = workdir.path().join("broken.ttl");
+    std::fs::write(&broken, "not rdf {").expect("write");
+
+    offline_ontology_cmd(&config_home, workdir.path(), &broken)
+        .args(["remember", "Alice knows Bob.", "--dataset-name", "onto_ds"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Ontology initialization failed"));
+}
+
+/// `--ontology-mode strict` reaches the run of every command that cognifies
+/// (SDK-1064 O6). The configured mode is `annotate` and `ONTOLOGY_FILE_PATH`
+/// names a missing file, which loading only warns about, so the ontology is
+/// empty: only the flag can make the run refuse it, with Python's
+/// `EmptyOntologyInStrictModeError` message, before chunking or any LLM call.
+/// A command that dropped the flag would run in annotate mode and fail on the
+/// unreachable LLM instead.
+#[test]
+fn ontology_mode_flag_reaches_every_cognifying_command() {
+    let strict_refusal = cognee::ontology::EMPTY_ONTOLOGY_IN_STRICT_MODE_MESSAGE;
+    let config_home = TempDir::new().expect("temp dir should be created");
+    let workdir = offline_ontology_workdir(&config_home);
+    let missing = workdir.path().join("missing-ontology.owl");
+    let cmd = || offline_ontology_cmd(&config_home, workdir.path(), &missing);
+    let refused_in_strict_mode = |command: &str, mut cmd: Command| {
+        let output = cmd.output().expect("cognee-cli should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stdout.contains(strict_refusal),
+            "`{command} --ontology-mode strict` should refuse the empty ontology\n\
+             stdout: {stdout}\nstderr: {stderr}"
+        );
+    };
+
+    // Data for cognify and update to work on; adding needs no LLM.
+    cmd()
+        .args(["add", "Alice knows Bob.", "--dataset-name", "onto_ds"])
+        .assert()
+        .success();
+    let data_id: String = Connection::open(workdir.path().join("cognee.db"))
+        .expect("open sqlite database")
+        .query_row("SELECT id FROM data", [], |row| row.get(0))
+        .expect("the added data row");
+
+    let mut cognify = cmd();
+    cognify.args(["cognify", "-d", "onto_ds", "--ontology-mode", "strict"]);
+    refused_in_strict_mode("cognify", cognify);
+
+    let mut add_and_cognify = cmd();
+    add_and_cognify.args([
+        "add-and-cognify",
+        "Carol knows Dave.",
+        "-d",
+        "onto_ds",
+        "--ontology-mode",
+        "strict",
+    ]);
+    refused_in_strict_mode("add-and-cognify", add_and_cognify);
+
+    let mut update = cmd();
+    update.args([
+        "update",
+        "Alice knows Eve.",
+        "--data-id",
+        &data_id,
+        "-d",
+        "onto_ds",
+        "--ontology-mode",
+        "strict",
+    ]);
+    refused_in_strict_mode("update", update);
+
+    let mut remember = cmd();
+    remember.args([
+        "remember",
+        "Alice knows Bob.",
+        "--dataset-name",
+        "onto_ds",
+        "--ontology-mode",
+        "strict",
+    ]);
+    refused_in_strict_mode("remember", remember);
+}
+
 #[test]
 fn add_fails_fast_on_invalid_configured_default_user_id() {
     let config_home = TempDir::new().expect("temp dir should be created");

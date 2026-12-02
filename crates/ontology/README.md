@@ -22,6 +22,27 @@ parser, which covers N3 without rules or formulae. JSON-LD documents whose
 `RdfFormat::detect`, `supported_extensions` and `supported_content_types` are the
 upload rules (Python's `detect_rdf_format`).
 
+## Differences from rdflib
+
+Some files rdflib reads do not load here:
+
+- **N3 that uses rules or formulae** (`=`, `=>`, `{ … }`): N3 is read with the
+  Turtle parser.
+- **RDF/XML that is not UTF-8**, e.g. `encoding="ISO-8859-1"`.
+- **TriX given by path** (`.trix`): there is no TriX parser, so it is read as
+  Turtle and fails.
+- **XML that is not RDF/XML**, e.g. Protégé's OWL/XML
+  (`<Ontology xmlns="http://www.w3.org/2002/07/owl#"><Declaration><Class IRI="#Car"/>…`):
+  rdflib reads it as RDF/XML anyway, and one holding only declarations loads as
+  blank-node classes, not as the classes it declares. The RDF/XML parser here
+  rejects it.
+
+A file that does not parse is an error, so a configured ontology in one of these
+forms fails the run (and the startup of a server that builds its ontology at
+startup). An uploaded `.n3` with rules or OWL/XML `.owl` uploads fine, since
+`upload` checks only the extension or content type, and then fails the cognify
+that names its key (`Failed to load ontology: …`).
+
 ## Stored uploads
 
 `OntologyManager` keeps per-user uploads in Python's `OntologyService` layout, so

@@ -1142,6 +1142,43 @@ mod tests {
         Cli::try_parse_from(argv).expect("argv should parse")
     }
 
+    /// `--ontology-mode` parses on every command that cognifies (SDK-1064 O6).
+    #[test]
+    fn ontology_mode_flag_parses_on_every_cognifying_command() {
+        let data_id = "6f1c2f8e-6a59-4a39-9f0e-3c1d6c1b2a10";
+        let mode = |argv: &[&str]| match parse(argv).command {
+            Commands::Cognify(args) => args.ontology_mode.ontology_mode,
+            Commands::AddAndCognify(args) => args.ontology_mode.ontology_mode,
+            Commands::Update(args) => args.ontology_mode.ontology_mode,
+            Commands::Remember(args) => args.ontology_mode.ontology_mode,
+            other => panic!("not a cognifying command: {other:?}"),
+        };
+        let commands: [&[&str]; 4] = [
+            &["cognify"],
+            &["add-and-cognify", "x"],
+            &["update", "x", "--data-id", data_id],
+            &["remember", "x"],
+        ];
+        for command in commands {
+            let mut argv = vec!["cognee-cli"];
+            argv.extend_from_slice(command);
+            assert_eq!(mode(&argv), None, "{command:?} without the flag");
+            argv.extend_from_slice(&["--ontology-mode", "strict"]);
+            assert_eq!(
+                mode(&argv),
+                Some(OntologyModeArg::Strict),
+                "{command:?} --ontology-mode strict"
+            );
+            let last = argv.len() - 1;
+            argv[last] = "annotate";
+            assert_eq!(
+                mode(&argv),
+                Some(OntologyModeArg::Annotate),
+                "{command:?} --ontology-mode annotate"
+            );
+        }
+    }
+
     /// `--no-telemetry` is global: accepted before or after the subcommand.
     #[test]
     fn no_telemetry_flag_is_global() {
