@@ -18,6 +18,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Stored ontologies use Python's layout (SDK-1064 O3).** `OntologyManager`
+  now stores an upload as `<root>/<user_id>/<blake2s-128 hex of the key>.owl`,
+  next to a `metadata.json` that Python's `OntologyService` reads and writes:
+  entries are keyed by ontology key with no `ontology_key` field, and they
+  record `content_type` and `format`. Uploads used to be stored as
+  `<root>/ontologies/<user_id>/<key>.<ext>`. `OntologyManager::new` takes the
+  root the user directories live in, with no `ontologies` subdirectory, so pass
+  the data root to share a root with Python. Files stored in the old layout are
+  not read. What changes for callers:
+  - `upload` and `upload_batch` take an `OntologyUpload { ontology_key,
+    filename, content_type, content, description }`;
+  - keys must match Python's `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` after
+    trimming, on upload, read and delete (`OntologyError::InvalidKey`);
+  - the format comes from the extension (Python's nine), else the content
+    type, else `OntologyError::UnsupportedFormat` with Python's message;
+  - `OntologyMetadata` gains `content_type` and `format`;
+  - `build_resolver` is removed. Build a resolver from
+    `get_files(...)` → `StoredOntology::into_source`, which tries the format
+    recorded at upload first.
+
 - **Ontology files load as Python loads them (SDK-1064 O1).** A file path is
   now parsed in the format rdflib's `guess_format` picks from its extension,
   and an unknown extension is read as Turtle instead of being rejected. A path

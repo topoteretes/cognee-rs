@@ -29,6 +29,14 @@ pub enum OntologyError {
     #[error("Duplicate ontology key: {0}")]
     DuplicateKey(String),
 
+    /// An ontology key (or upload filename) that the key rule rejects.
+    #[error("{0}")]
+    InvalidKey(String),
+
+    /// An upload whose filename and content type name no supported RDF format.
+    #[error("{0}")]
+    UnsupportedFormat(String),
+
     /// I/O error during ontology file operations.
     #[error("IO error: {0}")]
     Io(String),
