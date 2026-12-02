@@ -2034,6 +2034,36 @@ pub(crate) mod tests {
         }
     }
 
+    // `ontology.file_path` may list several files, comma-separated (Python's
+    // `get_ontology_resolver_from_env`); every one of them is loaded.
+    #[tokio::test]
+    #[allow(clippy::expect_used, reason = "test module: fail loudly")]
+    async fn build_ontology_resolver_loads_a_comma_separated_path_list() {
+        let reg = ComponentRegistry::with_builtins();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extra = dir.path().join("vehicle.ttl");
+        std::fs::write(
+            &extra,
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             <http://example.org/Vehicle> a owl:Class .\n",
+        )
+        .expect("write");
+        let list = format!("{} , {}", ontology_fixture(), extra.display());
+
+        let built = reg
+            .build_ontology_resolver(&ontology_ctx("rdflib", &list), None)
+            .await
+            .expect("the path list loads");
+        assert!(knows_person(&built), "the first file is loaded");
+        assert!(
+            built
+                .find_closest_match("Vehicle", "classes")
+                .expect("lookup")
+                .is_some(),
+            "the second file is loaded"
+        );
+    }
+
     // An unknown resolver id with a path is a config error naming the key.
     #[tokio::test]
     async fn build_ontology_resolver_errors_on_an_unknown_resolver() {

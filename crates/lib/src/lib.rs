@@ -189,7 +189,7 @@ pub use cognee_components::{
     EmbeddingConfig, EmbeddingFactory, EmbeddingInputs, GLINER_GRAPH_EXTRACTOR, GraphDbFactory,
     GraphExtractorFactory, LLM_GRAPH_EXTRACTOR, LlmConfig, LlmFactory, LlmInputs,
     OntologyResolverFactory, StorageFactory, VectorDbFactory, is_auto_graph_extractor,
-    keyless_extractor_unavailable,
+    keyless_extractor_unavailable, ontology_file_paths,
 };
 
 /// Convenience re-exports for common usage.

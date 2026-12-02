@@ -716,6 +716,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ontology.file_path` accepts a comma-separated list (SDK-1064 O2).**
+  `ONTOLOGY_FILE_PATH=a.ttl,b.owl` (and the CLI's `--ontology-file`) loads
+  every listed file into one ontology, each entry trimmed, as Python's
+  `get_ontology_resolver_from_env` does. A list used to be read as one path
+  that did not exist, so grounding was silently off. `cognee-cli cognify`,
+  `add-and-cognify` and `update` refuse to start when a listed file is
+  missing (`Ontology file not found: …`, exit code 1, as Python's CLI).
+  `cognee::ontology_file_paths` splits such a list.
+
 - **More ontology formats and Python's format detection (SDK-1064 O1).**
   `cognee-ontology` now reads N3 (with the Turtle parser), TriG and N-Quads
   (default graph only) besides RDF/XML, Turtle, N-Triples and JSON-LD.

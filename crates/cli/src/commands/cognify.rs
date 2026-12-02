@@ -143,7 +143,33 @@ fn report_dataset_outcome(dataset_name: &str, result: &CognifyResult) -> Dataset
     DatasetOutcome::Ran
 }
 
+/// Refuse an `--ontology-file` list naming a file that does not exist,
+/// before any work starts. Python's `cognee-cli cognify` does the same:
+/// `Ontology file not found: <paths>`, exit code 1.
+pub(crate) fn ensure_ontology_files_exist(ontology_file: Option<&str>) -> Result<(), CliError> {
+    let Some(ontology_file) = ontology_file else {
+        return Ok(());
+    };
+    if ontology_file.is_empty() {
+        return Ok(());
+    }
+    let missing: Vec<String> = cognee::ontology_file_paths(ontology_file)
+        .into_iter()
+        .filter(|path| !path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::Runtime(format!(
+            "Ontology file not found: {}",
+            missing.join(", ")
+        )))
+    }
+}
+
 pub fn run(args: CognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> {
+    ensure_ontology_files_exist(args.ontology_file.as_deref())?;
     let settings = cm.settings();
     // `None` all the way down selects the auto-calculation (Python `chunk_size=None`).
     let effective_chunk_size = args.chunk_size.or(settings.chunk_size);

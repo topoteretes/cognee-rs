@@ -77,7 +77,7 @@ pub use traits::{
 // Re-export the default embedding factory so external callers can compose it.
 pub use builtins::database::SeaOrmRelationalFactory;
 pub use builtins::embedding::DefaultEmbeddingFactory;
-pub use builtins::ontology::RdfLibOntologyFactory;
+pub use builtins::ontology::{RdfLibOntologyFactory, ontology_file_paths};
 pub use builtins::session::RelationalSessionFactory;
 pub use builtins::storage::LocalStorageFactory;
 
