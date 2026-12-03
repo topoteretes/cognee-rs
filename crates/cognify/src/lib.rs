@@ -51,7 +51,7 @@ pub mod temporal_hints;
 
 pub use config::{
     ChunkAttachment, ChunkStrategy, CognifyConfig, ConfigError, CustomChunker, ExtractionStrategy,
-    GraphBackendHandle, parse_graph_schema,
+    GraphBackendHandle, OntologyMode, parse_graph_schema,
 };
 pub use dataset_resolver::{DatasetRef, DatasetResolver, cognify_dataset_refs, cognify_datasets};
 pub use dynamic_graph::{

@@ -1429,6 +1429,7 @@ pub(crate) async fn build_extracted_graph(
         user_label_owned.as_deref(),
         task_rank,
         config.endpoint_scope,
+        config.ontology_mode,
         config.cpu_pool.as_ref().map(|pool| Arc::clone(&pool.0)),
     )
     .await
@@ -4526,6 +4527,12 @@ async fn cognify_in_scope(
     config
         .validate()
         .map_err(|e| CognifyError::ConfigError(e.to_string()))?;
+    // Before any chunking or LLM work (Python checks when it builds the
+    // configured resolver, and again before matching).
+    if config.ontology_mode.is_strict() {
+        cognee_ontology::ensure_ontology_usable_in_strict_mode(ontology_resolver.as_ref())
+            .map_err(|e| CognifyError::EmptyOntologyInStrictMode(e.to_string()))?;
+    }
 
     // Auto-calculate chunk size when the caller is using the default value.
     // Matches Python's `get_max_chunk_tokens()` from

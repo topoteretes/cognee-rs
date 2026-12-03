@@ -1691,6 +1691,7 @@ With no file path the no-op resolver is used, whatever the resolver id.
 | `ONTOLOGY_FILE_PATH` | `ontology.file_path` (`ontology_file_path`) | _(empty)_ |
 | `ONTOLOGY_RESOLVER` | `ontology.resolver` (`ontology_resolver`) | `rdflib` |
 | `ONTOLOGY_MATCHING_STRATEGY` | `ontology.matching_strategy` (`ontology_matching_strategy`) | `fuzzy` |
+| `ONTOLOGY_MODE` | `ontology.mode` (`ontology_mode`) | `annotate` |
 
 Only `rdflib` is built in; an unregistered resolver id with a file path set is an
 error. `rdflib` implements only `fuzzy` matching and warns on any other strategy.
@@ -1703,6 +1704,18 @@ Python. The resolver skips a missing file with a warning, so a missing file in
 CLI's `--ontology-file` is checked up front: `cognify`, `add-and-cognify` and
 `update` refuse to start when a file it lists is missing (`Ontology file not
 found: …`, exit code 1, as `cognee-cli cognify` does).
+
+`ontology.mode` is Python's `ONTOLOGY_MODE`. `annotate` (the default) only
+enriches the entities the ontology matches. `strict` also drops every extracted
+entity the ontology does not ground: no class match for its type (or for a class
+named at the end of its name's head noun phrase), and no individual match for
+its name. Its edges are dropped too, and one warning per run reports how many
+nodes and edges went. Chunks are stored and embedded either way, so chunk
+searches still find the dropped entities' text. Strict mode refuses a run, before
+any work, when the ontology loaded no class and no individual (often a mistyped
+`ontology.file_path`); without an ontology it has no effect. An unknown value
+warns and runs as `annotate`. `CognifyConfig::ontology_mode` overrides it for
+one run.
 
 ## File storage
 

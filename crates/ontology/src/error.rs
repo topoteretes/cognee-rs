@@ -37,6 +37,11 @@ pub enum OntologyError {
     #[error("{0}")]
     UnsupportedFormat(String),
 
+    /// Strict mode over an ontology with no classes or individuals
+    /// (Python's `EmptyOntologyInStrictModeError`).
+    #[error("{0}")]
+    EmptyInStrictMode(String),
+
     /// I/O error during ontology file operations.
     #[error("IO error: {0}")]
     Io(String),

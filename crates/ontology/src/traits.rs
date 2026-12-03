@@ -186,4 +186,17 @@ pub trait OntologyResolver: Send + Sync {
         let _ = category;
         Vec::new()
     }
+
+    /// Whether the lookup holds no class and no individual: `Some(true)` for
+    /// an ontology that loaded nothing, `None` when the resolver does not say
+    /// (Python checks only a resolver with a `lookup` dict). Strict mode
+    /// refuses a run over `Some(true)`
+    /// ([`crate::mode::ensure_ontology_usable_in_strict_mode`]).
+    ///
+    /// # Default
+    ///
+    /// `None`: not checked.
+    fn lookup_is_empty(&self) -> Option<bool> {
+        None
+    }
 }

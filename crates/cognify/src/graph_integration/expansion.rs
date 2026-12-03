@@ -15,7 +15,10 @@ use cognee_ontology::term_matching::{
     compact_key_index, find_class_named_in, multiword_match_is_sound,
 };
 use cognee_ontology::traits::{OntologyEdge, OntologySubgraph};
-use cognee_ontology::{AttachedOntologyNode, NodeCategory, OntologyResolver};
+use cognee_ontology::{
+    AttachedOntologyNode, NodeCategory, OntologyMode, OntologyResolver,
+    ensure_ontology_usable_in_strict_mode,
+};
 use cognee_utils::{generate_edge_name, generate_node_name, normalize_identifier};
 use tracing::{debug, warn};
 
@@ -80,6 +83,18 @@ pub struct EdgeResolutionStats {
     /// Edges dropped because an endpoint matched a name shared by two or more
     /// distinct entities, so resolving it would have been a coin flip.
     pub dropped_ambiguous_name: usize,
+    /// Under [`cognee_ontology::OntologyMode::Strict`]: extracted nodes seen
+    /// by the strict filter (unique ids per chunk graph).
+    pub strict_extracted_nodes: usize,
+    /// Of [`Self::strict_extracted_nodes`], those dropped because the
+    /// ontology grounds neither their type nor their name.
+    pub strict_dropped_nodes: usize,
+    /// Extracted edges seen by the strict filter.
+    pub strict_extracted_edges: usize,
+    /// Of [`Self::strict_extracted_edges`], those dropped with a dropped
+    /// endpoint. Not part of [`Self::dropped`], which counts endpoint
+    /// resolution only.
+    pub strict_dropped_edges: usize,
 }
 
 impl EdgeResolutionStats {
@@ -118,6 +133,10 @@ impl EdgeResolutionStats {
         self.dropped_source_missing += other.dropped_source_missing;
         self.dropped_target_missing += other.dropped_target_missing;
         self.dropped_ambiguous_name += other.dropped_ambiguous_name;
+        self.strict_extracted_nodes += other.strict_extracted_nodes;
+        self.strict_dropped_nodes += other.strict_dropped_nodes;
+        self.strict_extracted_edges += other.strict_extracted_edges;
+        self.strict_dropped_edges += other.strict_dropped_edges;
     }
 
     /// Record one endpoint that matched the id registry.
@@ -691,6 +710,10 @@ pub enum EndpointScope {
 /// Timestamp nodes. All of `graphs` is treated as one unit, so an endpoint
 /// may resolve against any earlier chunk of it. The cognify pipeline uses
 /// [`expand_extracted_graphs_by_unit`].
+///
+/// Annotate-only: this and the `expand_with_nodes_and_edges*` wrappers never
+/// apply [`OntologyMode::Strict`]; pass the mode to
+/// [`expand_extracted_graphs_by_unit`] for that.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_extracted_graphs(
     graphs: Vec<(Uuid, KnowledgeGraph)>,
@@ -711,6 +734,7 @@ pub async fn expand_extracted_graphs(
         user_label,
         task_rank,
         endpoint_scope: EndpointScope::Unit,
+        ontology_mode: OntologyMode::Annotate,
     };
     let (mut expansion, unresolved_sample) = expand_unit(graphs, &inputs);
     log_resolution_summary(&expansion.stats, &unresolved_sample);
@@ -738,7 +762,9 @@ pub async fn expand_extracted_graphs(
 /// run.
 ///
 /// `endpoint_scope` says which chunks of a unit an edge endpoint may match;
-/// endpoints never match across units.
+/// endpoints never match across units. `ontology_mode` is the run's
+/// [`OntologyMode`]: under `Strict` the nodes the ontology does not ground are
+/// dropped with their edges before the graph is built.
 ///
 /// The result's `edges` are every edge built, whether or not the graph
 /// already holds it, and `claimed_existing_edges` is empty: look the edges up
@@ -749,7 +775,9 @@ pub async fn expand_extracted_graphs(
 /// # Errors
 ///
 /// [`CoreError::TaskAborted`] when a unit's expansion panicked, or the pool
-/// shut down before it finished.
+/// shut down before it finished; [`CoreError::Runtime`] with Python's
+/// `EmptyOntologyInStrictModeError` message when `ontology_mode` is strict and
+/// the ontology loaded nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_extracted_graphs_by_unit(
     units: Vec<Vec<(Uuid, KnowledgeGraph)>>,
@@ -760,6 +788,7 @@ pub async fn expand_extracted_graphs_by_unit(
     user_label: Option<&str>,
     task_rank: Option<i32>,
     endpoint_scope: EndpointScope,
+    ontology_mode: OntologyMode,
     cpu_pool: Option<Arc<dyn CpuPool>>,
 ) -> Result<Expansion, CoreError> {
     let expander = UnitExpander::new(
@@ -770,6 +799,7 @@ pub async fn expand_extracted_graphs_by_unit(
         user_label,
         task_rank,
         endpoint_scope,
+        ontology_mode,
         cpu_pool,
     );
     let mut merged = ExpansionMerger::default();
@@ -810,6 +840,7 @@ impl UnitExpander {
         user_label: Option<&str>,
         task_rank: Option<i32>,
         endpoint_scope: EndpointScope,
+        ontology_mode: OntologyMode,
         cpu_pool: Option<Arc<dyn CpuPool>>,
     ) -> Self {
         Self {
@@ -821,6 +852,7 @@ impl UnitExpander {
                 user_label: user_label.map(str::to_owned),
                 task_rank,
                 endpoint_scope,
+                ontology_mode,
             }),
             cpu_pool,
         }
@@ -846,6 +878,13 @@ impl UnitExpander {
         mut each: impl FnMut(Expansion, Vec<String>),
     ) -> Result<(), CoreError> {
         use futures::StreamExt;
+
+        // Python's `canonicalize_extracted_graphs` refuses strict mode over an
+        // empty ontology before matching anything.
+        if self.shared.ontology_mode.is_strict() {
+            ensure_ontology_usable_in_strict_mode(self.shared.ontology.resolver.get())
+                .map_err(|error| CoreError::Runtime(error.to_string()))?;
+        }
 
         // Each unit enters the caller's span, so its logs stay under cognify's.
         let span = tracing::Span::current();
@@ -935,6 +974,7 @@ struct UnitInputs<'a> {
     user_label: Option<&'a str>,
     task_rank: Option<i32>,
     endpoint_scope: EndpointScope,
+    ontology_mode: OntologyMode,
 }
 
 /// [`UnitInputs`], owned, for workers that outlive the caller's borrows.
@@ -946,6 +986,7 @@ struct SharedUnitInputs {
     user_label: Option<String>,
     task_rank: Option<i32>,
     endpoint_scope: EndpointScope,
+    ontology_mode: OntologyMode,
 }
 
 impl SharedUnitInputs {
@@ -958,6 +999,7 @@ impl SharedUnitInputs {
             user_label: self.user_label.as_deref(),
             task_rank: self.task_rank,
             endpoint_scope: self.endpoint_scope,
+            ontology_mode: self.ontology_mode,
         }
     }
 }
@@ -1306,6 +1348,52 @@ fn type_nodes_by_named_class(graph: &mut KnowledgeGraph, ontology: &OntologyLook
     }
 }
 
+/// Strict mode (Python's `_canonicalize_extracted_graph(strict=True)`): keep
+/// a node only when the ontology grounds it — a class match for its type
+/// (after [`type_nodes_by_named_class`]) or an individual match for its name —
+/// and drop the others with every edge that names one of them. There is no
+/// domain, range or cardinality reasoning, and relationship names are not
+/// checked. Counts go to `stats`.
+///
+/// `dropped` holds the unit's dropped node ids, keyed the way edge endpoints
+/// resolve under `scope` ([`registry_key`]), so an edge that names a dropped
+/// node in another spelling, or from a later chunk of the unit, goes too and
+/// is counted here rather than as an unresolved endpoint. A node a later chunk
+/// re-declares and the ontology grounds leaves the set again.
+fn drop_ungrounded_nodes(
+    graph: &mut KnowledgeGraph,
+    ontology: &OntologyLookups<'_>,
+    scope: EndpointScope,
+    dropped: &mut HashSet<String>,
+    stats: &mut EdgeResolutionStats,
+) {
+    stats.strict_extracted_nodes += graph.nodes.len();
+    stats.strict_extracted_edges += graph.edges.len();
+
+    let nodes_before = graph.nodes.len();
+    graph.nodes.retain(|node| {
+        let grounded = ontology.matches(&node.node_type, "classes")
+            || ontology.matches(&node.name, "individuals");
+        let key = registry_key(&node.id, scope);
+        if grounded {
+            dropped.remove(&key);
+        } else {
+            dropped.insert(key);
+        }
+        grounded
+    });
+    stats.strict_dropped_nodes += nodes_before - graph.nodes.len();
+    if dropped.is_empty() {
+        return;
+    }
+    let edges_before = graph.edges.len();
+    graph.edges.retain(|edge| {
+        !dropped.contains(&registry_key(&edge.source_node_id, scope))
+            && !dropped.contains(&registry_key(&edge.target_node_id, scope))
+    });
+    stats.strict_dropped_edges += edges_before - graph.edges.len();
+}
+
 /// One unit's expansion, plus a bounded sample of the endpoint references it
 /// could not resolve (for the summary line, logged once by the caller).
 fn expand_unit(
@@ -1320,6 +1408,7 @@ fn expand_unit(
         user_label,
         task_rank,
         endpoint_scope,
+        ontology_mode,
     } = *inputs;
     // Function-local visited set for the pre-stamp pass. The executor's
     // per-run set sees the same DataPoints during its own walk and
@@ -1362,6 +1451,8 @@ fn expand_unit(
     let mut timestamp_order: Vec<Uuid> = Vec::new();
 
     let mut stats = EdgeResolutionStats::default();
+    // Strict mode's dropped node ids, for the whole unit (`drop_ungrounded_nodes`).
+    let mut strict_dropped: HashSet<String> = HashSet::new();
     // A bounded sample of unresolved endpoint references, for the summary line.
     let mut unresolved_sample: Vec<String> = Vec::new();
 
@@ -1420,6 +1511,15 @@ fn expand_unit(
         let mut graph = without_duplicate_node_ids(graph);
         if ontology.is_loaded() {
             type_nodes_by_named_class(&mut graph, ontology);
+            if ontology_mode.is_strict() {
+                drop_ungrounded_nodes(
+                    &mut graph,
+                    ontology,
+                    endpoint_scope,
+                    &mut strict_dropped,
+                    &mut stats,
+                );
+            }
         }
         let entity_ids = entity_ids_by_node_id(&graph, chunk_id);
 
@@ -2069,6 +2169,35 @@ fn expand_unit(
 /// Log, once per expansion, how many edges endpoint resolution dropped and
 /// how many endpoints matched a node from an earlier chunk of their unit.
 fn log_resolution_summary(stats: &EdgeResolutionStats, unresolved_sample: &[String]) {
+    if stats.strict_dropped_nodes > 0 || stats.strict_dropped_edges > 0 {
+        let retained = stats
+            .strict_extracted_nodes
+            .saturating_sub(stats.strict_dropped_nodes);
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "a percentage for a log line; node counts are far below 2^52"
+        )]
+        let retained_pct = if stats.strict_extracted_nodes == 0 {
+            0.0
+        } else {
+            100.0 * retained as f64 / stats.strict_extracted_nodes as f64
+        };
+        // Python's `canonicalize_extracted_graphs` warning, once per run.
+        warn!(
+            dropped_nodes = stats.strict_dropped_nodes,
+            extracted_nodes = stats.strict_extracted_nodes,
+            dropped_edges = stats.strict_dropped_edges,
+            extracted_edges = stats.strict_extracted_edges,
+            "Strict ontology mode dropped {} of {} extracted node(s) ({:.0}% retained) and {} \
+             of {} edge(s). A high drop ratio usually means the ontology does not cover the \
+             corpus's vocabulary.",
+            stats.strict_dropped_nodes,
+            stats.strict_extracted_nodes,
+            retained_pct,
+            stats.strict_dropped_edges,
+            stats.strict_extracted_edges,
+        );
+    }
     if stats.dropped() > 0 {
         // The sample lists unmatched references only; an ambiguous endpoint did
         // match, just not to a single entity, so naming it would not help.
@@ -3135,6 +3264,7 @@ mod tests {
             None,
             None,
             scope,
+            OntologyMode::Annotate,
             pool,
         )
         .await
@@ -5882,6 +6012,244 @@ mod tests {
         assert_eq!(entity_type.name, "enterprisecustomer");
     }
 
+    fn gadget_ontology() -> Arc<dyn OntologyResolver> {
+        let ttl = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                   <http://example.org/Gadget> a owl:Class .\n\
+                   <http://example.org/Widget> a <http://example.org/Gadget> .\n";
+        Arc::new(
+            cognee_ontology::RdfLibOntologyResolver::new(
+                cognee_ontology::OntologyFileInput::Reader(Box::new(std::io::Cursor::new(
+                    ttl.as_bytes().to_vec(),
+                ))),
+            )
+            .expect("test ontology loads"),
+        )
+    }
+
+    /// Python's `_make_graph_with_ungrounded_node`: one node grounded by its
+    /// type, one by its name, one by neither, and an edge to each of the last
+    /// two.
+    fn graph_with_ungrounded_node() -> KnowledgeGraph {
+        let node = |id: &str, name: &str, node_type: &str| Node {
+            id: id.to_string(),
+            name: name.to_string(),
+            node_type: node_type.to_string(),
+            description: String::new(),
+        };
+        let edge = |source: &str, target: &str| Edge {
+            source_node_id: source.to_string(),
+            target_node_id: target.to_string(),
+            relationship_name: "related_to".to_string(),
+            description: None,
+        };
+        KnowledgeGraph {
+            nodes: vec![
+                node("typed-1", "Thing", "Gadget"),
+                node("named-1", "Widget", "Unknown"),
+                node("ghost-1", "Ghost", "Phantom"),
+            ],
+            edges: vec![edge("typed-1", "named-1"), edge("typed-1", "ghost-1")],
+        }
+    }
+
+    async fn expand_in_mode(
+        graph: KnowledgeGraph,
+        resolver: Arc<dyn OntologyResolver>,
+        mode: OntologyMode,
+    ) -> Result<Expansion, CoreError> {
+        expand_extracted_graphs_by_unit(
+            vec![vec![(Uuid::new_v4(), graph)]],
+            Uuid::new_v4(),
+            &HashMap::new(),
+            &HashMap::new(),
+            resolver,
+            None,
+            None,
+            EndpointScope::Unit,
+            mode,
+            None,
+        )
+        .await
+    }
+
+    fn entity_names(expansion: &Expansion) -> Vec<String> {
+        let mut names: Vec<String> = expansion
+            .nodes
+            .iter()
+            .map(|pair| pair.entity.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Python's `test_strict_mode_drops_ungrounded_nodes_and_their_edges`
+    /// (SDK-1064 O5).
+    #[tokio::test]
+    async fn strict_mode_drops_ungrounded_nodes_and_their_edges() {
+        let expansion = expand_in_mode(
+            graph_with_ungrounded_node(),
+            gadget_ontology(),
+            OntologyMode::Strict,
+        )
+        .await
+        .expect("strict run over a loaded ontology");
+
+        let names = entity_names(&expansion);
+        assert!(names.contains(&"thing".to_string()), "{names:?}");
+        assert!(names.contains(&"widget".to_string()), "{names:?}");
+        assert!(!names.contains(&"ghost".to_string()), "{names:?}");
+        let extracted: Vec<&GraphEdgePair> = expansion
+            .edges
+            .iter()
+            .filter(|edge| edge.relationship_name == "related_to")
+            .collect();
+        assert_eq!(extracted.len(), 1, "only the edge between kept nodes stays");
+
+        let stats = expansion.stats;
+        assert_eq!(stats.strict_extracted_nodes, 3);
+        assert_eq!(stats.strict_dropped_nodes, 1);
+        assert_eq!(stats.strict_extracted_edges, 2);
+        assert_eq!(stats.strict_dropped_edges, 1);
+        assert_eq!(stats.dropped(), 0, "no endpoint-resolution drops");
+    }
+
+    /// An edge in a later chunk of the unit that names a dropped node in
+    /// another spelling is dropped too, and counted as a strict drop, not as
+    /// an unresolved endpoint.
+    #[tokio::test]
+    async fn strict_mode_drops_later_edges_to_a_dropped_node() {
+        let node = |id: &str, name: &str, node_type: &str| Node {
+            id: id.to_string(),
+            name: name.to_string(),
+            node_type: node_type.to_string(),
+            description: String::new(),
+        };
+        let first = KnowledgeGraph {
+            nodes: vec![
+                node("Ghost X", "Ghost", "Phantom"),
+                node("w", "Widget", "Gadget"),
+            ],
+            edges: vec![],
+        };
+        let second = KnowledgeGraph {
+            nodes: vec![node("w", "Widget", "Gadget")],
+            edges: vec![Edge {
+                source_node_id: "w".to_string(),
+                target_node_id: "ghost_x".to_string(),
+                relationship_name: "haunted_by".to_string(),
+                description: None,
+            }],
+        };
+        let expansion = expand_extracted_graphs_by_unit(
+            vec![vec![(Uuid::new_v4(), first), (Uuid::new_v4(), second)]],
+            Uuid::new_v4(),
+            &HashMap::new(),
+            &HashMap::new(),
+            gadget_ontology(),
+            None,
+            None,
+            EndpointScope::Unit,
+            OntologyMode::Strict,
+            None,
+        )
+        .await
+        .expect("strict run");
+        assert!(
+            !expansion
+                .edges
+                .iter()
+                .any(|edge| edge.relationship_name == "haunted_by")
+        );
+        assert_eq!(expansion.stats.strict_dropped_nodes, 1);
+        assert_eq!(expansion.stats.strict_dropped_edges, 1);
+        assert_eq!(expansion.stats.dropped(), 0, "not an unresolved endpoint");
+    }
+
+    /// Python's `test_annotate_mode_retains_ungrounded_nodes_and_their_edges`.
+    #[tokio::test]
+    async fn annotate_mode_retains_ungrounded_nodes_and_their_edges() {
+        let expansion = expand_in_mode(
+            graph_with_ungrounded_node(),
+            gadget_ontology(),
+            OntologyMode::Annotate,
+        )
+        .await
+        .expect("annotate run");
+        assert!(entity_names(&expansion).contains(&"ghost".to_string()));
+        assert_eq!(
+            expansion
+                .edges
+                .iter()
+                .filter(|edge| edge.relationship_name == "related_to")
+                .count(),
+            2
+        );
+        assert_eq!(expansion.stats.strict_extracted_nodes, 0);
+    }
+
+    /// Python's `test_strict_mode_with_empty_ontology_lookup_raises`: an
+    /// ontology that loaded nothing refuses the run.
+    #[tokio::test]
+    async fn strict_mode_refuses_an_empty_ontology() {
+        let empty: Arc<dyn OntologyResolver> = Arc::new(
+            cognee_ontology::RdfLibOntologyResolver::new(cognee_ontology::OntologyFileInput::from(
+                "no-such-ontology.owl",
+            ))
+            .expect("a missing file is skipped"),
+        );
+        let error =
+            match expand_in_mode(graph_with_ungrounded_node(), empty, OntologyMode::Strict).await {
+                Ok(_) => panic!("strict over an empty ontology must fail"),
+                Err(error) => error,
+            };
+        assert!(
+            error
+                .to_string()
+                .contains(cognee_ontology::EMPTY_ONTOLOGY_IN_STRICT_MODE_MESSAGE),
+            "{error}"
+        );
+    }
+
+    /// Without an ontology (Python's `ontology_resolver is None`) strict mode
+    /// changes nothing.
+    #[tokio::test]
+    async fn strict_mode_without_an_ontology_keeps_everything() {
+        let expansion = expand_in_mode(
+            graph_with_ungrounded_node(),
+            Arc::new(noop()),
+            OntologyMode::Strict,
+        )
+        .await
+        .expect("no ontology, no refusal");
+        assert_eq!(expansion.nodes.len(), 3);
+        assert_eq!(expansion.edges.len(), 2);
+    }
+
+    /// A name that names a class rescues a node in strict mode too (Python's
+    /// `test_name_based_class_match_does_not_depend_on_chunk_order`, strict).
+    #[tokio::test]
+    async fn strict_mode_keeps_a_node_whose_name_names_a_class() {
+        let graph = KnowledgeGraph {
+            nodes: vec![Node {
+                id: "e0".to_string(),
+                name: "Gadget for kitchens".to_string(),
+                node_type: "Financial Metric".to_string(),
+                description: String::new(),
+            }],
+            edges: vec![],
+        };
+        let expansion = expand_in_mode(graph, gadget_ontology(), OntologyMode::Strict)
+            .await
+            .expect("strict run");
+        let kept = expansion
+            .nodes
+            .iter()
+            .find(|pair| pair.entity.name == "gadget for kitchens")
+            .expect("grounded through the class in its name");
+        assert_eq!(kept.entity_type.as_ref().expect("typed").name, "gadget");
+        assert_eq!(expansion.stats.strict_dropped_nodes, 0);
+    }
+
     #[tokio::test]
     async fn test_expand_ontology_mixed_validated_and_unvalidated() {
         // "Organization" matches the ontology, "Concept" does not
@@ -6287,6 +6655,7 @@ mod tests {
             None,
             None,
             EndpointScope::Unit,
+            OntologyMode::Annotate,
             None,
         );
         let mut run = RunGraph::default();

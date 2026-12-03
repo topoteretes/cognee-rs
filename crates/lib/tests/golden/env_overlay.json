@@ -7643,6 +7643,70 @@
   "ONTOLOGY_MATCHING_STRATEGY=\"{\\\"ssl\\\":true}\"": {
     "ontology.matching_strategy": "{\"ssl\":true}"
   },
+  "ONTOLOGY_MODE=\"  \"": {
+    "ontology.mode": "  "
+  },
+  "ONTOLOGY_MODE=\"\"": {},
+  "ONTOLOGY_MODE=\"-1\"": {
+    "ontology.mode": "-1"
+  },
+  "ONTOLOGY_MODE=\"0\"": {
+    "ontology.mode": "0"
+  },
+  "ONTOLOGY_MODE=\"1\"": {
+    "ontology.mode": "1"
+  },
+  "ONTOLOGY_MODE=\"1.5\"": {
+    "ontology.mode": "1.5"
+  },
+  "ONTOLOGY_MODE=\"42\"": {
+    "ontology.mode": "42"
+  },
+  "ONTOLOGY_MODE=\"5000000000\"": {
+    "ontology.mode": "5000000000"
+  },
+  "ONTOLOGY_MODE=\"70000\"": {
+    "ontology.mode": "70000"
+  },
+  "ONTOLOGY_MODE=\"TRUE\"": {
+    "ontology.mode": "TRUE"
+  },
+  "ONTOLOGY_MODE=\"[1]\"": {
+    "ontology.mode": "[1]"
+  },
+  "ONTOLOGY_MODE=\"abc\"": {
+    "ontology.mode": "abc"
+  },
+  "ONTOLOGY_MODE=\"false\"": {
+    "ontology.mode": "false"
+  },
+  "ONTOLOGY_MODE=\"no\"": {
+    "ontology.mode": "no"
+  },
+  "ONTOLOGY_MODE=\"on\"": {
+    "ontology.mode": "on"
+  },
+  "ONTOLOGY_MODE=\"require\"": {
+    "ontology.mode": "require"
+  },
+  "ONTOLOGY_MODE=\"true\"": {
+    "ontology.mode": "true"
+  },
+  "ONTOLOGY_MODE=\"v\"": {
+    "ontology.mode": "v"
+  },
+  "ONTOLOGY_MODE=\"yes\"": {
+    "ontology.mode": "yes"
+  },
+  "ONTOLOGY_MODE=\"{\\\"a\\\":1}\"": {
+    "ontology.mode": "{\"a\":1}"
+  },
+  "ONTOLOGY_MODE=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {
+    "ontology.mode": "{\"ssl\":\"verify-full\"}"
+  },
+  "ONTOLOGY_MODE=\"{\\\"ssl\\\":true}\"": {
+    "ontology.mode": "{\"ssl\":true}"
+  },
   "ONTOLOGY_RESOLVER=\"  \"": {
     "ontology.resolver": "  "
   },

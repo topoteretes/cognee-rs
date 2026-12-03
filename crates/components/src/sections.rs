@@ -625,6 +625,14 @@ config_section! {
         pub matching_strategy: String = "fuzzy".to_string() => {
             env: ["ONTOLOGY_MATCHING_STRATEGY"], alias: ["ontology_matching_strategy"], secret: false,
         },
+        /// How strictly the ontology is applied: `annotate` (enrich only, the
+        /// default) or `strict` (also drop extracted entities the ontology
+        /// does not ground, with their edges). An unknown value warns and
+        /// falls back to `annotate`. A per-run `CognifyConfig::ontology_mode`
+        /// overrides it.
+        pub mode: String = "annotate".to_string() => {
+            env: ["ONTOLOGY_MODE"], alias: ["ontology_mode"], secret: false,
+        },
     }
 }
 

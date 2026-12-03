@@ -172,6 +172,10 @@ impl OntologyResolver for RdfLibOntologyResolver {
         self.graph.is_some()
     }
 
+    fn lookup_is_empty(&self) -> Option<bool> {
+        Some(self.lookup.classes.is_empty() && self.lookup.individuals.is_empty())
+    }
+
     fn lookup_keys(&self, category: &str) -> Vec<String> {
         category
             .parse::<NodeCategory>()

@@ -919,6 +919,7 @@ fn unit_expander(
         user_label.as_deref(),
         (stamp.extract_rank > 0).then_some(stamp.extract_rank),
         config.endpoint_scope,
+        config.ontology_mode,
         config.cpu_pool.as_ref().map(|pool| Arc::clone(&pool.0)),
     )
 }

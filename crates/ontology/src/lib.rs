@@ -76,6 +76,7 @@ pub mod error;
 pub mod loader;
 pub mod manager;
 pub mod matching;
+pub mod mode;
 pub mod models;
 pub mod noop;
 pub mod rdflib;
@@ -89,6 +90,9 @@ pub use manager::{
     unsupported_ontology_format_message, validate_ontology_key,
 };
 pub use matching::{FuzzyMatchingStrategy, MatchingStrategy};
+pub use mode::{
+    EMPTY_ONTOLOGY_IN_STRICT_MODE_MESSAGE, OntologyMode, ensure_ontology_usable_in_strict_mode,
+};
 pub use models::{
     AttachedOntologyNode, NodeCategory, OntologyLookup, OntologyTerm, OntologyTerms, uri_to_key,
 };
