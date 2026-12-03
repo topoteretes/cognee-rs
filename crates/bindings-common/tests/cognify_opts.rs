@@ -103,6 +103,49 @@ fn graph_schema_and_chunk_attachment_reach_the_config() {
     assert_eq!(cfg.graph_schema, Some(schema()));
 }
 
+/// Python's per-call `ontology_config["ontology_mode"]` (SDK-1064 O6): it
+/// overrides `ontology.mode` for one call; an unknown value runs as annotate,
+/// as Python's `normalize_ontology_mode`; a non-string is refused.
+#[test]
+fn ontology_mode_overrides_the_setting_for_one_call() {
+    use cognee::cognify::OntologyMode;
+    assert_eq!(
+        apply(json!({})).expect("config").ontology_mode,
+        OntologyMode::Annotate
+    );
+    assert_eq!(
+        apply(json!({ "ontologyMode": "strict" }))
+            .expect("config")
+            .ontology_mode,
+        OntologyMode::Strict
+    );
+    assert_eq!(
+        apply(json!({ "ontologyMode": "Strickt" }))
+            .expect("config")
+            .ontology_mode,
+        OntologyMode::Annotate
+    );
+    let strict = CognifyConfig::default().with_ontology_mode(OntologyMode::Strict);
+    assert_eq!(
+        apply_cognify_opts(strict.clone(), &json!({ "ontologyMode": "annotate" }))
+            .expect("config")
+            .ontology_mode,
+        OntologyMode::Annotate
+    );
+    assert_eq!(
+        apply_cognify_opts(strict, &json!({ "ontologyMode": null }))
+            .expect("config")
+            .ontology_mode,
+        OntologyMode::Strict,
+        "null keeps the setting"
+    );
+    assert!(matches!(
+        apply(json!({ "ontologyMode": true })),
+        Err(SdkError::Validation(_))
+    ));
+    assert!(unknown_cognify_opts(&json!({ "ontologyMode": "strict" })).is_empty());
+}
+
 /// Python's `cognify(early_chunk_indexing=...)`, for one call: it overrides
 /// the `cognify.early_chunk_indexing` setting either way, and an absent or
 /// null value keeps it.

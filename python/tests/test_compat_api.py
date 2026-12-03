@@ -129,6 +129,25 @@ def test_coerce_str_to_text():
     assert result == [{"type": "text", "text": "Hello world"}]
 
 
+def test_cognify_opts_maps_upstream_ontology_mode():
+    """Upstream's ``config["ontology_config"]["ontology_mode"]`` becomes the
+    native ``ontology_mode`` option; other ``config`` content is kept so the
+    native side warns about it (SDK-1064 O6)."""
+    from cognee_py.compat import _cognify_opts
+
+    assert _cognify_opts({"config": {"ontology_config": {"ontology_mode": "strict"}}}) == {
+        "ontology_mode": "strict"
+    }
+    assert _cognify_opts(
+        {"config": {"ontology_config": {"ontology_mode": "strict", "ontology_resolver": 1}}}
+    ) == {"ontology_mode": "strict", "config": {"ontology_config": {"ontology_resolver": 1}}}
+    # An explicit native option wins.
+    assert _cognify_opts(
+        {"ontology_mode": "annotate", "config": {"ontology_config": {"ontology_mode": "strict"}}}
+    ) == {"ontology_mode": "annotate"}
+    assert _cognify_opts({}) is None
+
+
 def test_coerce_url_string():
     """URL strings must be coerced to {type: url} descriptors."""
     from cognee_py.compat import _coerce_inputs

@@ -70,6 +70,17 @@ pub(crate) fn apply_chunker_arg(
 /// [`cognee::cognify::graph_schema_from_spec_value`] (clap rejects both flags
 /// together). The schema is compiled by `CognifyConfig::validate`, which also
 /// rejects `--chunk-attachment` without `--graph-schema`.
+/// `cfg` with `--ontology-mode`, when given, overriding `ontology.mode`.
+pub(crate) fn apply_ontology_mode_arg(
+    cfg: cognee::cognify::CognifyConfig,
+    args: &crate::cli::OntologyModeArgs,
+) -> cognee::cognify::CognifyConfig {
+    match args.ontology_mode {
+        Some(mode) => cfg.with_ontology_mode(mode.into()),
+        None => cfg,
+    }
+}
+
 pub(crate) fn apply_graph_schema_args(
     mut cfg: cognee::cognify::CognifyConfig,
     args: &crate::cli::GraphSchemaArgs,

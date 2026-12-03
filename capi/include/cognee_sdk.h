@@ -438,6 +438,9 @@ void cg_sdk_add(const CgSdk*        sdk,
  *   "earlyChunkIndexing" — boolean: index chunks before entity extraction
  *                      (Python's early_chunk_indexing); overrides the
  *                      cognify.early_chunk_indexing setting for this call.
+ *   "ontologyMode"   — "annotate" or "strict" (Python's per-call
+ *                      ontology_mode); overrides the ontology.mode setting
+ *                      for this call. An unknown value runs as "annotate".
  *
  * A wrongly-typed or invalid value, or an invalid combination, fails with
  * CG_ERR_SDK_VALIDATION before the dataset is looked up; an unknown key is

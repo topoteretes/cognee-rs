@@ -462,6 +462,24 @@ fn delete_rejects_missing_scope() {
 }
 
 #[test]
+fn ontology_mode_flag_is_offered_and_validated() {
+    // `--ontology-mode` (SDK-1064 O6) on every command that cognifies.
+    let config_home = TempDir::new().expect("temp dir should be created");
+    for command in ["cognify", "add-and-cognify", "remember", "update"] {
+        make_cmd(&config_home)
+            .args([command, "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--ontology-mode"));
+    }
+    make_cmd(&config_home)
+        .args(["cognify", "--ontology-mode", "strickt"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("annotate").and(predicate::str::contains("strict")));
+}
+
+#[test]
 fn cognify_refuses_a_missing_ontology_file() {
     // Python's `cognee-cli cognify --ontology-file a,b` checks every entry
     // before any work and names the missing ones; exit code 1.

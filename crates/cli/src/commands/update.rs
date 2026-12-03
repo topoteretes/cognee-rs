@@ -36,7 +36,8 @@ pub fn run(args: UpdateArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
 
     crate::teardown::run_command(Arc::clone(&cm), async {
         // `graph_extraction.backend`, resolved before any side effect.
-        let mut cognify_config = cm.settings().cognify_config();
+        let mut cognify_config =
+            super::apply_ontology_mode_arg(cm.settings().cognify_config(), &args.ontology_mode);
         if let Some(backend) = cm
             .graph_extractor(
                 args.extractor.as_deref(),
