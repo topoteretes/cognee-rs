@@ -84,10 +84,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::Utc;
 use cognee_database::provenance_ids::{provenance_edge_id, provenance_node_id, triplet_slug};
 use cognee_database::{GraphEdge as LedgerEdge, GraphNode as LedgerNode, ProvenanceDb};
-use cognee_graph::{EdgeData, EdgeKey, GraphDBTrait, GraphNode, NodeData};
+use cognee_graph::{
+    EdgeData, EdgeKey, GraphDBTrait, GraphNode, NodeData, edge_updated_at_now,
+    ensure_default_edge_property_map,
+};
 use cognee_models::DataPoint;
 use cognee_utils::generate_node_id;
-use cognee_utils::id_generation::generate_edge_object_id;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -267,23 +269,15 @@ fn structural_edge(
         label(source, &source_text),
         label(target, &target_text)
     );
-    let properties: HashMap<Cow<'static, str>, Value> = HashMap::from([
-        (Cow::Borrowed("source_node_id"), json!(source_text)),
-        (Cow::Borrowed("target_node_id"), json!(target_text)),
-        (Cow::Borrowed("relationship_name"), json!(relationship_name)),
-        (
-            Cow::Borrowed("updated_at"),
-            json!(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
-        ),
-        (
-            Cow::Borrowed("edge_object_id"),
-            json!(
-                generate_edge_object_id(&source_text, &target_text, relationship_name).to_string()
-            ),
-        ),
-        (Cow::Borrowed("feedback_weight"), json!(0.5)),
-        (Cow::Borrowed("edge_text"), json!(edge_text)),
-    ]);
+    let mut properties: HashMap<Cow<'static, str>, Value> =
+        HashMap::from([(Cow::Borrowed("edge_text"), json!(edge_text))]);
+    ensure_default_edge_property_map(
+        &source_text,
+        &target_text,
+        relationship_name,
+        &mut properties,
+        &edge_updated_at_now(),
+    );
     (
         source_text,
         target_text,
@@ -1499,6 +1493,7 @@ async fn write_edges_sweep_and_stamp(
 )]
 mod tests {
     use cognee_graph::MockGraphDB;
+    use cognee_utils::id_generation::generate_edge_object_id;
 
     use super::*;
 
@@ -1545,6 +1540,8 @@ mod tests {
         assert_eq!(relationship, "part_of");
         assert_eq!(properties["edge_text"], json!("OrderID part of acme/shop."));
         assert_eq!(properties["feedback_weight"], json!(0.5));
+        // Python's `Edge.to_properties` keeps `relationship_type`.
+        assert_eq!(properties["relationship_type"], json!("part_of"));
         assert_eq!(
             properties["edge_object_id"],
             json!(

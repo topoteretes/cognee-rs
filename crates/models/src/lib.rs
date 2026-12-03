@@ -11,7 +11,6 @@ mod dataset;
 pub mod dataset_scope;
 mod document;
 mod document_chunk;
-mod edge_metadata;
 mod edge_type;
 mod embedding;
 mod entity;
@@ -40,7 +39,6 @@ pub use document::{
     Document, FALLBACK_DOC_TYPE, classify_documents, doc_type_for_extension, is_legacy_binary_row,
 };
 pub use document_chunk::{DLT_ROW_TYPE, DocumentChunk};
-pub use edge_metadata::EdgeMetadata;
 pub use edge_type::EdgeType;
 pub use embedding::Embedding;
 pub use entity::Entity;

@@ -104,13 +104,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use chrono::Utc;
 use cognee_database::{GraphEdge, GraphNode, RelationalDb};
 use cognee_embedding::engine::EmbeddingEngine;
 use cognee_graph::{EdgeData, GraphDBTrait, GraphDBTraitExt};
 use cognee_models::{Document, DocumentChunk, EdgeType, Embedding, EntityType};
 use cognee_vector::VectorDB;
-use serde_json::json;
 use std::borrow::Cow;
 use tracing::info;
 use uuid::Uuid;
@@ -584,7 +582,6 @@ pub(crate) async fn persist_group(
     let mut dynamic_nodes: BTreeMap<Uuid, &DynamicDataPoint> = BTreeMap::new();
     let mut seen_relationships = HashSet::new();
     let mut dynamic_edges: Vec<EdgeData> = Vec::new();
-    let now = Utc::now().to_rfc3339();
     for stored in &stored_dynamic {
         for node in &stored.nodes {
             dynamic_nodes.entry(node.base.id).or_insert(node);
@@ -595,7 +592,7 @@ pub(crate) async fn persist_group(
                     relationship.source.to_string(),
                     relationship.target.to_string(),
                     relationship.field_name.clone(),
-                    HashMap::from([(Cow::from("updated_at"), json!(now))]),
+                    HashMap::new(),
                 ));
             }
         }
@@ -609,6 +606,18 @@ pub(crate) async fn persist_group(
         &group,
         &dynamic_nodes,
     );
+    // Every edge this group writes gets Python's default property set
+    // (`_create_edge_properties` + `ensure_default_edge_properties`) from one
+    // stamp with one `updated_at`, before the ledger rows copy the
+    // properties into their `attributes`: the structural and custom edges
+    // here, the semantic ones as they are converted
+    // (`crate::tasks::semantic_edge_data`). The web-page and DLT edges are
+    // not stamped: Python writes its DLT edges straight to the graph
+    // (`graph_engine.add_edges`, no defaults), and the web-page edges have
+    // no Python counterpart.
+    let edge_updated_at = cognee_graph::edge_updated_at_now();
+    cognee_graph::ensure_default_edge_properties(&mut structural_edges, &edge_updated_at);
+    cognee_graph::ensure_default_edge_properties(&mut dynamic_edges, &edge_updated_at);
 
     // ── 1. Ledger: every row before any artifact (I1) ───────────────────────
     let (nodes, edges) = crate::tasks::extraction_ownership_rows(
@@ -620,6 +629,7 @@ pub(crate) async fn persist_group(
         group.timestamps,
         group.producers,
         context.run_chunk_documents,
+        &edge_updated_at,
     );
     if let Some(versions) = versions.as_mut() {
         let entity_ids: HashSet<Uuid> = group.entities.iter().map(|p| p.entity.base.id).collect();
@@ -677,6 +687,7 @@ pub(crate) async fn persist_group(
         group.producers,
         context.run_chunk_documents,
         &first_written_types,
+        &edge_updated_at,
     );
     edges.retain(|row| row.data_id.is_nil() || !custom_rows.contains(&row.id));
     let (node_rows, edge_rows) = write_ledger(context.db, &mut tracker, nodes, edges).await?;
@@ -806,7 +817,7 @@ pub(crate) async fn persist_group(
     }
 
     // ── 3. Graph edges, now that every endpoint exists ──────────────────────
-    write_semantic_edges(graph_db, &mut tracker, group.edges).await?;
+    write_semantic_edges(graph_db, &mut tracker, group.edges, &edge_updated_at).await?;
     write_missing_edges(graph_db, &mut tracker, web_edges).await?;
     write_edges(graph_db, &mut tracker, &dynamic_edges).await?;
     // The structural edges `get_graph_from_model` discovered above.
@@ -851,8 +862,12 @@ pub(crate) async fn persist_group(
         .edges
         .iter()
         .map(|edge| {
-            let data = semantic_edge_data(edge);
-            (edge_key(&data), crate::tasks::edge_retrieval_text(edge))
+            let key = edge_key_of(
+                &edge.source_entity_id.to_string(),
+                &edge.target_entity_id.to_string(),
+                &edge.relationship_name,
+            );
+            (key, crate::tasks::edge_retrieval_text(edge))
         })
         .collect();
     let class_texts = |edges: &[EdgeData]| -> Vec<(Uuid, String)> {
@@ -994,6 +1009,7 @@ pub(crate) async fn persist_extraction(
 ) -> Result<(), CognifyError> {
     let earlier = Written::default();
     let mut tracker = Tracker::new(&earlier);
+    let edge_updated_at = cognee_graph::edge_updated_at_now();
     let (mut nodes, edges) = crate::tasks::extraction_ownership_rows(
         ledger,
         &graph.chunks,
@@ -1003,6 +1019,7 @@ pub(crate) async fn persist_extraction(
         &graph.timestamps,
         &graph.producers,
         None,
+        &edge_updated_at,
     );
     // The same EntityType rows `persist_group` writes (through
     // `provenance_rows`), in the same transaction as the rest.
@@ -1051,7 +1068,7 @@ pub(crate) async fn persist_extraction(
     if written > 0 {
         info!("Stored {written} entity types as graph nodes");
     }
-    write_semantic_edges(graph_db, &mut tracker, &graph.edges).await
+    write_semantic_edges(graph_db, &mut tracker, &graph.edges, &edge_updated_at).await
 }
 
 /// The web-page part of the layer on its own, for
@@ -1149,8 +1166,12 @@ async fn write_semantic_edges(
     graph_db: &dyn GraphDBTrait,
     tracker: &mut Tracker<'_>,
     edges: &[GraphEdgePair],
+    edge_updated_at: &str,
 ) -> Result<(), CognifyError> {
-    let edge_data: Vec<EdgeData> = edges.iter().map(semantic_edge_data).collect();
+    let edge_data: Vec<EdgeData> = edges
+        .iter()
+        .map(|edge| crate::tasks::semantic_edge_data(edge, edge_updated_at))
+        .collect();
     let written = write_edges(graph_db, tracker, &edge_data).await?;
     if written > 0 {
         info!("Upserted {written} extracted graph edges (LLM and ontology)");
@@ -1306,21 +1327,6 @@ async fn write_edges(
         .map_err(CognifyError::from)?;
     tracker.now.graph_edges.extend(fresh.iter().map(edge_key));
     Ok(fresh.len())
-}
-
-/// A semantic edge as the graph stores it: its string properties as JSON.
-fn semantic_edge_data(edge_pair: &GraphEdgePair) -> EdgeData {
-    let properties = edge_pair
-        .properties
-        .iter()
-        .map(|(k, v)| (Cow::Owned(k.clone()), serde_json::Value::String(v.clone())))
-        .collect();
-    (
-        edge_pair.source_entity_id.to_string(),
-        edge_pair.target_entity_id.to_string(),
-        edge_pair.relationship_name.clone(),
-        properties,
-    )
 }
 
 /// Every distinct EntityType of `entities`, first seen first.
@@ -1589,6 +1595,7 @@ pub(crate) mod tests {
     //! it as one group — and writes every node, edge and vector point once.
 
     use super::*;
+    use serde_json::json;
     use std::collections::BTreeSet;
 
     use async_trait::async_trait;

@@ -2058,13 +2058,17 @@ fn expand_unit(
             producers.record_edge(edge_key.clone(), chunk_id);
 
             if let indexmap::map::Entry::Vacant(e) = edge_map.entry(edge_key) {
-                // Mirror Python's `_process_graph_edges` edge property map
-                // (expand_with_nodes_and_edges.py:296-309): persist
-                // relationship_name / source_node_id / target_node_id /
-                // ontology_valid / edge_text. `edge_text` is the trimmed
-                // `Edge.description` (Python `_strip_nonblank_text`), feeding
-                // EdgeType + Triplet embeddings; empty string when absent/blank
-                // so downstream readers fall back to relationship_name.
+                // Python's `_add_extracted_edges` builds
+                // `Edge(relationship_type=name, edge_text=...)`; the rest of
+                // the stored property set (`source_node_id`,
+                // `target_node_id`, `updated_at`, `edge_object_id`,
+                // `feedback_weight`, ...) is stamped by the persistence layer
+                // on every edge it writes
+                // (`cognee_graph::ensure_default_edge_properties`).
+                // `edge_text` is the trimmed `Edge.description` (Python
+                // `_strip_nonblank_text`), feeding EdgeType + Triplet
+                // embeddings; empty string when absent/blank so the default
+                // `edge_text` stamp fills it.
                 let edge_text = edge
                     .description
                     .as_deref()
@@ -2076,10 +2080,10 @@ fn expand_unit(
                 let relationship_name = e.key().2.clone();
                 let mut edge_pair =
                     GraphEdgePair::new(source_entity_id, target_entity_id, &relationship_name);
-                edge_pair.add_property("relationship_name", relationship_name);
+                edge_pair.add_property("relationship_name", &relationship_name);
                 edge_pair.add_property("source_node_id", source_entity_id.to_string());
                 edge_pair.add_property("target_node_id", target_entity_id.to_string());
-                edge_pair.add_property("ontology_valid", "false");
+                edge_pair.add_property("relationship_type", relationship_name);
                 edge_pair.add_property("edge_text", edge_text);
 
                 e.insert(edge_pair);
@@ -2477,11 +2481,15 @@ fn process_ontology_edges(
             continue;
         }
 
+        // Python's `_add_ontology_edges`: `Edge(relationship_type=name)`.
+        // Marked as an ontology edge for its ledger row only; the graph copy
+        // carries no `ontology_valid` (see `GraphEdgePair::ontology`).
         let mut edge = GraphEdgePair::new(source_id, target_id, &rel_name);
-        edge.add_property("ontology_valid", "true");
+        edge.ontology = true;
         edge.add_property("relationship_name", &rel_name);
         edge.add_property("source_node_id", source_id.to_string());
         edge.add_property("target_node_id", target_id.to_string());
+        edge.add_property("relationship_type", &rel_name);
 
         ontology_edge_keys.insert(edge_key);
         ontology_edges_out.push(edge);
@@ -5593,9 +5601,14 @@ mod tests {
         assert_eq!(edge0.source_entity_id, car_id);
         assert_eq!(edge0.target_entity_id, vehicle_id);
         assert_eq!(edge0.relationship_name, "is_a");
+        assert!(edge0.ontology, "marked as an ontology edge");
+        assert!(
+            !edge0.properties.contains_key("ontology_valid"),
+            "the marker is not a graph property"
+        );
         assert_eq!(
-            edge0.properties.get("ontology_valid"),
-            Some(&"true".to_string())
+            edge0.properties.get("relationship_type"),
+            Some(&"is_a".to_string())
         );
         assert_eq!(
             edge0.properties.get("source_node_id"),
@@ -5742,11 +5755,9 @@ mod tests {
         assert_eq!(is_a.source_entity_id, EntityType::id_for("organisation"));
         assert_eq!(is_a.target_entity_id, EntityType::id_for("legalentity"));
 
-        // Should be marked as ontology-derived
-        assert_eq!(
-            is_a.properties.get("ontology_valid"),
-            Some(&"true".to_string())
-        );
+        // Marked as ontology-derived, for its ledger row only
+        assert!(is_a.ontology);
+        assert!(!is_a.properties.contains_key("ontology_valid"));
     }
 
     #[tokio::test]
