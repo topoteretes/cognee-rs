@@ -1072,11 +1072,17 @@ fn from_identity_marker(
             _ => None,
         }
     }
-    match schema.get(FROM_IDENTITY_KEYWORD).or_else(|| find(schema)) {
-        None => Ok(FromIdentityMarker::Flag(false)),
+    match schema.get(FROM_IDENTITY_KEYWORD) {
         Some(Value::Bool(marked)) => Ok(FromIdentityMarker::Flag(*marked)),
         // Python names the class; anything else names no class there.
         Some(named) => named_model(named, names).map(FromIdentityMarker::Class),
+        // Python reads the class name only on the property itself and
+        // ignores the keyword deeper in it, so a nested class name leaves a
+        // plain reference; only Rust's boolean is honoured there.
+        None => Ok(FromIdentityMarker::Flag(matches!(
+            find(schema),
+            Some(Value::Bool(true))
+        ))),
     }
 }
 
@@ -6556,6 +6562,46 @@ mod from_identity_tests {
             reference_error(two),
             "Role on role needs exactly one identity_fields entry, got ['name', 'level']"
         );
+    }
+
+    /// Python (`_restore_typed_fields`) reads a class-name marker only on
+    /// the property itself: on a `$ref` property it is a reference (narrowed
+    /// to the identity string), and one nested inside the property is
+    /// ignored, leaving a plain nested object. Checked against Python
+    /// origin/dev 1a4862999 `resolve_graph_model` + `datapoint_model_to_basemodel`.
+    #[test]
+    fn a_class_name_marker_counts_only_on_the_property_itself() {
+        let on_ref = team_schema_with(
+            role(),
+            json!({"$ref": "#/$defs/Role", FROM_IDENTITY_KEYWORD: "Role"}),
+        );
+        let compiled = DynamicGraphSchema::compile(&on_ref).unwrap();
+        assert_eq!(
+            compiled.llm_schema()["$defs"]["Person"]["properties"]["role"],
+            json!({"type": "string", "description": "The name of a Role already in the graph"})
+        );
+
+        let nested = team_schema_with(
+            role(),
+            json!({
+                "anyOf": [{"$ref": "#/$defs/Role", FROM_IDENTITY_KEYWORD: "Role"}, {"type": "null"}],
+                "default": null
+            }),
+        );
+        let compiled = DynamicGraphSchema::compile(&nested).unwrap();
+        assert_eq!(
+            compiled.llm_schema()["$defs"]["Person"]["properties"]["role"],
+            json!({"anyOf": [{"$ref": "#/$defs/Role"}, {"type": "null"}], "default": null})
+        );
+        // A nested name is ignored, even one naming no class.
+        let ghost = team_schema_with(
+            role(),
+            json!({
+                "anyOf": [{"$ref": "#/$defs/Role", FROM_IDENTITY_KEYWORD: "Ghost"}, {"type": "null"}],
+                "default": null
+            }),
+        );
+        assert!(DynamicGraphSchema::compile(&ghost).is_ok());
     }
 }
 

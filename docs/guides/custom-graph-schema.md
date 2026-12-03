@@ -348,7 +348,9 @@ schema is compiled, so a violation fails before any LLM call (as
   so the target can be built from the identity string alone.
 - **Marker value:** a class name, `true` or `false`. A boolean may sit on the
   field or inside it, such as on the `anyOf` variant, as Python finds a marker
-  at any depth. The keyword is removed from the schema sent to the LLM in
+  at any depth. A class name counts only on the property itself, as Python
+  reads it there: one nested deeper is ignored and the field stays a plain
+  reference to a nested object. The keyword is removed from the schema sent to the LLM in
   every case, `false` included, so a strict structured-output request never
   sees it.
 
