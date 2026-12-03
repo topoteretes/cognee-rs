@@ -172,6 +172,19 @@ impl OntologyResolver for RdfLibOntologyResolver {
         self.graph.is_some()
     }
 
+    fn lookup_keys(&self, category: &str) -> Vec<String> {
+        category
+            .parse::<NodeCategory>()
+            .map(|category| {
+                self.lookup
+                    .get_candidates(category)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn terms(&self) -> OntologyResult<OntologyTerms> {
         // Deliberately uncached: `collect_terms` is index-driven, this is called
         // once per pipeline run, and a cache field would cost every resolver —

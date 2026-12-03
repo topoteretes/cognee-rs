@@ -79,6 +79,7 @@ pub mod matching;
 pub mod models;
 pub mod noop;
 pub mod rdflib;
+pub mod term_matching;
 pub mod traits;
 
 pub use error::{OntologyError, OntologyResult};

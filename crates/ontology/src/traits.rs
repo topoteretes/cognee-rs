@@ -172,4 +172,18 @@ pub trait OntologyResolver: Send + Sync {
     fn terms(&self) -> OntologyResult<OntologyTerms> {
         Ok(OntologyTerms::default())
     }
+
+    /// The lookup keys of one category (`"classes"` or `"individuals"`): the
+    /// normalized names the resolver matches against, Python's
+    /// `resolver.lookup[category]`. Grounding builds a
+    /// [`crate::term_matching::compact_key_index`] of the classes from them.
+    ///
+    /// # Default
+    ///
+    /// Empty, as Python treats a custom resolver without a `lookup` dict: the
+    /// name-contains-a-class rule then finds nothing.
+    fn lookup_keys(&self, category: &str) -> Vec<String> {
+        let _ = category;
+        Vec::new()
+    }
 }

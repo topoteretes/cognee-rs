@@ -4,13 +4,16 @@
 //! Converts LLM-layer KnowledgeGraph objects to storage-layer Entity/EntityType pairs.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use indexmap::IndexMap;
 use uuid::Uuid;
 
 use cognee_core::{CoreError, CpuPool, CpuPoolExt, HasDataPoint, ProvenanceContext, stamp_tree};
 use cognee_models::{Entity, EntityType, Timestamp};
+use cognee_ontology::term_matching::{
+    compact_key_index, find_class_named_in, multiword_match_is_sound,
+};
 use cognee_ontology::traits::{OntologyEdge, OntologySubgraph};
 use cognee_ontology::{AttachedOntologyNode, NodeCategory, OntologyResolver};
 use cognee_utils::{generate_edge_name, generate_node_name, normalize_identifier};
@@ -994,6 +997,9 @@ struct OntologyLookups<'a> {
     /// that one lookup instead of repeating it; different names do not wait
     /// for each other.
     cache: Mutex<HashMap<(String, &'static str), SubgraphSlot>>,
+    /// The classes' compact-key index (Python's `compact_key_index(resolver,
+    /// "classes")`), built on first use.
+    class_index: OnceLock<HashMap<String, String>>,
 }
 
 /// One (name, category) entry of the ontology cache: empty until a lookup
@@ -1010,7 +1016,21 @@ impl<'a> OntologyLookups<'a> {
             loaded: resolver.get().is_loaded(),
             resolver,
             cache: Mutex::new(HashMap::new()),
+            class_index: OnceLock::new(),
         }
+    }
+
+    /// The classes' compact-key index, for [`find_class_named_in`].
+    fn class_index(&self) -> &HashMap<String, String> {
+        self.class_index
+            .get_or_init(|| compact_key_index(self.resolver.get().lookup_keys("classes")))
+    }
+
+    /// Whether `name` matches an ontology entry of `category` (a sound match;
+    /// a failed lookup counts as none — it was logged where it failed).
+    fn matches(&self, name: &str, category: &'static str) -> bool {
+        self.get_subgraph(name, category)
+            .is_ok_and(|subgraph| subgraph.2.is_some())
     }
 
     fn is_loaded(&self) -> bool {
@@ -1040,12 +1060,26 @@ impl<'a> OntologyLookups<'a> {
         if let Some(subgraph) = answer.as_ref() {
             return Ok(Arc::clone(subgraph));
         }
-        let subgraph = Arc::new(
-            self.resolver
-                .get()
-                .get_subgraph(name, category, true)
-                .map_err(|error| error.to_string())?,
-        );
+        let mut subgraph = self
+            .resolver
+            .get()
+            .get_subgraph(name, category, true)
+            .map_err(|error| error.to_string())?;
+        // The fuzzy cutoff is tuned for single names; on a multi-word name it
+        // accepts `enterprise customer acme` for `EnterpriseCustomer` and
+        // swallows the token that named the individual. Every content word
+        // must survive into the match (Python's `_find_ontology_match`).
+        let normalized = generate_node_name(name);
+        if let Some(root) = subgraph.2.as_ref()
+            && !multiword_match_is_sound(&normalized, &root.name)
+        {
+            debug!(
+                "Rejecting unsound ontology match {:?} -> {:?} ({})",
+                normalized, root.name, category
+            );
+            subgraph = (Vec::new(), Vec::new(), None);
+        }
+        let subgraph = Arc::new(subgraph);
         *answer = Some(Arc::clone(&subgraph));
         Ok(subgraph)
     }
@@ -1243,6 +1277,35 @@ fn union_node_sets(entity: &mut Entity, other: &Entity) {
     }
 }
 
+/// Give a node whose type matches no ontology class the class its *name*
+/// ends with (Python's `find_class_named_in` in
+/// `_canonicalize_extracted_graph`): `credit exposure to acme`, typed
+/// `financial metric`, becomes a `CreditExposure`. The class is looked up like
+/// any type, so the main loop then canonicalizes it and brings in its
+/// subgraph. Nodes whose type matches are left alone.
+fn type_nodes_by_named_class(graph: &mut KnowledgeGraph, ontology: &OntologyLookups<'_>) {
+    let class_index = ontology.class_index();
+    if class_index.is_empty() {
+        return;
+    }
+    for node in &mut graph.nodes {
+        if ontology.matches(&node.node_type, "classes") {
+            continue;
+        }
+        let Some(class_key) = find_class_named_in(&generate_node_name(&node.name), class_index)
+        else {
+            continue;
+        };
+        if ontology.matches(class_key, "classes") {
+            debug!(
+                "Typing {:?} as ontology class {:?} named in it (was {:?})",
+                node.name, class_key, node.node_type
+            );
+            node.node_type = class_key.to_string();
+        }
+    }
+}
+
 /// One unit's expansion, plus a bounded sample of the endpoint references it
 /// could not resolve (for the summary line, logged once by the caller).
 fn expand_unit(
@@ -1354,7 +1417,10 @@ fn expand_unit(
             .copied()
             .unwrap_or(0.5);
 
-        let graph = without_duplicate_node_ids(graph);
+        let mut graph = without_duplicate_node_ids(graph);
+        if ontology.is_loaded() {
+            type_nodes_by_named_class(&mut graph, ontology);
+        }
         let entity_ids = entity_ids_by_node_id(&graph, chunk_id);
 
         for node in graph.nodes {
@@ -5674,6 +5740,146 @@ mod tests {
             .filter(|e| e.relationship_name == "is_a")
             .collect();
         assert_eq!(is_a_edges.len(), 1, "Expected exactly 1 is_a edge");
+    }
+
+    fn turtle_ontology(classes: &[&str]) -> cognee_ontology::RdfLibOntologyResolver {
+        let mut ttl = String::from("@prefix owl: <http://www.w3.org/2002/07/owl#> .\n");
+        for class in classes {
+            ttl.push_str(&format!("<http://example.org/{class}> a owl:Class .\n"));
+        }
+        cognee_ontology::RdfLibOntologyResolver::new(cognee_ontology::OntologyFileInput::Reader(
+            Box::new(std::io::Cursor::new(ttl.into_bytes())),
+        ))
+        .expect("test ontology loads")
+    }
+
+    fn one_node_graph(name: &str, node_type: &str) -> KnowledgeGraph {
+        KnowledgeGraph {
+            nodes: vec![Node {
+                id: "n1".to_string(),
+                name: name.to_string(),
+                node_type: node_type.to_string(),
+                description: String::new(),
+            }],
+            edges: vec![],
+        }
+    }
+
+    async fn expand_one(
+        graph: KnowledgeGraph,
+        resolver: &dyn OntologyResolver,
+    ) -> Vec<GraphNodePair> {
+        let (nodes, _edges, _claimed, _producers) = expand_with_nodes_and_edges(
+            vec![(Uuid::new_v4(), graph)],
+            Uuid::new_v4(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            resolver,
+            None,
+            None,
+        )
+        .await;
+        nodes
+    }
+
+    /// Python's `find_class_named_in` (SDK-1064 O4): an entity whose type
+    /// matches no class, but whose name ends its head noun phrase with one,
+    /// is typed by that class.
+    #[tokio::test]
+    async fn a_class_named_in_the_entity_name_types_it() {
+        let resolver = turtle_ontology(&["CreditExposure", "Customer", "Form"]);
+        let cases = [
+            (
+                "credit exposure to acme corporation",
+                "financial metric",
+                "creditexposure",
+                true,
+            ),
+            ("acme customer", "organization type", "customer", true),
+            // The head noun is "form": a Form, not a Customer.
+            ("customer feedback form", "document", "form", true),
+            // No class closes the head phrase: the type stays as extracted.
+            ("enterprise customer acme", "company", "company", false),
+        ];
+        for (name, node_type, expected_type, valid) in cases {
+            let nodes = expand_one(one_node_graph(name, node_type), &resolver).await;
+            let entity_type = nodes
+                .iter()
+                .find(|n| n.entity.name == generate_node_name(name))
+                .and_then(|n| n.entity_type.as_ref())
+                .unwrap_or_else(|| panic!("{name}: typed entity"));
+            assert_eq!(entity_type.name, expected_type, "{name}");
+            assert_eq!(entity_type.is_ontology_valid(), valid, "{name}");
+        }
+    }
+
+    /// A matching type is never replaced by a class named in the name.
+    #[tokio::test]
+    async fn a_matching_type_wins_over_a_class_in_the_name() {
+        let resolver = turtle_ontology(&["Organization", "Customer"]);
+        let nodes = expand_one(one_node_graph("acme customer", "Organization"), &resolver).await;
+        let entity_type = nodes[0].entity_type.as_ref().expect("typed");
+        assert_eq!(entity_type.name, "organization");
+    }
+
+    /// Answers every class lookup with `EnterpriseCustomer`, as an over-eager
+    /// fuzzy match would.
+    struct MatchesEverything;
+
+    impl OntologyResolver for MatchesEverything {
+        fn find_closest_match(
+            &self,
+            _name: &str,
+            category: &str,
+        ) -> cognee_ontology::OntologyResult<Option<String>> {
+            Ok((category == "classes").then(|| "enterprisecustomer".to_string()))
+        }
+
+        fn get_subgraph(
+            &self,
+            _node_name: &str,
+            node_type: &str,
+            _directed: bool,
+        ) -> cognee_ontology::OntologyResult<OntologySubgraph> {
+            Ok((
+                vec![],
+                vec![],
+                (node_type == "classes").then(|| {
+                    AttachedOntologyNode::new(
+                        "http://example.org/EnterpriseCustomer".to_string(),
+                        NodeCategory::Classes,
+                    )
+                }),
+            ))
+        }
+
+        fn is_loaded(&self) -> bool {
+            true
+        }
+    }
+
+    /// Python's `multiword_match_is_sound` (SDK-1064 O4): a fuzzy match of a
+    /// multi-word name must contain every content word, or it is no match.
+    #[tokio::test]
+    async fn an_unsound_multiword_match_is_rejected() {
+        let swallowed = expand_one(
+            one_node_graph("acme", "enterprise customer acme"),
+            &MatchesEverything,
+        )
+        .await;
+        let entity_type = swallowed[0].entity_type.as_ref().expect("typed");
+        assert!(!entity_type.is_ontology_valid(), "acme was swallowed");
+        assert_eq!(entity_type.name, "enterprise customer acme");
+
+        let sound = expand_one(
+            one_node_graph("acme", "enterprise customers"),
+            &MatchesEverything,
+        )
+        .await;
+        let entity_type = sound[0].entity_type.as_ref().expect("typed");
+        assert!(entity_type.is_ontology_valid());
+        assert_eq!(entity_type.name, "enterprisecustomer");
     }
 
     #[tokio::test]
