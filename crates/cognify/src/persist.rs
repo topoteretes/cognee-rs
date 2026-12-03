@@ -612,9 +612,9 @@ pub(crate) async fn persist_group(
     // properties into their `attributes`: the structural and custom edges
     // here, the semantic ones as they are converted
     // (`crate::tasks::semantic_edge_data`). The web-page and DLT edges are
-    // not stamped: Python writes its DLT edges straight to the graph
-    // (`graph_engine.add_edges`, no defaults), and the web-page edges have
-    // no Python counterpart.
+    // not stamped: Python writes both straight to the graph with
+    // `graph_engine.add_edges` and no defaults (`dlt_schema_graph.py`,
+    // `web_scraper_task.py`), as it does the global context index edges.
     let edge_updated_at = cognee_graph::edge_updated_at_now();
     cognee_graph::ensure_default_edge_properties(&mut structural_edges, &edge_updated_at);
     cognee_graph::ensure_default_edge_properties(&mut dynamic_edges, &edge_updated_at);
