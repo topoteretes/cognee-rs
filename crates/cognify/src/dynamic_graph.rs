@@ -48,11 +48,31 @@ pub(crate) const DATA_POINT_FIELDS: &[&str] = &[
 /// into a reference to that node — the node with the same id, already in the
 /// graph or extracted alongside it.
 ///
-/// This is Rust's spelling of Python's `Annotated[Target, FromIdentity()]`
-/// marker (`cognee/infrastructure/engine/models/FieldAnnotations.py`), which
-/// has no JSON Schema form: Python's schema-to-model converter ignores the
-/// keyword, so a schema that uses it extracts nested objects there.
+/// It carries Python's `Annotated[Target, FromIdentity()]` marker
+/// (`cognee/infrastructure/engine/models/FieldAnnotations.py`) across the
+/// schema boundary in two spellings:
+///
+/// - Python's (`graph_model_to_graph_schema`, SDK-1408): the target class name
+///   on the flat property the LLM answers, `{"type": "string",
+///   "x-cognee-from-identity": "Role"}` (a string, an array of strings, either
+///   optionally `| null`). The class must be a model in `$defs` (or the root).
+/// - Rust's older one: `true` on a property that holds the target as a `$ref`
+///   (`$ref`, `$ref | null`, an array of `$ref`). `false` leaves it a plain
+///   reference. Python refuses a boolean (it names no class); it is kept here
+///   for the schemas written against it.
 pub const FROM_IDENTITY_KEYWORD: &str = "x-cognee-from-identity";
+
+/// The field keyword that makes a row-list property a typed edge field,
+/// Python's `list[Edge[Source, Target, RelationshipType]]`
+/// (`cognee/shared/graph_model_utils.py`, `EDGE_KEY`):
+/// `{"source": "Person", "target": "Person"}` names the endpoint classes. The
+/// LLM answers flat `{source, target[, relationship_type]}` rows naming each
+/// endpoint by its identity value; each row that resolves to two nodes of the
+/// answer becomes one edge between them, and is skipped with a warning
+/// otherwise. The relationship name follows the row's `relationship_type`
+/// property: an `enum` is used as given, a free string goes through Python's
+/// `generate_edge_name`, and no property names the edge after the field.
+pub const EDGE_KEYWORD: &str = "x-cognee-edge";
 
 /// A compiled custom graph model.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +112,19 @@ struct DynamicFieldSchema {
     kind: DynamicFieldKind,
     /// Whether the field carries [`FROM_IDENTITY_KEYWORD`].
     from_identity: bool,
+    /// The target class Python's spelling of the marker names, with the
+    /// reference shape read off the flat property.
+    identity_class: Option<IdentityClass>,
+}
+
+/// A FromIdentity field in Python's spelling: the class the marker names,
+/// held as `Target`, `Target | None`, `list[Target]` or `list[Target] | None`
+/// (Python's `_identity_annotation`).
+#[derive(Debug, Clone, PartialEq)]
+struct IdentityClass {
+    target: String,
+    many: bool,
+    optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +139,24 @@ enum DynamicFieldKind {
         /// answered string `s` stands for the object `{identity_field: s}`.
         identity_field: Option<String>,
     },
+    /// Python's `list[Edge[Source, Target, RelationshipType]]`, declared by
+    /// [`EDGE_KEYWORD`]: the LLM answers rows, never nodes.
+    TypedEdge {
+        source: String,
+        target: String,
+        naming: EdgeNaming,
+    },
+}
+
+/// How a typed edge row names its edge: the third `Edge` parameter.
+#[derive(Debug, Clone, PartialEq)]
+enum EdgeNaming {
+    /// Omitted: the edge is named after the field.
+    FieldName,
+    /// `Literal[...]`: the LLM picks one of these, used as given.
+    Choices(Vec<Value>),
+    /// `str`: free-form, normalized by Python's `generate_edge_name`.
+    Free,
 }
 
 /// A runtime DataPoint produced from a custom model answer.
@@ -197,6 +248,28 @@ pub struct DynamicRelationship {
     pub field_name: String,
 }
 
+/// One resolved typed edge row (Python's `Edge` value on a
+/// `list[Edge[...]]` field): an edge between two nodes of the answer that
+/// the field's owner declares. Its endpoints are occurrence ids, like
+/// [`DynamicRelationship`]'s; unlike a field relationship, the source need
+/// not be the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicTypedEdge {
+    /// The occurrence whose field holds the row; the edge is stored when the
+    /// storage walk reaches it, as Python emits it with the owner's fields.
+    pub owner: Uuid,
+    pub source: Uuid,
+    pub target: Uuid,
+    /// The edge's relationship name.
+    pub relationship_name: String,
+    /// The field that declared it.
+    pub field_name: String,
+    /// The length of [`DynamicGraph::relationships`] when the owner's field
+    /// was read, which places the edge among the owner's field
+    /// relationships in Python's field order.
+    position: usize,
+}
+
 /// One custom-model answer materialized as runtime DataPoints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DynamicGraph {
@@ -204,6 +277,8 @@ pub struct DynamicGraph {
     pub root_occurrence: Uuid,
     pub nodes: Vec<DynamicDataPoint>,
     pub relationships: Vec<DynamicRelationship>,
+    /// The resolved typed edge rows, in answer order.
+    pub typed_edges: Vec<DynamicTypedEdge>,
 }
 
 /// The graph artifacts produced by the Python-compatible storage walk.
@@ -310,17 +385,35 @@ struct DynamicWalkState {
 /// Occurrence lookups for one graph, built once per walk.
 struct GraphIndex<'a> {
     nodes: HashMap<Uuid, &'a DynamicDataPoint>,
-    outgoing: HashMap<Uuid, Vec<&'a DynamicRelationship>>,
+    outgoing: HashMap<Uuid, Vec<Outgoing<'a>>>,
+}
+
+/// What a node's fields declare, in Python's field order: a field
+/// relationship from the node, or a typed edge row the node holds.
+#[derive(Clone, Copy)]
+enum Outgoing<'a> {
+    Field(&'a DynamicRelationship),
+    Typed(&'a DynamicTypedEdge),
 }
 
 impl<'a> GraphIndex<'a> {
     fn new(graph: &'a DynamicGraph) -> Self {
-        let mut outgoing: HashMap<Uuid, Vec<&DynamicRelationship>> = HashMap::new();
-        for relationship in &graph.relationships {
+        // Sort key: a field relationship sits at its index in
+        // `graph.relationships`, a typed edge just before the relationship
+        // that followed its field.
+        type Keyed<'a> = Vec<((usize, u8), Outgoing<'a>)>;
+        let mut outgoing: HashMap<Uuid, Keyed<'a>> = HashMap::new();
+        for (index, relationship) in graph.relationships.iter().enumerate() {
             outgoing
                 .entry(relationship.source)
                 .or_default()
-                .push(relationship);
+                .push(((index, 1), Outgoing::Field(relationship)));
+        }
+        for edge in &graph.typed_edges {
+            outgoing
+                .entry(edge.owner)
+                .or_default()
+                .push(((edge.position, 0), Outgoing::Typed(edge)));
         }
         Self {
             nodes: graph
@@ -328,12 +421,36 @@ impl<'a> GraphIndex<'a> {
                 .iter()
                 .map(|node| (node.occurrence_id, node))
                 .collect(),
-            outgoing,
+            outgoing: outgoing
+                .into_iter()
+                .map(|(occurrence, mut entries)| {
+                    // Stable: typed edges of one field keep their row order.
+                    entries.sort_by_key(|(key, _)| *key);
+                    (
+                        occurrence,
+                        entries.into_iter().map(|(_, entry)| entry).collect(),
+                    )
+                })
+                .collect(),
         }
     }
 
-    fn outgoing(&self, occurrence: Uuid) -> &[&'a DynamicRelationship] {
+    fn outgoing(&self, occurrence: Uuid) -> &[Outgoing<'a>] {
         self.outgoing.get(&occurrence).map_or(&[], Vec::as_slice)
+    }
+
+    /// The stored nodes an edge to `occurrence` lands on: the node itself, or
+    /// a transparent node's resolved children.
+    fn edge_targets(&self, occurrence: Uuid) -> Vec<Uuid> {
+        if self
+            .nodes
+            .get(&occurrence)
+            .is_some_and(|target| target.transparent)
+        {
+            transparent_children(self, occurrence)
+        } else {
+            vec![occurrence]
+        }
     }
 }
 
@@ -363,33 +480,72 @@ impl DynamicWalker<'_, '_, '_> {
             return;
         }
         self.nodes.push(node);
-        for relationship in self.index.outgoing(occurrence) {
-            let targets = if self
-                .index
-                .nodes
-                .get(&relationship.target)
-                .is_some_and(|target| target.transparent)
-            {
-                transparent_children(self.index, relationship.target)
-            } else {
-                vec![relationship.target]
-            };
-            for target in targets {
-                let Some(target_node) = self.index.nodes.get(&target) else {
-                    continue;
-                };
-                let stored = DynamicRelationship {
-                    source: node.base.id,
-                    target: target_node.base.id,
-                    field_name: relationship.field_name.clone(),
-                };
-                if self.state.claimed_edges.insert(stored.clone()) {
-                    self.relationships.push(stored);
+        for entry in self.index.outgoing(occurrence) {
+            match *entry {
+                Outgoing::Field(relationship) => {
+                    for target in self.index.edge_targets(relationship.target) {
+                        let Some(target_node) = self.index.nodes.get(&target) else {
+                            continue;
+                        };
+                        self.claim_edge(node, target_node, &relationship.field_name);
+                        if !self.state.claimed_nodes.contains(&target_node.base.id) {
+                            self.walk(target);
+                        }
+                    }
                 }
-                if !self.state.claimed_nodes.contains(&target_node.base.id) {
-                    self.walk(target);
-                }
+                Outgoing::Typed(edge) => self.walk_typed_edge(edge),
             }
+        }
+    }
+
+    /// Python's walk of one resolved `Edge` value on the node being walked:
+    /// the edge runs between its own endpoints, then each endpoint not yet
+    /// stored is walked. A transparent source would dangle and is skipped.
+    fn walk_typed_edge(&mut self, edge: &DynamicTypedEdge) {
+        let Some(source) = self.index.nodes.get(&edge.source).copied() else {
+            return;
+        };
+        if source.transparent {
+            if first_warning(&format!(
+                "transparent_source_edge:{}.{}",
+                source.base.data_type, edge.field_name
+            )) {
+                warn!(
+                    node_type = %source.base.data_type,
+                    field = %edge.field_name,
+                    "custom graph type is marked transparent but is the source of a typed \
+                     edge; a transparent node is never stored, so the edge is skipped"
+                );
+            }
+            return;
+        }
+        for target in self.index.edge_targets(edge.target) {
+            let Some(target_node) = self.index.nodes.get(&target).copied() else {
+                continue;
+            };
+            self.claim_edge(source, target_node, &edge.relationship_name);
+            for endpoint in [edge.source, target] {
+                // `walk` returns at once for a node already claimed.
+                self.walk(endpoint);
+            }
+        }
+    }
+
+    /// Python's `_WalkState.claim_edge`: an edge keyed by its endpoints and
+    /// name is stored once per batch.
+    fn claim_edge(
+        &mut self,
+        source: &DynamicDataPoint,
+        target: &DynamicDataPoint,
+        relationship_name: &str,
+    ) {
+        let stored = DynamicRelationship {
+            source: source.base.id,
+            target: target.base.id,
+            field_name: relationship_name.to_string(),
+        };
+        if self.state.claimed_edges.insert(stored.clone()) {
+            self.relationships.push(stored);
         }
     }
 }
@@ -419,10 +575,23 @@ impl TransparentResolution {
         if self.expanded.contains(&container) || !self.active.insert(container) {
             return;
         }
-        if let Some(node) = index.nodes.get(&container) {
+        let container_node = index.nodes.get(&container).copied();
+        if let Some(node) = container_node {
             warn_dropped_transparent_fields(node);
         }
-        for relationship in index.outgoing(container) {
+        for entry in index.outgoing(container) {
+            let relationship = match *entry {
+                Outgoing::Field(relationship) => relationship,
+                Outgoing::Typed(edge) => {
+                    // Python's `_warn_foreign_source_edge`: the container is
+                    // never stored, so an edge it declares between other
+                    // nodes is skipped rather than half-hoisted.
+                    if let Some(node) = container_node {
+                        warn_foreign_source_edge(node, &edge.field_name);
+                    }
+                    continue;
+                }
+            };
             match index.nodes.get(&relationship.target) {
                 Some(target) if target.transparent => self.resolve(index, relationship.target),
                 Some(target) if self.seen_ids.insert(target.base.id) => {
@@ -450,6 +619,21 @@ fn warn_dropped_transparent_fields(node: &DynamicDataPoint) {
                  transparent node is never stored, so the value is dropped"
             );
         }
+    }
+}
+
+/// Python `_warn_foreign_source_edge`, once per class and field.
+fn warn_foreign_source_edge(node: &DynamicDataPoint, field: &str) {
+    if first_warning(&format!(
+        "foreign_source_edge:{}.{field}",
+        node.base.data_type
+    )) {
+        warn!(
+            node_type = %node.base.data_type,
+            field,
+            "custom graph type is marked transparent but declares typed edges between other \
+             nodes; a transparent node is never stored, so those edges are skipped"
+        );
     }
 }
 
@@ -493,10 +677,22 @@ pub enum DynamicGraphError {
     #[error("graph schema root model is missing a non-empty `title`")]
     MissingTitle,
     #[error(
-        "graph schema root model title `{0}` is not a valid class name; use an \
-         identifier that starts with an uppercase letter and holds only letters and ASCII digits"
+        "graph schema root model title `{0}` is not a valid class name; use PascalCase \
+         (ASCII letters and digits, starting with a capital)"
     )]
     InvalidTitle(String),
+    /// Python `resolve_graph_model`: a `$defs` that is not an object.
+    #[error("graph_model schema's '$defs' must be an object.")]
+    DefinitionsNotObject,
+    /// Python `graph_schema_to_graph_model`: a root that is not an object
+    /// (an enum, a string, an array) cannot hold a graph.
+    #[error("graph_model schema's root must be an object.")]
+    RootNotObject,
+    /// Python's `UnresolvedSchemaReferenceError`: an [`EDGE_KEYWORD`] or
+    /// [`FROM_IDENTITY_KEYWORD`] naming no class, or a malformed
+    /// [`EDGE_KEYWORD`].
+    #[error("{0}")]
+    UnresolvedReference(String),
     #[error(
         "graph schema title `{title}` must name the model its root `$ref` points at \
          (`{reference}`), as Python looks the root class up by that title"
@@ -541,11 +737,18 @@ impl DynamicGraphSchema {
     /// Compile the Pydantic-compatible JSON Schema used by Python's HTTP and
     /// dataset-configuration boundary.
     pub fn compile(schema: &Value) -> Result<Self, DynamicGraphError> {
-        reject_external_references(schema)?;
         let root_obj = schema
             .as_object()
             .ok_or(DynamicGraphError::SchemaNotObject)?;
-        let definitions = root_obj.get("$defs").and_then(Value::as_object);
+        // Python `resolve_graph_model` checks the title and `$defs` before the
+        // `$ref` guard runs.
+        check_title(root_obj.get("title"))?;
+        let definitions = match root_obj.get("$defs") {
+            None => None,
+            Some(Value::Object(definitions)) => Some(definitions),
+            Some(_) => return Err(DynamicGraphError::DefinitionsNotObject),
+        };
+        reject_external_references(schema)?;
         let root_definition = root_obj
             .get("$ref")
             .and_then(Value::as_str)
@@ -557,19 +760,14 @@ impl DynamicGraphSchema {
             .and_then(Value::as_object)
             .unwrap_or(root_obj);
         // Python looks the generated root class up by the top-level schema's
-        // `title` (`namespace[schema["title"]]`), so a root without a usable
-        // class name cannot be built there. That holds for a `$ref` root too:
-        // the referenced model's own `title` is not consulted, and the lookup
-        // only finds a DataPoint class when the top-level title names the
-        // referenced `$defs` key (any other title yields a `RootModel`
+        // `title` (`namespace[schema["title"]]`). That holds for a `$ref` root
+        // too: the referenced model's own `title` is not consulted, and the
+        // lookup only finds a DataPoint class when the top-level title names
+        // the referenced `$defs` key (any other title yields a `RootModel`
         // wrapper that Python cannot store).
-        let title = root_obj
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|title| !title.is_empty())
-            .ok_or(DynamicGraphError::MissingTitle)?;
-        if !is_python_class_name(title) {
-            return Err(DynamicGraphError::InvalidTitle(title.to_string()));
+        let title = check_title(root_obj.get("title"))?;
+        if !is_object_schema(root_schema) {
+            return Err(DynamicGraphError::RootNotObject);
         }
         if let Some(reference) = root_definition.as_deref()
             && reference != title
@@ -600,6 +798,7 @@ impl DynamicGraphSchema {
         let names = SchemaNames {
             models: raw_models.keys().cloned().collect(),
             scalars: &scalar_definitions,
+            definitions,
         };
         let mut models = HashMap::new();
         for (name, model) in &raw_models {
@@ -614,9 +813,11 @@ impl DynamicGraphSchema {
             root_definition.is_none(),
             &mut llm_schema,
         )?;
+        resolve_typed_edges(&models, &root, root_definition.is_none(), &mut llm_schema)?;
         // A `false` marker, or one the narrowing did not replace, must not
         // reach a strict structured-output request either.
         strip_from_identity_marker(&mut llm_schema);
+        strip_keyword(&mut llm_schema, EDGE_KEYWORD);
 
         Ok(Self {
             root,
@@ -646,12 +847,7 @@ impl DynamicGraphSchema {
     ) -> Result<DynamicGraph, DynamicGraphError> {
         let mut graph = Materializer::new(self, dataset_id);
         let (root_occurrence, root) = graph.visit(&self.root, answer)?;
-        Ok(DynamicGraph {
-            root,
-            root_occurrence,
-            nodes: graph.nodes,
-            relationships: graph.relationships,
-        })
+        Ok(graph.finish(root_occurrence, root))
     }
 }
 
@@ -659,6 +855,8 @@ impl DynamicGraphSchema {
 struct SchemaNames<'a> {
     models: HashSet<String>,
     scalars: &'a HashMap<String, Value>,
+    /// The schema's `$defs`, for reading a typed edge field's row.
+    definitions: Option<&'a Map<String, Value>>,
 }
 
 impl SchemaNames<'_> {
@@ -689,12 +887,18 @@ fn compile_model(
     schema: &Map<String, Value>,
     names: &SchemaNames<'_>,
 ) -> Result<DynamicModelSchema, DynamicGraphError> {
-    let properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .ok_or_else(|| DynamicGraphError::MissingProperties {
-            model: name.to_string(),
-        })?;
+    // Python generates an object without `properties` as a model with no
+    // fields of its own.
+    let no_properties = Map::new();
+    let properties = match schema.get("properties") {
+        Some(Value::Object(properties)) => properties,
+        None if schema.get("type").and_then(Value::as_str) == Some("object") => &no_properties,
+        _ => {
+            return Err(DynamicGraphError::MissingProperties {
+                model: name.to_string(),
+            });
+        }
+    };
     let required: HashSet<&str> = schema
         .get("required")
         .and_then(Value::as_array)
@@ -725,26 +929,60 @@ fn compile_model(
                 field: field_name.clone(),
             });
         }
-        let kind = match relationship_kind(field_schema, names)? {
-            Some(kind) => kind,
-            // Never store a model reference as an opaque scalar blob.
-            None if contains_model_reference(field_schema, names) => {
-                return Err(DynamicGraphError::UnsupportedReferenceShape {
-                    model: name.to_string(),
-                    field: field_name.clone(),
-                });
+        // Python `_restore_typed_fields` reads the edge keyword first; the
+        // flat row shape underneath is never a node.
+        let typed_edge = typed_edge_kind(field_schema, names)?;
+        let marker = if typed_edge.is_some() {
+            FromIdentityMarker::Flag(false)
+        } else {
+            from_identity_marker(field_schema, names)?
+        };
+        let identity_class = match &marker {
+            FromIdentityMarker::Class(target) => {
+                let (core, optional) = without_null(field_schema);
+                Some(IdentityClass {
+                    target: target.clone(),
+                    many: core.get("type").and_then(Value::as_str) == Some("array"),
+                    optional,
+                })
             }
-            None => DynamicFieldKind::Scalar,
+            FromIdentityMarker::Flag(_) => None,
+        };
+        let kind = if let Some(kind) = typed_edge {
+            kind
+        } else if let Some(class) = &identity_class {
+            // The flat property holds identity strings; the field is the
+            // reference to the class the marker names.
+            DynamicFieldKind::Relationship {
+                targets: vec![class.target.clone()],
+                many: class.many,
+                identity_field: None,
+            }
+        } else {
+            match relationship_kind(field_schema, names)? {
+                Some(kind) => kind,
+                // Never store a model reference as an opaque scalar blob.
+                None if contains_model_reference(field_schema, names) => {
+                    return Err(DynamicGraphError::UnsupportedReferenceShape {
+                        model: name.to_string(),
+                        field: field_name.clone(),
+                    });
+                }
+                None => DynamicFieldKind::Scalar,
+            }
         };
         let default = field_schema.get("default").cloned();
-        let from_identity = from_identity_marker(field_schema, name, field_name)?;
         fields.push(DynamicFieldSchema {
             name: field_name.clone(),
             required: required.contains(field_name.as_str()),
             default,
             schema: field_schema.clone(),
             kind,
-            from_identity,
+            from_identity: matches!(
+                marker,
+                FromIdentityMarker::Flag(true) | FromIdentityMarker::Class(_)
+            ),
+            identity_class,
         });
     }
 
@@ -779,7 +1017,9 @@ fn compile_model(
     // stable id, as in Python.
     for field in &identity_fields {
         let stable = match field_kind(field) {
-            Some(DynamicFieldKind::Scalar) => true,
+            // A typed edge field holds `[]` when Python derives the id: its
+            // rows are attached afterwards.
+            Some(DynamicFieldKind::Scalar | DynamicFieldKind::TypedEdge { .. }) => true,
             Some(DynamicFieldKind::Relationship { .. }) => false,
             None => !matches!(
                 base_identity_text(field, name, metadata_default),
@@ -806,15 +1046,23 @@ fn compile_model(
     })
 }
 
-/// Whether a field schema carries [`FROM_IDENTITY_KEYWORD`] — anywhere in it,
-/// as Python finds a `FromIdentity()` marker at any depth of the annotation
-/// (`Annotated[Role, FromIdentity()] | None` puts it one level down). It takes
-/// `true` or `false`.
+/// A field's [`FROM_IDENTITY_KEYWORD`], in either spelling.
+enum FromIdentityMarker {
+    /// Rust's spelling on a `$ref` property; absent reads as `false`.
+    Flag(bool),
+    /// Python's spelling: the target class, checked to be a model.
+    Class(String),
+}
+
+/// A field schema's [`FROM_IDENTITY_KEYWORD`]. Python's class-name spelling
+/// sits on the property itself (`_restore_typed_fields`); Rust's boolean is
+/// found anywhere in it, as Python finds a `FromIdentity()` marker at any
+/// depth of an annotation (`Annotated[Role, FromIdentity()] | None` puts it
+/// one level down).
 fn from_identity_marker(
     schema: &Value,
-    model: &str,
-    field: &str,
-) -> Result<bool, DynamicGraphError> {
+    names: &SchemaNames<'_>,
+) -> Result<FromIdentityMarker, DynamicGraphError> {
     fn find(value: &Value) -> Option<&Value> {
         match value {
             Value::Object(map) => map
@@ -824,13 +1072,101 @@ fn from_identity_marker(
             _ => None,
         }
     }
-    match find(schema) {
-        None => Ok(false),
-        Some(Value::Bool(marked)) => Ok(*marked),
-        Some(other) => Err(DynamicGraphError::InvalidReferenceType(format!(
-            "{field} on {model} sets `{FROM_IDENTITY_KEYWORD}` to {other}; it takes true or false"
+    match schema.get(FROM_IDENTITY_KEYWORD).or_else(|| find(schema)) {
+        None => Ok(FromIdentityMarker::Flag(false)),
+        Some(Value::Bool(marked)) => Ok(FromIdentityMarker::Flag(*marked)),
+        // Python names the class; anything else names no class there.
+        Some(named) => named_model(named, names).map(FromIdentityMarker::Class),
+    }
+}
+
+/// Python `_generated_class`: the model an extension keyword names, which
+/// must be a model of the schema (the root or a `$defs` object), never a
+/// scalar definition.
+fn named_model(name: &Value, names: &SchemaNames<'_>) -> Result<String, DynamicGraphError> {
+    match name {
+        Value::String(name) if names.models.contains(name) => Ok(name.clone()),
+        other => Err(DynamicGraphError::UnresolvedReference(format!(
+            "graph_model names {} as an edge endpoint or reference target, but its $defs \
+             define no such class.",
+            plain_python_value(other).to_repr()
         ))),
     }
+}
+
+/// Python `_without_null`: a property without its `null` alternative, and
+/// whether it had one.
+fn without_null(schema: &Value) -> (&Value, bool) {
+    let Some(members) = schema
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .filter(|members| !members.is_empty())
+    else {
+        return (schema, false);
+    };
+    let non_null: Vec<&Value> = members
+        .iter()
+        .filter(|member| **member != serde_json::json!({"type": "null"}))
+        .collect();
+    if non_null.len() == 1 && non_null.len() < members.len() {
+        (non_null[0], true)
+    } else {
+        (schema, false)
+    }
+}
+
+/// Python `_edge_annotation`: the typed edge kind an [`EDGE_KEYWORD`]
+/// property declares, or `None` without the keyword.
+///
+/// The keyword names the two endpoint classes. The naming rule is read off
+/// the row the property holds (`items`, through a `$ref` into `$defs`): its
+/// `relationship_type` property with an `enum` is a `Literal`, any other is
+/// a free string, and none names the edge after the field.
+fn typed_edge_kind(
+    schema: &Value,
+    names: &SchemaNames<'_>,
+) -> Result<Option<DynamicFieldKind>, DynamicGraphError> {
+    let Some(endpoints) = schema.get(EDGE_KEYWORD) else {
+        return Ok(None);
+    };
+    let (Some(source), Some(target)) = (
+        endpoints.as_object().and_then(|map| map.get("source")),
+        endpoints.as_object().and_then(|map| map.get("target")),
+    ) else {
+        return Err(DynamicGraphError::UnresolvedReference(format!(
+            "{EDGE_KEYWORD} must name a 'source' and a 'target' class, got {}.",
+            plain_python_value(endpoints).to_repr()
+        )));
+    };
+    let source = named_model(source, names)?;
+    let target = named_model(target, names)?;
+    let (core, _) = without_null(schema);
+    let empty = Value::Object(Map::new());
+    let items = core.get("items").unwrap_or(&empty);
+    let row = match items.get("$ref").and_then(Value::as_str) {
+        Some(reference) => {
+            let name = reference.rsplit('/').next().unwrap_or(reference);
+            names
+                .definitions
+                .and_then(|definitions| definitions.get(name))
+        }
+        None => Some(items),
+    };
+    let rule = row
+        .and_then(|row| row.get("properties"))
+        .and_then(|properties| properties.get("relationship_type"));
+    let naming = match rule {
+        None => EdgeNaming::FieldName,
+        Some(rule) => match rule.get("enum").and_then(Value::as_array) {
+            Some(choices) => EdgeNaming::Choices(choices.clone()),
+            None => EdgeNaming::Free,
+        },
+    };
+    Ok(Some(DynamicFieldKind::TypedEdge {
+        source,
+        target,
+        naming,
+    }))
 }
 
 /// How a FromIdentity field holds its target: Python's `_identity_reference`
@@ -889,10 +1225,20 @@ fn resolve_identity_references(
             if !field.from_identity {
                 continue;
             }
-            let target = identity_reference_shape(&field.schema).and_then(|shape| {
-                let target = shape.reference.strip_prefix("#/$defs/")?;
-                models.contains_key(target).then_some((target, shape))
-            });
+            let target = match &field.identity_class {
+                Some(class) => Some((
+                    class.target.as_str(),
+                    IdentityReferenceShape {
+                        reference: class.target.as_str(),
+                        many: class.many,
+                        optional: class.optional,
+                    },
+                )),
+                None => identity_reference_shape(&field.schema).and_then(|shape| {
+                    let target = shape.reference.strip_prefix("#/$defs/")?;
+                    models.contains_key(target).then_some((target, shape))
+                }),
+            };
             let Some((target, shape)) = target else {
                 let mut shown = field.schema.clone();
                 strip_from_identity_marker(&mut shown);
@@ -905,24 +1251,7 @@ fn resolve_identity_references(
                 )));
             };
             let target_model = &models[target];
-            let identity = &target_model.identity_fields;
-            if identity.len() != 1 {
-                // Python prints what `_get_identity_fields` read: the
-                // declared value, or `None` when there is none.
-                let got = target_model
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("identity_fields"))
-                    .map_or_else(
-                        || "None".to_string(),
-                        |declared| plain_python_value(declared).to_repr(),
-                    );
-                return Err(DynamicGraphError::InvalidReferenceType(format!(
-                    "{target} on {} needs exactly one identity_fields entry, got {got}",
-                    field.name
-                )));
-            }
-            let identity_field = identity[0].clone();
+            let identity_field = single_identity_field(target_model, &field.name)?;
             let offending: Vec<String> = target_model
                 .fields
                 .iter()
@@ -985,6 +1314,193 @@ fn resolve_identity_references(
     Ok(())
 }
 
+/// Python `_single_identity_field`: the one identity field of a model a
+/// FromIdentity reference or a typed edge endpoint names.
+fn single_identity_field(
+    model: &DynamicModelSchema,
+    owning_field: &str,
+) -> Result<String, DynamicGraphError> {
+    match model.identity_fields.as_slice() {
+        [identity_field] => Ok(identity_field.clone()),
+        _ => {
+            // Python prints what `_get_identity_fields` read: the declared
+            // value, or `None` when there is none.
+            let got = model
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("identity_fields"))
+                .map_or_else(
+                    || "None".to_string(),
+                    |declared| plain_python_value(declared).to_repr(),
+                );
+            Err(DynamicGraphError::InvalidReferenceType(format!(
+                "{} on {owning_field} needs exactly one identity_fields entry, got {got}",
+                model.name
+            )))
+        }
+    }
+}
+
+/// Check every typed edge field the way Python's `_edge_row_model_for` does
+/// and give the LLM Python's row model for it: `<FieldPascal>Edge` with the
+/// `source` and `target` identity strings (described as Python describes
+/// them) and, for a `Literal` or `str` rule, a required `relationship_type`.
+/// The field becomes a list of those rows (`| null` when it was optional),
+/// keeping its `default` and `title`.
+///
+/// Models are checked root first, then by name, so the reported error does
+/// not depend on hash order. Two fields of one name whose rows differ (other
+/// endpoints or rule) get distinct row names, a numeric suffix on the later
+/// one; Pydantic disambiguates the same clash with a module path.
+fn resolve_typed_edges(
+    models: &HashMap<String, DynamicModelSchema>,
+    root: &str,
+    root_is_inline: bool,
+    llm_schema: &mut Value,
+) -> Result<(), DynamicGraphError> {
+    let mut names: Vec<&String> = models.keys().collect();
+    names.sort_by_key(|name| (name.as_str() != root, name.as_str()));
+    let mut rows: HashMap<String, Value> = HashMap::new();
+    let mut rewritten = Vec::new();
+    for name in names {
+        for field in &models[name].fields {
+            let DynamicFieldKind::TypedEdge {
+                source,
+                target,
+                naming,
+            } = &field.kind
+            else {
+                continue;
+            };
+            let source_identity = single_identity_field(&models[source], &field.name)?;
+            let target_identity = single_identity_field(&models[target], &field.name)?;
+            let mut properties = Map::new();
+            properties.insert(
+                "source".to_string(),
+                serde_json::json!({
+                    "description": format!("The {source_identity} of a {source} already in the graph"),
+                    "type": "string"
+                }),
+            );
+            properties.insert(
+                "target".to_string(),
+                serde_json::json!({
+                    "description": format!("The {target_identity} of a {target} already in the graph"),
+                    "type": "string"
+                }),
+            );
+            let mut required = vec![Value::from("source"), Value::from("target")];
+            let rule = match naming {
+                EdgeNaming::FieldName => None,
+                EdgeNaming::Free => Some(serde_json::json!({"type": "string"})),
+                EdgeNaming::Choices(choices) => {
+                    let mut rule =
+                        Map::from_iter([("enum".to_string(), Value::Array(choices.clone()))]);
+                    // Pydantic types a `Literal` of strings as a string.
+                    if choices.iter().all(Value::is_string) {
+                        rule.insert("type".to_string(), Value::from("string"));
+                    }
+                    Some(Value::Object(rule))
+                }
+            };
+            if let Some(rule) = rule {
+                properties.insert("relationship_type".to_string(), rule);
+                required.push(Value::from("relationship_type"));
+            }
+            let base_name = row_class_name(&field.name);
+            let mut row_name = base_name.clone();
+            let mut row = serde_json::json!({
+                "properties": properties,
+                "required": required,
+                "title": row_name,
+                "type": "object"
+            });
+            let mut suffix = 1;
+            while rows.get(&row_name).is_some_and(|existing| *existing != row) {
+                suffix += 1;
+                row_name = format!("{base_name}{suffix}");
+                row["title"] = Value::String(row_name.clone());
+            }
+            rows.insert(row_name.clone(), row);
+
+            let list = serde_json::json!({
+                "items": {"$ref": format!("#/$defs/{row_name}")},
+                "type": "array"
+            });
+            let mut rewritten_field = if without_null(&field.schema).1 {
+                Map::from_iter([(
+                    "anyOf".to_string(),
+                    serde_json::json!([list, {"type": "null"}]),
+                )])
+            } else {
+                match list {
+                    Value::Object(map) => map,
+                    _ => Map::new(),
+                }
+            };
+            for key in ["default", "title"] {
+                if let Some(kept) = field.schema.get(key) {
+                    rewritten_field.insert(key.to_string(), kept.clone());
+                }
+            }
+            rewritten.push((
+                name.clone(),
+                field.name.clone(),
+                Value::Object(rewritten_field),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let Some(schema) = llm_schema.as_object_mut() else {
+        return Ok(());
+    };
+    for (model, field, value) in rewritten {
+        if model == root
+            && root_is_inline
+            && let Some(slot) = schema
+                .get_mut("properties")
+                .and_then(|properties| properties.get_mut(&field))
+        {
+            *slot = value.clone();
+        }
+        if let Some(slot) = schema
+            .get_mut("$defs")
+            .and_then(|defs| defs.get_mut(&model))
+            .and_then(|model| model.get_mut("properties"))
+            .and_then(|properties| properties.get_mut(&field))
+        {
+            *slot = value;
+        }
+    }
+    // `compile` refused a non-object `$defs`, so this only adds a missing one.
+    if let Value::Object(definitions) = schema
+        .entry("$defs")
+        .or_insert_with(|| Value::Object(Map::new()))
+    {
+        definitions.extend(rows);
+    }
+    Ok(())
+}
+
+/// Python `_row_class_name`: each `_`-separated part of the field name with
+/// its first character upper-cased (the rest kept), then `Edge`.
+fn row_class_name(field_name: &str) -> String {
+    let mut name: String = field_name
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect::<String>()
+            })
+        })
+        .collect();
+    name.push_str("Edge");
+    name
+}
+
 /// The LLM-facing schema of a FromIdentity field: the identity string, a
 /// string or null, or a list of strings, with Python's description. The
 /// field's `default` and `title` are kept; the rest of the field schema, the
@@ -1024,12 +1540,20 @@ fn narrowed_identity_field(
 }
 
 fn strip_from_identity_marker(value: &mut Value) {
+    strip_keyword(value, FROM_IDENTITY_KEYWORD);
+}
+
+/// Remove an extension keyword everywhere in a schema.
+fn strip_keyword(value: &mut Value, keyword: &str) {
     match value {
         Value::Object(map) => {
-            map.remove(FROM_IDENTITY_KEYWORD);
-            map.values_mut().for_each(strip_from_identity_marker);
+            map.remove(keyword);
+            map.values_mut()
+                .for_each(|value| strip_keyword(value, keyword));
         }
-        Value::Array(values) => values.iter_mut().for_each(strip_from_identity_marker),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| strip_keyword(value, keyword)),
         _ => {}
     }
 }
@@ -1112,30 +1636,44 @@ fn non_null_variants(variants: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// Whether `title` survives Python's schema-to-model step unchanged, so
-/// Python's `graph_schema_to_graph_model()` lookup `namespace[schema["title"]]` finds the
-/// generated class. datamodel-code-generator capitalizes the first letter,
-/// drops `_`, `-` and spaces (`person_model` becomes `PersonModel`), prefixes
-/// a leading digit or numeric character (`Ⅷ` becomes `FieldⅧ`), strips
-/// superscript digits (`Company²` becomes `Company`) and suffixes the
-/// `None`/`True`/`False` keywords; any of those makes the Python lookup raise
-/// `KeyError`. `DataPoint` resolves to the cognee base class every generated
-/// model inherits from rather than to the generated root. `BaseModel` is kept
-/// as is, as in Python.
+/// Python `resolve_graph_model`'s title check: the top-level `title` names
+/// the root class in ASCII PascalCase (`[A-Z][A-Za-z0-9]*`), as
+/// datamodel-code-generator renames any other title (`person_model` becomes
+/// `PersonModel`) and the root class could then not be found under it.
 ///
-/// The check is slightly stricter than Python: a character Rust classes as
-/// numeric is accepted only as an ASCII digit, so a non-ASCII decimal digit
-/// that Python would keep (`Company٣`) is rejected here. It does not model
-/// Python's NFKC identifier normalisation, so a compatibility character such
-/// as a fullwidth letter still passes; plain ASCII titles are exact.
+/// Rust also refuses the titles that pass that pattern but still break
+/// Python's later `namespace[schema["title"]]` lookup: `None`, `True` and
+/// `False` (the generator suffixes keywords, so Python raises `KeyError`, a
+/// server error there) and `DataPoint` (which resolves to the cognee base
+/// class rather than to the generated root).
+fn check_title(title: Option<&Value>) -> Result<&str, DynamicGraphError> {
+    let title = title
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .ok_or(DynamicGraphError::MissingTitle)?;
+    if is_python_class_name(title) {
+        Ok(title)
+    } else {
+        Err(DynamicGraphError::InvalidTitle(title.to_string()))
+    }
+}
+
 fn is_python_class_name(title: &str) -> bool {
-    let is_letter = |c: char| c.is_alphabetic() && !c.is_numeric();
     let mut chars = title.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_uppercase() && is_letter(first))
-        && chars.all(|c| is_letter(c) || c.is_ascii_digit())
+    chars.next().is_some_and(|first| first.is_ascii_uppercase())
+        && chars.all(|c| c.is_ascii_alphanumeric())
         && !matches!(title, "None" | "True" | "False" | "DataPoint")
+}
+
+/// Whether a root schema is generated as a model class: an `object`, or a
+/// schema with `properties` and no `type`. Python generates anything else (an
+/// enum, a string, an array, a bare title) as an `Enum` or `RootModel`,
+/// which cannot hold a graph.
+fn is_object_schema(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        Some(kind) => kind.as_str() == Some("object"),
+        None => schema.contains_key("properties") && !schema.contains_key("enum"),
+    }
 }
 
 /// Whether a reference to anything but a scalar definition appears anywhere
@@ -1261,6 +1799,40 @@ struct Materializer<'a> {
     dataset_id: Uuid,
     nodes: Vec<DynamicDataPoint>,
     relationships: Vec<DynamicRelationship>,
+    /// Typed edge rows read so far, resolved once the whole answer is built.
+    rows: Vec<PendingRow<'a>>,
+}
+
+/// One validated typed edge row, waiting for the answer's nodes.
+struct PendingRow<'a> {
+    owner: Uuid,
+    field_name: &'a str,
+    source_model: &'a str,
+    target_model: &'a str,
+    source: String,
+    target: String,
+    relationship_name: String,
+    position: usize,
+    /// The row as answered, for the warning when it does not resolve.
+    answered: Value,
+}
+
+/// A relationship-like field of one answered object, read after the node
+/// itself is in place, in field order.
+enum DeferredField<'a, 'v> {
+    Relationship {
+        field_name: &'a str,
+        targets: &'a [String],
+        many: bool,
+        identity_field: Option<&'a str>,
+        value: &'v Value,
+    },
+    Rows {
+        field_name: &'a str,
+        source_model: &'a str,
+        target_model: &'a str,
+        rows: Vec<(String, String, String, Value)>,
+    },
 }
 
 impl<'a> Materializer<'a> {
@@ -1270,7 +1842,63 @@ impl<'a> Materializer<'a> {
             dataset_id,
             nodes: Vec::new(),
             relationships: Vec::new(),
+            rows: Vec::new(),
         }
+    }
+
+    /// The graph built so far, its typed edge rows resolved: Python's
+    /// `_attach_edge_rows`.
+    fn finish(self, root_occurrence: Uuid, root: Uuid) -> DynamicGraph {
+        let mut graph = DynamicGraph {
+            root,
+            root_occurrence,
+            nodes: self.nodes,
+            relationships: self.relationships,
+            typed_edges: Vec::new(),
+        };
+        if self.rows.is_empty() {
+            return graph;
+        }
+        // Python indexes the nodes storing the root would write, by class
+        // and id, before any row is attached.
+        let stored: HashMap<(String, Uuid), Uuid> = graph
+            .stored_graph()
+            .nodes
+            .into_iter()
+            .map(|node| ((node.base.data_type, node.base.id), node.occurrence_id))
+            .collect();
+        let lookup = |model: &str, identity: &str| {
+            stored
+                .get(&(model.to_string(), identity_id(model, identity)))
+                .copied()
+        };
+        let mut typed_edges = Vec::new();
+        for row in self.rows {
+            let (Some(source), Some(target)) = (
+                lookup(row.source_model, &row.source),
+                lookup(row.target_model, &row.target),
+            ) else {
+                warn!(
+                    field = row.field_name,
+                    row = %row.answered,
+                    edge_resolution_failed = true,
+                    "Skipping unresolved edge on {}: {}",
+                    row.field_name,
+                    row.answered
+                );
+                continue;
+            };
+            typed_edges.push(DynamicTypedEdge {
+                owner: row.owner,
+                source,
+                target,
+                relationship_name: row.relationship_name,
+                field_name: row.field_name.to_string(),
+                position: row.position,
+            });
+        }
+        graph.typed_edges = typed_edges;
+        graph
     }
 
     /// Materialize one object, returning its occurrence id and node UUID.
@@ -1279,7 +1907,8 @@ impl<'a> Materializer<'a> {
         model_name: &str,
         value: &Value,
     ) -> Result<(Uuid, Uuid), DynamicGraphError> {
-        let model = &self.schema.models[model_name];
+        let schema = self.schema;
+        let model = &schema.models[model_name];
         let object = value
             .as_object()
             .ok_or_else(|| DynamicGraphError::AnswerNotObject {
@@ -1340,13 +1969,25 @@ impl<'a> Materializer<'a> {
                     many,
                     identity_field,
                 } => {
-                    relationship_values.push((
-                        field.name.clone(),
+                    relationship_values.push(DeferredField::Relationship {
+                        field_name: &field.name,
                         targets,
-                        *many,
-                        identity_field.as_deref(),
+                        many: *many,
+                        identity_field: identity_field.as_deref(),
                         value,
-                    ));
+                    });
+                }
+                DynamicFieldKind::TypedEdge {
+                    source,
+                    target,
+                    naming,
+                } => {
+                    relationship_values.push(DeferredField::Rows {
+                        field_name: &field.name,
+                        source_model: source,
+                        target_model: target,
+                        rows: edge_rows(model_name, &field.name, naming, value)?,
+                    });
                 }
             }
         }
@@ -1409,7 +2050,38 @@ impl<'a> Materializer<'a> {
             transparent: model.transparent,
         });
 
-        for (field_name, target_models, many, identity_field, value) in relationship_values {
+        for deferred in relationship_values {
+            let (field_name, target_models, many, identity_field, value) = match deferred {
+                DeferredField::Relationship {
+                    field_name,
+                    targets,
+                    many,
+                    identity_field,
+                    value,
+                } => (field_name.to_string(), targets, many, identity_field, value),
+                DeferredField::Rows {
+                    field_name,
+                    source_model,
+                    target_model,
+                    rows,
+                } => {
+                    let position = self.relationships.len();
+                    for (source, target, relationship_name, answered) in rows {
+                        self.rows.push(PendingRow {
+                            owner: occurrence_id,
+                            field_name,
+                            source_model,
+                            target_model,
+                            source,
+                            target,
+                            relationship_name,
+                            position,
+                            answered,
+                        });
+                    }
+                    continue;
+                }
+            };
             if value.is_null() {
                 continue;
             }
@@ -1453,12 +2125,14 @@ impl<'a> Materializer<'a> {
     fn visit_any(&mut self, models: &[String], value: &Value) -> Result<Uuid, DynamicGraphError> {
         let mut first_error = None;
         for model in models {
-            let (nodes, relationships) = (self.nodes.len(), self.relationships.len());
+            let (nodes, relationships, rows) =
+                (self.nodes.len(), self.relationships.len(), self.rows.len());
             match self.visit(model, value) {
                 Ok((occurrence, _)) => return Ok(occurrence),
                 Err(error) => {
                     self.nodes.truncate(nodes);
                     self.relationships.truncate(relationships);
+                    self.rows.truncate(rows);
                     first_error.get_or_insert(error);
                 }
             }
@@ -1469,6 +2143,99 @@ impl<'a> Materializer<'a> {
             }),
         )
     }
+}
+
+/// Python `DataPoint.id_for(value)` for a model and one identity string:
+/// the id a node of that model whose single identity field holds `value`
+/// gets.
+fn identity_id(model: &str, value: &str) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!(
+            "{model}:{}",
+            python_identity_text(&PyValue::Str(value.to_string()))
+        )
+        .as_bytes(),
+    )
+}
+
+/// Python `generate_edge_name`: a free relationship name lower-cased, with
+/// spaces turned into `_` and apostrophes dropped.
+fn generate_edge_name(name: &str) -> String {
+    name.to_lowercase().replace(' ', "_").replace('\'', "")
+}
+
+/// Validate a typed edge field's answer as Python's row model does and
+/// return each row as `(source, target, relationship name, row)`.
+///
+/// The rows' own model refuses what Pydantic refuses: a row that is not an
+/// object, a `source`/`target` that is not a string, and, under a rule, a
+/// `relationship_type` that is missing, not a string (`str`) or not one of
+/// the choices (`Literal`). `null` is no rows (an optional field left empty).
+/// The name follows Python's `_resolve_edge_row` and `Edge.fill_endpoints`:
+/// a `Literal` answer as given, a free one through [`generate_edge_name`], and
+/// the field name when there is no rule or the result is empty.
+fn edge_rows(
+    model: &str,
+    field: &str,
+    naming: &EdgeNaming,
+    value: &Value,
+) -> Result<Vec<(String, String, String, Value)>, DynamicGraphError> {
+    let shape = |expected| DynamicGraphError::InvalidFieldShape {
+        model: model.to_string(),
+        field: field.to_string(),
+        expected,
+    };
+    let rows = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(rows) => rows,
+        _ => return Err(shape("an array of edge rows")),
+    };
+    rows.iter()
+        .map(|row| {
+            let endpoint = |key: &str| {
+                row.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| shape("an array of edge rows with string `source` and `target`"))
+            };
+            let (source, target) = (endpoint("source")?, endpoint("target")?);
+            let answered = row.get("relationship_type");
+            let name = match naming {
+                EdgeNaming::FieldName => String::new(),
+                EdgeNaming::Free => match answered {
+                    Some(Value::String(name)) => generate_edge_name(name),
+                    _ => {
+                        return Err(shape(
+                            "an array of edge rows with a string `relationship_type`",
+                        ));
+                    }
+                },
+                EdgeNaming::Choices(choices) => match answered {
+                    Some(choice) if choices.contains(choice) => {
+                        choice.as_str().map(str::to_string).unwrap_or_default()
+                    }
+                    other => {
+                        return Err(DynamicGraphError::InvalidScalarValue {
+                            model: model.to_string(),
+                            field: field.to_string(),
+                            reason: format!(
+                                "relationship_type {} is not one of {}",
+                                other.map_or_else(|| "(missing)".to_string(), Value::to_string),
+                                Value::Array(choices.clone())
+                            ),
+                        });
+                    }
+                },
+            };
+            let name = if name.is_empty() {
+                field.to_string()
+            } else {
+                name
+            };
+            Ok((source, target, name, row.clone()))
+        })
+        .collect()
 }
 
 /// Python's `_datapoint_reference_for`: for a FromIdentity field, an answered
@@ -1527,6 +2294,9 @@ fn dynamic_id(
                     Some(_) => return Uuid::new_v4(),
                 }
             }
+            // Python validates the node with the field emptied, so its
+            // `str()` is always `[]`.
+            DynamicFieldKind::TypedEdge { .. } => "[]".to_string(),
         };
         values.push(text);
     }
@@ -2950,6 +3720,7 @@ mod tests {
     #[test]
     fn rejects_an_external_root_reference() {
         let error = DynamicGraphSchema::compile(&json!({
+            "title": "Person",
             "$ref": "other.json#/$defs/Person",
             "$defs": {"Person": {"title": "Person", "properties": {}}}
         }))
@@ -2972,8 +3743,9 @@ mod tests {
             DynamicGraphError::UnknownReference("#/$defs/Person".to_string())
         );
 
-        let error = DynamicGraphSchema::compile(&json!({"$ref": "#/$defs/Person"}))
-            .expect_err("a dangling root ref must be rejected");
+        let error =
+            DynamicGraphSchema::compile(&json!({"title": "Person", "$ref": "#/$defs/Person"}))
+                .expect_err("a dangling root ref must be rejected");
         assert_eq!(
             error,
             DynamicGraphError::UnknownReference("#/$defs/Person".to_string())
@@ -3077,6 +3849,9 @@ mod tests {
             "AⅧ",
             "Company²",
             "Company½",
+            // Python's title pattern is ASCII (`[A-Z][A-Za-z0-9]*`).
+            "École",
+            "CompanyÉ",
         ] {
             assert_eq!(
                 DynamicGraphSchema::compile(&json!({"title": title, "properties": {}}))
@@ -3085,7 +3860,7 @@ mod tests {
             );
         }
         // `BaseModel` survives the Python generator and its lookup unchanged.
-        for title in ["Company", "CompanyGraph2", "COMPANY", "École", "BaseModel"] {
+        for title in ["Company", "CompanyGraph2", "COMPANY", "BaseModel"] {
             let compiled = DynamicGraphSchema::compile(&json!({"title": title, "properties": {}}))
                 .unwrap_or_else(|error| panic!("{title} should compile: {error}"));
             assert_eq!(compiled.root_model().name, title);
@@ -4146,6 +4921,7 @@ mod tests {
             root_occurrence: owner.occurrence_id,
             nodes: nodes.clone(),
             relationships: relationships.clone(),
+            typed_edges: Vec::new(),
         };
         let stored = graph.stored_graph();
         assert_eq!(
@@ -4171,6 +4947,7 @@ mod tests {
             root_occurrence: outer.occurrence_id,
             nodes,
             relationships,
+            typed_edges: Vec::new(),
         };
         let stored = graph.stored_graph();
         assert_eq!(stored_ids(&stored), grandchildren);
@@ -4221,6 +4998,7 @@ mod tests {
                     field_name: "members".to_string(),
                 },
             ],
+            typed_edges: Vec::new(),
         };
 
         let stored = graph.stored_graph();
@@ -5676,14 +6454,461 @@ mod from_identity_tests {
         );
     }
 
+    /// Python's spelling names the class; a value naming no class of the
+    /// schema is Python's `UnresolvedSchemaReferenceError`.
     #[test]
-    fn a_non_boolean_marker_is_rejected() {
-        assert_eq!(
-            reference_error(team_schema_with(
+    fn a_marker_naming_no_class_is_rejected() {
+        for (marker, shown) in [
+            (json!("yes"), "'yes'"),
+            (json!("Mood"), "'Mood'"),
+            (json!(7), "7"),
+        ] {
+            let mut schema = team_schema_with(
                 role(),
-                json!({"$ref": "#/$defs/Role", FROM_IDENTITY_KEYWORD: "yes"})
-            )),
-            "role on Person sets `x-cognee-from-identity` to \"yes\"; it takes true or false"
+                json!({"type": "string", FROM_IDENTITY_KEYWORD: marker}),
+            );
+            schema["$defs"]["Mood"] = json!({"enum": ["happy"], "type": "string"});
+            assert_eq!(
+                DynamicGraphSchema::compile(&schema).unwrap_err(),
+                DynamicGraphError::UnresolvedReference(format!(
+                    "graph_model names {shown} as an edge endpoint or reference target, but its \
+                     $defs define no such class."
+                )),
+            );
+        }
+    }
+
+    /// Python's own spelling (`graph_model_to_graph_schema`): the class name
+    /// on the flat string property, in each reference shape.
+    #[test]
+    fn pythons_class_name_marker_on_a_string_property_is_a_reference() {
+        let description = "The name of a Role already in the graph";
+        let mut schema = team_schema_with(
+            role(),
+            json!({"type": "string", "description": description, FROM_IDENTITY_KEYWORD: "Role"}),
         );
+        schema["$defs"]["Person"]["properties"]["backup"] = json!({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "default": null,
+            FROM_IDENTITY_KEYWORD: "Role"
+        });
+        schema["$defs"]["Person"]["properties"]["past"] = json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+            FROM_IDENTITY_KEYWORD: "Role"
+        });
+        let compiled = DynamicGraphSchema::compile(&schema).unwrap();
+        let person = &compiled.llm_schema()["$defs"]["Person"]["properties"];
+        assert_eq!(
+            person["role"],
+            json!({"type": "string", "description": description})
+        );
+        assert_eq!(
+            person["backup"],
+            json!({
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": null,
+                "description": description
+            })
+        );
+        assert_eq!(
+            person["past"],
+            json!({"type": "array", "items": {"type": "string"}, "default": [], "description": description})
+        );
+        assert!(
+            !compiled
+                .llm_schema()
+                .to_string()
+                .contains(FROM_IDENTITY_KEYWORD)
+        );
+
+        // The same graph as the `$ref` spelling builds.
+        let answer = json!({
+            "name": "Core",
+            "roles": [{"name": "Lead Dev", "level": 3}],
+            "members": [{"name": "Ada", "role": "Lead Dev", "backup": null, "past": ["Intern"]}]
+        });
+        let graph = compiled.materialize(&answer, Uuid::nil()).unwrap();
+        let stored = store_dynamic_graph_batch([&graph], ChunkAttachment::Direct)
+            .pop()
+            .unwrap();
+        let ada = id("19602cf7-f83a-5764-884b-09504eb8f348");
+        let lead_dev = id("0d359583-1421-5b79-b911-f7d1095ee4c3");
+        let intern = id("c56632a1-d03b-5f53-bb6f-27dc64071ca6");
+        let mut edges: Vec<(Uuid, String, Uuid)> = stored
+            .relationships
+            .iter()
+            .filter(|edge| edge.source == ada)
+            .map(|edge| (edge.source, edge.field_name.clone(), edge.target))
+            .collect();
+        edges.sort();
+        let mut expected = vec![
+            (ada, "role".to_string(), lead_dev),
+            (ada, "past".to_string(), intern),
+        ];
+        expected.sort();
+        assert_eq!(edges, expected);
+        // The checks of the `$ref` spelling hold: one identity field...
+        let mut two = schema.clone();
+        two["$defs"]["Role"]["properties"]["metadata"] = metadata(json!(["name", "level"]));
+        assert_eq!(
+            reference_error(two),
+            "Role on role needs exactly one identity_fields entry, got ['name', 'level']"
+        );
+    }
+}
+
+/// Typed edge fields (`x-cognee-edge`) and the schema checks of Python's
+/// `resolve_graph_model`, replayed from `tests/fixtures/typed_edges`, which
+/// Python generated: the schema is `graph_model_to_graph_schema`'s, and the
+/// graph is what Python's remote cognify stores for the same answer.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod typed_edge_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/typed_edges/typed_edges.json"
+        ))
+        .unwrap()
+    }
+
+    /// A schema with every property's `title` removed: Pydantic's prompt
+    /// schema titles fields, the wire schema (and so the LLM schema) does not.
+    fn without_field_titles(value: &Value) -> Value {
+        let mut value = value.clone();
+        fn strip(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(Value::Object(properties)) = map.get_mut("properties") {
+                        for property in properties.values_mut() {
+                            if let Value::Object(property) = property {
+                                property.remove("title");
+                            }
+                        }
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                Value::Array(values) => values.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        strip(&mut value);
+        value
+    }
+
+    fn stored(fixture: &Value) -> StoredDynamicGraph {
+        let compiled = DynamicGraphSchema::compile(&fixture["schema"]).unwrap();
+        let graph = compiled
+            .materialize(&fixture["answer"], Uuid::nil())
+            .unwrap();
+        store_dynamic_graph_batch([&graph], ChunkAttachment::Direct)
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn pythons_schema_stores_pythons_graph() {
+        let fixture = fixture();
+        let stored = stored(&fixture);
+        let root = stored
+            .nodes
+            .iter()
+            .find(|node| node.base.data_type == "TeamGraph")
+            .unwrap()
+            .base
+            .id;
+
+        let mut nodes: Vec<Value> = stored
+            .nodes
+            .iter()
+            .filter(|node| node.base.id != root)
+            .map(|node| json!({"id": node.base.id.to_string(), "type": node.base.data_type}))
+            .collect();
+        nodes.sort_by_key(|node| node["id"].as_str().unwrap().to_string());
+        assert_eq!(Value::Array(nodes), fixture["nodes"]);
+
+        let mut edges: Vec<Value> = stored
+            .relationships
+            .iter()
+            .filter(|edge| edge.source != root)
+            .map(|edge| {
+                json!({
+                    "source": edge.source.to_string(),
+                    "target": edge.target.to_string(),
+                    "relationship_name": edge.field_name,
+                    // Python's `Edge.to_properties` and the default stamp
+                    // both give the relationship name.
+                    "relationship_type": edge.field_name,
+                })
+            })
+            .collect();
+        edges.sort_by_key(|edge| {
+            (
+                edge["source"].as_str().unwrap().to_string(),
+                edge["target"].as_str().unwrap().to_string(),
+                edge["relationship_name"].as_str().unwrap().to_string(),
+            )
+        });
+        assert_eq!(Value::Array(edges), fixture["edges"]);
+
+        let mut root_edges: Vec<Value> = stored
+            .relationships
+            .iter()
+            .filter(|edge| edge.source == root)
+            .map(|edge| json!([edge.field_name, edge.target.to_string()]))
+            .collect();
+        root_edges.sort_by_key(Value::to_string);
+        assert_eq!(Value::Array(root_edges), fixture["root_edges"]);
+    }
+
+    #[test]
+    fn the_llm_is_asked_for_pythons_rows_and_references() {
+        let fixture = fixture();
+        let compiled = DynamicGraphSchema::compile(&fixture["schema"]).unwrap();
+        let llm = compiled.llm_schema();
+        let prompt = without_field_titles(&fixture["prompt_schema"]);
+        for row in ["TiesEdge", "LinksEdge", "WorksAtEdge", "WorksWithEdge"] {
+            assert_eq!(llm["$defs"][row], prompt["$defs"][row], "{row}");
+        }
+        for field in ["ties", "links", "works_at"] {
+            assert_eq!(
+                llm["properties"][field], prompt["properties"][field],
+                "{field}"
+            );
+        }
+        assert_eq!(
+            llm["$defs"]["Colleague"]["properties"]["works_with"],
+            prompt["$defs"]["Colleague"]["properties"]["works_with"]
+        );
+        assert_eq!(
+            llm["$defs"]["Person"]["properties"]["role"],
+            prompt["$defs"]["Person"]["properties"]["role"]
+        );
+        let text = llm.to_string();
+        assert!(!text.contains(EDGE_KEYWORD), "{text}");
+        assert!(!text.contains(FROM_IDENTITY_KEYWORD), "{text}");
+    }
+
+    #[test]
+    fn schemas_python_refuses_are_refused() {
+        let fixture = fixture();
+        let refusals = fixture["refusals"].as_object().unwrap();
+        assert!(!refusals.is_empty());
+        for (case, refusal) in refusals {
+            assert_eq!(refusal["status_code"], json!(400), "{case}");
+            let error = DynamicGraphSchema::compile(&refusal["schema"]).expect_err(case);
+            match error {
+                // Rust's own wording for the title.
+                DynamicGraphError::MissingTitle | DynamicGraphError::InvalidTitle(_) => {
+                    assert!(case.contains("title"), "{case}: {error}");
+                }
+                other => assert_eq!(other.to_string(), refusal["message"], "{case}"),
+            }
+        }
+    }
+
+    fn graph_with(rows_field: Value, row_def: Option<Value>, extra: Value) -> Value {
+        let mut schema = json!({
+            "title": "Graph",
+            "type": "object",
+            "properties": {
+                "people": {"type": "array", "items": {"$ref": "#/$defs/Person"}, "default": []},
+                "ties": rows_field,
+                "metadata": {"type": "object", "default": {"index_fields": []}}
+            },
+            "$defs": {
+                "Person": {
+                    "title": "Person",
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "metadata": {
+                            "type": "object",
+                            "default": {"index_fields": ["name"], "identity_fields": ["name"]}
+                        }
+                    },
+                    "required": ["name"]
+                }
+            }
+        });
+        if let Some(row_def) = row_def {
+            schema["$defs"]["TiesEdge"] = row_def;
+        }
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                schema["properties"]["metadata"]["default"][key] = value;
+            }
+        }
+        schema
+    }
+
+    fn ties_field() -> Value {
+        json!({
+            "type": "array",
+            "items": {"$ref": "#/$defs/TiesEdge"},
+            "default": [],
+            EDGE_KEYWORD: {"source": "Person", "target": "Person"}
+        })
+    }
+
+    fn row(rule: Option<Value>) -> Value {
+        let mut properties = json!({"source": {"type": "string"}, "target": {"type": "string"}});
+        if let Some(rule) = rule {
+            properties["relationship_type"] = rule;
+        }
+        json!({"title": "TiesEdge", "type": "object", "properties": properties})
+    }
+
+    fn edge_names(schema: &Value, answer: &Value) -> Vec<String> {
+        let compiled = DynamicGraphSchema::compile(schema).unwrap();
+        let graph = compiled.materialize(answer, Uuid::nil()).unwrap();
+        store_dynamic_graph_batch([&graph], ChunkAttachment::Direct)
+            .pop()
+            .unwrap()
+            .relationships
+            .into_iter()
+            .filter(|edge| edge.field_name != "people")
+            .map(|edge| edge.field_name)
+            .collect()
+    }
+
+    fn people_with(ties: Value) -> Value {
+        json!({"people": [{"name": "Ann"}, {"name": "Bob"}], "ties": ties})
+    }
+
+    #[test]
+    fn the_rule_names_the_edge() {
+        // Free: generate_edge_name; an empty result falls back to the field.
+        let free = graph_with(
+            ties_field(),
+            Some(row(Some(json!({"type": "string"})))),
+            json!({}),
+        );
+        assert_eq!(
+            edge_names(
+                &free,
+                &people_with(json!([
+                    {"source": "Ann", "target": "Bob", "relationship_type": "Best Friend's"},
+                    {"source": "Bob", "target": "Ann", "relationship_type": ""}
+                ]))
+            ),
+            vec!["best_friends".to_string(), "ties".to_string()]
+        );
+        // Literal: as given, never normalized.
+        let choices = graph_with(
+            ties_field(),
+            Some(row(Some(
+                json!({"enum": ["Friends With"], "type": "string"}),
+            ))),
+            json!({}),
+        );
+        assert_eq!(
+            edge_names(
+                &choices,
+                &people_with(
+                    json!([{"source": "Ann", "target": "Bob", "relationship_type": "Friends With"}])
+                )
+            ),
+            vec!["Friends With".to_string()]
+        );
+        // No rule: the field name, whatever the row carries.
+        let none = graph_with(ties_field(), Some(row(None)), json!({}));
+        assert_eq!(
+            edge_names(
+                &none,
+                &people_with(json!([{"source": "Ann", "target": "Bob", "relationship_type": "x"}]))
+            ),
+            vec!["ties".to_string()]
+        );
+        // A row `$ref` naming no `$defs` entry reads as no rule (Python's
+        // `defs.get(..., {})`); the LLM is still given the row model.
+        let missing = graph_with(ties_field(), None, json!({}));
+        let compiled = DynamicGraphSchema::compile(&missing).unwrap();
+        assert_eq!(
+            compiled.llm_schema()["$defs"]["TiesEdge"]["required"],
+            json!(["source", "target"])
+        );
+    }
+
+    #[test]
+    fn rows_python_would_not_validate_are_refused() {
+        let choices = graph_with(
+            ties_field(),
+            Some(row(Some(
+                json!({"enum": ["friends_with"], "type": "string"}),
+            ))),
+            json!({}),
+        );
+        let compiled = DynamicGraphSchema::compile(&choices).unwrap();
+        for ties in [
+            json!([{"source": "Ann", "target": "Bob", "relationship_type": "enemies"}]),
+            json!([{"source": "Ann", "target": "Bob"}]),
+            json!([{"source": "Ann", "relationship_type": "friends_with"}]),
+            json!([{"source": 1, "target": "Bob", "relationship_type": "friends_with"}]),
+            json!(["Ann"]),
+            json!({"source": "Ann"}),
+        ] {
+            assert!(
+                compiled
+                    .materialize(&people_with(ties.clone()), Uuid::nil())
+                    .is_err(),
+                "{ties}"
+            );
+        }
+        // `null` is no rows.
+        let graph = compiled
+            .materialize(&people_with(Value::Null), Uuid::nil())
+            .unwrap();
+        assert!(graph.typed_edges.is_empty());
+    }
+
+    /// Python's storage walk skips an edge a transparent container declares
+    /// between other nodes (`_warn_foreign_source_edge`): the container is
+    /// never stored, and the edge is not hoisted.
+    #[test]
+    fn a_transparent_owner_drops_its_typed_edges() {
+        let schema = graph_with(ties_field(), Some(row(None)), json!({"transparent": true}));
+        let names = edge_names(
+            &schema,
+            &people_with(json!([{"source": "Ann", "target": "Bob"}])),
+        );
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// A typed edge field does not make its owner's id random: Python
+    /// derives the id with the field still `[]`.
+    #[test]
+    fn a_typed_edge_identity_field_reads_as_an_empty_list() {
+        let mut schema = graph_with(ties_field(), Some(row(None)), json!({}));
+        schema["properties"]["metadata"]["default"]["identity_fields"] = json!(["ties"]);
+        let compiled = DynamicGraphSchema::compile(&schema).unwrap();
+        let graph = compiled
+            .materialize(
+                &people_with(json!([{"source": "Ann", "target": "Bob"}])),
+                Uuid::nil(),
+            )
+            .unwrap();
+        assert_eq!(graph.root, Uuid::new_v5(&Uuid::NAMESPACE_OID, b"Graph:[]"));
+    }
+
+    /// An object root without `properties` is a model with no fields, as
+    /// Python generates it.
+    #[test]
+    fn an_object_root_without_properties_compiles() {
+        let compiled =
+            DynamicGraphSchema::compile(&json!({"title": "X", "type": "object"})).unwrap();
+        assert_eq!(compiled.root_model().name, "X");
+    }
+
+    #[test]
+    fn the_row_class_name_follows_python() {
+        assert_eq!(row_class_name("works_at"), "WorksAtEdge");
+        assert_eq!(row_class_name("HTTP_link"), "HTTPLinkEdge");
+        assert_eq!(row_class_name("http_link"), "HttpLinkEdge");
+        assert_eq!(row_class_name("ties"), "TiesEdge");
     }
 }

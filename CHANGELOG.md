@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
+  `DynamicGraph` gains a `typed_edges` field (a struct literal adds
+  `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as
+  Python's `resolve_graph_model` does with a 400: a root `title` that is not
+  ASCII PascalCase (`École` compiled before), a `$defs` that is not an object
+  (`DynamicGraphError::DefinitionsNotObject`, ignored before) and a root that
+  is not an object (`RootNotObject`; a `{"title": "X"}` root was
+  `MissingProperties`). The title and `$defs` checks now run before the
+  external `$ref` guard, as in Python. A string `x-cognee-from-identity` names
+  the target class (Python's spelling) instead of being refused; one naming no
+  model is `UnresolvedReference`.
+
 - **Edge feedback weights are addressed by `edge_object_id` (SDK-1476).**
   `GraphDBTrait::get_edge_feedback_weights` now takes `&[String]` object ids
   and returns `HashMap<String, f64>`, with an edge that stores no
@@ -808,6 +820,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dispatched)` line at the end.
 
 ### Added
+
+- **Typed edges and Python's FromIdentity spelling in custom graph schemas
+  (SDK-1046 O3).** A row-list property marked `x-cognee-edge: {source,
+  target}` (Python's `list[Edge[Source, Target, RelationshipType]]`, as
+  `graph_model_to_graph_schema` writes it) asks the LLM for Python's
+  `<FieldPascal>Edge {source, target[, relationship_type]}` rows and resolves
+  each into an edge between the answer's endpoint nodes by the endpoint
+  class's identity id, skipping an unresolved row with a warning. A `Literal`
+  name is kept, a free one goes through `generate_edge_name`, and none names
+  the edge after the field. `"x-cognee-from-identity": "<Class>"` on the flat
+  string property is accepted next to `true` on a `$ref`. Tests replay a
+  fixture Python generated (`crates/cognify/tests/fixtures/typed_edges`). See
+  `docs/guides/custom-graph-schema.md`.
 
 - **Ontology guide, rdflib differences and wiring tests (SDK-1064 O7).**
   `docs/guides/ontology.md` documents `ONTOLOGY_MODE` and strict mode,

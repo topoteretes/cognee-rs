@@ -725,3 +725,118 @@ async fn a_later_reference_overwrites_the_stored_node_as_in_python() {
         "the reference's defaults replace the stored properties"
     );
 }
+
+/// Python's wire schema (`graph_model_to_graph_schema`, SDK-1408) with typed
+/// edge fields (`x-cognee-edge`) and a FromIdentity reference in Python's
+/// spelling (`"x-cognee-from-identity": "Role"`), cognified with the answer
+/// Python's own run resolves in `tests/fixtures/typed_edges`: every row that
+/// names two nodes of the answer is one stored edge with Python's default
+/// properties and a ledger row, and the rest are skipped.
+#[tokio::test]
+async fn pythons_typed_edge_schema_cognifies_to_pythons_graph() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/typed_edges/typed_edges.json")).unwrap();
+    let config = extraction_config().with_graph_schema(fixture["schema"].clone());
+    let (harness, data_id) = run(
+        &config,
+        PLAIN_TEXT,
+        SchemaKeyedLlm::new(fixture["answer"].clone()),
+    )
+    .await;
+    let stored = Stored::of(&harness).await;
+
+    let expected_nodes: BTreeSet<(String, String)> = fixture["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["type"].as_str().unwrap().to_string(),
+                node["id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    for (data_type, id) in &expected_nodes {
+        assert!(
+            stored.ids_of_type(data_type).contains(id),
+            "{data_type} {id} is stored"
+        );
+    }
+
+    let custom_ids: BTreeSet<&String> = expected_nodes.iter().map(|(_, id)| id).collect();
+    let typed: BTreeSet<(String, String, String)> = stored
+        .edges
+        .iter()
+        .filter(|(source, _, _, _)| custom_ids.contains(source))
+        .map(|(source, target, name, _)| (source.clone(), target.clone(), name.clone()))
+        .collect();
+    let expected_edges: BTreeSet<(String, String, String)> = fixture["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| {
+            (
+                edge["source"].as_str().unwrap().to_string(),
+                edge["target"].as_str().unwrap().to_string(),
+                edge["relationship_name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(typed, expected_edges);
+
+    for (source, target, name, properties) in &stored.edges {
+        if !custom_ids.contains(source) {
+            continue;
+        }
+        assert_eq!(properties["relationship_name"], json!(name), "{name}");
+        assert_eq!(properties["relationship_type"], json!(name), "{name}");
+        assert_eq!(properties["source_node_id"], json!(source), "{name}");
+        assert_eq!(properties["target_node_id"], json!(target), "{name}");
+        assert_eq!(properties["feedback_weight"], json!(0.5), "{name}");
+        assert!(properties.contains_key("edge_object_id"), "{name}");
+        assert!(properties.contains_key("edge_text"), "{name}");
+    }
+
+    let ledger: BTreeSet<(String, String, String)> = harness
+        .ledger_edges()
+        .await
+        .into_iter()
+        .filter(|row| row.data_id == data_id)
+        .map(|row| {
+            (
+                row.source_node_id.to_string(),
+                row.destination_node_id.to_string(),
+                row.relationship_name,
+            )
+        })
+        .filter(|(source, _, _)| custom_ids.contains(source))
+        .collect();
+    assert_eq!(ledger, expected_edges, "one ledger row per typed edge");
+}
+
+/// A typed edge endpoint without exactly one identity field fails the run
+/// before any LLM call, as Python's prompt model refuses it.
+#[tokio::test]
+async fn a_typed_edge_endpoint_without_one_identity_field_fails_before_any_llm_call() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/typed_edges/typed_edges.json")).unwrap();
+    let refusal = &fixture["refusals"]["endpoint without one identity field"];
+    let llm = SchemaKeyedLlm::new(json!({}));
+    let mut harness = Harness::new().await;
+    let data_id = harness.add_file(PLAIN_TEXT).await;
+    let error = harness
+        .run_over(
+            &extraction_config().with_graph_schema(refusal["schema"].clone()),
+            &[data_id],
+            llm.clone(),
+        )
+        .await
+        .expect_err("the run fails");
+    assert!(
+        error
+            .to_string()
+            .contains(refusal["message"].as_str().unwrap()),
+        "{error}"
+    );
+    assert!(llm.system_prompts().is_empty(), "no LLM call was made");
+}

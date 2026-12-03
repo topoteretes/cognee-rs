@@ -1,0 +1,3165 @@
+{
+  "answer": {
+    "colleagues": [
+      {
+        "name": "Dee",
+        "works_with": [
+          {
+            "source": "Dee",
+            "target": "Eve"
+          }
+        ]
+      },
+      {
+        "name": "Eve",
+        "works_with": []
+      }
+    ],
+    "companies": [
+      {
+        "name": "Acme"
+      }
+    ],
+    "links": [
+      {
+        "relationship_type": "Works With",
+        "source": "Bob",
+        "target": "Cy"
+      },
+      {
+        "relationship_type": "Knows",
+        "source": "cy",
+        "target": "ann"
+      }
+    ],
+    "people": [
+      {
+        "name": "Ann",
+        "role": "Dev"
+      },
+      {
+        "name": "Bob",
+        "role": null
+      },
+      {
+        "name": "Cy"
+      }
+    ],
+    "roles": [
+      {
+        "name": "Dev"
+      }
+    ],
+    "ties": [
+      {
+        "relationship_type": "married_to",
+        "source": "Ann",
+        "target": "Bob"
+      },
+      {
+        "relationship_type": "friends_with",
+        "source": "Ann",
+        "target": "Ghost"
+      }
+    ],
+    "works_at": [
+      {
+        "source": "Ann",
+        "target": "Acme"
+      },
+      {
+        "source": "Bob",
+        "target": "Cy"
+      }
+    ]
+  },
+  "edges": [
+    {
+      "relationship_name": "knows",
+      "relationship_type": "knows",
+      "source": "287a5158-ba51-500b-911c-000cff32dbf8",
+      "target": "41376c6d-4840-55f5-aa5e-dbce91a8e3af"
+    },
+    {
+      "relationship_name": "works_with",
+      "relationship_type": "works_with",
+      "source": "3494f2c2-b510-5b33-9600-5349e00e31d3",
+      "target": "287a5158-ba51-500b-911c-000cff32dbf8"
+    },
+    {
+      "relationship_name": "married_to",
+      "relationship_type": "married_to",
+      "source": "41376c6d-4840-55f5-aa5e-dbce91a8e3af",
+      "target": "3494f2c2-b510-5b33-9600-5349e00e31d3"
+    },
+    {
+      "relationship_name": "role",
+      "relationship_type": "role",
+      "source": "41376c6d-4840-55f5-aa5e-dbce91a8e3af",
+      "target": "b517578a-dbe8-5053-97c2-67db200f07ab"
+    },
+    {
+      "relationship_name": "works_at",
+      "relationship_type": "works_at",
+      "source": "41376c6d-4840-55f5-aa5e-dbce91a8e3af",
+      "target": "cad7bde1-d88d-5171-9fac-f7a7cb72ab25"
+    },
+    {
+      "relationship_name": "works_with",
+      "relationship_type": "works_with",
+      "source": "a6f112f0-7c40-5d61-b997-60db298202a7",
+      "target": "314edcf1-0862-5bf4-ba0a-ddd58bc80271"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "287a5158-ba51-500b-911c-000cff32dbf8",
+      "type": "Person"
+    },
+    {
+      "id": "314edcf1-0862-5bf4-ba0a-ddd58bc80271",
+      "type": "Colleague"
+    },
+    {
+      "id": "3494f2c2-b510-5b33-9600-5349e00e31d3",
+      "type": "Person"
+    },
+    {
+      "id": "41376c6d-4840-55f5-aa5e-dbce91a8e3af",
+      "type": "Person"
+    },
+    {
+      "id": "a6f112f0-7c40-5d61-b997-60db298202a7",
+      "type": "Colleague"
+    },
+    {
+      "id": "b517578a-dbe8-5053-97c2-67db200f07ab",
+      "type": "Role"
+    },
+    {
+      "id": "cad7bde1-d88d-5171-9fac-f7a7cb72ab25",
+      "type": "Company"
+    }
+  ],
+  "prompt_schema": {
+    "$defs": {
+      "Colleague": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "works_with": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/WorksWithEdge"
+            },
+            "title": "Works With",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Colleague",
+        "type": "object"
+      },
+      "Company": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Company",
+        "type": "object"
+      },
+      "LinksEdge": {
+        "properties": {
+          "relationship_type": {
+            "title": "Relationship Type",
+            "type": "string"
+          },
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Person already in the graph",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "relationship_type"
+        ],
+        "title": "LinksEdge",
+        "type": "object"
+      },
+      "Person": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The name of a Role already in the graph",
+            "title": "Role"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Person",
+        "type": "object"
+      },
+      "Role": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Role",
+        "type": "object"
+      },
+      "TiesEdge": {
+        "properties": {
+          "relationship_type": {
+            "enum": [
+              "friends_with",
+              "married_to"
+            ],
+            "title": "Relationship Type",
+            "type": "string"
+          },
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Person already in the graph",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "relationship_type"
+        ],
+        "title": "TiesEdge",
+        "type": "object"
+      },
+      "WorksAtEdge": {
+        "properties": {
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Company already in the graph",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target"
+        ],
+        "title": "WorksAtEdge",
+        "type": "object"
+      },
+      "WorksWithEdge": {
+        "properties": {
+          "source": {
+            "description": "The name of a Colleague already in the graph",
+            "title": "Source",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Colleague already in the graph",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target"
+        ],
+        "title": "WorksWithEdge",
+        "type": "object"
+      }
+    },
+    "properties": {
+      "colleagues": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": [],
+        "title": "Colleagues"
+      },
+      "companies": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": [],
+        "title": "Companies"
+      },
+      "links": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/LinksEdge"
+        },
+        "title": "Links",
+        "type": "array"
+      },
+      "people": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": [],
+        "title": "People"
+      },
+      "roles": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": [],
+        "title": "Roles"
+      },
+      "ties": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/TiesEdge"
+        },
+        "title": "Ties",
+        "type": "array"
+      },
+      "works_at": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/WorksAtEdge"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Works At"
+      }
+    },
+    "title": "TeamGraph",
+    "type": "object"
+  },
+  "refusals": {
+    "defs not an object": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema's '$defs' must be an object.",
+      "schema": {
+        "$defs": [],
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "edge endpoint not a class": {
+      "error": "UnresolvedSchemaReferenceError",
+      "message": "graph_model names 'Ghost' as an edge endpoint or reference target, but its $defs define no such class.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Ghost"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "edge keyword not an object": {
+      "error": "UnresolvedSchemaReferenceError",
+      "message": "x-cognee-edge must name a 'source' and a 'target' class, got 'Person'.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": "Person"
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "edge without target": {
+      "error": "UnresolvedSchemaReferenceError",
+      "message": "x-cognee-edge must name a 'source' and a 'target' class, got {'source': 'Person'}.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "endpoint without one identity field": {
+      "error": "InvalidReferenceTypeError",
+      "message": "Company on works_at needs exactly one identity_fields entry, got ['name', 'id']",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name",
+                    "id"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "lowercase title": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema needs a top-level 'title' naming its root class in PascalCase (letters and digits, starting with a capital), got 'team_graph'.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "team_graph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "missing title": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema needs a top-level 'title' naming its root class in PascalCase (letters and digits, starting with a capital), got None.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "non-ascii title": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema needs a top-level 'title' naming its root class in PascalCase (letters and digits, starting with a capital), got 'Équipe'.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Role"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "Équipe",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "reference to no class": {
+      "error": "UnresolvedSchemaReferenceError",
+      "message": "graph_model names 'Ghost' as an edge endpoint or reference target, but its $defs define no such class.",
+      "schema": {
+        "$defs": {
+          "Colleague": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "works_with": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorksWithEdge"
+                },
+                "type": "array",
+                "x-cognee-edge": {
+                  "source": "Colleague",
+                  "target": "Colleague"
+                }
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Colleague",
+            "type": "object"
+          },
+          "Company": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Company",
+            "type": "object"
+          },
+          "LinksEdge": {
+            "properties": {
+              "relationship_type": {
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "LinksEdge",
+            "type": "object"
+          },
+          "Person": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "The name of a Role already in the graph",
+                "x-cognee-from-identity": "Ghost"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Person",
+            "type": "object"
+          },
+          "Role": {
+            "properties": {
+              "metadata": {
+                "additionalProperties": true,
+                "default": {
+                  "identity_fields": [
+                    "name"
+                  ],
+                  "index_fields": [
+                    "name"
+                  ]
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "title": "Role",
+            "type": "object"
+          },
+          "TiesEdge": {
+            "properties": {
+              "relationship_type": {
+                "enum": [
+                  "friends_with",
+                  "married_to"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relationship_type"
+            ],
+            "title": "TiesEdge",
+            "type": "object"
+          },
+          "WorksAtEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Person already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Company already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksAtEdge",
+            "type": "object"
+          },
+          "WorksWithEdge": {
+            "properties": {
+              "source": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              },
+              "target": {
+                "description": "The name of a Colleague already in the graph",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "title": "WorksWithEdge",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "colleagues": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Colleague"
+            },
+            "type": "array"
+          },
+          "companies": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Company"
+            },
+            "type": "array"
+          },
+          "links": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/LinksEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "index_fields": []
+            },
+            "type": "object"
+          },
+          "people": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Person"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Role"
+            },
+            "type": "array"
+          },
+          "ties": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/TiesEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Person"
+            }
+          },
+          "works_at": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/WorksAtEdge"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "x-cognee-edge": {
+              "source": "Person",
+              "target": "Company"
+            }
+          }
+        },
+        "title": "TeamGraph",
+        "type": "object"
+      },
+      "status_code": 400
+    },
+    "root not an object": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema's root must be an object.",
+      "schema": {
+        "title": "X",
+        "type": "string"
+      },
+      "status_code": 400
+    },
+    "root without type or properties": {
+      "error": "InvalidGraphSchemaError",
+      "message": "graph_model schema's root must be an object.",
+      "schema": {
+        "title": "X"
+      },
+      "status_code": 400
+    }
+  },
+  "root_edges": [
+    [
+      "colleagues",
+      "314edcf1-0862-5bf4-ba0a-ddd58bc80271"
+    ],
+    [
+      "colleagues",
+      "a6f112f0-7c40-5d61-b997-60db298202a7"
+    ],
+    [
+      "companies",
+      "cad7bde1-d88d-5171-9fac-f7a7cb72ab25"
+    ],
+    [
+      "people",
+      "287a5158-ba51-500b-911c-000cff32dbf8"
+    ],
+    [
+      "people",
+      "3494f2c2-b510-5b33-9600-5349e00e31d3"
+    ],
+    [
+      "people",
+      "41376c6d-4840-55f5-aa5e-dbce91a8e3af"
+    ],
+    [
+      "roles",
+      "b517578a-dbe8-5053-97c2-67db200f07ab"
+    ]
+  ],
+  "schema": {
+    "$defs": {
+      "Colleague": {
+        "properties": {
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "identity_fields": [
+                "name"
+              ],
+              "index_fields": [
+                "name"
+              ]
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "works_with": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/WorksWithEdge"
+            },
+            "type": "array",
+            "x-cognee-edge": {
+              "source": "Colleague",
+              "target": "Colleague"
+            }
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Colleague",
+        "type": "object"
+      },
+      "Company": {
+        "properties": {
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "identity_fields": [
+                "name"
+              ],
+              "index_fields": [
+                "name"
+              ]
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Company",
+        "type": "object"
+      },
+      "LinksEdge": {
+        "properties": {
+          "relationship_type": {
+            "type": "string"
+          },
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Person already in the graph",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "relationship_type"
+        ],
+        "title": "LinksEdge",
+        "type": "object"
+      },
+      "Person": {
+        "properties": {
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "identity_fields": [
+                "name"
+              ],
+              "index_fields": [
+                "name"
+              ]
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The name of a Role already in the graph",
+            "x-cognee-from-identity": "Role"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Person",
+        "type": "object"
+      },
+      "Role": {
+        "properties": {
+          "metadata": {
+            "additionalProperties": true,
+            "default": {
+              "identity_fields": [
+                "name"
+              ],
+              "index_fields": [
+                "name"
+              ]
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "Role",
+        "type": "object"
+      },
+      "TiesEdge": {
+        "properties": {
+          "relationship_type": {
+            "enum": [
+              "friends_with",
+              "married_to"
+            ],
+            "type": "string"
+          },
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Person already in the graph",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "relationship_type"
+        ],
+        "title": "TiesEdge",
+        "type": "object"
+      },
+      "WorksAtEdge": {
+        "properties": {
+          "source": {
+            "description": "The name of a Person already in the graph",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Company already in the graph",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target"
+        ],
+        "title": "WorksAtEdge",
+        "type": "object"
+      },
+      "WorksWithEdge": {
+        "properties": {
+          "source": {
+            "description": "The name of a Colleague already in the graph",
+            "type": "string"
+          },
+          "target": {
+            "description": "The name of a Colleague already in the graph",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target"
+        ],
+        "title": "WorksWithEdge",
+        "type": "object"
+      }
+    },
+    "properties": {
+      "colleagues": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Colleague"
+        },
+        "type": "array"
+      },
+      "companies": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Company"
+        },
+        "type": "array"
+      },
+      "links": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/LinksEdge"
+        },
+        "type": "array",
+        "x-cognee-edge": {
+          "source": "Person",
+          "target": "Person"
+        }
+      },
+      "metadata": {
+        "additionalProperties": true,
+        "default": {
+          "index_fields": []
+        },
+        "type": "object"
+      },
+      "people": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Person"
+        },
+        "type": "array"
+      },
+      "roles": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/Role"
+        },
+        "type": "array"
+      },
+      "ties": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/TiesEdge"
+        },
+        "type": "array",
+        "x-cognee-edge": {
+          "source": "Person",
+          "target": "Person"
+        }
+      },
+      "works_at": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/WorksAtEdge"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "x-cognee-edge": {
+          "source": "Person",
+          "target": "Company"
+        }
+      }
+    },
+    "title": "TeamGraph",
+    "type": "object"
+  }
+}

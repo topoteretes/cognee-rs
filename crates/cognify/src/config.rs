@@ -2105,6 +2105,10 @@ mod tests {
             ),
             (
                 serde_json::json!({"title": "Graph"}),
+                crate::dynamic_graph::DynamicGraphError::RootNotObject,
+            ),
+            (
+                serde_json::json!({"title": "Graph", "type": "object", "properties": 5}),
                 crate::dynamic_graph::DynamicGraphError::MissingProperties {
                     model: "Graph".to_string(),
                 },
