@@ -960,6 +960,7 @@ mod soft_dataset_deletes {
         assert!(result.deleted_orphan_entities >= 1, "{result:?}");
         assert!(!store.has_node(stray()).await, "hard sweeps the stray node");
         assert!(!store.has_point("Entity", stray()), "with its point");
+        assert!(!store.has_node(thing()).await, "and the stray EntityType");
     }
 
     #[tokio::test]
