@@ -18,11 +18,15 @@
 //! `delete_edge_triples` is exercised too, in soft and hard mode, and checks
 //! that the preview predicted the graph edges the delete reports (SDK-1565 S1).
 //!
+//! SDK-1566 adds the hard-mode orphan sweep in the same shared store: it
+//! keeps a degree-one type another dataset's ledger row still names, and
+//! removes only a degree-one node no row names.
+//!
 //! Offline: a scripted LLM, mock embeddings, mock vectors, in-memory SQLite.
 
 mod token_graph_llm;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use cognee_cognify::{CognifyConfig, cognify};
@@ -36,11 +40,12 @@ use cognee_database::{
 use cognee_delete::{DeleteMode, DeleteRequest, DeleteScope, DeleteService};
 use cognee_embedding::MockEmbeddingEngine;
 use cognee_graph::{GraphDBTrait, LadybugAdapter};
-use cognee_models::{Data, Dataset, EdgeType, Entity};
+use cognee_models::{Data, Dataset, EdgeType, Entity, EntityType};
 use cognee_ontology::NoOpOntologyResolver;
 use cognee_storage::{MockStorage, StorageTrait};
 use cognee_test_utils::{MockGraphDB, MockVectorDB};
-use cognee_vector::VectorDB;
+use cognee_vector::{VectorDB, VectorPoint};
+use serde_json::json;
 use tempfile::TempDir;
 use token_graph_llm::TypesLlm;
 use uuid::Uuid;
@@ -165,7 +170,8 @@ impl Store {
 
     /// Preview and execute `scope`, check the preview predicted the graph
     /// edges (and, for a dataset, the vector points) the delete reports and
-    /// that the edge report is what left the graph, and return that count.
+    /// that the edge report (with the edges of the nodes the hard-mode sweep
+    /// removes) is what left the graph, and return that count.
     async fn delete(&self, scope: DeleteScope, mode: DeleteMode) -> usize {
         let service = DeleteService::new(
             Arc::clone(&self.storage),
@@ -193,10 +199,14 @@ impl Store {
                  the EdgeType points of the edges that leave included"
             );
         }
+        // The hard-mode sweep does not report the edge each degree-one node
+        // it removes takes with it (`DeleteResult::deleted_graph_edges`);
+        // no two swept nodes here share that edge.
+        let swept = result.deleted_orphan_entities + result.deleted_orphan_entity_types;
         assert_eq!(
             before - self.edges().await.len(),
-            result.deleted_graph_edges,
-            "the reported count is what left the graph"
+            result.deleted_graph_edges + swept,
+            "the reported count, and the swept nodes' edges, is what left the graph"
         );
         result.deleted_graph_edges
     }
@@ -435,6 +445,191 @@ async fn the_last_dataset_to_produce_an_edge_frees_its_point() {
                     !store.has_edge_type_point(point),
                     "{case}: and so does its EdgeType point"
                 );
+            }
+        }
+    }
+}
+
+/// SDK-1566: dataset A's document says Paris is a city.
+const PARIS_TEXT: &str = "Paris:City";
+/// SDK-1566: dataset B's document says Rome is a city.
+const ROME_TEXT: &str = "Rome:City";
+
+fn city() -> Uuid {
+    EntityType::id_for("city")
+}
+
+impl Store {
+    fn has_point(&self, data_type: &str, id: Uuid) -> bool {
+        self.vector_db.get_payload(data_type, "name", id).is_some()
+    }
+
+    /// The graph's `is_a` edges, as `(entity, type)` ids.
+    async fn is_a_edges(&self) -> BTreeSet<(String, String)> {
+        self.edges()
+            .await
+            .into_iter()
+            .filter(|(_, _, relationship)| relationship == "is_a")
+            .map(|(source, target, _)| (source, target))
+            .collect()
+    }
+
+    /// The node slugs dataset `ds`'s ledger rows name.
+    async fn ledger_slugs(&self, ds: &Ds) -> BTreeSet<Uuid> {
+        get_nodes_by_dataset(&self.db, ds.id)
+            .await
+            .expect("read the node ledger")
+            .into_iter()
+            .map(|row| row.slug)
+            .collect()
+    }
+
+    /// The ids of the degree-one nodes of `node_type`, the sweep's candidates.
+    async fn degree_one(&self, node_type: &str) -> BTreeSet<String> {
+        self.graph_db
+            .get_degree_one_nodes(node_type)
+            .await
+            .expect("read the degree-one nodes")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Every EntityType node in the graph has a ledger row in one of
+    /// `datasets`: cognify writes the row before the node.
+    async fn assert_every_type_is_ledgered(&self, datasets: &[&Ds], case: &str) {
+        let mut slugs = BTreeSet::new();
+        for ds in datasets {
+            slugs.extend(self.ledger_slugs(ds).await);
+        }
+        let (nodes, _) = self.graph_db.get_graph_data().await.expect("read graph");
+        let types: Vec<String> = nodes
+            .into_iter()
+            .filter(|(_, props)| props.get("type").and_then(|v| v.as_str()) == Some("EntityType"))
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!types.is_empty(), "{case}: cognify wrote a type");
+        for id in types {
+            let slug = Uuid::parse_str(&id).expect("a type id is a UUID");
+            assert!(slugs.contains(&slug), "{case}: type {id} has no ledger row");
+        }
+    }
+
+    /// Plant an Entity named `name` that no ledger row names: a graph node,
+    /// one `is_a` edge to `city`, and its `Entity`/`name` vector point — what
+    /// old data, a failed delete or a write from outside cognee leaves.
+    async fn add_unledgered_entity(&self, name: &str) -> Uuid {
+        let id = Entity::id_for(name);
+        self.graph_db
+            .add_node_raw(json!({"id": id.to_string(), "type": "Entity", "name": name}))
+            .await
+            .expect("add the stray node");
+        self.graph_db
+            .add_edge(&id.to_string(), &city().to_string(), "is_a", None)
+            .await
+            .expect("add the stray edge");
+        let point = VectorPoint {
+            id,
+            vector: vec![0.5; 8],
+            metadata: HashMap::from([("text".to_string(), json!(name))]),
+        };
+        self.vector_db
+            .upsert_raw_vectors("Entity", "name", &[point])
+            .await
+            .expect("add the stray point");
+        id
+    }
+}
+
+/// SDK-1566, the ticket's scenario: A says Paris is a city and B says Rome
+/// is a city, in one shared store. Deleting A leaves `city` with one edge,
+/// Rome's `is_a`, so it is a candidate of the hard-mode degree-one sweep.
+/// B's ledger row still names it, so the sweep keeps it with its vector
+/// point (since cognee-rs #496). Python never sweeps here at all:
+/// `datasets.delete_data` always passes `mode="soft"`.
+#[tokio::test]
+async fn a_hard_delete_keeps_the_type_another_datasets_entity_still_has() {
+    for backend in [Backend::Mock, Backend::Ladybug] {
+        for target in [Target::Dataset, Target::Document] {
+            for mode in [DeleteMode::Soft, DeleteMode::Hard] {
+                let case = format!("{backend:?}/{target:?}/{mode:?}");
+                let store = Store::new(backend).await;
+                let a = store.cognified_dataset("dataset_a", PARIS_TEXT).await;
+                let b = store.cognified_dataset("dataset_b", ROME_TEXT).await;
+                let (paris, rome) = (Entity::id_for("Paris"), Entity::id_for("Rome"));
+                let is_a = |entity: Uuid| (entity.to_string(), city().to_string());
+
+                store.assert_every_type_is_ledgered(&[&a, &b], &case).await;
+                assert_eq!(
+                    store.is_a_edges().await,
+                    BTreeSet::from([is_a(paris), is_a(rome)]),
+                    "{case}: city has two is_a edges"
+                );
+                assert!(store.ledger_slugs(&a).await.contains(&city()), "{case}");
+                assert!(store.ledger_slugs(&b).await.contains(&city()), "{case}");
+                assert!(store.has_point("EntityType", city()), "{case}");
+                assert!(store.has_point("Entity", paris), "{case}");
+                let b_ledger = store.ledger(&b).await;
+
+                store.delete(scope(&store, &a, target), mode.clone()).await;
+
+                assert!(store.has_node(city()).await, "{case}: B still claims city");
+                assert!(
+                    store
+                        .degree_one("EntityType")
+                        .await
+                        .contains(&city().to_string()),
+                    "{case}: city is a sweep candidate, the case under test"
+                );
+                assert!(
+                    store.has_point("EntityType", city()),
+                    "{case}: and its point"
+                );
+                assert!(store.has_node(rome).await, "{case}: Rome stays");
+                assert!(store.has_point("Entity", rome), "{case}: with its point");
+                assert_eq!(
+                    store.is_a_edges().await,
+                    BTreeSet::from([is_a(rome)]),
+                    "{case}: only Rome's is_a edge is left"
+                );
+                assert!(!store.has_node(paris).await, "{case}: Paris goes with A");
+                assert!(!store.has_point("Entity", paris), "{case}: and its point");
+                assert_eq!(store.ledger(&b).await, b_ledger, "{case}: B's rows stay");
+            }
+        }
+    }
+}
+
+/// SDK-1566: what the hard-mode sweep still removes in a shared store. A
+/// degree-one Entity that no ledger row names goes with its vector point,
+/// though it hangs off B's type and A never mentioned it. Soft mode keeps
+/// it, as Python does on every path.
+#[tokio::test]
+async fn a_hard_delete_sweeps_an_unledgered_node_of_another_dataset_and_soft_keeps_it() {
+    for backend in [Backend::Mock, Backend::Ladybug] {
+        for target in [Target::Dataset, Target::Document] {
+            for mode in [DeleteMode::Soft, DeleteMode::Hard] {
+                let case = format!("{backend:?}/{target:?}/{mode:?}");
+                let store = Store::new(backend).await;
+                let a = store.cognified_dataset("dataset_a", PARIS_TEXT).await;
+                let b = store.cognified_dataset("dataset_b", ROME_TEXT).await;
+                let stray = store.add_unledgered_entity("Stray").await;
+                assert!(store.has_node(stray).await, "{case}");
+                assert!(store.has_point("Entity", stray), "{case}");
+                assert!(!store.ledger_slugs(&a).await.contains(&stray), "{case}");
+                assert!(!store.ledger_slugs(&b).await.contains(&stray), "{case}");
+
+                store.delete(scope(&store, &a, target), mode.clone()).await;
+
+                let kept = matches!(mode, DeleteMode::Soft);
+                assert_eq!(
+                    store.has_node(stray).await,
+                    kept,
+                    "{case}: hard sweeps the node no row names, soft keeps it"
+                );
+                assert_eq!(store.has_point("Entity", stray), kept, "{case}: its point");
+                assert!(store.has_node(city()).await, "{case}: B's type stays");
+                assert!(store.has_node(Entity::id_for("Rome")).await, "{case}");
             }
         }
     }

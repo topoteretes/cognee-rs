@@ -165,14 +165,15 @@ impl PyCogneeDatasets {
     ///     result = await cognee.datasets.delete_data(dataset_id, data_id)
     ///     result = await cognee.datasets.delete_data(
     ///         dataset_id, data_id,
-    ///         {"soft_delete": True, "delete_dataset_if_empty": True},
+    ///         {"delete_dataset_if_empty": True},
     ///     )
     ///
     /// ``dataset_id`` and ``data_id`` must be valid UUID strings.
     /// ``opts`` is an optional dict with boolean keys (both ``snake_case`` and
     /// ``camelCase`` accepted):
     ///
-    /// - ``soft_delete`` / ``softDelete`` — bool (default ``False``)
+    /// - ``soft_delete`` / ``softDelete`` — bool (default ``True``, as Python;
+    ///   ``False`` requests a hard delete with the degree-one orphan sweep)
     /// - ``delete_dataset_if_empty`` / ``deleteDatasetIfEmpty`` — bool (default ``False``)
     ///
     /// Returns a delete result dict.

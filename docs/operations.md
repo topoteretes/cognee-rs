@@ -522,6 +522,24 @@ removes a node another ledger row names and runs its degree sweep only for
 data its ledger does not know, so what the sweep still removes is a node no
 row names. A soft delete runs no sweep.
 
+Which entry points run hard:
+
+- `cleanup_unused_data` (`api::cleanup_unused_data`) always deletes hard. This
+  is a Rust-only difference: Python's `cleanup_unused_data` passes
+  `mode="hard"`, which its `delete_data` ignores. Collecting what the unused
+  documents leave behind is what cleanup is for, and the sweep keeps every
+  node a ledger row names.
+- An explicit request: `DeleteMode::Hard` passed to `DeleteService` or
+  `DatasetManager::delete_data`, the CLI's `delete --mode hard`, and a binding
+  `delete_data` called with `softDelete: false`.
+
+Everything else deletes soft, as Python does: `forget`,
+`DatasetManager::empty_dataset` and `DatasetManager::delete_all` (whose
+datasets Python's `empty_dataset` removes with
+`delete_dataset_nodes_and_edges` and no sweep; both were hard before
+SDK-1566), a binding `delete_data` without `softDelete` (hard before
+SDK-1566 S3), and the deletes `update` runs.
+
 ## Lower-level pipeline
 
 The memory API composes these building blocks. They remain available directly

@@ -464,7 +464,8 @@ class CogneeDatasets:
         Both IDs must be valid UUID strings.  Accepted *opts* keys
         (``snake_case`` and ``camelCase`` both accepted):
 
-        - ``soft_delete`` / ``softDelete`` — bool (default ``False``)
+        - ``soft_delete`` / ``softDelete`` — bool (default ``True``, as Python;
+          ``False`` requests a hard delete with the degree-one orphan sweep)
         - ``delete_dataset_if_empty`` / ``deleteDatasetIfEmpty`` — bool (default ``False``)
 
         Raises :exc:`CogneeValidationError` for invalid UUIDs or bad opts.

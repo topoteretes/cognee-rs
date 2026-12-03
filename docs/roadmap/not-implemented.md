@@ -224,6 +224,17 @@ Differences in how a delete removes graph edges whose endpoints both survive (SD
   the neutral `prefers` rewrite); Rust's have none, so every caller can rely on the method. No
   adapter shipped here uses the default.
 
+Where a delete runs the hard-mode degree-one sweep (SDK-1566; see
+[`docs/operations.md`](../operations.md#forget)). Python never sweeps on a production path:
+`datasets.delete_data` always deletes soft and `empty_dataset` has no sweep.
+
+- **`cleanup_unused_data` deletes hard.** Python passes `mode="hard"` there, but the mode is
+  ignored. Rust keeps hard because collecting orphans is what cleanup is for, and the sweep
+  removes only degree-one nodes no ledger row names (cognee-rs #496).
+- **An explicit hard request is honoured** (`DeleteMode::Hard`, the CLI's `--mode hard`, a
+  binding `delete_data` with `softDelete: false`) until SDK-734 decides whether Python rejects
+  `mode="hard"`. `DatasetManager::empty_dataset` and `delete_all` delete soft, as Python does.
+
 ## HTTP server
 
 `cognee-http-server` is not in this repository; its known gaps (server, notebook

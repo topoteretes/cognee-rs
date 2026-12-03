@@ -755,3 +755,243 @@ async fn forget_resolves_dataset_names_and_ids_in_the_callers_tenant() {
             .is_none()
     );
 }
+
+// ---------------------------------------------------------------------------
+// SDK-1566 — `empty_dataset` / `delete_all` run Soft: no orphan sweep
+// ---------------------------------------------------------------------------
+
+/// One shared store holding a dataset with one document whose ledger names
+/// `Paris` (Entity) and `City` (EntityType), plus a stray `Stray -is_a-> Thing`
+/// pair no ledger row names — what old data, a failed delete or a write from
+/// outside cognee leaves. Both stray nodes are degree-one, so a hard delete's
+/// sweep removes them; a soft delete keeps them, as Python does.
+mod soft_dataset_deletes {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use cognee::api::{DatasetDb, DatasetManager};
+    use cognee::database::{DatabaseConnection, DeleteDb, GraphNode, ops};
+    use cognee::delete::{DeleteMode, DeleteRequest, DeleteScope, DeleteService};
+    use cognee::models::{Data, Dataset, Entity, EntityType};
+    use cognee::storage::StorageTrait;
+    use cognee_graph::GraphDBTrait;
+    use cognee_test_utils::{MockGraphDB, MockStorage, MockVectorDB};
+    use cognee_vector::{VectorDB, VectorPoint};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    struct Store {
+        db: Arc<DatabaseConnection>,
+        storage: Arc<MockStorage>,
+        graph_db: Arc<MockGraphDB>,
+        vector_db: Arc<MockVectorDB>,
+        owner_id: Uuid,
+        dataset_id: Uuid,
+    }
+
+    fn paris() -> Uuid {
+        Entity::id_for("Paris")
+    }
+    fn city() -> Uuid {
+        EntityType::id_for("city")
+    }
+    fn stray() -> Uuid {
+        Entity::id_for("Stray")
+    }
+    fn thing() -> Uuid {
+        EntityType::id_for("thing")
+    }
+
+    impl Store {
+        async fn new() -> Self {
+            let conn = cognee::database::connect("sqlite::memory:").await.unwrap();
+            cognee::database::initialize(&conn).await.unwrap();
+            let store = Self {
+                db: Arc::new(conn),
+                storage: Arc::new(MockStorage::new()),
+                graph_db: Arc::new(MockGraphDB::new()),
+                vector_db: Arc::new(MockVectorDB::new()),
+                owner_id: Uuid::new_v4(),
+                dataset_id: Uuid::new_v4(),
+            };
+            store.seed_dataset().await;
+            store.add_node(stray(), "Entity", "Stray").await;
+            store.add_node(thing(), "EntityType", "thing").await;
+            store
+                .graph_db
+                .add_edge(&stray().to_string(), &thing().to_string(), "is_a", None)
+                .await
+                .unwrap();
+            assert!(store.graph_db.has_node(&stray().to_string()).await.unwrap());
+            assert!(store.has_point("Entity", stray()));
+            store
+        }
+
+        /// The dataset, its document, the document's two ledgered nodes with
+        /// their `is_a` edge and their `name` points.
+        async fn seed_dataset(&self) {
+            let dataset = Dataset::new("ds".into(), self.owner_id, None, self.dataset_id);
+            ops::datasets::create_dataset(&self.db, dataset)
+                .await
+                .unwrap();
+            let location = self.storage.store(b"Paris:City", "ds.txt").await.unwrap();
+            let data_id = Uuid::new_v4();
+            let data = Data::builder(
+                data_id,
+                "ds.txt",
+                &location,
+                "file://ds.txt",
+                "txt",
+                "text/plain",
+                "hash-paris",
+                self.owner_id,
+            )
+            .build();
+            ops::data::create_data(&self.db, data).await.unwrap();
+            ops::datasets::attach_data_to_dataset(&self.db, self.dataset_id, data_id)
+                .await
+                .unwrap();
+
+            self.add_node(paris(), "Entity", "Paris").await;
+            self.add_node(city(), "EntityType", "city").await;
+            self.graph_db
+                .add_edge(&paris().to_string(), &city().to_string(), "is_a", None)
+                .await
+                .unwrap();
+            let rows: Vec<GraphNode> = [(paris(), "Entity"), (city(), "EntityType")]
+                .into_iter()
+                .map(|(slug, node_type)| GraphNode {
+                    id: Uuid::new_v4(),
+                    slug,
+                    user_id: self.owner_id,
+                    data_id,
+                    dataset_id: self.dataset_id,
+                    pipeline_run_id: None,
+                    label: None,
+                    node_type: node_type.to_string(),
+                    indexed_fields: json!(["name"]),
+                    attributes: None,
+                    created_at: chrono::Utc::now(),
+                })
+                .collect();
+            ops::graph_storage::upsert_nodes(&self.db, &rows)
+                .await
+                .unwrap();
+        }
+
+        /// A graph node and its `name` vector point.
+        async fn add_node(&self, id: Uuid, node_type: &str, name: &str) {
+            self.graph_db
+                .add_node_raw(json!({"id": id.to_string(), "type": node_type, "name": name}))
+                .await
+                .unwrap();
+            let point = VectorPoint {
+                id,
+                vector: vec![0.5; 8],
+                metadata: HashMap::from([("text".to_string(), json!(name))]),
+            };
+            self.vector_db
+                .upsert_raw_vectors(node_type, "name", &[point])
+                .await
+                .unwrap();
+        }
+
+        fn has_point(&self, node_type: &str, id: Uuid) -> bool {
+            self.vector_db.get_payload(node_type, "name", id).is_some()
+        }
+
+        async fn has_node(&self, id: Uuid) -> bool {
+            self.graph_db.has_node(&id.to_string()).await.unwrap()
+        }
+
+        fn service(&self) -> DeleteService {
+            DeleteService::new(
+                self.storage.clone() as Arc<dyn StorageTrait>,
+                self.db.clone() as Arc<dyn DeleteDb>,
+            )
+            .with_graph_db(self.graph_db.clone() as Arc<dyn GraphDBTrait>)
+            .with_vector_db(self.vector_db.clone() as Arc<dyn VectorDB>)
+        }
+
+        fn manager(&self) -> DatasetManager {
+            DatasetManager::new(self.db.clone() as Arc<dyn DatasetDb>)
+        }
+
+        /// The dataset and everything its ledger names are gone; the stray
+        /// nodes, their edge and their points are untouched.
+        async fn assert_soft_outcome(&self, case: &str) {
+            let ingest: &dyn cognee::database::IngestDb = self.db.as_ref();
+            assert!(
+                ingest.get_dataset(self.dataset_id).await.unwrap().is_none(),
+                "{case}: the dataset is deleted"
+            );
+            for (id, node_type) in [(paris(), "Entity"), (city(), "EntityType")] {
+                assert!(!self.has_node(id).await, "{case}: {node_type} {id} goes");
+                assert!(!self.has_point(node_type, id), "{case}: and its point");
+            }
+            for (id, node_type) in [(stray(), "Entity"), (thing(), "EntityType")] {
+                assert!(
+                    self.has_node(id).await,
+                    "{case}: the unledgered degree-one {node_type} {id} stays"
+                );
+                assert!(self.has_point(node_type, id), "{case}: with its point");
+            }
+            let (_, edges) = self.graph_db.get_graph_data().await.unwrap();
+            assert_eq!(edges.len(), 1, "{case}: only the stray is_a edge is left");
+        }
+    }
+
+    /// Control: the same seed deleted hard sweeps the stray nodes, so the
+    /// soft tests below would notice a sweep.
+    #[tokio::test]
+    async fn a_hard_dataset_delete_sweeps_the_unledgered_degree_one_node() {
+        let store = Store::new().await;
+        let result = store
+            .service()
+            .execute(&DeleteRequest {
+                scope: DeleteScope::DatasetById {
+                    dataset_id: store.dataset_id,
+                },
+                mode: DeleteMode::Hard,
+                memory_only: false,
+            })
+            .await
+            .unwrap();
+        assert!(result.deleted_orphan_entities >= 1, "{result:?}");
+        assert!(!store.has_node(stray()).await, "hard sweeps the stray node");
+        assert!(!store.has_point("Entity", stray()), "with its point");
+        assert!(!store.has_node(thing()).await, "and the stray EntityType");
+    }
+
+    #[tokio::test]
+    async fn empty_dataset_leaves_an_unledgered_degree_one_node() {
+        let store = Store::new().await;
+        let result = store
+            .manager()
+            .empty_dataset(store.dataset_id, store.owner_id, None, &store.service())
+            .await
+            .unwrap();
+        assert_eq!(result.deleted_datasets, 1);
+        assert_eq!(result.deleted_orphan_entities, 0, "{result:?}");
+        assert_eq!(result.deleted_orphan_entity_types, 0, "{result:?}");
+        store.assert_soft_outcome("empty_dataset").await;
+    }
+
+    #[tokio::test]
+    async fn delete_all_leaves_an_unledgered_degree_one_node() {
+        let store = Store::new().await;
+        let results = store
+            .manager()
+            .delete_all(store.owner_id, None, &store.service())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].deleted_orphan_entities, 0, "{:?}", results[0]);
+        assert_eq!(
+            results[0].deleted_orphan_entity_types, 0,
+            "{:?}",
+            results[0]
+        );
+        store.assert_soft_outcome("delete_all").await;
+    }
+}

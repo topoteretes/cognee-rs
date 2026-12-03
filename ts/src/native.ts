@@ -223,7 +223,11 @@ export interface NativeBindings {
     handle: NativeBox,
     datasetId: string,
     dataId: string,
-    opts?: { softDelete?: boolean; deleteDatasetIfEmpty?: boolean }
+    opts?: {
+      /** Default `true` (soft, as Python); `false` requests a hard delete. */
+      softDelete?: boolean;
+      deleteDatasetIfEmpty?: boolean;
+    }
   ): Promise<CogneeDeleteResult>;
   cogneeDeleteAllDatasets(handle: NativeBox): Promise<CogneeDeleteResult[]>;
 

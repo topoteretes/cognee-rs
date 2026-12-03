@@ -976,7 +976,8 @@ void cg_sdk_empty_dataset(const CgSdk*        sdk,
  * dataset_id — UUID string (C string).
  * data_id    — UUID string (C string).
  * opts_json  — NULL or JSON object with optional boolean fields:
- *              "softDelete" (default false),
+ *              "softDelete" (default true; false requests a hard
+ *              delete with the degree-one orphan sweep),
  *              "deleteDatasetIfEmpty" (default false).
  *
  * result_json on success: DeleteResult JSON object.

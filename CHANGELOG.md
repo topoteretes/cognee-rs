@@ -28,6 +28,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   So a resolver built from a broken ontology now fails instead of grounding
   nothing.
 
+- **A binding `delete_data` without `softDelete` deletes soft, as Python does
+  (SDK-1566 S3).** `cognee_bindings_common::ops::datasets::delete_data` (and
+  so Python `datasets.delete_data`, TypeScript `datasets.deleteData`, Java
+  `DeleteDataOptions`, C `cg_sdk_delete_data`) defaulted `softDelete` to
+  `false` and ran `DeleteMode::Hard`; Python's `datasets.delete_data` always
+  deletes soft. What changes for callers:
+  - an absent (or non-boolean) `softDelete` now runs `DeleteMode::Soft`: the
+    data item's own nodes, edges and points still go, but no degree-one
+    sweep runs and the `DeleteResult` reports zero orphan counts;
+  - `softDelete: true` is unchanged (soft);
+  - pass `softDelete: false` (`soft_delete=False` in Python) to keep the
+    previous hard delete with its sweep.
+
+- **`DatasetManager::empty_dataset` and `delete_all` delete soft, as Python
+  does (SDK-1566 S2).** They ran `DeleteMode::Hard`, whose degree-one sweep
+  went over the whole store after the dataset's own artifacts were gone and
+  removed every degree-one `Entity` / `EntityType` node no ledger row names —
+  in a shared store, other datasets' nodes too. Python's `empty_dataset`
+  calls only `delete_dataset_nodes_and_edges`. What changes for callers:
+  - the dataset's own graph nodes, edges and vector points still go, but a
+    degree-one node no ledger row names (old data, leftovers of a failed
+    delete, nodes written from outside cognee) now stays, with its point;
+  - their `DeleteResult`s report `deleted_orphan_entities` and
+    `deleted_orphan_entity_types` as 0;
+  - to collect such nodes, delete with `DeleteMode::Hard` through
+    `DeleteService` or `DatasetManager::delete_data`, or run
+    `cleanup_unused_data`, which stays hard on purpose (a Rust-only
+    difference: Python's cleanup passes `mode="hard"`, which its
+    `delete_data` ignores).
+
 - **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
   Every stage object the `improve` op returns (Python, TypeScript, Java, C,
   through `cognee_bindings_common::ops::memory::improve_result_json`) has a new
