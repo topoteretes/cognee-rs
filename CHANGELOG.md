@@ -785,6 +785,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Ontology guide, rdflib differences and wiring tests (SDK-1064 O7).**
+  `docs/guides/ontology.md` documents `ONTOLOGY_MODE` and strict mode,
+  comma-separated `ONTOLOGY_FILE_PATH` / `--ontology-file`, `--ontology-mode`,
+  the per-call `ontologyMode` option and the real format rules; `.env.example`
+  lists `ONTOLOGY_MODE`. The guide and the `cognee-ontology` README list what
+  rdflib reads and Rust does not: N3 with rules or formulae, non-UTF-8
+  RDF/XML, `.trix` by path, and XML that is not RDF/XML (OWL/XML), each of
+  which fails the run that loads it.
+  New tests pin `cognee-cli remember` building the configured ontology, and
+  `--ontology-mode` being parsed by, and reaching the run of, `cognify`,
+  `add-and-cognify`, `update` and `remember`.
+
 - **Per-call ontology mode (SDK-1064 O6).** Every binding's `cognify` /
   `addAndCognify` takes an `ontologyMode` option (`"annotate"` or `"strict"`),
   which overrides `ontology.mode` for one call. It is Python's per-call
