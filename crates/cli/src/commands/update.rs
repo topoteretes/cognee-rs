@@ -15,6 +15,7 @@ use crate::error::CliError;
 /// `cognee-cli update`: replace one document of a dataset, keeping its data id
 /// (Python's `cognee.update()`; the library call is `cognee::api::update`).
 pub fn run(args: UpdateArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> {
+    super::cognify::ensure_ontology_files_exist(args.ontology_file.as_deref())?;
     let dataset_name = args
         .dataset_name
         .clone()

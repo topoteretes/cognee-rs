@@ -462,6 +462,24 @@ fn delete_rejects_missing_scope() {
 }
 
 #[test]
+fn cognify_refuses_a_missing_ontology_file() {
+    // Python's `cognee-cli cognify --ontology-file a,b` checks every entry
+    // before any work and names the missing ones; exit code 1.
+    let config_home = TempDir::new().expect("temp dir should be created");
+    let present = config_home.path().join("present.ttl");
+    std::fs::write(&present, "@prefix ex: <http://e/> . ex:a a ex:B .").expect("write");
+    let list = format!("{} , {}", present.display(), "missing-onto.owl");
+
+    make_cmd(&config_home)
+        .args(["cognify", "--ontology-file", &list])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "Ontology file not found: missing-onto.owl",
+        ));
+}
+
+#[test]
 fn add_fails_fast_on_invalid_configured_default_user_id() {
     let config_home = TempDir::new().expect("temp dir should be created");
 

@@ -12,6 +12,7 @@ use crate::cli::AddAndCognifyArgs;
 use crate::error::CliError;
 
 pub fn run(args: AddAndCognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> {
+    super::cognify::ensure_ontology_files_exist(args.ontology_file.as_deref())?;
     // `--dataset-name`, else the `default_dataset_name` setting (`main_dataset`
     // when it is blank).
     let dataset_name = args

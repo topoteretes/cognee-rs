@@ -612,8 +612,8 @@ config_section! {
     /// Ontology grounding of extracted entities. Registered by the ontology
     /// kind.
     pub struct OntologyConfig in "ontology" {
-        /// Ontology file(s) (`.owl`, `.ttl`, `.rdf`, …); empty disables
-        /// ontology grounding (the no-op resolver).
+        /// Ontology file(s) (`.owl`, `.ttl`, `.rdf`, …), several separated
+        /// by commas; empty disables ontology grounding (the no-op resolver).
         pub file_path: String = String::new() => {
             env: ["ONTOLOGY_FILE_PATH"], alias: ["ontology_file_path"], secret: false,
         },

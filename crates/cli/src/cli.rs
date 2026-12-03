@@ -364,6 +364,8 @@ pub struct CognifyArgs {
     #[arg(long = "chunk-size")]
     pub chunk_size: Option<u32>,
 
+    /// Ontology file(s) to ground entities in, comma-separated; overrides
+    /// `ontology.file_path`. Every listed file must exist.
     #[arg(long = "ontology-file")]
     pub ontology_file: Option<String>,
 
@@ -419,6 +421,8 @@ pub struct AddAndCognifyArgs {
     #[arg(long = "chunk-size")]
     pub chunk_size: Option<u32>,
 
+    /// Ontology file(s) to ground entities in, comma-separated; overrides
+    /// `ontology.file_path`. Every listed file must exist.
     #[arg(long = "ontology-file")]
     pub ontology_file: Option<String>,
 

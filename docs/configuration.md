@@ -1696,6 +1696,14 @@ Only `rdflib` is built in; an unregistered resolver id with a file path set is a
 error. `rdflib` implements only `fuzzy` matching and warns on any other strategy.
 The CLI's `--ontology-file` overrides `ontology.file_path` for one run.
 
+`ontology.file_path` (and `--ontology-file`) may name several files separated by
+commas; each entry is trimmed and every file is loaded into one ontology, as in
+Python. The resolver skips a missing file with a warning, so a missing file in
+`ontology.file_path` (`ONTOLOGY_FILE_PATH`) is skipped, not refused. Only the
+CLI's `--ontology-file` is checked up front: `cognify`, `add-and-cognify` and
+`update` refuse to start when a file it lists is missing (`Ontology file not
+found: …`, exit code 1, as `cognee-cli cognify` does).
+
 ## File storage
 
 The `storage` section is registered by the storage kind. Backends are factories
