@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Ontology files load as Python loads them (SDK-1064 O1).** A file path is
+  now parsed in the format rdflib's `guess_format` picks from its extension,
+  and an unknown extension is read as Turtle instead of being rejected. A path
+  that exists but does not parse now fails the load with
+  `OntologyError::ParseError` instead of being skipped. File objects
+  (`OntologyFileInput::Reader`/`Readers`) now fail the load when none of them
+  parses, instead of yielding an empty resolver. A missing path is still skipped.
+  So a resolver built from a broken ontology now fails instead of grounding
+  nothing.
+
 - **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
   Every stage object the `improve` op returns (Python, TypeScript, Java, C,
   through `cognee_bindings_common::ops::memory::improve_result_json`) has a new
@@ -705,6 +715,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dispatched)` line at the end.
 
 ### Added
+
+- **More ontology formats and Python's format detection (SDK-1064 O1).**
+  `cognee-ontology` now reads N3 (with the Turtle parser), TriG and N-Quads
+  (default graph only) besides RDF/XML, Turtle, N-Triples and JSON-LD.
+  `RdfFormat` is public, with rdflib's parser names, Python's upload extension
+  and MIME tables (`from_extension`, `from_content_type`, `detect`,
+  `supported_extensions`, `supported_content_types`) and rdflib's
+  `guess_format` (`guess_from_filename`). `OntologySource` (and
+  `OntologyFileInput::Sources`) carries a file object's stored format,
+  filename and content type. Formats are tried in Python's order: stored
+  format, filename, content type, then `RdfFormat::FALLBACK` (`xml`, `turtle`,
+  `n3`, `nt`, `json-ld`, `trig`, `nquads`). Readers with no metadata try the
+  fallback chain in that order. They used to try RDF/XML, Turtle, JSON-LD,
+  then N-Triples. N-Triples now uses the strict N-Triples parser. JSON-LD no longer panics when
+  loaded from async code (sophia's parser starts its own tokio runtime, so it
+  now runs on a scoped thread), and content that is not JSON is refused
+  before the JSON-LD parser runs, as Python's `refuse_remote_jsonld_contexts`
+  does.
+  Relative IRIs now resolve the way rdflib resolves them:
+  - a file path resolves against its percent-encoded `file:` URL, so a path
+    with a space, `#` or `%` no longer breaks Turtle, N3 or TriG;
+  - a file object resolves against `file:///<filename>`, so RDF/XML without
+    `xml:base` (`rdf:about="#Car"`) or Turtle `<#Car>` loads instead of failing
+    in every format.
 
 - **Per-item cognify outcome (SDK-1694 O8).** `CognifyResult::items` lists
   every data item handed to `cognify()`, in input order, as an `ItemOutcome

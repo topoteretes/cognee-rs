@@ -169,7 +169,8 @@ not a finished feature.
 ### Ontologies
 
 An **ontology** grounds extracted entities in external, structured knowledge.
-cognee-rust loads RDF/OWL ontologies (Turtle, RDF/XML, N-Triples, JSON-LD) and
+cognee-rust loads RDF/OWL ontologies (RDF/XML, Turtle, N3, N-Triples, JSON-LD,
+TriG, N-Quads) and
 uses them for fuzzy entity matching and subgraph enrichment during cognify. The
 default is a no-op resolver (no grounding), matching Python's
 `ontology_file=None`.
