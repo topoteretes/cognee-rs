@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Edge feedback weights are addressed by `edge_object_id` (SDK-1476).**
+  `GraphDBTrait::get_edge_feedback_weights` now takes `&[String]` object ids
+  and returns `HashMap<String, f64>`, with an edge that stores no
+  `feedback_weight` reading as 0.5 (Python's default);
+  `set_edge_feedback_weights` takes `HashMap<String, f64>`. The old
+  triple-keyed writer is `set_edge_feedback_weights_by_key`, and the new
+  `find_edges_by_object_id` resolves ids to edges, finding an edge with no
+  stored id by the id its triple generates. A backend that overrode the old
+  pair overrides `find_edges_by_object_id` (or keeps the default full-graph
+  scan) and renames its writer. Retrievers now record each used edge's
+  `edge_object_id` in `used_graph_element_ids.edge_ids`, the triplet items of
+  the graph-completion family and hybrid entity edges carry it as
+  `edge_object_id`, and memify maps a legacy `src|||tgt|||rel` edge id to its
+  object id instead of pruning it.
+
 - **`expand_extracted_graphs_by_unit` takes the ontology mode (SDK-1064 O5).**
   It takes an `ontology_mode: OntologyMode` after `endpoint_scope`, for strict
   ontology mode (see Added). Pass `OntologyMode::Annotate` to keep what it did.

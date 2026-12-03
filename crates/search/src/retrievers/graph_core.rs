@@ -248,6 +248,7 @@ pub(crate) fn ranked_edge_to_item(edge: RankedGraphEdge) -> SearchItem {
             "source_description": edge.source_description,
             "target_description": edge.target_description,
             "edge_text": edge.edge_text,
+            "edge_object_id": edge.edge_object_id,
             "dataset_id": edge.dataset_id,
         }),
     }
@@ -415,6 +416,44 @@ mod tests {
         }
         // A lone query on an empty graph is still an empty context.
         assert_eq!(core.search("q", &params).await.unwrap().len(), 0);
+    }
+
+    /// Each triplet item carries its edge's `edge_object_id` — the stored one
+    /// (Python's `extract_from_edges` reads `attributes["edge_object_id"]`),
+    /// else the one its triple generates, for an edge written before cognify
+    /// stamped the id — which the session row records as a used edge.
+    #[tokio::test]
+    async fn a_triplet_item_carries_its_edge_object_id() {
+        let (core, graph) = core().await;
+        let (seed, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let params = SearchParams::default();
+
+        let context = core.search("q", &params).await.unwrap();
+        let generated = cognee_utils::id_generation::generate_edge_object_id(
+            &seed.to_string(),
+            &other.to_string(),
+            "rel",
+        );
+        assert_eq!(
+            context[0].payload["edge_object_id"],
+            json!(generated.to_string())
+        );
+
+        graph
+            .update_edge_property(
+                &seed.to_string(),
+                &other.to_string(),
+                "rel",
+                "edge_object_id",
+                json!("stored-edge-id"),
+            )
+            .await
+            .unwrap();
+        let context = core.search("q", &params).await.unwrap();
+        assert_eq!(
+            context[0].payload["edge_object_id"],
+            json!("stored-edge-id")
+        );
     }
 
     /// Python's `get_triplets_batch`: a lone query takes the single-query

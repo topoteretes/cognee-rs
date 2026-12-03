@@ -307,6 +307,16 @@ being enforced by validation retries, the session's pinned node set is not
 added (Rust has no session node-set pin), and nothing is published while
 the dataset does not exist yet (Python's scope resolution raises).
 
+`feedback_weights` moves the `feedback_weight` of the graph elements a rated
+answer used (`w + alpha * (r - w)`, at half `alpha` for an implicit rating):
+the nodes in its `used_graph_element_ids.node_ids` and the edges in its
+`edge_ids`. Edges are addressed by `edge_object_id`, which the graph-completion
+retrievers and hybrid entity edges record as Python's do. An edge that stores
+no `feedback_weight` reads as 0.5; an edge written before cognify stored
+`edge_object_id` is found by the id its triple generates (and gets it stored
+on the first weight write); and a legacy `src|||tgt|||rel` id an earlier
+release recorded is mapped to that triple's object id.
+
 Each memify-backed stage (`feedback_weights`, `persist_session_qa`,
 `persist_agent_traces`, `global_context_index`) records one
 `memify_pipeline` run in `pipeline_runs`, as Python's `run_memify_tasks`

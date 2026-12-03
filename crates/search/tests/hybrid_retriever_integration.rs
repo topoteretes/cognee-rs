@@ -222,6 +222,16 @@ async fn seed_dbs() -> (Arc<dyn VectorDB>, Arc<dyn GraphDBTrait>, Uuid, Uuid) {
     (Arc::new(db), Arc::new(graph), chunk_id, alice_id)
 }
 
+/// The `edge_object_id` of the seeded `works_at` edge.
+fn works_at_object_id(alice_id: Uuid) -> String {
+    cognee_utils::id_generation::generate_edge_object_id(
+        &alice_id.to_string(),
+        "acme-id",
+        "works_at",
+    )
+    .to_string()
+}
+
 fn build_hybrid_retriever(
     vector_db: Arc<dyn VectorDB>,
     graph_db: Arc<dyn GraphDBTrait>,
@@ -426,11 +436,12 @@ async fn hybrid_orchestrator_completion_populates_used_graph_element_ids() {
         "node_ids should include the entity edge endpoint; got {:?}",
         ids.node_ids
     );
-    // Hybrid path never emits edge_ids.
-    assert!(
-        ids.edge_ids.is_empty(),
-        "hybrid path must not populate edge_ids; got {:?}",
-        ids.edge_ids
+    // The rendered works_at edge, by its object id: the seeded edge stores
+    // none, so it is the id its triple generates (as Python's stamp writes).
+    assert_eq!(
+        ids.edge_ids,
+        vec![works_at_object_id(alice_id)],
+        "hybrid path records the rendered entity edge's edge_object_id"
     );
 }
 
@@ -519,10 +530,11 @@ async fn hybrid_session_completion_persists_used_graph_element_ids_mock() {
         "node_ids should include the entity edge endpoint; got {:?}",
         ids.node_ids
     );
-    // Hybrid path never emits edge_ids.
-    assert!(
-        ids.edge_ids.is_empty(),
-        "hybrid path must not populate edge_ids; got {:?}",
-        ids.edge_ids
+    // The rendered works_at edge, by its object id: the seeded edge stores
+    // none, so it is the id its triple generates (as Python's stamp writes).
+    assert_eq!(
+        ids.edge_ids,
+        vec![works_at_object_id(alice_id)],
+        "hybrid path records the rendered entity edge's edge_object_id"
     );
 }

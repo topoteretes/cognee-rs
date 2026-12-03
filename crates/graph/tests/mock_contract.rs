@@ -27,3 +27,8 @@ mock_test!(test_get_bounded_neighborhood_matches_default);
 mock_test!(test_get_entity_type_names_matches_default);
 mock_test!(test_delete_edge_triples);
 mock_test!(test_replace_nodes_overwrites);
+// The edge feedback weights by `edge_object_id`: the trait's default lookup
+// (a scan of `get_graph_data`) and its writes.
+mock_test!(test_edge_feedback_weight_round_trip);
+mock_test!(test_edge_feedback_weight_finds_unstamped_edges);
+mock_test!(test_edge_feedback_weight_rejects_non_finite);

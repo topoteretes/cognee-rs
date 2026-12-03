@@ -3411,40 +3411,97 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(out)
     }
 
-    async fn get_edge_feedback_weights(
+    /// Two reads, as [`crate::edge_feedback`] describes: the edges whose
+    /// properties contain a wanted id, then — only while an id is unmatched —
+    /// the edges without a stored `edge_object_id`, whose ids are generated
+    /// here.
+    ///
+    /// Python's adapter filters on `json_extract(r.properties,
+    /// '$.edge_object_id')`, which needs Ladybug's JSON extension; this
+    /// adapter never loads it (see [`GraphDBTrait::initialize`]), so the first
+    /// read narrows with a `CONTAINS` on the properties string and the match
+    /// is made on the parsed JSON. An id carrying a character JSON escapes
+    /// (a quote, a backslash, a control or non-ASCII character) cannot be
+    /// matched as text, so its batch reads every edge that stores an id
+    /// instead. The second read keeps the edges whose properties do not
+    /// mention `edge_object_id` at all.
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[crate::traits::EdgeKey],
-    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
-        if edge_keys.is_empty() {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
+        /// Ids per `CONTAINS` read, to bound the statement's length.
+        const IDS_PER_READ: usize = 200;
+        let mut matcher = crate::EdgeObjectIdMatcher::new(edge_object_ids);
+        if matcher.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut out = HashMap::with_capacity(edge_keys.len());
-        // Per-edge lookup: Ladybug's property filter on relationships is
-        // simplest when driven by (source_id, target_id, rel_name) tuples.
-        for key in edge_keys {
-            let src_esc = key.0.replace('\\', "\\\\").replace('\'', "\\'");
-            let tgt_esc = key.1.replace('\\', "\\\\").replace('\'', "\\'");
-            let rel_esc = key.2.replace('\\', "\\\\").replace('\'', "\\'");
-            let query = format!(
-                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE a.id = '{src_esc}' AND b.id = '{tgt_esc}' AND r.relationship_name = '{rel_esc}' RETURN r.properties AS properties"
-            );
-            let rows = self.execute_query(&query)?;
-            if let Some(row) = rows.first()
-                && let Some(props_str) = row.first().and_then(|v| v.as_str())
-            {
-                let clean = sanitize_json_control_chars(props_str);
-                if let Ok(map) =
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&clean)
-                    && let Some(v) = map.get("feedback_weight").and_then(|v| v.as_f64())
-                {
-                    out.insert(key.clone(), v);
+        let offer_rows = |matcher: &mut crate::EdgeObjectIdMatcher,
+                          rows: Vec<Vec<serde_json::Value>>,
+                          stored: bool| {
+            for row in rows {
+                let (Some(source), Some(target), Some(relationship)) = (
+                    row.first().and_then(|v| v.as_str()),
+                    row.get(1).and_then(|v| v.as_str()),
+                    row.get(2).and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                let properties = row
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                            &sanitize_json_control_chars(raw),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                let stored_id = crate::edge_feedback::stored_edge_object_id(&properties);
+                if stored != stored_id.is_some() {
+                    continue;
                 }
+                matcher.offer(
+                    source,
+                    target,
+                    relationship,
+                    stored_id,
+                    properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                );
             }
+        };
+        const RETURN: &str = "RETURN a.id AS source, b.id AS target, \
+             r.relationship_name AS relationship, r.properties AS properties";
+
+        for batch in matcher.wanted().chunks(IDS_PER_READ) {
+            let plain = batch.iter().all(|id| {
+                id.chars()
+                    .all(|c| c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\')
+            });
+            let filter = if plain {
+                batch
+                    .iter()
+                    .map(|id| format!("r.properties CONTAINS '{}'", Self::escape_cypher_string(id)))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            } else {
+                "r.properties CONTAINS 'edge_object_id'".to_string()
+            };
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {filter} {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, true);
         }
-        Ok(out)
+        if !matcher.unmatched().is_empty() {
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) \
+                 WHERE NOT r.properties CONTAINS 'edge_object_id' {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, false);
+        }
+        Ok(matcher.finish())
     }
 
-    async fn set_edge_feedback_weights(
+    async fn set_edge_feedback_weights_by_key(
         &self,
         updates: &HashMap<crate::traits::EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, bool>> {

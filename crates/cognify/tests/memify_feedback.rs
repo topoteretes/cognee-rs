@@ -19,13 +19,12 @@ use cognee_cognify::memify::feedback_weights::{
     FEEDBACK_WEIGHTS_MAX_ATTEMPTS, FEEDBACK_WEIGHTS_PRUNED_IDS_KEY, FeedbackApplyResult,
     FeedbackError, apply_feedback_weights, apply_feedback_weights_pipeline, extract_feedback_qas,
 };
-use cognee_graph::{
-    EdgeData, EdgeKey, GraphDBResult, GraphDBTrait, GraphNode, MockGraphDB, NodeData,
-};
+use cognee_graph::{EdgeData, GraphDBResult, GraphDBTrait, GraphNode, MockGraphDB, NodeData};
 use cognee_session::{
     FsSessionStore, SessionManager, SessionQAUpdate, SessionStore, UsedGraphElementIds,
     qa_entry_uuid,
 };
+use cognee_utils::id_generation::generate_edge_object_id;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -334,12 +333,10 @@ async fn feedback_rejects_bad_alpha() {
 }
 
 #[tokio::test]
-async fn feedback_handles_edge_ids_on_mock() {
-    // MockGraphDB's default `get_edge_feedback_weights` returns an empty
-    // map and the default `update_edge_property` is a warning no-op — so
-    // the pipeline should report the entry as processed but not applied
-    // when there are edge-only ids (node_success true, edge_success false
-    // because the in-map reading returns nothing).
+async fn an_edge_id_the_graph_lacks_is_pruned_on_mock() {
+    // MockGraphDB inherits the trait's default lookup by `edge_object_id`
+    // (a scan of its edges); an id no edge has is pruned, so the row is
+    // processed but not applied.
     let (_dir, store, manager) = make_store_and_manager();
     let owner = Uuid::new_v4();
     let user_id = owner.to_string();
@@ -348,14 +345,13 @@ async fn feedback_handles_edge_ids_on_mock() {
     let graph = MockGraphDB::new();
     add_node_with_weight(&graph, "n1", 0.5).await;
 
-    let edge_id = format!("src{EDGE_ID_DELIMITER}tgt{EDGE_ID_DELIMITER}rel");
     create_qa_with_feedback(
         store.as_ref(),
         manager.as_ref(),
         session_id,
         &user_id,
         vec!["n1".to_string()],
-        vec![edge_id],
+        vec![edge_id()],
         5,
     )
     .await;
@@ -371,30 +367,28 @@ async fn feedback_handles_edge_ids_on_mock() {
     .await
     .unwrap();
     assert_eq!(res.processed, 1);
-    // Edge update returns empty weights from MockGraphDB default, so
-    // applied=0.
     assert_eq!(res.applied, 0);
+    assert_eq!(res.elements_pruned, 1);
 }
 
 /// A graph double that delegates every required `GraphDBTrait` method to an
-/// inner [`MockGraphDB`] but adds real in-memory edge `feedback_weight`
-/// storage by overriding `get_edge_feedback_weights` /
-/// `set_edge_feedback_weights`. This lets us exercise the *success* edge path
-/// that the plain mock cannot (its default edge-weight read returns an empty
-/// map, forcing `applied == 0`). Delegation shape mirrors the
+/// inner [`MockGraphDB`] but keeps edge `feedback_weight`s in a flat map keyed
+/// by `edge_object_id` (Python's `InMemoryGraphWithWeights`), overriding
+/// `get_edge_feedback_weights` / `set_edge_feedback_weights`, so a test can
+/// fail edge writes or reads and count them. Delegation shape mirrors the
 /// `ScriptedGraph` double in `build_truth_subspace.rs`.
 struct EdgeStoreGraph {
     inner: MockGraphDB,
-    edge_weights: Mutex<HashMap<EdgeKey, f64>>,
-    /// Edge writes to these keys report `false` (the graph has the edge but
+    edge_weights: Mutex<HashMap<String, f64>>,
+    /// Edge writes to these ids report `false` (the graph has the edge but
     /// the write did not succeed).
-    failing_edge_writes: Mutex<HashSet<EdgeKey>>,
+    failing_edge_writes: Mutex<HashSet<String>>,
     /// Every edge read raises.
     edge_reads_raise: AtomicBool,
     /// Every node write batch, in call order.
     node_write_log: Mutex<Vec<HashMap<String, f64>>>,
     /// Every edge write batch, in call order.
-    edge_write_log: Mutex<Vec<HashMap<EdgeKey, f64>>>,
+    edge_write_log: Mutex<Vec<HashMap<String, f64>>>,
 }
 
 impl EdgeStoreGraph {
@@ -409,12 +403,12 @@ impl EdgeStoreGraph {
         }
     }
 
-    fn seed_edge(&self, key: EdgeKey, weight: f64) {
+    fn seed_edge(&self, key: String, weight: f64) {
         // lock poison is unrecoverable
         self.edge_weights.lock().unwrap().insert(key, weight);
     }
 
-    fn edge_weight(&self, key: &EdgeKey) -> Option<f64> {
+    fn edge_weight(&self, key: &str) -> Option<f64> {
         // lock poison is unrecoverable
         self.edge_weights.lock().unwrap().get(key).copied()
     }
@@ -424,8 +418,8 @@ impl EdgeStoreGraph {
 impl GraphDBTrait for EdgeStoreGraph {
     async fn get_edge_feedback_weights(
         &self,
-        edge_keys: &[EdgeKey],
-    ) -> GraphDBResult<HashMap<EdgeKey, f64>> {
+        edge_keys: &[String],
+    ) -> GraphDBResult<HashMap<String, f64>> {
         if self.edge_reads_raise.load(Ordering::SeqCst) {
             return Err(cognee_graph::GraphDBError::QueryError(
                 "edge read failed".to_string(),
@@ -444,8 +438,8 @@ impl GraphDBTrait for EdgeStoreGraph {
 
     async fn set_edge_feedback_weights(
         &self,
-        updates: &HashMap<EdgeKey, f64>,
-    ) -> GraphDBResult<HashMap<EdgeKey, bool>> {
+        updates: &HashMap<String, f64>,
+    ) -> GraphDBResult<HashMap<String, bool>> {
         // lock poison is unrecoverable
         self.edge_write_log.lock().unwrap().push(updates.clone());
         // lock poison is unrecoverable
@@ -576,15 +570,17 @@ impl GraphDBTrait for EdgeStoreGraph {
 }
 
 #[tokio::test]
-async fn feedback_edge_success_updates_weight_and_marks_applied() {
+async fn a_legacy_edge_id_moves_the_edge_its_triple_names() {
     let (_dir, store, manager) = make_store_and_manager();
     let owner = Uuid::new_v4();
     let user_id = owner.to_string();
     let session_id = "sess-edge-success";
 
-    // Graph double with real edge-weight storage, seeded at 0.5.
+    // Graph double with real edge-weight storage, seeded at 0.5. The row
+    // holds the legacy `src|||tgt|||rel` id an earlier Rust release
+    // recorded; it addresses the edge whose object id that triple generates.
     let graph = EdgeStoreGraph::new();
-    let edge_key = ("src".to_string(), "tgt".to_string(), "rel".to_string());
+    let edge_key = generate_edge_object_id("src", "tgt", "rel").to_string();
     graph.seed_edge(edge_key.clone(), 0.5);
 
     let edge_id = format!("src{EDGE_ID_DELIMITER}tgt{EDGE_ID_DELIMITER}rel");
@@ -628,6 +624,11 @@ async fn feedback_edge_success_updates_weight_and_marks_applied() {
         meta.get(FEEDBACK_WEIGHTS_APPLIED_KEY),
         Some(&serde_json::Value::Bool(true))
     );
+    // The bookkeeping records the object id, not the legacy spelling.
+    assert_eq!(
+        meta[FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY],
+        json!([edge_key])
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -637,12 +638,14 @@ async fn feedback_edge_success_updates_weight_and_marks_applied() {
 
 const SESSION: &str = "sess-rows";
 
-fn edge_key() -> EdgeKey {
-    ("src".to_string(), "tgt".to_string(), "rel".to_string())
+/// The `edge_object_id` of the row's edge, as a retriever records it.
+fn edge_id() -> String {
+    generate_edge_object_id("src", "tgt", "rel").to_string()
 }
 
-fn edge_id() -> String {
-    format!("src{EDGE_ID_DELIMITER}tgt{EDGE_ID_DELIMITER}rel")
+/// The key the [`EdgeStoreGraph`] keeps that edge's weight under: its id.
+fn edge_key() -> String {
+    edge_id()
 }
 
 struct Rows {
@@ -791,7 +794,7 @@ async fn node_weight(graph: &dyn GraphDBTrait, id: &str) -> f64 {
         .unwrap()[id]
 }
 
-/// Nodes `n1` and edge `src|||tgt|||rel` at 0.5.
+/// Node `n1` and edge [`edge_id`] at 0.5.
 async fn graph_with_n1_and_e1() -> EdgeStoreGraph {
     let graph = EdgeStoreGraph::new();
     add_node_with_weight(&graph.inner, "n1", 0.5).await;
@@ -1228,4 +1231,304 @@ async fn empty_session_ids_are_rejected() {
             "{ids:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Edges by `edge_object_id` (SDK-1476): the legacy id form, a missing
+// weight, and cognify -> rated answer -> moved edge weight on real graphs.
+// ---------------------------------------------------------------------------
+
+/// A row whose bookkeeping an earlier release wrote with the legacy
+/// `src|||tgt|||rel` id: the id is mapped on both sides, so a reset flag with
+/// the same rating moves nothing again.
+#[tokio::test]
+async fn a_legacy_id_already_applied_is_not_moved_again() {
+    let rows = Rows::new();
+    let graph = graph_with_n1_and_e1().await;
+    let legacy = format!("src{EDGE_ID_DELIMITER}tgt{EDGE_ID_DELIMITER}rel");
+    let qa = rows.qa(&["n1"], std::slice::from_ref(&legacy)).await;
+    rows.rate(&qa, 5).await;
+    for (key, value) in [
+        (FEEDBACK_WEIGHTS_APPLIED_NODE_IDS_KEY, json!(["n1"])),
+        (FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY, json!([legacy])),
+        (FEEDBACK_WEIGHTS_APPLIED_SCORE_KEY, json!(5)),
+        (FEEDBACK_WEIGHTS_APPLIED_SOURCE_KEY, json!("explicit")),
+        (FEEDBACK_WEIGHTS_ATTEMPTS_KEY, json!(1)),
+    ] {
+        rows.set_meta(&qa, key, value).await;
+    }
+
+    let result = rows.run(&graph, 0.1).await;
+
+    assert_eq!((result.processed, result.applied), (1, 1));
+    assert_eq!(result.elements_moved, 0);
+    approx(graph.edge_weight(&edge_key()).unwrap(), 0.5);
+    assert!(graph.edge_write_log.lock().unwrap().is_empty());
+    assert_eq!(
+        rows.meta(&qa).await[FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY],
+        json!([edge_id()])
+    );
+}
+
+/// Python reads an edge without a `feedback_weight` as 0.5
+/// (`ladybug/adapter.py` `get_edge_feedback_weights`): its weight moves from
+/// there instead of the edge being pruned as missing. Runs on `MockGraphDB`,
+/// i.e. the trait's default lookup.
+#[tokio::test]
+async fn an_edge_without_a_weight_moves_from_half() {
+    let rows = Rows::new();
+    let graph = MockGraphDB::new();
+    for id in ["src", "tgt"] {
+        add_node_with_weight(&graph, id, 0.5).await;
+    }
+    graph
+        .add_edge(
+            "src",
+            "tgt",
+            "rel",
+            Some(HashMap::from([(
+                Cow::Borrowed("edge_object_id"),
+                json!(edge_id()),
+            )])),
+        )
+        .await
+        .unwrap();
+    let qa = rows.qa(&[], &[edge_id()]).await;
+    rows.rate(&qa, 5).await;
+
+    let result = rows.run(&graph, 0.1).await;
+
+    assert_eq!((result.processed, result.applied), (1, 1));
+    approx(edge_weight_in(&graph, &edge_id()).await, 0.55);
+}
+
+/// `edge_object_id`'s weight as `graph` reads it.
+async fn edge_weight_in(graph: &dyn GraphDBTrait, edge_object_id: &str) -> f64 {
+    graph
+        .get_edge_feedback_weights(&[edge_object_id.to_string()])
+        .await
+        .unwrap()[edge_object_id]
+}
+
+/// Answers extraction with Alice `works_at` Acme.
+struct AliceLlm;
+
+#[async_trait]
+impl cognee_llm::Llm for AliceLlm {
+    async fn generate(
+        &self,
+        _messages: Vec<cognee_llm::Message>,
+        _options: Option<cognee_llm::GenerationOptions>,
+    ) -> cognee_llm::LlmResult<cognee_llm::GenerationResponse> {
+        unreachable!("the cognify pipeline only uses structured output")
+    }
+
+    async fn create_structured_output_with_messages_raw(
+        &self,
+        _messages: Vec<cognee_llm::Message>,
+        _json_schema: &Value,
+        _options: Option<cognee_llm::GenerationOptions>,
+    ) -> cognee_llm::LlmResult<Value> {
+        Ok(json!({
+            "nodes": [
+                {"id": "alice", "name": "Alice", "type": "Person", "description": "A person."},
+                {"id": "acme", "name": "Acme", "type": "Organization", "description": "A company."}
+            ],
+            "edges": [{
+                "source_node_id": "alice",
+                "target_node_id": "acme",
+                "relationship_name": "works_at",
+                "description": "Alice works at Acme."
+            }]
+        }))
+    }
+
+    fn model(&self) -> &str {
+        "alice"
+    }
+}
+
+/// Cognify one document about Alice into `graph`, offline, and return the
+/// stored edges.
+async fn cognified(graph: Arc<dyn GraphDBTrait>) -> Vec<EdgeData> {
+    use cognee_database::ops::data::create_data;
+    use cognee_database::ops::datasets::{attach_data_to_dataset, create_dataset};
+    use cognee_storage::{MockStorage, StorageTrait};
+
+    let (dataset_id, owner_id, data_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let conn = cognee_database::connect("sqlite::memory:").await.unwrap();
+    cognee_database::initialize(&conn).await.unwrap();
+    create_dataset(
+        &conn,
+        cognee_models::Dataset::new("feedback".into(), owner_id, None, dataset_id),
+    )
+    .await
+    .unwrap();
+    let db = Arc::new(conn);
+    let storage: Arc<dyn StorageTrait> = Arc::new(MockStorage::new());
+    let location = storage
+        .store(b"Alice works at Acme.", "alice.txt")
+        .await
+        .unwrap();
+    let item = cognee_models::Data::builder(
+        data_id,
+        "alice.txt",
+        location,
+        "alice.txt",
+        "txt",
+        "text/plain",
+        format!("hash-{data_id}"),
+        owner_id,
+    )
+    .build();
+    create_data(&db, item.clone()).await.unwrap();
+    attach_data_to_dataset(&db, dataset_id, data_id)
+        .await
+        .unwrap();
+
+    cognee_cognify::cognify(
+        vec![item],
+        dataset_id,
+        Some(owner_id),
+        None,
+        None,
+        Arc::new(AliceLlm),
+        storage,
+        Arc::clone(&graph),
+        Arc::new(cognee_vector::MockVectorDB::new()),
+        Arc::new(cognee_embedding::MockEmbeddingEngine::new(8)),
+        Arc::clone(&db) as Arc<dyn cognee_database::RelationalDb>,
+        Arc::new(cognee_database::SeaOrmPipelineRunRepository::new(
+            Arc::clone(&db),
+        )),
+        Arc::new(cognee_core::RayonThreadPool::with_default_threads().unwrap()),
+        Arc::new(cognee_ontology::NoOpOntologyResolver::new()),
+        &cognee_cognify::CognifyConfig::default()
+            .with_chunk_size(1500)
+            .with_summarization(false),
+    )
+    .await
+    .expect("cognify succeeds");
+    graph.get_graph_data().await.unwrap().1
+}
+
+/// The `edge_object_id` cognify stored on the edge named `relationship`.
+fn stored_object_id(edges: &[EdgeData], relationship: &str) -> String {
+    let (source, target, _, properties) = edges
+        .iter()
+        .find(|(_, _, name, _)| name == relationship)
+        .unwrap_or_else(|| panic!("a {relationship} edge in {edges:?}"));
+    let id = properties["edge_object_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        id,
+        generate_edge_object_id(source, target, relationship).to_string()
+    );
+    assert_eq!(properties["feedback_weight"], json!(0.5));
+    id
+}
+
+/// The SDK-1476 acceptance case on one graph backend: cognify, then an
+/// answer that used the `works_at` edge rated explicitly and one that used a
+/// chunk's `contains` edge rated implicitly; improve moves the first by
+/// alpha and the second by half alpha.
+async fn rated_answers_move_cognified_edges(graph: Arc<dyn GraphDBTrait>) {
+    let edges = cognified(Arc::clone(&graph)).await;
+    let works_at = stored_object_id(&edges, "works_at");
+    let contains = stored_object_id(&edges, "contains");
+
+    let rows = Rows::new();
+    let explicit = rows.qa(&[], std::slice::from_ref(&works_at)).await;
+    rows.rate(&explicit, 5).await;
+    let implicit = rows.qa(&[], std::slice::from_ref(&contains)).await;
+    rows.implicit_rating(&implicit, 5).await;
+
+    let result = rows.run(graph.as_ref(), 0.1).await;
+
+    assert_eq!((result.processed, result.applied), (2, 2), "{result:?}");
+    // 0.5 + 0.1 * (1 - 0.5), then 0.5 + 0.05 * (1 - 0.5).
+    approx(edge_weight_in(graph.as_ref(), &works_at).await, 0.55);
+    approx(edge_weight_in(graph.as_ref(), &contains).await, 0.525);
+    assert_eq!(
+        rows.meta(&explicit).await[FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY],
+        json!([works_at])
+    );
+    assert_eq!(
+        rows.meta(&implicit).await[FEEDBACK_WEIGHTS_APPLIED_SOURCE_KEY],
+        json!("implicit")
+    );
+    // The weight sits on the stored edge, next to its other properties.
+    let (_, after) = graph.get_graph_data().await.unwrap();
+    let (_, _, _, properties) = after
+        .iter()
+        .find(|(_, _, name, _)| name == "works_at")
+        .unwrap();
+    approx(properties["feedback_weight"].as_f64().unwrap(), 0.55);
+    assert_eq!(properties["edge_object_id"], json!(works_at));
+}
+
+#[tokio::test]
+async fn rated_answers_move_cognified_edges_on_the_mock() {
+    rated_answers_move_cognified_edges(Arc::new(MockGraphDB::new())).await;
+}
+
+async fn ladybug(dir: &tempfile::TempDir) -> Arc<dyn GraphDBTrait> {
+    let graph: Arc<dyn GraphDBTrait> = Arc::new(
+        cognee_graph::LadybugAdapter::new(&dir.path().join("graph").to_string_lossy())
+            .await
+            .unwrap(),
+    );
+    graph.initialize().await.unwrap();
+    graph
+}
+
+#[tokio::test]
+async fn rated_answers_move_cognified_edges_on_ladybug() {
+    let dir = tempfile::tempdir().unwrap();
+    rated_answers_move_cognified_edges(ladybug(&dir).await).await;
+}
+
+/// An edge written before cognify stamped Python's defaults has no
+/// `edge_object_id` and no `feedback_weight`. A retriever records the id its
+/// triple generates; improve finds the edge by it, moves its weight from 0.5
+/// and stores the id on the edge.
+#[tokio::test]
+async fn an_edge_written_before_the_stamp_is_found_on_ladybug() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = ladybug(&dir).await;
+    for id in ["alice", "acme"] {
+        graph
+            .add_node_raw(json!({"id": id, "name": id, "type": "Entity"}))
+            .await
+            .unwrap();
+    }
+    // What a cognify of that era stored on an extracted edge.
+    graph
+        .add_edge(
+            "alice",
+            "acme",
+            "works_at",
+            Some(HashMap::from([
+                (Cow::Borrowed("relationship_name"), json!("works_at")),
+                (Cow::Borrowed("source_node_id"), json!("alice")),
+                (Cow::Borrowed("target_node_id"), json!("acme")),
+                (Cow::Borrowed("ontology_valid"), json!("false")),
+                (Cow::Borrowed("edge_text"), json!("Alice works at Acme.")),
+            ])),
+        )
+        .await
+        .unwrap();
+    let id = generate_edge_object_id("alice", "acme", "works_at").to_string();
+
+    let rows = Rows::new();
+    let qa = rows.qa(&[], std::slice::from_ref(&id)).await;
+    rows.implicit_rating(&qa, 1).await;
+    let result = rows.run(graph.as_ref(), 0.1).await;
+
+    assert_eq!((result.processed, result.applied), (1, 1), "{result:?}");
+    // 0.5 + 0.05 * (0 - 0.5).
+    approx(edge_weight_in(graph.as_ref(), &id).await, 0.475);
+    let edges = graph.get_edges("alice").await.unwrap();
+    let (_, _, _, properties) = edges.first().unwrap();
+    assert_eq!(properties["edge_object_id"], json!(id));
+    assert_eq!(properties["edge_text"], json!("Alice works at Acme."));
 }

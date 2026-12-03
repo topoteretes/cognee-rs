@@ -9,7 +9,8 @@
 //! with *any* backend (Ladybug, PostgreSQL, Mock, …). Backend-specific
 //! integration tests construct their adapter and call these helpers.
 
-use cognee_graph::{EdgeData, GraphDBTrait, GraphDBTraitExt, NodeTruthState};
+use cognee_graph::{EdgeData, EdgeObjectMatch, GraphDBTrait, GraphDBTraitExt, NodeTruthState};
+use cognee_utils::id_generation::generate_edge_object_id;
 use serde::Serialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -1292,9 +1293,9 @@ pub async fn test_node_feedback_weight_preserves_edges_and_siblings(db: &dyn Gra
     assert_eq!(node.get("feedback_weight").unwrap().as_f64().unwrap(), 0.75);
 }
 
-/// Round-trip for the batched edge feedback-weight accessors, and the
-/// property-merge guarantee: writing a weight keeps the edge's other
-/// properties.
+/// Round-trip for the batched edge feedback-weight accessors, addressed by
+/// `edge_object_id` as Python's are, and the property-merge guarantee:
+/// writing a weight keeps the edge's other properties.
 pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
     db.delete_graph().await.unwrap();
 
@@ -1304,29 +1305,36 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
             .unwrap();
     }
 
+    // A cognify edge: Python's default properties, the id and 0.5 among them.
     let mut props: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
     props.insert(Cow::Borrowed("edge_text"), json!("keep this"));
+    cognee_graph::ensure_default_edge_property_map(
+        "efw_a",
+        "efw_b",
+        "knows",
+        &mut props,
+        "2026-12-03 10:00:00",
+    );
     db.add_edge("efw_a", "efw_b", "knows", Some(props))
         .await
         .unwrap();
 
-    let key = (
-        "efw_a".to_string(),
-        "efw_b".to_string(),
-        "knows".to_string(),
-    );
-    let ghost = (
-        "efw_a".to_string(),
-        "efw_b".to_string(),
-        "never_stored".to_string(),
+    let id = generate_edge_object_id("efw_a", "efw_b", "knows").to_string();
+    let ghost = generate_edge_object_id("efw_a", "efw_b", "never_stored").to_string();
+
+    let got = db
+        .get_edge_feedback_weights(&[id.clone(), ghost.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        HashMap::from([(id.clone(), 0.5)]),
+        "the stamped default"
     );
 
-    let mut updates = HashMap::new();
-    updates.insert(key.clone(), 0.5);
-    updates.insert(ghost.clone(), 0.9);
-
+    let updates = HashMap::from([(id.clone(), 0.75), (ghost.clone(), 0.9)]);
     let set_result = db.set_edge_feedback_weights(&updates).await.unwrap();
-    assert_eq!(set_result.get(&key), Some(&true));
+    assert_eq!(set_result.get(&id), Some(&true));
     assert_eq!(
         set_result.get(&ghost),
         Some(&false),
@@ -1334,13 +1342,13 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
     );
 
     let got = db
-        .get_edge_feedback_weights(&[key.clone(), ghost.clone()])
+        .get_edge_feedback_weights(&[id.clone(), ghost.clone()])
         .await
         .unwrap();
-    assert_eq!(got.get(&key), Some(&0.5));
+    assert_eq!(got.get(&id), Some(&0.75));
     assert!(!got.contains_key(&ghost));
 
-    // The pre-existing edge property survived the weight write.
+    // The pre-existing edge properties survived the weight write.
     let edges = db.get_edges("efw_a").await.unwrap();
     let stored = edges
         .iter()
@@ -1351,11 +1359,99 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
         Some("keep this"),
         "writing feedback_weight must merge, not replace, edge properties"
     );
+    assert_eq!(stored.3.get("edge_object_id"), Some(&json!(id)));
 
     assert!(
         db.get_edge_feedback_weights(&[]).await.unwrap().is_empty(),
         "empty input yields an empty map"
     );
+    assert!(
+        db.set_edge_feedback_weights(&HashMap::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Edges written before cognify stamped `edge_object_id` (SDK-1046 PR 1) are
+/// found by the id their triple generates, and a missing weight reads as
+/// Python's 0.5. The first weight write stores the id on the edge. An edge
+/// that stores an id is found by that id only, as in Python.
+pub async fn test_edge_feedback_weight_finds_unstamped_edges(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+
+    for id in ["old_a", "old_b"] {
+        db.add_node_raw(json!({"id": id, "name": id, "type": "Person", "value": 0}))
+            .await
+            .unwrap();
+    }
+    let mut legacy: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    legacy.insert(Cow::Borrowed("relationship_name"), json!("knows"));
+    legacy.insert(Cow::Borrowed("ontology_valid"), json!("false"));
+    db.add_edge("old_a", "old_b", "knows", Some(legacy))
+        .await
+        .unwrap();
+    let mut custom: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    custom.insert(Cow::Borrowed("edge_object_id"), json!("custom-edge-id"));
+    custom.insert(Cow::Borrowed("feedback_weight"), json!(0.25));
+    db.add_edge("old_a", "old_b", "likes", Some(custom))
+        .await
+        .unwrap();
+
+    let legacy_id = generate_edge_object_id("old_a", "old_b", "knows").to_string();
+    let custom_generated = generate_edge_object_id("old_a", "old_b", "likes").to_string();
+
+    let found = db
+        .find_edges_by_object_id(&[
+            legacy_id.clone(),
+            "custom-edge-id".to_string(),
+            custom_generated.clone(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[&legacy_id],
+        EdgeObjectMatch {
+            key: ("old_a".into(), "old_b".into(), "knows".into()),
+            feedback_weight: 0.5,
+            stored_object_id: false,
+        }
+    );
+    assert_eq!(found["custom-edge-id"].feedback_weight, 0.25);
+    assert!(found["custom-edge-id"].stored_object_id);
+    assert!(
+        !found.contains_key(&custom_generated),
+        "a stored id hides the generated one"
+    );
+
+    let written = db
+        .set_edge_feedback_weights(&HashMap::from([(legacy_id.clone(), 0.55)]))
+        .await
+        .unwrap();
+    assert_eq!(written, HashMap::from([(legacy_id.clone(), true)]));
+    assert_eq!(
+        db.get_edge_feedback_weights(std::slice::from_ref(&legacy_id))
+            .await
+            .unwrap(),
+        HashMap::from([(legacy_id.clone(), 0.55)])
+    );
+    let edges = db.get_edges("old_a").await.unwrap();
+    let stored = edges
+        .iter()
+        .find(|e| e.2 == "knows")
+        .expect("edge still present");
+    assert_eq!(
+        stored.3.get("edge_object_id"),
+        Some(&json!(legacy_id)),
+        "the weight write stores the generated id"
+    );
+    assert_eq!(stored.3.get("ontology_valid"), Some(&json!("false")));
+    let again = db
+        .find_edges_by_object_id(std::slice::from_ref(&legacy_id))
+        .await
+        .unwrap();
+    assert!(again[&legacy_id].stored_object_id);
 }
 
 /// A NUL byte inside a property *value* must not fail the write.
@@ -1437,21 +1533,24 @@ pub async fn test_edge_feedback_weight_rejects_non_finite(db: &dyn GraphDBTrait)
     updates.insert(good.clone(), 0.3);
     updates.insert(bad.clone(), f64::INFINITY);
 
-    let result = db.set_edge_feedback_weights(&updates).await.unwrap();
+    let result = db.set_edge_feedback_weights_by_key(&updates).await.unwrap();
     assert_eq!(
         result.get(&good),
         Some(&true),
         "the finite weight must still be written — one bad key must not fail the batch"
     );
 
+    let good_id = generate_edge_object_id(&good.0, &good.1, &good.2).to_string();
+    let bad_id = generate_edge_object_id(&bad.0, &bad.1, &bad.2).to_string();
     let got = db
-        .get_edge_feedback_weights(&[good.clone(), bad.clone()])
+        .get_edge_feedback_weights(&[good_id.clone(), bad_id.clone()])
         .await
         .unwrap();
-    assert_eq!(got.get(&good), Some(&0.3));
-    assert!(
-        !got.contains_key(&bad),
-        "a non-finite weight must not read back as a usable weight"
+    assert_eq!(got.get(&good_id), Some(&0.3));
+    assert_eq!(
+        got.get(&bad_id),
+        Some(&0.5),
+        "a non-finite weight must not read back as a usable weight: it reads as the default"
     );
 }
 

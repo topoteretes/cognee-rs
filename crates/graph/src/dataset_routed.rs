@@ -318,23 +318,43 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
         self.engine().await?.set_node_truth_state(updates).await
     }
 
-    async fn get_edge_feedback_weights(
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[EdgeKey],
-    ) -> GraphDBResult<HashMap<EdgeKey, f64>> {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
         self.engine()
             .await?
-            .get_edge_feedback_weights(edge_keys)
+            .find_edges_by_object_id(edge_object_ids)
+            .await
+    }
+
+    async fn get_edge_feedback_weights(
+        &self,
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, f64>> {
+        self.engine()
+            .await?
+            .get_edge_feedback_weights(edge_object_ids)
             .await
     }
 
     async fn set_edge_feedback_weights(
         &self,
+        updates: &HashMap<String, f64>,
+    ) -> GraphDBResult<HashMap<String, bool>> {
+        self.engine()
+            .await?
+            .set_edge_feedback_weights(updates)
+            .await
+    }
+
+    async fn set_edge_feedback_weights_by_key(
+        &self,
         updates: &HashMap<EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<EdgeKey, bool>> {
         self.engine()
             .await?
-            .set_edge_feedback_weights(updates)
+            .set_edge_feedback_weights_by_key(updates)
             .await
     }
 

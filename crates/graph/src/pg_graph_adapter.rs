@@ -1463,79 +1463,72 @@ impl GraphDBTrait for PgGraphAdapter {
         Ok(())
     }
 
-    /// One round-trip for the whole batch, replacing the base trait's default
-    /// (which returns an empty map and warns, because the generic trait has no
-    /// per-edge property read).
-    ///
-    /// Matches the node-side contract: only edges that exist *and* carry a
-    /// numeric `feedback_weight` appear in the result.
-    async fn get_edge_feedback_weights(
+    /// The two reads [`crate::edge_feedback`] describes, each one statement:
+    /// the edges whose `edge_object_id` is one of the wanted ids, then — only
+    /// while an id is unmatched — the edges that store no string
+    /// `edge_object_id`, whose ids are generated here. Neither read has an
+    /// index to use, so each scans `graph_edge`, as Python's Neo4j adapter
+    /// scans its relationships.
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[crate::traits::EdgeKey],
-    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
-        if edge_keys.is_empty() {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
+        let mut matcher = crate::EdgeObjectIdMatcher::new(edge_object_ids);
+        if matcher.is_empty() {
             return Ok(HashMap::new());
         }
+        const COLUMNS: &str = "SELECT source_id AS s, target_id AS t, relationship_name AS r, \
+                properties ->> 'edge_object_id' AS id, properties -> 'feedback_weight' AS w \
+             FROM graph_edge";
+        let offer_rows = |matcher: &mut crate::EdgeObjectIdMatcher,
+                          rows: &[sea_orm::QueryResult],
+                          stored: bool|
+         -> GraphDBResult<()> {
+            for row in rows {
+                let get = |column: &str| -> GraphDBResult<String> {
+                    row.try_get("", column)
+                        .map_err(|e| GraphDBError::QueryError(e.to_string()))
+                };
+                let (s, t, r) = (get("s")?, get("t")?, get("r")?);
+                let id: Option<String> = row.try_get("", "id").unwrap_or(None);
+                let weight: Option<Value> = row.try_get("", "w").unwrap_or(None);
+                let id = id.filter(|id| stored && !id.is_empty());
+                matcher.offer(&s, &t, &r, id.as_deref(), weight.as_ref());
+            }
+            Ok(())
+        };
 
-        // Probe triples are sanitized, as `has_edges` does: `add_edges` keys
-        // rows on the sanitized triple, and a NUL inside a bound `text[]`
-        // element makes Postgres reject the whole statement.
-        let keys: Vec<crate::traits::EdgeKey> = edge_keys
+        // A NUL inside a bound `text[]` element makes Postgres reject the whole
+        // statement, and no stored value holds one (writes sanitize them).
+        let wanted: Vec<String> = matcher
+            .wanted()
             .iter()
-            .map(|k| {
-                (
-                    sanitize_str(&k.0).into_owned(),
-                    sanitize_str(&k.1).into_owned(),
-                    sanitize_str(&k.2).into_owned(),
-                )
-            })
+            .map(|id| sanitize_str(id).into_owned())
             .collect();
-        let sources: Vec<String> = keys.iter().map(|k| k.0.clone()).collect();
-        let targets: Vec<String> = keys.iter().map(|k| k.1.clone()).collect();
-        let rels: Vec<String> = keys.iter().map(|k| k.2.clone()).collect();
-
         let rows = self
             .query_all_tuned(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT e.source_id AS s, e.target_id AS t, e.relationship_name AS r, \
-                        e.properties -> 'feedback_weight' AS w \
-                 FROM graph_edge e \
-                 JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(s, t, r) \
-                   ON e.source_id = v.s AND e.target_id = v.t \
-                  AND e.relationship_name = v.r",
-                [sources.into(), targets.into(), rels.into()],
+                format!("{COLUMNS} WHERE properties ->> 'edge_object_id' = ANY($1::text[])"),
+                [wanted.into()],
             ))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        offer_rows(&mut matcher, &rows, true)?;
 
-        let mut stored: HashMap<crate::traits::EdgeKey, f64> = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let s: String = row
-                .try_get("", "s")
+        if !matcher.unmatched().is_empty() {
+            let rows = self
+                .query_all_tuned(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "{COLUMNS} WHERE jsonb_typeof(properties -> 'edge_object_id') \
+                         IS DISTINCT FROM 'string' OR properties ->> 'edge_object_id' = ''"
+                    ),
+                ))
+                .await
                 .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            let t: String = row
-                .try_get("", "t")
-                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            let r: String = row
-                .try_get("", "r")
-                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            // A NULL / absent property decodes to `None`; a non-numeric one
-            // fails `as_f64`. Both are "no weight", matching the node side.
-            let w: Option<Value> = row.try_get("", "w").unwrap_or(None);
-            if let Some(weight) = w.as_ref().and_then(Value::as_f64) {
-                stored.insert((s, t, r), weight);
-            }
+            offer_rows(&mut matcher, &rows, false)?;
         }
-
-        // Rows carry the sanitized key; report under the caller's own key, the
-        // way `has_edges` returns the caller's `EdgeData` untouched.
-        let mut out = HashMap::with_capacity(stored.len());
-        for (original, sanitized) in edge_keys.iter().zip(&keys) {
-            if let Some(weight) = stored.get(sanitized) {
-                out.insert(original.clone(), *weight);
-            }
-        }
-        Ok(out)
+        Ok(matcher.finish())
     }
 
     /// One round-trip for the whole batch, replacing the base trait's default
@@ -1546,7 +1539,7 @@ impl GraphDBTrait for PgGraphAdapter {
     /// array-parameter shape `has_edges` uses — then merged into each edge's
     /// JSONB. `RETURNING` reports which edges actually matched, so the success
     /// map reflects real writes; every requested key defaults to `false`.
-    async fn set_edge_feedback_weights(
+    async fn set_edge_feedback_weights_by_key(
         &self,
         updates: &HashMap<crate::traits::EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, bool>> {
@@ -1572,8 +1565,8 @@ impl GraphDBTrait for PgGraphAdapter {
             // — `jsonb_build_object('feedback_weight', 'inf'::float8)` yields
             // the *string* `"Infinity"` — so an unguarded non-finite weight
             // would quietly store a value that `get_edge_feedback_weights`
-            // then drops on `as_f64`, leaving a junk property behind and
-            // reporting success for a weight nobody can read. Skipping the key
+            // then reads as the 0.5 default, leaving a junk property behind
+            // and reporting success for a weight nobody can read. Skipping the key
             // keeps it out of the blob and reports `false` honestly.
             if !weight.is_finite() {
                 continue;

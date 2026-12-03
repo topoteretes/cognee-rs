@@ -27,6 +27,14 @@
 //!    batch: its bookkeeping is persisted first, the row counts as skipped and
 //!    is retried on the next run.
 //!
+//! Edges are addressed by their `edge_object_id` (Python's
+//! `generate_edge_object_id(source, target, relationship)`, stored on every
+//! cognify edge), the id the retrievers record in
+//! `used_graph_element_ids.edge_ids`. An id in the `source|||target|||relation`
+//! form an earlier Rust release recorded (Python never wrote it) is mapped to
+//! the object id of that triple ([`edge_object_id_for`]), in the row's ids and
+//! in its bookkeeping alike, so such a row still moves its edges, once.
+//!
 //! A QA entry's id is its `qa_id`, read back through
 //! [`cognee_session::qa_entry_uuid`]: the UUID it parses to (case and
 //! hyphenation normalized), or a deterministic v5 UUID of the raw text when a
@@ -48,11 +56,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cognee_graph::{EdgeKey, GraphDBTrait};
+use cognee_graph::GraphDBTrait;
 use cognee_session::{
     SessionManager, SessionQAEntry, SessionQAUpdate, SessionStore, UsedGraphElementIds,
     build_implicit_rating_map, valid_rating,
 };
+use cognee_utils::id_generation::generate_edge_object_id;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -109,8 +118,9 @@ pub const IMPLICIT_FEEDBACK_ALPHA_FACTOR: f64 = 0.5;
 /// Python's `FEEDBACK_WEIGHT_DECIMALS = 4`.
 const FEEDBACK_WEIGHT_DECIMALS: i32 = 4;
 
-/// Delimiter used to encode edge-IDs as `"source|||target|||relation"`
-/// strings in `used_graph_element_ids.edge_ids`.
+/// Delimiter of the legacy `"source|||target|||relation"` edge ids an earlier
+/// Rust release recorded in `used_graph_element_ids.edge_ids`. They are mapped
+/// to `edge_object_id`s ([`edge_object_id_for`]); nothing writes them any more.
 pub const EDGE_ID_DELIMITER: &str = "|||";
 
 /// Where a row's rating came from.
@@ -304,19 +314,19 @@ fn dedup_sorted<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
     v
 }
 
-/// Parse an edge id string `"source|||target|||rel"` into an
-/// [`EdgeKey`]. Returns `None` if the id does not have the expected three
-/// segments.
-fn parse_edge_id(id: &str) -> Option<EdgeKey> {
-    let parts: Vec<&str> = id.splitn(3, EDGE_ID_DELIMITER).collect();
-    if parts.len() != 3 {
-        return None;
+/// The `edge_object_id` a recorded edge id addresses: the id itself, or for a
+/// legacy `"source|||target|||relation"` id (see [`EDGE_ID_DELIMITER`]) the
+/// object id of that triple, as Python's `generate_edge_object_id` computes
+/// it. A relation containing the delimiter keeps it (the id splits at the
+/// first two).
+pub fn edge_object_id_for(id: &str) -> String {
+    let mut parts = id.splitn(3, EDGE_ID_DELIMITER);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(source), Some(target), Some(relationship)) => {
+            generate_edge_object_id(source, target, relationship).to_string()
+        }
+        _ => id.to_string(),
     }
-    Some((
-        parts[0].to_string(),
-        parts[1].to_string(),
-        parts[2].to_string(),
-    ))
 }
 
 /// How one element-update call went (Python's `ElementUpdateOutcome`).
@@ -324,7 +334,7 @@ fn parse_edge_id(id: &str) -> Option<EdgeKey> {
 pub struct ElementUpdateOutcome {
     /// Ids whose weight moved in this call.
     pub applied: Vec<String>,
-    /// Ids the graph does not have (a malformed edge id counts here).
+    /// Ids the graph does not have.
     ///
     /// "Pruned" conflates two cases: the element was deleted, or it lives
     /// outside this run's dataset-scoped graph (a row's
@@ -376,7 +386,9 @@ async fn update_node_weights(
     Ok(outcome)
 }
 
-/// [`update_node_weights`] for `"source|||target|||rel"` edge ids.
+/// [`update_node_weights`] for edges, by `edge_object_id`. The graph reads
+/// an edge without a stored weight as 0.5, so only an id no edge has is
+/// pruned.
 async fn update_edge_weights(
     graph_db: &dyn GraphDBTrait,
     edge_ids: &[String],
@@ -387,27 +399,13 @@ async fn update_edge_weights(
     if edge_ids.is_empty() {
         return Ok(outcome);
     }
-    let mut keys: Vec<(String, EdgeKey)> = Vec::with_capacity(edge_ids.len());
+    let existing = graph_db.get_edge_feedback_weights(edge_ids).await?;
+    let mut updates: HashMap<String, f64> = HashMap::new();
     for id in edge_ids {
-        match parse_edge_id(id) {
-            Some(key) => keys.push((id.clone(), key)),
-            None => {
-                warn!("feedback_weights: malformed edge id {id:?}, treating it as not found");
-                outcome.pruned.push(id.clone());
-            }
-        }
-    }
-    if keys.is_empty() {
-        return Ok(outcome);
-    }
-    let edge_keys: Vec<EdgeKey> = keys.iter().map(|(_, key)| key.clone()).collect();
-    let existing = graph_db.get_edge_feedback_weights(&edge_keys).await?;
-    let mut updates: HashMap<EdgeKey, f64> = HashMap::new();
-    for (id, key) in &keys {
-        match existing.get(key).copied() {
+        match existing.get(id).copied() {
             Some(prev) => {
                 updates.insert(
-                    key.clone(),
+                    id.clone(),
                     stream_update_weight(prev, normalized_rating, alpha)?,
                 );
             }
@@ -418,8 +416,8 @@ async fn update_edge_weights(
         return Ok(outcome);
     }
     let results = graph_db.set_edge_feedback_weights(&updates).await?;
-    for (id, key) in keys.iter().filter(|(_, key)| updates.contains_key(key)) {
-        if results.get(key).copied().unwrap_or(false) {
+    for id in edge_ids.iter().filter(|id| updates.contains_key(*id)) {
+        if results.get(id).copied().unwrap_or(false) {
             outcome.applied.push(id.clone());
         } else {
             outcome.failed.push(id.clone());
@@ -526,7 +524,12 @@ async fn process_feedback_item(
     let empty = UsedGraphElementIds::default();
     let used = item.used_graph_element_ids.as_ref().unwrap_or(&empty);
     let node_ids = dedup_sorted(used.node_ids.iter());
-    let edge_ids = dedup_sorted(used.edge_ids.iter());
+    let object_ids: Vec<String> = used
+        .edge_ids
+        .iter()
+        .map(|id| edge_object_id_for(id))
+        .collect();
+    let edge_ids = dedup_sorted(object_ids.iter());
 
     if node_ids.is_empty() && edge_ids.is_empty() {
         // Nothing to apply, ever: mark the row done so it is never rescanned.
@@ -566,7 +569,10 @@ async fn process_feedback_item(
         if applied_score.is_none() || same_rating {
             (
                 stored_id_set(metadata, FEEDBACK_WEIGHTS_APPLIED_NODE_IDS_KEY),
-                stored_id_set(metadata, FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY),
+                stored_id_set(metadata, FEEDBACK_WEIGHTS_APPLIED_EDGE_IDS_KEY)
+                    .iter()
+                    .map(|id| edge_object_id_for(id))
+                    .collect(),
                 stored_attempts(metadata),
             )
         } else {
@@ -890,23 +896,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_edge_id_ok() {
-        let k = parse_edge_id("a|||b|||rel").unwrap();
-        assert_eq!(k.0, "a");
-        assert_eq!(k.1, "b");
-        assert_eq!(k.2, "rel");
+    fn an_object_id_is_kept() {
+        let id = "8f14e45f-ceea-5e8e-a6a3-1e7d5b2d5c0a";
+        assert_eq!(edge_object_id_for(id), id);
+        assert_eq!(edge_object_id_for("e1"), "e1");
+        assert_eq!(edge_object_id_for("only|||one"), "only|||one");
     }
 
     #[test]
-    fn parse_edge_id_with_extra_delim_in_rel() {
-        let k = parse_edge_id("a|||b|||rel|||extra").unwrap();
-        assert_eq!(k.2, "rel|||extra");
-    }
-
-    #[test]
-    fn parse_edge_id_malformed() {
-        assert!(parse_edge_id("no_delim").is_none());
-        assert!(parse_edge_id("only|||one").is_none());
+    fn a_legacy_edge_id_maps_to_the_object_id_of_its_triple() {
+        assert_eq!(
+            edge_object_id_for("a|||b|||rel"),
+            generate_edge_object_id("a", "b", "rel").to_string()
+        );
+        // The relation keeps any further delimiter, as the old parser did.
+        assert_eq!(
+            edge_object_id_for("a|||b|||rel|||extra"),
+            generate_edge_object_id("a", "b", "rel|||extra").to_string()
+        );
     }
 
     #[test]

@@ -1083,6 +1083,7 @@ fn entity_to_item(entity: &EntityResult) -> SearchItem {
                 "relationship": edge.relationship,
                 "target_id": edge.target_id,
                 "edge_type_id": edge.edge_type_id,
+                "edge_object_id": edge.edge_object_id,
             })
         })
         .collect();
@@ -1152,6 +1153,7 @@ fn item_to_entity(item: &SearchItem) -> EntityResult {
                     relationship: payload_str_opt(edge, "relationship"),
                     target_id: payload_str_opt(edge, "target_id"),
                     edge_type_id: payload_str_opt(edge, "edge_type_id"),
+                    edge_object_id: payload_str_opt(edge, "edge_object_id"),
                 })
                 .collect()
         })
