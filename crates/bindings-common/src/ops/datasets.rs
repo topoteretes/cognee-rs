@@ -274,5 +274,14 @@ mod tests {
             delete_mode(&json!({"softDelete": false})),
             DeleteMode::Hard
         ));
+        // Only a JSON `false` is a hard request: falsy non-booleans run Soft.
+        assert!(matches!(
+            delete_mode(&json!({"softDelete": "false"})),
+            DeleteMode::Soft
+        ));
+        assert!(matches!(
+            delete_mode(&json!({"softDelete": 0})),
+            DeleteMode::Soft
+        ));
     }
 }

@@ -165,7 +165,7 @@ impl PyCogneeDatasets {
     ///     result = await cognee.datasets.delete_data(dataset_id, data_id)
     ///     result = await cognee.datasets.delete_data(
     ///         dataset_id, data_id,
-    ///         {"soft_delete": True, "delete_dataset_if_empty": True},
+    ///         {"delete_dataset_if_empty": True},
     ///     )
     ///
     /// ``dataset_id`` and ``data_id`` must be valid UUID strings.
