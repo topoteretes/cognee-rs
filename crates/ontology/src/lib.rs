@@ -83,7 +83,10 @@ pub mod traits;
 
 pub use error::{OntologyError, OntologyResult};
 pub use loader::{OntologyFileInput, OntologySource, RdfFormat, normalize_content_type};
-pub use manager::{OntologyManager, OntologyMetadata};
+pub use manager::{
+    OntologyManager, OntologyMetadata, OntologyUpload, StoredOntology, stored_file_name,
+    unsupported_ontology_format_message, validate_ontology_key,
+};
 pub use matching::{FuzzyMatchingStrategy, MatchingStrategy};
 pub use models::{
     AttachedOntologyNode, NodeCategory, OntologyLookup, OntologyTerm, OntologyTerms, uri_to_key,

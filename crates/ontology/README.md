@@ -22,6 +22,32 @@ parser, which covers N3 without rules or formulae. JSON-LD documents whose
 `RdfFormat::detect`, `supported_extensions` and `supported_content_types` are the
 upload rules (Python's `detect_rdf_format`).
 
+## Stored uploads
+
+`OntologyManager` keeps per-user uploads in Python's `OntologyService` layout, so
+a data root either SDK wrote can be read by the other:
+
+```text
+<root>/<user_id>/
+  metadata.json                        # { "<key>": {filename, content_type, format, size_bytes, uploaded_at, description} }
+  <blake2s-128 hex of the key>.owl     # whatever the upload's syntax
+```
+
+- Keys follow Python's rule `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, after trimming,
+  on upload, read and delete (`validate_ontology_key`).
+- An upload's format comes from its extension, else its content type
+  (`RdfFormat::detect`); anything else is `OntologyError::UnsupportedFormat`,
+  whose text is Python's (`unsupported_ontology_format_message`). The format is
+  recorded in the index.
+- `get_files` returns each stored ontology with its filename, content type and
+  format; `StoredOntology::into_source` hands it to the loader so the recorded
+  format is tried first.
+- Index entries are keyed by ontology key, `uploaded_at` is written as Python's
+  `isoformat()`, and fields this version does not know are kept on rewrite.
+
+Pass the data root as `root` to share uploads with a Python server on the same
+root. Storage is local files; object stores are SDK-1886.
+
 ## Enumerating an ontology's terms
 
 `OntologyResolver::terms()` returns the ontology's `owl:Class` and
