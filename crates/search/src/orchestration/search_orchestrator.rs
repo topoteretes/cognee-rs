@@ -116,20 +116,6 @@ fn emit_search_completed(request: &SearchRequest) {
 #[inline]
 fn emit_search_completed(_request: &SearchRequest) {}
 
-/// Extract node/edge IDs from retrieved context items for the session cache.
-///
-/// Two orthogonal item shapes are folded in:
-/// - **Graph-traversal items** (NaturalLanguage / GraphCompletion) carry
-///   top-level `source_id`/`target_id` (→ `node_ids`) and an optional `edge_id`
-///   (→ `edge_ids`) in their JSON payload. Pure-RAG items carry none, so they
-///   contribute nothing.
-/// - **Hybrid items** are `"kind"`-tagged (chunk/entity/fact); their graph node
-///   ids are derived by [`extract_used_ids`] — chunk ids, entity ids, and entity
-///   edge endpoints — and folded into `node_ids` ONLY (never `edge_ids`).
-///   Facts are excluded. This mirrors Python's `extract_context_object_ids`
-///   (`hybrid/context.py:33-58`), which returns `node_ids` alone.
-///
-/// The result shape matches Python's `UsedGraphElementIds` dict.
 /// The `(user_prompt, system_prompt)` pair out of a completion's messages —
 /// the two fields an `only_context` response carries.
 fn split_prompt_messages(messages: Option<Vec<Message>>) -> (Option<String>, Option<String>) {
@@ -146,6 +132,24 @@ fn split_prompt_messages(messages: Option<Vec<Message>>) -> (Option<String>, Opt
     (pick(MessageRole::User), pick(MessageRole::System))
 }
 
+/// Extract node/edge IDs from retrieved context items for the session cache.
+///
+/// Two orthogonal item shapes are folded in:
+/// - **Graph-traversal items** (the graph-completion family, from
+///   `ranked_edge_to_item`) carry top-level `source_id`/`target_id`
+///   (→ `node_ids`) and the edge's `edge_object_id` (→ `edge_ids`), as
+///   Python's `extract_from_edges` (`used_graph_elements.py:18-45`) records
+///   node1/node2 and `attributes["edge_object_id"]`. Pure-RAG items carry
+///   none, so they contribute nothing.
+/// - **Hybrid items** are `"kind"`-tagged (chunk/entity/fact); their ids are
+///   derived by [`extract_used_ids`] — chunk ids, entity ids and entity edge
+///   endpoints as nodes, entity edges' `edge_object_id`s as edges. Facts are
+///   excluded. This mirrors Python's hybrid `extract_context_object_ids`
+///   (`hybrid/context.py:42-75`).
+///
+/// The result shape matches Python's `UsedGraphElementIds` dict.
+///
+/// [`extract_used_ids`]: crate::retrievers::extract_used_ids
 fn build_used_graph_element_ids(
     search_type: SearchType,
     context: Option<&[crate::types::SearchItem]>,
@@ -175,16 +179,22 @@ fn build_used_graph_element_ids(
         if let Some(tgt) = item.payload.get("target_id").and_then(|v| v.as_str()) {
             node_ids.insert(tgt.to_string());
         }
-        // Items may also carry an explicit edge id.
-        if let Some(eid) = item.payload.get("edge_id").and_then(|v| v.as_str()) {
+        if let Some(eid) = item
+            .payload
+            .get("edge_object_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
             edge_ids.insert(eid.to_string());
         }
     }
 
-    // Fold hybrid (kind-tagged) node ids into `node_ids` only — never `edge_ids`.
-    // Safe on a mixed batch: graph-traversal items carry no `"kind"`, so
-    // `extract_used_ids` skips them.
-    node_ids.extend(crate::retrievers::extract_used_ids(items));
+    // Fold in the hybrid (kind-tagged) ids. Safe on a mixed batch:
+    // graph-traversal items carry no `"kind"`, so `extract_used_ids` skips
+    // them, and a hybrid entity item has no top-level `edge_object_id`.
+    let (hybrid_nodes, hybrid_edges) = crate::retrievers::extract_used_ids(items);
+    node_ids.extend(hybrid_nodes);
+    edge_ids.extend(hybrid_edges);
 
     if node_ids.is_empty() && edge_ids.is_empty() {
         None
@@ -7030,10 +7040,11 @@ mod tests {
     //
     // These call the private extractor directly with hand-built context
     // fixtures. They pin the Rust port of Python's
-    // `extract_context_object_ids` (hybrid/context.py:33-58): hybrid items
-    // contribute graph node ids ONLY (never edge ids), facts are excluded,
-    // and the pre-existing graph-traversal path (source_id/target_id/edge_id)
-    // is preserved side by side.
+    // `extract_context_object_ids` (hybrid/context.py:42-75): hybrid items
+    // contribute graph node ids and their entity edges' `edge_object_id`s,
+    // facts are excluded, and the graph-traversal path
+    // (source_id/target_id/edge_object_id, Python's `extract_from_edges`) is
+    // folded in side by side.
 
     fn item(payload: serde_json::Value) -> crate::types::SearchItem {
         crate::types::SearchItem {
@@ -7051,7 +7062,7 @@ mod tests {
         let ids = super::build_used_graph_element_ids(SearchType::GraphCompletion, Some(&context))
             .expect("chunk id should yield Some");
         assert_eq!(ids.node_ids, vec!["chunk-1".to_string()]);
-        assert!(ids.edge_ids.is_empty(), "hybrid path never emits edge_ids");
+        assert!(ids.edge_ids.is_empty(), "a chunk is no edge");
     }
 
     #[test]
@@ -7061,8 +7072,12 @@ mod tests {
             "id": "entity-1",
             "name": "Alice",
             "edges": [
-                { "source_id": "entity-1", "target_id": "acme-id" },
-                { "source_id": "entity-1", "target_id": "tennis-id" }
+                { "source_id": "entity-1", "target_id": "acme-id",
+                  "edge_object_id": "edge-acme" },
+                { "source_id": "entity-1", "target_id": "tennis-id",
+                  "edge_object_id": "edge-tennis" },
+                { "source_id": "entity-1", "target_id": "acme-id",
+                  "edge_object_id": "edge-acme" }
             ]
         }))];
         let ids = super::build_used_graph_element_ids(SearchType::GraphCompletion, Some(&context))
@@ -7076,7 +7091,11 @@ mod tests {
                 "tennis-id".to_string()
             ]
         );
-        assert!(ids.edge_ids.is_empty());
+        // Each rendered edge's object id, deduplicated (Python `hybrid/context.py`).
+        assert_eq!(
+            ids.edge_ids,
+            vec!["edge-acme".to_string(), "edge-tennis".to_string()]
+        );
     }
 
     #[test]
@@ -7096,13 +7115,16 @@ mod tests {
     #[test]
     fn used_ids_mixed_graph_traversal_and_hybrid_entity() {
         let context = vec![
-            // Graph-traversal item: source/target -> node_ids, edge_id -> edge_ids.
+            // Graph-traversal item: source/target -> node_ids,
+            // edge_object_id -> edge_ids.
             item(json!({
                 "source_id": "gt-src",
                 "target_id": "gt-tgt",
-                "edge_id": "gt-edge"
+                "edge_object_id": "gt-edge"
             })),
-            // Hybrid entity item: node ids only.
+            // The `edge_id` key nothing sets any more is not read.
+            item(json!({"source_id": "gt-src", "edge_id": "stale"})),
+            // Hybrid entity item without an edge object id: node ids only.
             item(json!({
                 "kind": "entity",
                 "id": "entity-1",
@@ -7121,7 +7143,7 @@ mod tests {
                 "gt-tgt".to_string()
             ]
         );
-        // edge_ids contains ONLY the graph-traversal item's edge_id.
+        // edge_ids contains ONLY the graph-traversal item's edge_object_id.
         assert_eq!(ids.edge_ids, vec!["gt-edge".to_string()]);
     }
 

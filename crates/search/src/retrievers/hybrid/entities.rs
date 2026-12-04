@@ -31,6 +31,7 @@ use super::results::{
     dataset_membership, display_value, first_display_value, payload, payload_matches_node_filter,
     result_id,
 };
+use crate::graph_retrieval::edge_object_id_of;
 use crate::types::SearchItem;
 
 /// A node in a rebuilt connection triple: a JSON object carrying at least an
@@ -70,6 +71,10 @@ pub(crate) struct EdgeBullet {
     pub relationship: Option<String>,
     pub target_id: Option<String>,
     pub edge_type_id: Option<String>,
+    /// The edge's `edge_object_id`, which feedback moves its weight by: the
+    /// one it stores, else the one its triple generates
+    /// ([`edge_object_id_of`]). Python's bullet carries the stored one only.
+    pub edge_object_id: Option<String>,
 }
 
 /// Build the entity blocks for the given `Entity_name` hits.
@@ -511,7 +516,26 @@ fn edge_bullet(source: &NodeLite, edge: &EdgeLite, target: &NodeLite) -> Option<
         relationship,
         target_id: target.get("id").and_then(display_value),
         edge_type_id: connection_edge_type_id(edge),
+        edge_object_id: bullet_edge_object_id(source, edge, target),
     })
+}
+
+/// [`EdgeBullet::edge_object_id`]: the stored `edge_object_id`, else the id
+/// the edge's triple generates when both endpoint ids and the relationship
+/// name are strings.
+fn bullet_edge_object_id(source: &NodeLite, edge: &EdgeLite, target: &NodeLite) -> Option<String> {
+    let stored = edge
+        .properties
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("edge_object_id"));
+    if let Some(id) = stored.and_then(display_value) {
+        return Some(id);
+    }
+    let source_id = source.get("id").and_then(Value::as_str)?;
+    let target_id = target.get("id").and_then(Value::as_str)?;
+    let relationship = edge.relationship_name.as_ref().and_then(Value::as_str)?;
+    Some(edge_object_id_of(source_id, target_id, relationship, None))
 }
 
 /// Whether `(source, relationship)` is a structural chunk→entity `contains`
@@ -756,6 +780,39 @@ mod tests {
         assert_eq!(format_entity(&entity), "### Alice");
     }
 
+    /// Python's bullet carries `properties["edge_object_id"]`; an edge that
+    /// stores none (written before cognify stamped it) gets the id its triple
+    /// generates, the one Python's stamp would have stored.
+    #[test]
+    fn a_bullet_carries_the_edge_object_id() {
+        let alice = json!({"id": "alice-id", "name": "Alice"});
+        let acme = json!({"id": "acme-id", "name": "Acme"});
+        let edge = |properties: Value| EdgeLite {
+            relationship_name: Some(json!("works_at")),
+            edge_text: None,
+            properties: Some(properties),
+        };
+
+        let stamped = edge_bullet(
+            &alice,
+            &edge(json!({"edge_text": "Alice works at Acme.", "edge_object_id": "e-1"})),
+            &acme,
+        )
+        .unwrap();
+        assert_eq!(stamped.edge_object_id.as_deref(), Some("e-1"));
+
+        let legacy = edge_bullet(&alice, &edge(json!({})), &acme).unwrap();
+        assert_eq!(
+            legacy.edge_object_id,
+            Some(
+                cognee_utils::id_generation::generate_edge_object_id(
+                    "alice-id", "acme-id", "works_at"
+                )
+                .to_string()
+            )
+        );
+    }
+
     #[test]
     fn an_entity_with_nothing_usable_still_renders_as_its_id() {
         let entity = entity_from_result(&entity_hit(json!({
@@ -808,6 +865,7 @@ mod tests {
             relationship: relationship.map(str::to_string),
             target_id: None,
             edge_type_id: None,
+            edge_object_id: None,
         }
     }
 
@@ -1649,6 +1707,7 @@ mod tests {
                 relationship: Some("works_at".to_string()),
                 target_id: Some("acme-id".to_string()),
                 edge_type_id: None,
+                edge_object_id: None,
             }],
         };
         assert_eq!(

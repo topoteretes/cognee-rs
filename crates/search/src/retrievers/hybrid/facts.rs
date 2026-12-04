@@ -328,6 +328,7 @@ mod tests {
                 relationship: None,
                 target_id: None,
                 edge_type_id: Some(edge_type_id.to_string()),
+                edge_object_id: None,
             }],
         }
     }

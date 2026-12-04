@@ -172,6 +172,7 @@ fn entity(name: &str, edge_type_ids: &[&str]) -> EntityResult {
                 relationship: None,
                 target_id: None,
                 edge_type_id: Some((*edge_type_id).to_string()),
+                edge_object_id: None,
             })
             .collect(),
         covered_edge_type_ids: vec![],

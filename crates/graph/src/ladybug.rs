@@ -1411,6 +1411,131 @@ impl LadybugAdapter {
             .join(", ")
     }
 
+    /// The [`LEARNED_NODE_PROPERTIES`](crate::LEARNED_NODE_PROPERTIES) the
+    /// stored nodes among `ids` hold, by id (Python
+    /// `_stored_learned_node_properties`). A node that holds none is left out.
+    ///
+    /// Read by the node writes before their `SET n.properties = <blob>`, which
+    /// replaces the whole blob, so a re-add keeps what `improve()` learned (see
+    /// [`crate::learned_properties`]). A failed read fails the write rather
+    /// than let it reset those values silently.
+    fn stored_learned_node_properties<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> GraphDBResult<HashMap<String, serde_json::Map<String, Value>>> {
+        let list = Self::cypher_id_list(ids);
+        if list.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = self.execute_query(&format!(
+            "MATCH (n:Node) WHERE n.id IN [{list}] RETURN n.id AS id, n.properties AS properties"
+        ))?;
+        let mut stored = HashMap::new();
+        for row in rows {
+            let (Some(id), Some(raw)) = (
+                row.first().and_then(Value::as_str),
+                row.get(1).and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let learned = crate::learned_properties::learned_of_json(
+                &sanitize_json_control_chars(raw),
+                crate::LEARNED_NODE_PROPERTIES,
+            );
+            if !learned.is_empty() {
+                stored.insert(id.to_string(), learned);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The stored property maps of the edges among `keys`, by
+    /// `(source, target, relationship)`; keys no edge has are left out, and
+    /// an edge whose blob does not parse reads as an empty map.
+    ///
+    /// One `UNWIND … MATCH` per [`Self::EDGE_KEYS_PER_READ`] keys, each
+    /// endpoint bound by its primary key as Python's
+    /// `_stored_learned_edge_properties` binds them.
+    fn stored_edge_properties(
+        &self,
+        keys: &[(&str, &str, &str)],
+    ) -> GraphDBResult<HashMap<crate::EdgeKey, serde_json::Map<String, Value>>> {
+        let mut stored = HashMap::new();
+        for chunk in keys.chunks(Self::EDGE_KEYS_PER_READ) {
+            let items = chunk
+                .iter()
+                .map(|(source, target, relationship)| {
+                    format!(
+                        "{{from_id:'{}', to_id:'{}', relationship_name:'{}'}}",
+                        Self::escape_cypher_string(source),
+                        Self::escape_cypher_string(target),
+                        Self::escape_cypher_string(relationship),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rows = self.execute_query(&format!(
+                "UNWIND [{items}] AS edge \
+                 MATCH (a:Node {{id: edge.from_id}})\
+                       -[r:EDGE {{relationship_name: edge.relationship_name}}]->\
+                       (b:Node {{id: edge.to_id}}) \
+                 RETURN a.id AS source, b.id AS target, \
+                        r.relationship_name AS relationship, r.properties AS properties"
+            ))?;
+            for row in rows {
+                let (Some(source), Some(target), Some(relationship)) = (
+                    row.first().and_then(Value::as_str),
+                    row.get(1).and_then(Value::as_str),
+                    row.get(2).and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let properties = row
+                    .get(3)
+                    .and_then(Value::as_str)
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Map<String, Value>>(
+                            &sanitize_json_control_chars(raw),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                stored.insert(
+                    (
+                        source.to_string(),
+                        target.to_string(),
+                        relationship.to_string(),
+                    ),
+                    properties,
+                );
+            }
+        }
+        Ok(stored)
+    }
+
+    /// `properties_json` (an edge blob about to be written to the edges with
+    /// `key`) with the [`LEARNED_EDGE_PROPERTIES`](crate::LEARNED_EDGE_PROPERTIES)
+    /// the stored edge holds kept.
+    fn edge_blob_keeping_learned(
+        stored: &HashMap<crate::EdgeKey, serde_json::Map<String, Value>>,
+        key: (&str, &str, &str),
+        properties_json: String,
+    ) -> GraphDBResult<String> {
+        let Some(properties) =
+            stored.get(&(key.0.to_string(), key.1.to_string(), key.2.to_string()))
+        else {
+            return Ok(properties_json);
+        };
+        let learned =
+            crate::learned_properties::learned_of(properties, crate::LEARNED_EDGE_PROPERTIES);
+        crate::learned_properties::with_learned_json(&properties_json, &learned)
+            .map_err(GraphDBError::SerializationError)
+    }
+
+    /// Edge keys per [`Self::stored_edge_properties`] statement, the batch
+    /// size of the writes it serves.
+    const EDGE_KEYS_PER_READ: usize = 500;
+
     /// Build a [`NodeData`] from one row of the standard four-column node
     /// projection (`id`, `name`, `type`, `properties`).
     ///
@@ -1744,8 +1869,17 @@ impl GraphDBTrait for LadybugAdapter {
     }
 
     async fn add_node_raw(&self, node: Value) -> GraphDBResult<()> {
-        let props = self.serialize_to_node_props(&node)?;
+        let mut props = self.serialize_to_node_props(&node)?;
         let _write_guard = self.write_lock.lock().await;
+        // The update replaces the whole blob: keep what `improve()` learned.
+        if let Some(learned) = self
+            .stored_learned_node_properties([props.id.as_str()])?
+            .get(&props.id)
+        {
+            props.properties =
+                crate::learned_properties::with_learned_json(&props.properties, learned)
+                    .map_err(GraphDBError::SerializationError)?;
+        }
         let db = self.db()?;
         let conn = Connection::new(&db).map_err(|e| {
             GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
@@ -1795,12 +1929,24 @@ impl GraphDBTrait for LadybugAdapter {
         // exists-check + CREATE/SET — one round-trip per batch, and MERGE makes
         // it idempotent without the extra COUNT query.
         for chunk in survivors.chunks(BATCH_SIZE) {
-            let mut items = Vec::with_capacity(chunk.len());
+            let mut rows = Vec::with_capacity(chunk.len());
             for &(first, last) in chunk {
                 let mut p = self.serialize_to_node_props(&nodes[last])?;
                 if first != last {
                     p.created_at = parse_audit_timestamp(nodes[first].get("created_at"))
                         .unwrap_or_else(Utc::now);
+                }
+                rows.push(p);
+            }
+            // `ON MATCH` replaces the whole blob: carry the stored learned
+            // properties into it (see `crate::learned_properties`).
+            let stored = self.stored_learned_node_properties(rows.iter().map(|p| p.id.as_str()))?;
+            let mut items = Vec::with_capacity(rows.len());
+            for mut p in rows {
+                if let Some(learned) = stored.get(&p.id) {
+                    p.properties =
+                        crate::learned_properties::with_learned_json(&p.properties, learned)
+                            .map_err(GraphDBError::SerializationError)?;
                 }
                 items.push(format!(
                     "{{id:'{}', name:'{}', type:'{}', properties:'{}', created_at:'{}', updated_at:'{}'}}",
@@ -2132,7 +2278,13 @@ impl GraphDBTrait for LadybugAdapter {
         })?;
 
         let now = Utc::now();
-        let props_json = self.serialize_edge_properties(properties)?;
+        let key = (source_id, target_id, relationship_name);
+        let stored = self.stored_edge_properties(&[key])?;
+        let props_json = Self::edge_blob_keeping_learned(
+            &stored,
+            key,
+            self.serialize_edge_properties(properties)?,
+        )?;
 
         self.upsert_edge_with_conn(
             &conn,
@@ -2177,9 +2329,20 @@ impl GraphDBTrait for LadybugAdapter {
         );
         let edges: Vec<&EdgeData> = survivors.iter().map(|&(_, last)| &edges[last]).collect();
         for chunk in edges.chunks(BATCH_SIZE) {
+            // `ON MATCH` replaces the whole blob: carry the stored learned
+            // properties into it (see `crate::learned_properties`).
+            let keys: Vec<(&str, &str, &str)> = chunk
+                .iter()
+                .map(|edge| (edge.0.as_str(), edge.1.as_str(), edge.2.as_str()))
+                .collect();
+            let stored = self.stored_edge_properties(&keys)?;
             let mut items = Vec::with_capacity(chunk.len());
             for edge in chunk {
-                let props_json = self.serialize_edge_properties(Some(edge.3.clone()))?;
+                let props_json = Self::edge_blob_keeping_learned(
+                    &stored,
+                    (&edge.0, &edge.1, &edge.2),
+                    self.serialize_edge_properties(Some(edge.3.clone()))?,
+                )?;
                 items.push(format!(
                     "{{from_id:'{}', to_id:'{}', relationship_name:'{}', properties:'{}', created_at:'{now}', updated_at:'{now}'}}",
                     Self::escape_cypher_string(&edge.0),
@@ -3411,40 +3574,121 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(out)
     }
 
-    async fn get_edge_feedback_weights(
+    /// Two reads, as [`crate::edge_feedback`] describes: the edges whose
+    /// properties contain a wanted id, then — only while an id is unmatched —
+    /// the edges without a stored `edge_object_id`, whose ids are generated
+    /// here.
+    ///
+    /// Python's adapter filters on `json_extract(r.properties,
+    /// '$.edge_object_id')`, which needs Ladybug's JSON extension; this
+    /// adapter never loads it (see [`GraphDBTrait::initialize`]), so the first
+    /// read narrows with a `CONTAINS` on the properties string and the match
+    /// is made on the parsed JSON. An id carrying a character JSON escapes
+    /// (a quote, a backslash, a control or non-ASCII character) cannot be
+    /// matched as text, so its batch reads every edge that stores an id
+    /// instead. The second read keeps the edges whose properties do not
+    /// mention `edge_object_id` at all.
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[crate::traits::EdgeKey],
-    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
-        if edge_keys.is_empty() {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
+        /// Ids per `CONTAINS` read, to bound the statement's length.
+        const IDS_PER_READ: usize = 200;
+        let mut matcher = crate::EdgeObjectIdMatcher::new(edge_object_ids);
+        if matcher.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut out = HashMap::with_capacity(edge_keys.len());
-        // Per-edge lookup: Ladybug's property filter on relationships is
-        // simplest when driven by (source_id, target_id, rel_name) tuples.
-        for key in edge_keys {
-            let src_esc = key.0.replace('\\', "\\\\").replace('\'', "\\'");
-            let tgt_esc = key.1.replace('\\', "\\\\").replace('\'', "\\'");
-            let rel_esc = key.2.replace('\\', "\\\\").replace('\'', "\\'");
-            let query = format!(
-                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE a.id = '{src_esc}' AND b.id = '{tgt_esc}' AND r.relationship_name = '{rel_esc}' RETURN r.properties AS properties"
-            );
-            let rows = self.execute_query(&query)?;
-            if let Some(row) = rows.first()
-                && let Some(props_str) = row.first().and_then(|v| v.as_str())
-            {
-                let clean = sanitize_json_control_chars(props_str);
-                if let Ok(map) =
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&clean)
-                    && let Some(v) = map.get("feedback_weight").and_then(|v| v.as_f64())
-                {
-                    out.insert(key.clone(), v);
+        let offer_rows = |matcher: &mut crate::EdgeObjectIdMatcher,
+                          rows: Vec<Vec<serde_json::Value>>,
+                          stored: bool| {
+            for row in rows {
+                let (Some(source), Some(target), Some(relationship)) = (
+                    row.first().and_then(|v| v.as_str()),
+                    row.get(1).and_then(|v| v.as_str()),
+                    row.get(2).and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                let properties = row
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                            &sanitize_json_control_chars(raw),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                let stored_id = crate::edge_feedback::stored_edge_object_id(&properties);
+                if stored != stored_id.is_some() {
+                    continue;
                 }
+                matcher.offer(
+                    source,
+                    target,
+                    relationship,
+                    stored_id,
+                    properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                );
             }
+        };
+        const RETURN: &str = "RETURN a.id AS source, b.id AS target, \
+             r.relationship_name AS relationship, r.properties AS properties";
+
+        for batch in matcher.wanted().chunks(IDS_PER_READ) {
+            let plain = batch.iter().all(|id| {
+                id.chars()
+                    .all(|c| c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\')
+            });
+            let filter = if plain {
+                batch
+                    .iter()
+                    .map(|id| format!("r.properties CONTAINS '{}'", Self::escape_cypher_string(id)))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            } else {
+                "r.properties CONTAINS 'edge_object_id'".to_string()
+            };
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {filter} {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, true);
         }
-        Ok(out)
+        if !matcher.unmatched().is_empty() {
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) \
+                 WHERE NOT r.properties CONTAINS 'edge_object_id' {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, false);
+        }
+        Ok(matcher.finish())
     }
 
-    async fn set_edge_feedback_weights(
+    /// One keyed read per [`Self::EDGE_KEYS_PER_READ`] keys, the read the
+    /// node and edge writes use to keep the learned properties.
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[crate::traits::EdgeKey],
+    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
+        let keys: Vec<(&str, &str, &str)> = keys
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|(s, t, r)| (s.as_str(), t.as_str(), r.as_str()))
+            .collect();
+        Ok(self
+            .stored_edge_properties(&keys)?
+            .into_iter()
+            .map(|(key, properties)| {
+                let weight = crate::feedback_weight_or_default(
+                    properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                );
+                (key, weight)
+            })
+            .collect())
+    }
+
+    async fn set_edge_feedback_weights_by_key(
         &self,
         updates: &HashMap<crate::traits::EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, bool>> {

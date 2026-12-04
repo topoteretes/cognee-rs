@@ -417,8 +417,8 @@ async fn temporal_only_context_skips_the_completion() {
 /// A session completion on the default path (no combined context) makes the
 /// orchestrator fetch the TEMPORAL context itself so the saved QA entry can
 /// record the graph elements behind the answer: the reranked chunks and their
-/// entities, and no edge ids (hybrid records node ids only, as Python's
-/// `extract_context_object_ids`).
+/// entities, and the `edge_object_id`s of the entity edges it rendered (as
+/// Python's hybrid `extract_context_object_ids`).
 #[tokio::test]
 async fn temporal_session_completion_records_used_graph_element_ids() {
     let fixture = spacewalk_graph().await;
@@ -466,5 +466,35 @@ async fn temporal_session_completion_records_used_graph_element_ids() {
     // The cut `close` chunk is not asserted absent: it is still recorded as
     // an endpoint of the Alexei Leonov entity's `contains` edge, since entity
     // edge endpoints count as used (Python's `extract_context_object_ids`).
-    assert!(ids.edge_ids.is_empty(), "got {:?}", ids.edge_ids);
+    // The rendered entity edges, by object id: none of them stores one, so
+    // each is the id its triple generates.
+    let edge_id = |source: String, target: String, relationship: &str| {
+        cognee_utils::id_generation::generate_edge_object_id(&source, &target, relationship)
+            .to_string()
+    };
+    let day_id = Timestamp::from_text("18 March 1965")
+        .unwrap()
+        .base
+        .id
+        .to_string();
+    let mut expected = vec![
+        edge_id(
+            id("day").to_string(),
+            id("voskhod 2").to_string(),
+            "contains",
+        ),
+        edge_id(id("voskhod 2").to_string(), day_id, "launched_at"),
+        edge_id(
+            id("day").to_string(),
+            id("alexei leonov").to_string(),
+            "contains",
+        ),
+        edge_id(
+            id("close").to_string(),
+            id("alexei leonov").to_string(),
+            "contains",
+        ),
+    ];
+    expected.sort();
+    assert_eq!(ids.edge_ids, expected);
 }

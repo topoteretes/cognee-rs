@@ -182,6 +182,37 @@ pub struct RankedGraphEdge {
     /// The edge's nonblank `edge_text` property — its natural-language
     /// description, rendered after the relationship in the graph context.
     pub edge_text: Option<String>,
+    /// The edge's `edge_object_id`, the id feedback moves its weight by
+    /// ([`edge_object_id_of`]).
+    pub edge_object_id: String,
+}
+
+/// An edge's `edge_object_id`: the non-empty string it stores, else the id
+/// its triple generates (`generate_edge_object_id`), which is what Python's
+/// stamp stores and so what an edge written before Rust stamped the id is
+/// found by (see `cognee_graph::edge_feedback`).
+///
+/// Python's retrievers record a stored id only (`used_graph_elements.py`:
+/// "no fallback"); its stamp makes every Python edge carry one, so the
+/// fallback only differs on edges Rust wrote before it stamped them.
+pub fn edge_object_id_of(
+    source_id: &str,
+    target_id: &str,
+    relationship_name: &str,
+    stored: Option<&Value>,
+) -> String {
+    stored
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            cognee_utils::id_generation::generate_edge_object_id(
+                source_id,
+                target_id,
+                relationship_name,
+            )
+            .to_string()
+        })
 }
 
 #[tracing::instrument(
@@ -870,6 +901,12 @@ impl ProjectedGraph {
                     source_description: self.node_descriptions.get(source_id).cloned(),
                     target_description: self.node_descriptions.get(target_id).cloned(),
                     edge_text: nonblank_edge_text(properties).map(str::to_string),
+                    edge_object_id: edge_object_id_of(
+                        source_id,
+                        target_id,
+                        relationship_name,
+                        properties.get("edge_object_id"),
+                    ),
                 }
             })
             .collect()

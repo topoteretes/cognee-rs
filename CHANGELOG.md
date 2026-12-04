@@ -18,6 +18,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Edge feedback weights are addressed by `edge_object_id` (SDK-1476).**
+  `GraphDBTrait::get_edge_feedback_weights` now takes `&[String]` object ids
+  and returns `HashMap<String, f64>`, with an edge that stores no
+  `feedback_weight` reading as 0.5 (Python's default);
+  `set_edge_feedback_weights` takes `HashMap<String, f64>`. The old
+  triple-keyed writer is `set_edge_feedback_weights_by_key`, and the new
+  `find_edges_by_object_id` resolves ids to edges, finding an edge with no
+  stored id by the id its triple generates. A backend that overrode the old
+  pair overrides `find_edges_by_object_id` (or keeps the default full-graph
+  scan) and renames its writer. Retrievers now record each used edge's
+  `edge_object_id` in `used_graph_element_ids.edge_ids`, the triplet items of
+  the graph-completion family and hybrid entity edges carry it as
+  `edge_object_id`, and memify maps a legacy `src|||tgt|||rel` edge id to its
+  object id instead of pruning it. The feedback-weights stage resolves the
+  edge ids of all its rows with one `find_edges_by_object_id` call per run,
+  so its read of the edges that store no id happens at most once, then reads
+  and writes by key through two new trait methods:
+  `get_edge_feedback_weights_by_key` (default: `get_edges` per source, so a
+  backend whose `get_edges` does not report the stored direction must
+  override it) and `set_edge_feedback_weights_resolved` (the setter without
+  the lookup; `set_edge_feedback_weights`' default now calls it). A wrapper
+  that forwards the edge feedback methods to an inner adapter forwards these
+  two too.
+
 - **`expand_extracted_graphs_by_unit` takes the ontology mode (SDK-1064 O5).**
   It takes an `ontology_mode: OntologyMode` after `endpoint_scope`, for strict
   ontology mode (see Added). Pass `OntologyMode::Annotate` to keep what it did.
@@ -3097,6 +3121,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `make_*_task_with_rank` builders let a custom pipeline supply its own values.
 
 ### Fixed
+
+- **Re-adding a node or edge keeps what `improve()` learned (SDK-1046).**
+  Every cognify that wrote an existing node or edge again — an entity a new
+  document extracts, the structural `is_a` / `contains` / `is_part_of` /
+  `made_from` edges and custom-schema edges it re-sends every run — reset its
+  `feedback_weight` to the 0.5 default and dropped the node's truth state,
+  because the Ladybug, Postgres and (closed) Turso upserts replace the whole
+  property blob. They now keep the stored values of
+  `cognee_graph::LEARNED_NODE_PROPERTIES` (`feedback_weight`,
+  `truth_alignment`, `truth_epoch`) and `LEARNED_EDGE_PROPERTIES`
+  (`feedback_weight`), as Python's adapters do since `07c010856`: a stored
+  learned value wins, every other property is rewritten. The Postgres node
+  comparison no longer counts those keys as a difference, and the adapter's
+  own property setters write through a new overwriting upsert.
 
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it

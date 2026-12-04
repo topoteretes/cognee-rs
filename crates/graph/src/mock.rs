@@ -422,6 +422,33 @@ impl GraphDBTrait for MockGraphDB {
         Ok(())
     }
 
+    /// Sets `key` on every stored edge with this triple; an edge the mock does
+    /// not hold is an `EdgeError`, as on the real backends.
+    async fn update_edge_property(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        relationship_name: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> GraphDBResult<()> {
+        let mut edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        let mut found = false;
+        for (src, tgt, rel, properties) in edges.iter_mut() {
+            if src == source_id && tgt == target_id && rel == relationship_name {
+                properties.insert(Cow::Owned(key.to_string()), value.clone());
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(GraphDBError::EdgeError(format!(
+                "Edge not found: {source_id} -> {target_id} ({relationship_name})"
+            )))
+        }
+    }
+
     async fn get_edges(&self, node_id: &str) -> GraphDBResult<Vec<EdgeData>> {
         let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
         Ok(edges
