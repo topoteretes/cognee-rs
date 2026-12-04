@@ -169,6 +169,29 @@ fn props_to_object(props: HashMap<std::borrow::Cow<'static, str>, Value>) -> Map
     object
 }
 
+/// Remove the dataset ids from a node's `belongs_to_set` (SDK-1828).
+///
+/// `DataPoint::new` seeds `belongs_to_set` with the dataset id as a bare UUID
+/// string, to scope the node to its dataset. Python's `belongs_to_set` holds
+/// only NodeSet entries and is `null` when the data has none, so the rendered
+/// node would show an id the user never set. The graph adapters already treat
+/// these entries as non-content (`pg_graph_adapter`'s
+/// `comparable_node_properties`, `index_schema`); the renderer drops them too.
+///
+/// Only bare dashed-UUID strings go: NodeSet objects and names stay. A list
+/// left empty by the removal becomes `null`, Python's value for "no NodeSet";
+/// a list that was already empty, or any other shape, is left as it is.
+fn drop_dataset_ids_from_belongs_to_set(node: &mut Map<String, Value>) {
+    let Some(Value::Array(entries)) = node.get_mut("belongs_to_set") else {
+        return;
+    };
+    let before = entries.len();
+    entries.retain(|entry| !matches!(entry, Value::String(s) if naming::is_dashed_uuid(s)));
+    if before > 0 && entries.is_empty() {
+        node.insert("belongs_to_set".to_string(), Value::Null);
+    }
+}
+
 /// Read a string-valued property, ignoring non-string and missing values.
 fn str_prop<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
     node.get(key).and_then(Value::as_str)
@@ -432,6 +455,7 @@ pub fn preprocess(
     for (node_id, props) in nodes {
         let mut node = props_to_object(props);
         node.insert("id".to_string(), Value::String(node_id.clone()));
+        drop_dataset_ids_from_belongs_to_set(&mut node);
 
         let ontology_valid = matches!(node.get("ontology_valid"), Some(Value::Bool(true)));
         let color = type_color(node.get("type"), ontology_valid);
@@ -723,6 +747,64 @@ mod tests {
             .as_object()
             .expect("test fixture is a JSON object")
             .clone()
+    }
+
+    fn graph_node(id: &str, props: Value) -> GraphNode {
+        let props = object(props)
+            .into_iter()
+            .map(|(key, value)| (std::borrow::Cow::Owned(key), value))
+            .collect();
+        (id.to_string(), props)
+    }
+
+    #[test]
+    fn belongs_to_set_drops_dataset_ids_and_keeps_node_sets() {
+        const DATASET: &str = "e88953d8-43f5-52c4-a52f-8fd72eb8f80b";
+        let node_set = json!({"id": "a1b2c3d4-0000-0000-0000-000000000000", "name": "crm"});
+        let nodes = vec![
+            // Only the dataset id: emptied, so `null` like Python.
+            graph_node(
+                "only_dataset",
+                json!({"type": "Entity", "belongs_to_set": [DATASET]}),
+            ),
+            // Upper-case ids are dataset ids too.
+            graph_node(
+                "upper",
+                json!({"type": "Entity", "belongs_to_set": [DATASET.to_uppercase()]}),
+            ),
+            // A NodeSet name and a NodeSet object stay, in order.
+            graph_node(
+                "mixed",
+                json!({"type": "Entity", "belongs_to_set": [DATASET, "crm", node_set]}),
+            ),
+            // Already empty, null or absent: left as they are.
+            graph_node("empty", json!({"type": "Entity", "belongs_to_set": []})),
+            graph_node("null", json!({"type": "Entity", "belongs_to_set": null})),
+            graph_node("absent", json!({"type": "Entity"})),
+            // A hash-shaped name is not a dataset id.
+            graph_node(
+                "hash",
+                json!({"type": "Entity", "belongs_to_set": ["5ca4aaa86e896f8d30ce5861c543a1ce"]}),
+            ),
+        ];
+
+        let pre = preprocess(nodes, Vec::new(), None);
+        let by_id: HashMap<&str, &Value> = pre
+            .nodes
+            .iter()
+            .map(|node| (node["id"].as_str().expect("every node has an id"), node))
+            .collect();
+
+        assert_eq!(by_id["only_dataset"]["belongs_to_set"], Value::Null);
+        assert_eq!(by_id["upper"]["belongs_to_set"], Value::Null);
+        assert_eq!(by_id["mixed"]["belongs_to_set"], json!(["crm", node_set]));
+        assert_eq!(by_id["empty"]["belongs_to_set"], json!([]));
+        assert_eq!(by_id["null"]["belongs_to_set"], Value::Null);
+        assert!(by_id["absent"].get("belongs_to_set").is_none());
+        assert_eq!(
+            by_id["hash"]["belongs_to_set"],
+            json!(["5ca4aaa86e896f8d30ce5861c543a1ce"])
+        );
     }
 
     #[test]
