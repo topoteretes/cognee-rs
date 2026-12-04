@@ -106,7 +106,7 @@ use std::sync::Arc;
 
 use cognee_database::{GraphEdge, GraphNode, RelationalDb};
 use cognee_embedding::engine::EmbeddingEngine;
-use cognee_graph::{EdgeData, GraphDBTrait, GraphDBTraitExt};
+use cognee_graph::{EdgeData, GraphDBTrait};
 use cognee_models::{Document, DocumentChunk, EdgeType, Embedding, EntityType};
 use cognee_vector::VectorDB;
 use std::borrow::Cow;
@@ -119,6 +119,7 @@ use crate::error::CognifyError;
 use crate::graph_extraction::GraphExtractable;
 use crate::graph_integration::{ArtifactProducers, GraphEdgePair, GraphNodePair, TimestampNode};
 use crate::pipeline::IndexedFieldsStats;
+use crate::stored_node::StoredNode;
 use crate::summarization::TextSummary;
 use crate::tasks::{
     AttributedDynamicGraph, DltArtifacts, ExtractedGraphData, LedgerIdentity, WebPage,
@@ -257,7 +258,7 @@ impl Written {
 /// The version of an entity the stores hold, for rewrite on change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EntityVersion {
-    /// The graph node (and ledger `attributes`): the whole entity.
+    /// The graph node (and ledger `attributes`): the entity as stored.
     graph: u64,
     /// The embedded text: the name. A vector is reused only while it holds.
     name: u64,
@@ -267,7 +268,12 @@ struct EntityVersion {
 
 impl EntityVersion {
     fn of(entity: &cognee_models::Entity) -> Self {
-        let graph = fingerprint(&serde_json::to_vec(entity).unwrap_or_default());
+        let graph = fingerprint(
+            &entity
+                .stored_node()
+                .and_then(|node| serde_json::to_vec(&node))
+                .unwrap_or_default(),
+        );
         let name = fingerprint(entity.name.as_bytes());
         let mut hasher = std::hash::DefaultHasher::new();
         serde_json::to_vec(&entity.base.belongs_to_set)
@@ -1085,9 +1091,9 @@ pub(crate) async fn persist_extraction(
 /// A chunk the graph already holds is left as stored. Both graph backends
 /// replace a node's whole property set on conflict, and the caller's copy may
 /// be older than the stored one: the chunks handed to
-/// [`crate::tasks::extract_graph_from_data`] lack the `contains` list and
-/// stamps its returned chunks carry, so upserting them again would silently
-/// strip what an earlier write stored.
+/// [`crate::tasks::extract_graph_from_data`] lack the provenance stamps its
+/// returned chunks carry, so upserting them again would silently strip what
+/// an earlier write stored.
 pub(crate) async fn persist_web_pages(
     db: &dyn RelationalDb,
     graph_db: &dyn GraphDBTrait,
@@ -1209,7 +1215,7 @@ async fn write_missing_edges(
 }
 
 /// Write the typed nodes no earlier group wrote; return how many.
-async fn write_typed_nodes<T: serde::Serialize + Sync>(
+async fn write_typed_nodes<T: StoredNode + Sync>(
     graph_db: &dyn GraphDBTrait,
     tracker: &mut Tracker<'_>,
     nodes: &[&T],
@@ -1224,7 +1230,10 @@ async fn write_typed_nodes<T: serde::Serialize + Sync>(
 }
 
 /// Write `nodes`, whether or not an earlier group wrote them; return how many.
-async fn write_typed_nodes_as_given<T: serde::Serialize + Sync>(
+///
+/// Each is stored in its [`StoredNode`] form: without the relation fields
+/// Python stores only as edges and the Rust-only fields nothing reads back.
+async fn write_typed_nodes_as_given<T: StoredNode + Sync>(
     graph_db: &dyn GraphDBTrait,
     tracker: &mut Tracker<'_>,
     nodes: &[&T],
@@ -1233,8 +1242,17 @@ async fn write_typed_nodes_as_given<T: serde::Serialize + Sync>(
     if nodes.is_empty() {
         return Ok(0);
     }
+    let values = nodes
+        .iter()
+        .map(|node| node.stored_node())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            CognifyError::from(cognee_graph::GraphDBError::QueryError(format!(
+                "Failed to serialize nodes: {e}"
+            )))
+        })?;
     graph_db
-        .add_nodes(nodes)
+        .add_nodes_raw(values)
         .await
         .map_err(CognifyError::from)?;
     tracker

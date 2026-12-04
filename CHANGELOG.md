@@ -3202,6 +3202,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `user.email or str(user.id)`; `remember_code` keeps the owner's id. The
     code nodes carry no `source_user` either way, as Python's.
 
+- **Cognify stores nodes with Python's fields (SDK-1828, behaviour
+  change).** Graph nodes and their ownership-ledger `attributes` no longer
+  carry the relation fields Python stores only as edges: a chunk's
+  `is_part_of` and `contains`, an entity's `is_a`, a summary's `made_from`.
+  One that names no node yields no edge in Python and stays on its node, so
+  it does here too: a chunk with no entities keeps `contains: []`, an
+  untyped entity `is_a: null`. Nor do they carry the Rust-only fields
+  nothing reads back from a stored node: a document's `document_type`,
+  `extension` and `data_id` (its id is the data item's id), a summary's
+  `model` and `description`, and an entity's `metadata.chunk_id` and
+  `metadata.original_node_id`. The edges, the vector
+  payloads and the models themselves (and so binding output) are unchanged.
+  A graph written before keeps these properties and every reader accepts
+  both shapes; the Postgres graph adapter still leaves the old entity keys
+  out of its "same node" comparison, so such an entity keeps its first
+  description.
+
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's

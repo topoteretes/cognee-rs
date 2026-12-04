@@ -74,6 +74,7 @@ use crate::graph_integration::{
 };
 use crate::pipeline::{CognifyResult, IndexedFieldsStats};
 use crate::rollback;
+use crate::stored_node::StoredNode;
 use crate::summarization::{SummaryExtractor, TextSummary};
 use cognee_models::DataPoint;
 
@@ -1895,7 +1896,7 @@ pub(crate) fn web_page_graph(pages: &[WebPage]) -> (Vec<serde_json::Value>, Vec<
 /// edge the graph already holds is not written again. The chunks need not be
 /// stored beforehand. A chunk the graph already holds is left as stored, not
 /// overwritten with the copy passed here, which may lack what an earlier write
-/// stored (such as the `contains` list on the chunks
+/// stored (such as the provenance stamps on the chunks
 /// [`extract_graph_from_data`] returns). The cognify pipeline does not call
 /// this: its extraction stage carries the artifacts to the persistence step
 /// instead.
@@ -5381,7 +5382,7 @@ pub(crate) fn entity_ledger_row(
         label: Some(label),
         node_type: entity.base.data_type.clone(),
         indexed_fields,
-        attributes: serde_json::to_value(entity).ok(),
+        attributes: entity.stored_node().ok(),
         created_at: Utc::now(),
     }
 }
@@ -5422,7 +5423,7 @@ fn timestamp_provenance_rows(
                 label: Some(timestamp.name.clone()),
                 node_type: timestamp.base.data_type.clone(),
                 indexed_fields: json!([]),
-                attributes: serde_json::to_value(timestamp).ok(),
+                attributes: timestamp.stored_node().ok(),
                 created_at: Utc::now(),
             });
         }
@@ -6121,7 +6122,7 @@ pub(crate) fn chunk_provenance_rows<'a>(
                 label: Some(format!("chunk_{}", chunk.chunk_index)),
                 node_type: chunk.base.data_type.clone(),
                 indexed_fields,
-                attributes: serde_json::to_value(chunk).ok(),
+                attributes: chunk.stored_node().ok(),
                 created_at: Utc::now(),
             }
         })
@@ -6156,7 +6157,7 @@ pub(crate) fn entity_type_provenance_rows(
             .get_metadata("index_fields")
             .cloned()
             .unwrap_or(json!(["name"]));
-        let attributes = serde_json::to_value(et).ok();
+        let attributes = et.stored_node().ok();
         for data_id in data_ids {
             prov_nodes.push(cognee_database::GraphNode {
                 id: provenance_node_id(tenant_id, user_id, dataset_id, *data_id, et.base.id),
@@ -6272,7 +6273,7 @@ pub(crate) fn provenance_rows(
             label: Some(format!("summary_{}", summary.base.id)),
             node_type: summary.base.data_type.clone(),
             indexed_fields,
-            attributes: serde_json::to_value(summary).ok(),
+            attributes: summary.stored_node().ok(),
             created_at: Utc::now(),
         });
     }
@@ -6319,7 +6320,7 @@ pub(crate) fn provenance_rows(
             label: Some(label),
             node_type: document.base.data_type.clone(),
             indexed_fields,
-            attributes: serde_json::to_value(document).ok(),
+            attributes: document.stored_node().ok(),
             created_at: Utc::now(),
         });
     }
@@ -13004,7 +13005,7 @@ mod tests {
 
     /// A chunk the graph already holds keeps its stored version: a caller that
     /// passes an older copy (the chunks it handed to `extract_graph_from_data`,
-    /// without the `contains` list the stored ones carry) must not overwrite
+    /// without the provenance stamps the stored ones carry) must not overwrite
     /// it, because both graph backends replace a node's whole property set on
     /// conflict. The edge to it is still written.
     #[tokio::test]
@@ -13017,9 +13018,8 @@ mod tests {
             Some(url_metadata("https://example.com/stored-chunk")),
         )];
         let chunk_id = Uuid::new_v4();
-        let entity_id = Uuid::new_v4().to_string();
         let mut stored = test_chunk(chunk_id, doc_id, "content");
-        stored.contains = vec![json!(entity_id)];
+        stored.base.source_task = Some("extract_graph_from_data".into());
         graph.add_nodes(&[&stored]).await.unwrap();
 
         let dataset_id = Uuid::new_v4();
@@ -13035,9 +13035,10 @@ mod tests {
             .await
             .unwrap()
             .expect("the chunk is still stored");
-        assert!(
-            serde_json::to_string(&node).unwrap().contains(&entity_id),
-            "the stored `contains` list survives: {node:?}"
+        assert_eq!(
+            node.get("source_task"),
+            Some(&json!("extract_graph_from_data")),
+            "the stored stamp survives: {node:?}"
         );
         assert_eq!(graph.node_count(), 3, "WebPage, WebSite and the chunk");
         assert_eq!(graph.edge_count(), 2, "both edges written");

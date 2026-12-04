@@ -133,26 +133,26 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 /// Rust's `Entity` has no `relations` field; it is listed so a raw node that
 /// carries one is compared as Python compares it.
 ///
-/// On an `Entity` this also leaves out what Rust's node carries and Python's
-/// does not, so the comparison sees what Python's sees. Each is per document
-/// or per dataset, so comparing it would rewrite a shared entity on every run
-/// and the rule would never keep a description:
+/// On an `Entity` this also leaves out what a Rust node carries, or carried,
+/// and Python's does not, so the comparison sees what Python's sees. Each is
+/// per document or per dataset, so comparing it would rewrite a shared entity
+/// on every run and the rule would never keep a description:
 ///
 /// - `metadata.chunk_id` and `metadata.original_node_id`, the chunk that
-///   extracted this copy and the extractor's own node id;
+///   extracted this copy and the extractor's own node id, and `is_a`, the
+///   primary type (Python stores it only as an `is_a` edge). Cognify no longer
+///   writes the two metadata keys, nor `is_a` on a typed entity (an untyped
+///   one keeps `is_a: null`, as Python's does) (SDK-1828 N2, N5); they stay
+///   listed for an entity stored before then, which still holds them. Without
+///   them that entity would differ from every new copy and be rewritten,
+///   losing its first description;
 /// - `topological_rank`, the pipeline slot of the stamp that ranked the node.
 ///   Python's extraction stamp gives an entity none (`0`), and so does Rust's
 ///   since SDK-1828 N7; an entity stored before then holds `3` and would
-///   differ from every new copy and be rewritten, losing its first
-///   description;
+///   differ from every new copy, as above;
 /// - `metadata.original_name`, the extractor's spelling of an entity the
 ///   ontology resolved to a canonical individual. The ontology match is fuzzy,
 ///   so two documents can spell one individual differently;
-/// - `is_a`, the primary type. Python stores it only as an `is_a` edge, which
-///   a later run adds next to the earlier one without touching the node;
-///   here the node keeps the type it was first written with, its first
-///   declared type, and the later type is an `is_a` edge, as in one run
-///   (SDK-1694 D1, O6);
 /// - the dataset-id entries of `belongs_to_set`: the bare UUID strings
 ///   `DataPoint::new` seeds it with. Python's `belongs_to_set` holds only
 ///   NodeSet names (`_belongs_to_set_names`), so the same entity cognified into

@@ -367,6 +367,39 @@ mod first_description {
         .await;
     }
 
+    /// SDK-1828 N2/N5/N7: cognify no longer writes `is_a`, `metadata.chunk_id`
+    /// or `metadata.original_node_id` on an entity, and ranks it `0` where it
+    /// ranked it `3`. An entity stored before then still holds the old
+    /// values, and a new copy without them is still the same node: the stored
+    /// row, its first description included, is kept.
+    #[tokio::test]
+    async fn an_entity_stored_with_its_old_properties_is_kept() {
+        with_adapter(
+            "an_entity_stored_with_its_old_properties_is_kept",
+            |db| async move {
+                let mut old = entity("e", json!("Alice, an engineer."), 1);
+                old.as_object_mut()
+                    .unwrap()
+                    .insert("topological_rank".into(), json!(3));
+                db.add_nodes_raw(vec![old.clone()]).await.unwrap();
+                let before = updated_column(&db, "e").await;
+
+                let mut new = entity("e", json!("Alice, who lives in Paris."), 2);
+                let props = new.as_object_mut().unwrap();
+                props.insert("topological_rank".into(), json!(0));
+                props.remove("is_a");
+                let metadata = props["metadata"].as_object_mut().unwrap();
+                metadata.remove("chunk_id");
+                metadata.remove("original_node_id");
+                db.add_nodes_raw(vec![new]).await.unwrap();
+
+                assert_eq!(Value::Object(stored(&db, "e").await), old);
+                assert_eq!(updated_column(&db, "e").await, before);
+            },
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn an_empty_first_description_is_replaced() {
         with_adapter("an_empty_first_description_is_replaced", |db| async move {
