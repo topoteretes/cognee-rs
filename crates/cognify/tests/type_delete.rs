@@ -871,3 +871,173 @@ async fn the_hard_sweep_removes_only_the_nodes_no_ledger_row_names() {
         );
     }
 }
+
+// ── SDK-1046: the ontology-edge marker lives in the ledger only ─────────────
+
+/// The property set Python's `add_data_points` leaves on every edge it
+/// writes: `_create_edge_properties` (`source_node_id`, `target_node_id`,
+/// `relationship_name`, `updated_at`), `Edge.to_properties`
+/// (`relationship_type`, `edge_text`) and `ensure_default_edge_properties`
+/// (`edge_object_id`, `feedback_weight`).
+const PYTHON_EDGE_KEYS: [&str; 8] = [
+    "edge_object_id",
+    "edge_text",
+    "feedback_weight",
+    "relationship_name",
+    "relationship_type",
+    "source_node_id",
+    "target_node_id",
+    "updated_at",
+];
+
+/// The stored properties of the graph edge `source -relationship-> target`.
+async fn graph_edge_properties(
+    harness: &Harness,
+    source: Uuid,
+    relationship: &str,
+    target: Uuid,
+) -> Option<serde_json::Map<String, Value>> {
+    let (_, edges) = harness.graph_db.get_graph_data().await.unwrap();
+    edges
+        .into_iter()
+        .find(|(s, t, r, _)| {
+            s == &source.to_string() && t == &target.to_string() && r == relationship
+        })
+        .map(|(_, _, _, properties)| {
+            properties
+                .into_iter()
+                .map(|(key, value)| (key.into_owned(), value))
+                .collect()
+        })
+}
+
+/// The ledger rows of the edge `source -relationship-> target`.
+async fn edge_rows(
+    harness: &Harness,
+    source: Uuid,
+    relationship: &str,
+    target: Uuid,
+) -> Vec<GraphEdge> {
+    harness
+        .ledger_edges()
+        .await
+        .into_iter()
+        .filter(|row| {
+            row.source_node_id == source
+                && row.destination_node_id == target
+                && row.relationship_name == relationship
+        })
+        .collect()
+}
+
+/// SDK-1046: an ontology edge's graph copy carries Python's eight edge keys
+/// and no `ontology_valid`, as an extracted edge's does; only its ledger row
+/// says `ontology_valid: "true"`. That marker is what the delete reads
+/// (`is_ontology_edge_row`, SDK-1565 S4), so deleting the document whose
+/// lookup produced the edge still keeps it while another document claims both
+/// endpoints. With the marker stripped from the row, the same delete takes
+/// the edge: the ledger marker, not the graph, is what keeps it.
+#[tokio::test]
+async fn an_ontology_edge_is_marked_in_the_ledger_only_and_delete_keeps_it() {
+    use cognee_ontology::{OntologyFileInput, OntologyResolver, RdfLibOntologyResolver};
+
+    for keep_marker in [true, false] {
+        let mut harness = Harness::new().await;
+        let a = harness
+            .add_file("Apple:Fruit Tree:Plant Apple~grows_on~Tree")
+            .await;
+        let b = harness.add_file("Banana:Fruit Bread:Food").await;
+        let readers: Vec<Box<dyn std::io::Read>> =
+            vec![Box::new(std::io::Cursor::new(ONTOLOGY.as_bytes().to_vec()))];
+        let resolver =
+            RdfLibOntologyResolver::new(OntologyFileInput::Readers(readers)).expect("ontology");
+        harness
+            .run_with_ontology(
+                &extraction_config(),
+                Arc::new(TypesLlm),
+                vec![harness.data(a)],
+                Arc::new(resolver) as Arc<dyn OntologyResolver>,
+            )
+            .await
+            .expect("A's run, with the ontology, succeeds");
+        // B declares both endpoint types, without an ontology, so it claims
+        // them but not the edge between them.
+        harness
+            .run_over(&extraction_config(), &[b], Arc::new(TypesLlm))
+            .await
+            .expect("B's run succeeds");
+
+        let (fruit, food) = (type_id("fruit"), type_id("food"));
+        let ontology = graph_edge_properties(&harness, fruit, "is_a", food)
+            .await
+            .expect("A's ontology lookup wrote fruit -is_a-> food");
+        let (apple, tree) = (Entity::id_for("Apple"), Entity::id_for("Tree"));
+        let extracted = graph_edge_properties(&harness, apple, "grows_on", tree)
+            .await
+            .expect("A extracted apple -grows_on-> tree");
+        for (kind, properties) in [("ontology", &ontology), ("extracted", &extracted)] {
+            let keys: BTreeSet<&str> = properties.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from(PYTHON_EDGE_KEYS),
+                "{kind} edge: {properties:?}"
+            );
+            assert_eq!(properties["feedback_weight"], json!(0.5), "{kind}");
+        }
+        assert_eq!(ontology["relationship_type"], json!("is_a"));
+        assert_eq!(
+            ontology["edge_object_id"],
+            json!(
+                cognee_utils::id_generation::generate_edge_object_id(
+                    &fruit.to_string(),
+                    &food.to_string(),
+                    "is_a"
+                )
+                .to_string()
+            )
+        );
+
+        let ontology_rows = edge_rows(&harness, fruit, "is_a", food).await;
+        assert_eq!(
+            ontology_rows
+                .iter()
+                .map(|row| row.data_id)
+                .collect::<Vec<_>>(),
+            vec![a],
+            "only A's lookup produced the edge"
+        );
+        let attributes = ontology_rows[0].attributes.clone().expect("attributes");
+        assert_eq!(attributes["ontology_valid"], json!("true"));
+        assert_eq!(attributes["edge_object_id"], ontology["edge_object_id"]);
+        for row in edge_rows(&harness, apple, "grows_on", tree).await {
+            let attributes = row.attributes.expect("attributes");
+            assert!(
+                attributes.get("ontology_valid").is_none(),
+                "an extracted edge's row carries no marker: {attributes}"
+            );
+        }
+
+        if !keep_marker {
+            let mut stripped = ontology_rows[0].clone();
+            stripped
+                .attributes
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .expect("an object")
+                .remove("ontology_valid");
+            upsert_edges(&harness.db, &[stripped]).await.unwrap();
+        }
+
+        delete(&harness, a, DeleteMode::Soft).await;
+
+        assert!(has_node(&harness, fruit).await && has_node(&harness, food).await);
+        assert_eq!(
+            graph_edge_properties(&harness, fruit, "is_a", food)
+                .await
+                .is_some(),
+            keep_marker,
+            "keep_marker {keep_marker}: the ledger marker decides whether the \
+             ontology edge outlives A"
+        );
+    }
+}

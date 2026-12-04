@@ -16,8 +16,10 @@
 //! Python puts on a chunk→entity `contains` edge (`_link_chunk_to_entity`,
 //! `expand_with_nodes_and_edges.py:115-133`).
 //!
-//! The `edge_object_id` / `feedback_weight` defaults the Python function also
-//! fills are not ported here.
+//! The other defaults the Python function fills (`edge_object_id`,
+//! `feedback_weight`), and the keys `_create_edge_properties` writes before
+//! it, are stamped by [`cognee_graph::ensure_default_edge_properties`] on
+//! every edge the persistence layer writes.
 //!
 //! **One deliberate divergence.** Python labels an endpoint missing from its
 //! node set with the raw node id (after a warning). Here such an edge is left

@@ -5563,10 +5563,12 @@ fn semantic_edge_provenance_rows(
     entity_data_map: &HashMap<Uuid, Uuid>,
     producers: &ArtifactProducers,
     endpoints: &EndpointOwners,
+    edge_updated_at: &str,
 ) -> Vec<cognee_database::GraphEdge> {
     let mut rows = Vec::new();
 
     for edge_pair in edges {
+        let attributes = semantic_edge_attributes(edge_pair, edge_updated_at);
         let edge_text = if edge_pair.relationship_name == "contains" {
             edge_pair
                 .properties
@@ -5658,13 +5660,60 @@ fn semantic_edge_provenance_rows(
                 destination_node_id: edge_pair.target_entity_id,
                 relationship_name: edge_text.clone(),
                 label: Some(edge_pair.relationship_name.clone()),
-                attributes: serde_json::to_value(&edge_pair.properties).ok(),
+                attributes: attributes.clone(),
                 created_at: Utc::now(),
             });
         }
     }
 
     rows
+}
+
+/// A semantic (extracted or ontology) edge as the graph stores it: its string
+/// properties as JSON, with the default properties every stored edge carries
+/// ([`cognee_graph::ensure_default_edge_properties`]). `updated_at` is the
+/// value the batch stamps (see [`cognee_graph::edge_updated_at_now`]).
+pub(crate) fn semantic_edge_data(edge_pair: &GraphEdgePair, updated_at: &str) -> EdgeData {
+    let mut edge: EdgeData = (
+        edge_pair.source_entity_id.to_string(),
+        edge_pair.target_entity_id.to_string(),
+        edge_pair.relationship_name.clone(),
+        edge_pair
+            .properties
+            .iter()
+            .map(|(key, value)| {
+                (
+                    Cow::Owned(key.clone()),
+                    serde_json::Value::String(value.clone()),
+                )
+            })
+            .collect(),
+    );
+    cognee_graph::ensure_default_edge_properties(std::slice::from_mut(&mut edge), updated_at);
+    edge
+}
+
+/// The `attributes` of a semantic edge's ledger rows: the properties its graph
+/// copy carries ([`semantic_edge_data`], as Python's `upsert_edges` stores
+/// `edge[3]`), plus, on an ontology edge, the ledger-only
+/// `ontology_valid: "true"` marker the delete reads
+/// ([`GraphEdgePair::ontology`]).
+fn semantic_edge_attributes(
+    edge_pair: &GraphEdgePair,
+    updated_at: &str,
+) -> Option<serde_json::Value> {
+    let (_, _, _, properties) = semantic_edge_data(edge_pair, updated_at);
+    let mut attributes: serde_json::Map<String, serde_json::Value> = properties
+        .into_iter()
+        .map(|(key, value)| (key.into_owned(), value))
+        .collect();
+    if edge_pair.ontology {
+        attributes.insert(
+            crate::graph_integration::ONTOLOGY_EDGE_LEDGER_MARKER.to_string(),
+            serde_json::Value::String("true".to_string()),
+        );
+    }
+    Some(serde_json::Value::Object(attributes))
 }
 
 /// The extracted chunk graphs grouped into Python's units, in input order.
@@ -5921,6 +5970,9 @@ pub(crate) fn extraction_ownership_rows(
     // group: where an entity's `chunk_id` stamp is looked up. `None` uses
     // `chunks`, which then hold the whole run.
     run_chunk_documents: Option<&HashMap<Uuid, Uuid>>,
+    // The `updated_at` the batch stamps on its edges, so a semantic edge's
+    // rows carry the properties its graph copy does.
+    edge_updated_at: &str,
 ) -> (
     Vec<cognee_database::GraphNode>,
     Vec<cognee_database::GraphEdge>,
@@ -5952,6 +6004,7 @@ pub(crate) fn extraction_ownership_rows(
         &entity_data_map,
         producers,
         &endpoints,
+        edge_updated_at,
     );
     prov_edges.extend(semantic_edge_provenance_rows(
         id,
@@ -5960,6 +6013,7 @@ pub(crate) fn extraction_ownership_rows(
         &entity_data_map,
         producers,
         &endpoints,
+        edge_updated_at,
     ));
     (prov_nodes, prov_edges)
 }
@@ -5993,6 +6047,7 @@ async fn upsert_provenance(
         producers,
         None,
         &HashSet::new(),
+        &cognee_graph::edge_updated_at_now(),
     );
     // Write the node and edge provenance batches atomically: a failure partway
     // through rolls the whole group back (see `upsert_provenance_graph`).
@@ -6119,6 +6174,8 @@ pub(crate) fn provenance_rows(
     // The EntityTypes whose graph node this group writes first (see
     // `entity_type_owners`); empty outside a per-document writer.
     first_written_types: &HashSet<Uuid>,
+    // See `extraction_ownership_rows`.
+    edge_updated_at: &str,
 ) -> (
     Vec<cognee_database::GraphNode>,
     Vec<cognee_database::GraphEdge>,
@@ -6248,6 +6305,7 @@ pub(crate) fn provenance_rows(
         &entity_data_map,
         producers,
         &endpoints,
+        edge_updated_at,
     );
 
     // The documents that produced a structural edge (SDK-1694 O5a), as

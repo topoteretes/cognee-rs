@@ -4,13 +4,10 @@
 //! to discover DataPoint fields that reference other DataPoints. In Rust we
 //! use a trait that each type explicitly implements.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
 use cognee_graph::EdgeData;
 use cognee_models::{Document, DocumentChunk, Entity, EntityType};
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::summarization::TextSummary;
@@ -173,8 +170,11 @@ impl GraphExtractable for TextSummary {
 
 /// Discover all structural edges from a set of graph-extractable items.
 ///
-/// Returns a deduplicated list of [`EdgeData`] tuples, each with an
-/// `updated_at` property matching Python's format.
+/// Returns a deduplicated list of [`EdgeData`] tuples, each with Python's
+/// default edge properties (`_create_edge_properties` followed by
+/// `ensure_default_edge_properties`, see
+/// [`cognee_graph::ensure_default_edge_properties`]); `edge_text` is stamped
+/// later, once the endpoints' labels are known.
 ///
 /// Port of Python's `get_graph_from_model()` — simplified because our
 /// current types don't have nested DataPoint fields that require recursive
@@ -182,7 +182,7 @@ impl GraphExtractable for TextSummary {
 pub fn get_graph_from_model(items: &[&dyn GraphExtractable]) -> Vec<EdgeData> {
     let mut edges: Vec<EdgeData> = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let now = Utc::now().to_rfc3339();
+    let updated_at = cognee_graph::edge_updated_at_now();
 
     for item in items {
         for rel in item.relationships() {
@@ -191,16 +191,12 @@ pub fn get_graph_from_model(items: &[&dyn GraphExtractable]) -> Vec<EdgeData> {
             let key = (source.clone(), target.clone(), rel.field_name.clone());
 
             if seen.insert(key) {
-                edges.push((
-                    source,
-                    target,
-                    rel.field_name,
-                    HashMap::from([(Cow::from("updated_at"), json!(now.clone()))]),
-                ));
+                edges.push((source, target, rel.field_name, HashMap::new()));
             }
         }
     }
 
+    cognee_graph::ensure_default_edge_properties(&mut edges, &updated_at);
     edges
 }
 
@@ -211,6 +207,7 @@ pub fn get_graph_from_model(items: &[&dyn GraphExtractable]) -> Vec<EdgeData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_document_chunk_relationships() {
@@ -359,7 +356,34 @@ mod tests {
         assert_eq!(edges[0].0, chunk.base.id.to_string());
         assert_eq!(edges[0].1, doc_id.to_string());
         assert_eq!(edges[0].2, "is_part_of");
-        assert!(edges[0].3.contains_key(&Cow::from("updated_at")));
+        let properties = &edges[0].3;
+        let keys: std::collections::BTreeSet<&str> =
+            properties.keys().map(|key| key.as_ref()).collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "edge_object_id",
+                "feedback_weight",
+                "relationship_name",
+                "relationship_type",
+                "source_node_id",
+                "target_node_id",
+                "updated_at",
+            ]),
+            "Python's `_create_edge_properties` + `ensure_default_edge_properties`"
+        );
+        assert_eq!(properties["relationship_type"], json!("is_part_of"));
+        assert_eq!(
+            properties["edge_object_id"],
+            json!(
+                cognee_utils::id_generation::generate_edge_object_id(
+                    &chunk.base.id.to_string(),
+                    &doc_id.to_string(),
+                    "is_part_of"
+                )
+                .to_string()
+            )
+        );
     }
 
     #[test]

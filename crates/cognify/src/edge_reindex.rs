@@ -153,8 +153,8 @@ pub struct EdgeReindexOptions {
     /// This does **not** narrow which edges are scanned, and cannot: the scan is
     /// necessarily whole-graph. Nothing in the data supports narrowing it —
     /// `graph_db()` hands back one shared store with no dataset partition,
-    /// cognify's edge properties (`build_edge_props`: `relationship_name`,
-    /// `source_node_id`, `target_node_id`, `ontology_valid`, `edge_text`) carry
+    /// cognify's edge properties (Python's default set:
+    /// `cognee_graph::ensure_default_edge_properties` plus `edge_text`) carry
     /// no dataset, and the point id is hashed from the retrieval text alone, so
     /// one row is shared by every dataset holding an edge with that text. A
     /// `--dataset` that silently scanned a subset would report an orphan count

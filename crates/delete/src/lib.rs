@@ -3166,10 +3166,13 @@ pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -
         })
 }
 
-/// Whether `edge` is the row of an ontology edge: cognify stamps
-/// `ontology_valid` `"true"` on an edge the ontology lookup brought in and
-/// `"false"` on an extracted one, and keeps the properties as the row's
-/// attributes. See [`written_per_document`].
+/// Whether `edge` is the row of an ontology edge: `ontology_valid` true in
+/// its attributes. Cognify records `"true"` in the ledger row of an edge an
+/// ontology lookup brought in, and nothing on an extracted one; the graph
+/// edge itself carries no such key, as in Python (SDK-1046). Rows written
+/// before SDK-1046 copied the edge's properties, which then held
+/// `ontology_valid` `"true"` or `"false"`, so they read the same. See
+/// [`written_per_document`].
 fn is_ontology_edge_row(edge: &GraphEdge) -> bool {
     edge.attributes
         .as_ref()
