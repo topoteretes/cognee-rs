@@ -19,7 +19,10 @@ use cognee_cognify::memify::feedback_weights::{
     FEEDBACK_WEIGHTS_MAX_ATTEMPTS, FEEDBACK_WEIGHTS_PRUNED_IDS_KEY, FeedbackApplyResult,
     FeedbackError, apply_feedback_weights, apply_feedback_weights_pipeline, extract_feedback_qas,
 };
-use cognee_graph::{EdgeData, GraphDBResult, GraphDBTrait, GraphNode, MockGraphDB, NodeData};
+use cognee_graph::{
+    EdgeData, EdgeKey, EdgeObjectMatch, GraphDBResult, GraphDBTrait, GraphNode, MockGraphDB,
+    NodeData,
+};
 use cognee_session::{
     FsSessionStore, SessionManager, SessionQAUpdate, SessionStore, UsedGraphElementIds,
     qa_entry_uuid,
@@ -373,9 +376,10 @@ async fn an_edge_id_the_graph_lacks_is_pruned_on_mock() {
 
 /// A graph double that delegates every required `GraphDBTrait` method to an
 /// inner [`MockGraphDB`] but keeps edge `feedback_weight`s in a flat map keyed
-/// by `edge_object_id` (Python's `InMemoryGraphWithWeights`), overriding
-/// `get_edge_feedback_weights` / `set_edge_feedback_weights`, so a test can
-/// fail edge writes or reads and count them. Delegation shape mirrors the
+/// by `edge_object_id` (Python's `InMemoryGraphWithWeights`), overriding the
+/// edge lookup (`find_edges_by_object_id`) and the keyed weight read and
+/// write the stage uses after it (the id is the key's source, see
+/// [`store_key`]), so a test can fail edge writes or reads and count them. Delegation shape mirrors the
 /// `ScriptedGraph` double in `build_truth_subspace.rs`.
 struct EdgeStoreGraph {
     inner: MockGraphDB,
@@ -414,12 +418,22 @@ impl EdgeStoreGraph {
     }
 }
 
+/// The key the double files an edge under: its `edge_object_id` as the
+/// source, so the keyed reads and writes the stage makes map back to the id.
+fn store_key(edge_object_id: &str) -> EdgeKey {
+    (
+        edge_object_id.to_string(),
+        String::new(),
+        "edge".to_string(),
+    )
+}
+
 #[async_trait]
 impl GraphDBTrait for EdgeStoreGraph {
-    async fn get_edge_feedback_weights(
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[String],
-    ) -> GraphDBResult<HashMap<String, f64>> {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, EdgeObjectMatch>> {
         if self.edge_reads_raise.load(Ordering::SeqCst) {
             return Err(cognee_graph::GraphDBError::QueryError(
                 "edge read failed".to_string(),
@@ -427,33 +441,62 @@ impl GraphDBTrait for EdgeStoreGraph {
         }
         // lock poison is unrecoverable
         let store = self.edge_weights.lock().unwrap();
-        let mut out = HashMap::new();
-        for k in edge_keys {
-            if let Some(w) = store.get(k) {
-                out.insert(k.clone(), *w);
-            }
-        }
-        Ok(out)
+        Ok(edge_object_ids
+            .iter()
+            .filter_map(|id| {
+                store.get(id).map(|weight| {
+                    (
+                        id.clone(),
+                        EdgeObjectMatch {
+                            key: store_key(id),
+                            feedback_weight: *weight,
+                            stored_object_id: true,
+                        },
+                    )
+                })
+            })
+            .collect())
     }
 
-    async fn set_edge_feedback_weights(
+    async fn get_edge_feedback_weights_by_key(
         &self,
-        updates: &HashMap<String, f64>,
-    ) -> GraphDBResult<HashMap<String, bool>> {
+        keys: &[EdgeKey],
+    ) -> GraphDBResult<HashMap<EdgeKey, f64>> {
+        if self.edge_reads_raise.load(Ordering::SeqCst) {
+            return Err(cognee_graph::GraphDBError::QueryError(
+                "edge read failed".to_string(),
+            ));
+        }
         // lock poison is unrecoverable
-        self.edge_write_log.lock().unwrap().push(updates.clone());
+        let store = self.edge_weights.lock().unwrap();
+        Ok(keys
+            .iter()
+            .filter_map(|key| store.get(&key.0).map(|weight| (key.clone(), *weight)))
+            .collect())
+    }
+
+    async fn set_edge_feedback_weights_by_key(
+        &self,
+        updates: &HashMap<EdgeKey, f64>,
+    ) -> GraphDBResult<HashMap<EdgeKey, bool>> {
+        let by_id: HashMap<String, f64> = updates
+            .iter()
+            .map(|(key, weight)| (key.0.clone(), *weight))
+            .collect();
+        // lock poison is unrecoverable
+        self.edge_write_log.lock().unwrap().push(by_id);
         // lock poison is unrecoverable
         let failing = self.failing_edge_writes.lock().unwrap();
         // lock poison is unrecoverable
         let mut store = self.edge_weights.lock().unwrap();
         let mut out = HashMap::new();
-        for (k, w) in updates {
-            if failing.contains(k) {
-                out.insert(k.clone(), false);
+        for (key, w) in updates {
+            if failing.contains(&key.0) || !store.contains_key(&key.0) {
+                out.insert(key.clone(), false);
                 continue;
             }
-            store.insert(k.clone(), *w);
-            out.insert(k.clone(), true);
+            store.insert(key.0.clone(), *w);
+            out.insert(key.clone(), true);
         }
         Ok(out)
     }
@@ -1531,4 +1574,69 @@ async fn an_edge_written_before_the_stamp_is_found_on_ladybug() {
     let (_, _, _, properties) = edges.first().unwrap();
     assert_eq!(properties["edge_object_id"], json!(id));
     assert_eq!(properties["edge_text"], json!("Alice works at Acme."));
+}
+
+/// A run resolves its rows' edge ids with one lookup (SDK-1046 review F2):
+/// the read of the edges that store no `edge_object_id` — on `MockGraphDB`,
+/// the trait default's `get_graph_data` scan — happens once however many
+/// rows address unstamped edges or ids no edge has, and the setter does not
+/// look them up again. Each row still reads the weight an earlier row moved.
+#[tokio::test]
+async fn a_run_looks_its_edge_ids_up_once() {
+    let rows = Rows::new();
+    let graph = MockGraphDB::new();
+    add_node_with_weight(&graph, "src", 0.5).await;
+    add_node_with_weight(&graph, "tgt", 0.5).await;
+    // Two edges written before cognify stamped `edge_object_id`.
+    graph
+        .add_edge("src", "tgt", "rel", Some(HashMap::new()))
+        .await
+        .unwrap();
+    graph
+        .add_edge("tgt", "src", "rel2", Some(HashMap::new()))
+        .await
+        .unwrap();
+    let first = generate_edge_object_id("src", "tgt", "rel").to_string();
+    let second = generate_edge_object_id("tgt", "src", "rel2").to_string();
+    let ghost = generate_edge_object_id("src", "tgt", "never_stored").to_string();
+
+    for edge_ids in [
+        vec![first.clone()],
+        vec![first.clone(), second.clone()],
+        vec![ghost.clone()],
+    ] {
+        let qa = rows.qa(&[], &edge_ids).await;
+        rows.rate(&qa, 5).await;
+    }
+
+    let result = rows.run(&graph, 0.1).await;
+
+    let lookups = graph
+        .get_call_log()
+        .iter()
+        .filter(|call| *call == "get_graph_data")
+        .count();
+    assert_eq!(lookups, 1, "one edge lookup for the whole run");
+    assert_eq!((result.processed, result.applied), (3, 2));
+    assert_eq!(result.elements_moved, 3);
+    assert_eq!(result.elements_pruned, 1);
+
+    let weight = |edges: &[EdgeData], relationship: &str| {
+        let edge = edges
+            .iter()
+            .find(|edge| edge.2 == relationship)
+            .expect("edge present");
+        (
+            edge.3["feedback_weight"].as_f64().unwrap(),
+            edge.3["edge_object_id"].clone(),
+        )
+    };
+    let edges = graph.get_edges("src").await.unwrap();
+    // 0.5 -> 0.55 (first row) -> 0.595 (second row reads the moved weight).
+    let (w, id) = weight(&edges, "rel");
+    approx(w, 0.595);
+    assert_eq!(id, json!(first), "the first write stored the id");
+    let (w, id) = weight(&edges, "rel2");
+    approx(w, 0.55);
+    assert_eq!(id, json!(second));
 }

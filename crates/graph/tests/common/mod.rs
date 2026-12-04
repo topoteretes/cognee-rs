@@ -1454,6 +1454,213 @@ pub async fn test_edge_feedback_weight_finds_unstamped_edges(db: &dyn GraphDBTra
     assert!(again[&legacy_id].stored_object_id);
 }
 
+/// Re-adding an existing node or edge keeps what `improve()` learned about
+/// it (Python `test_learned_properties_survive_upsert.py`, commit
+/// `07c010856`): the stored `feedback_weight` and, on nodes, the truth state
+/// win over the defaults a re-add carries, through every write path, while
+/// every other property is rewritten. A new element keeps what it was
+/// written with.
+pub async fn test_learned_properties_survive_upsert(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+    let node = |id: &str, description: &str| {
+        json!({
+            "id": id, "name": id, "type": "Thing",
+            "description": description, "feedback_weight": 0.5,
+        })
+    };
+    let weight = |id: &str| {
+        let id = id.to_string();
+        async move {
+            db.get_node_feedback_weights(std::slice::from_ref(&id))
+                .await
+                .unwrap()[&id]
+        }
+    };
+    let description = |id: &'static str| async move {
+        db.get_node(id).await.unwrap().unwrap()["description"].clone()
+    };
+
+    db.add_nodes_raw(vec![node("lp_a", "a company"), node("lp_b", "b")])
+        .await
+        .unwrap();
+    db.set_node_feedback_weights(&HashMap::from([("lp_a".to_string(), 0.9)]))
+        .await
+        .unwrap();
+    let truth = NodeTruthState {
+        truth_alignment: vec![1.0, 0.0],
+        truth_epoch: 3,
+    };
+    db.set_node_truth_state(&HashMap::from([("lp_a".to_string(), truth.clone())]))
+        .await
+        .unwrap();
+
+    db.add_nodes_raw(vec![node("lp_a", "a company that focuses on AI")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9, "the batch write kept the weight");
+    assert_eq!(
+        db.get_node_truth_state(&["lp_a".to_string()])
+            .await
+            .unwrap()["lp_a"],
+        truth,
+        "the batch write kept the truth state"
+    );
+    assert_eq!(
+        description("lp_a").await,
+        json!("a company that focuses on AI"),
+        "every other property is rewritten"
+    );
+
+    db.add_node_raw(node("lp_a", "third")).await.unwrap();
+    assert_eq!(
+        weight("lp_a").await,
+        0.9,
+        "the single write kept the weight"
+    );
+    assert_eq!(description("lp_a").await, json!("third"));
+
+    db.replace_nodes_raw(vec![node("lp_a", "fourth")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9, "the replacing write kept it");
+    assert_eq!(description("lp_a").await, json!("fourth"));
+
+    // Differing from the stored node only in the default weight.
+    db.add_nodes_raw(vec![node("lp_a", "fourth")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9);
+    assert_eq!(
+        db.get_node_truth_state(&["lp_a".to_string()])
+            .await
+            .unwrap()["lp_a"],
+        truth
+    );
+
+    db.add_nodes_raw(vec![node("lp_new", "fresh")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_new").await, 0.5, "a new node keeps its default");
+    assert_eq!(weight("lp_b").await, 0.5, "an unrated node is untouched");
+
+    let edge = |text: &str| {
+        let mut props: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+        props.insert(Cow::Borrowed("edge_text"), json!(text));
+        cognee_graph::ensure_default_edge_property_map(
+            "lp_a",
+            "lp_b",
+            "helps",
+            &mut props,
+            "2026-12-04 10:00:00",
+        );
+        props
+    };
+    db.add_edges(&[(
+        "lp_a".to_string(),
+        "lp_b".to_string(),
+        "helps".to_string(),
+        edge("first"),
+    )])
+    .await
+    .unwrap();
+    let id = generate_edge_object_id("lp_a", "lp_b", "helps").to_string();
+    db.set_edge_feedback_weights(&HashMap::from([(id.clone(), 0.8)]))
+        .await
+        .unwrap();
+    let edge_state = || async {
+        let edges = db.get_edges("lp_a").await.unwrap();
+        let stored = edges
+            .iter()
+            .find(|e| e.0 == "lp_a" && e.1 == "lp_b" && e.2 == "helps")
+            .expect("edge present")
+            .3
+            .clone();
+        (
+            stored["feedback_weight"].clone(),
+            stored["edge_text"].clone(),
+        )
+    };
+
+    db.add_edges(&[(
+        "lp_a".to_string(),
+        "lp_b".to_string(),
+        "helps".to_string(),
+        edge("second"),
+    )])
+    .await
+    .unwrap();
+    assert_eq!(edge_state().await, (json!(0.8), json!("second")));
+
+    db.add_edge("lp_a", "lp_b", "helps", Some(edge("third")))
+        .await
+        .unwrap();
+    assert_eq!(edge_state().await, (json!(0.8), json!("third")));
+    assert_eq!(
+        db.get_edge_feedback_weights(std::slice::from_ref(&id))
+            .await
+            .unwrap()[&id],
+        0.8
+    );
+
+    db.add_edge("lp_b", "lp_a", "helps", Some(edge("fresh")))
+        .await
+        .unwrap();
+    let edges = db.get_edges("lp_b").await.unwrap();
+    let fresh = edges
+        .iter()
+        .find(|e| e.0 == "lp_b" && e.1 == "lp_a")
+        .expect("new edge present");
+    assert_eq!(
+        fresh.3["feedback_weight"],
+        json!(0.5),
+        "a new edge keeps its default"
+    );
+}
+
+/// [`GraphDBTrait::get_edge_feedback_weights_by_key`]: the weight of every
+/// stored key (0.5 when an edge stores none), nothing for a missing key, and
+/// a key matches its direction only.
+pub async fn test_edge_feedback_weights_by_key(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+    for id in ["bk_a", "bk_b", "bk_c"] {
+        db.add_node_raw(json!({"id": id, "name": id, "type": "Person", "value": 0}))
+            .await
+            .unwrap();
+    }
+    let mut weighted: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    weighted.insert(Cow::Borrowed("feedback_weight"), json!(0.25));
+    db.add_edge("bk_a", "bk_b", "knows", Some(weighted))
+        .await
+        .unwrap();
+    db.add_edge("bk_b", "bk_c", "knows", Some(HashMap::new()))
+        .await
+        .unwrap();
+    let key = |s: &str, t: &str, r: &str| (s.to_string(), t.to_string(), r.to_string());
+
+    let got = db
+        .get_edge_feedback_weights_by_key(&[
+            key("bk_a", "bk_b", "knows"),
+            key("bk_b", "bk_c", "knows"),
+            key("bk_b", "bk_a", "knows"),
+            key("bk_a", "bk_c", "knows"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        HashMap::from([
+            (key("bk_a", "bk_b", "knows"), 0.25),
+            (key("bk_b", "bk_c", "knows"), 0.5),
+        ])
+    );
+    assert!(
+        db.get_edge_feedback_weights_by_key(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A NUL byte inside a property *value* must not fail the write.
 ///
 /// LLM- and PDF-derived text routinely carries a literal `0x00`, and Postgres

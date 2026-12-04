@@ -315,7 +315,11 @@ retrievers and hybrid entity edges record as Python's do. An edge that stores
 no `feedback_weight` reads as 0.5; an edge written before cognify stored
 `edge_object_id` is found by the id its triple generates (and gets it stored
 on the first weight write); and a legacy `src|||tgt|||rel` id an earlier
-release recorded is mapped to that triple's object id.
+release recorded is mapped to that triple's object id. A run resolves the edge
+ids of all its rows in one lookup. The weights it moves, and the truth state
+`build_truth_subspace` writes, survive a later cognify that writes the same
+nodes and edges again: the graph upserts keep a stored `feedback_weight`,
+`truth_alignment` and `truth_epoch` over the defaults a re-add carries.
 
 Each memify-backed stage (`feedback_weights`, `persist_session_qa`,
 `persist_agent_traces`, `global_context_index`) records one

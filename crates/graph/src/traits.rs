@@ -886,6 +886,46 @@ pub trait GraphDBTrait: Send + Sync {
             .collect())
     }
 
+    /// Batch-fetch the `feedback_weight` of the edges with the given
+    /// `(source_id, target_id, relationship_name)` keys: the read a caller
+    /// that resolved its `edge_object_id`s once with
+    /// [`find_edges_by_object_id`] makes instead of resolving them again (see
+    /// [`crate::edge_feedback`]). An edge without a numeric `feedback_weight`
+    /// reads as `0.5`, as in [`get_edge_feedback_weights`]; keys no edge has
+    /// are omitted.
+    ///
+    /// The default reads the edges of each distinct source ([`get_edges`])
+    /// and keeps the ones whose stored triple is a wanted key, so a backend
+    /// whose `get_edges` does not report the stored direction must override
+    /// it. Backends should override it with one batched read anyway.
+    ///
+    /// [`find_edges_by_object_id`]: GraphDBTrait::find_edges_by_object_id
+    /// [`get_edge_feedback_weights`]: GraphDBTrait::get_edge_feedback_weights
+    /// [`get_edges`]: GraphDBTrait::get_edges
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[EdgeKey],
+    ) -> GraphDBResult<HashMap<EdgeKey, f64>> {
+        let wanted: HashSet<&EdgeKey> = keys.iter().collect();
+        let mut out: HashMap<EdgeKey, f64> = HashMap::with_capacity(wanted.len());
+        let mut sources: HashSet<&str> = HashSet::new();
+        for (source, _, _) in keys {
+            if !sources.insert(source.as_str()) {
+                continue;
+            }
+            for (s, t, r, properties) in self.get_edges(source).await? {
+                let key = (s, t, r);
+                if wanted.contains(&key) && !out.contains_key(&key) {
+                    let weight = crate::feedback_weight_or_default(
+                        properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                    );
+                    out.insert(key, weight);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch-write `feedback_weight` on the edges with the given
     /// `edge_object_id`s (Python's `set_edge_feedback_weights`).
     ///
@@ -896,31 +936,55 @@ pub trait GraphDBTrait: Send + Sync {
     /// logged, since the weight is what was asked for.
     ///
     /// The default resolves the ids with [`find_edges_by_object_id`] and
-    /// writes through [`set_edge_feedback_weights_by_key`].
+    /// writes through [`set_edge_feedback_weights_resolved`].
     ///
     /// [`find_edges_by_object_id`]: GraphDBTrait::find_edges_by_object_id
-    /// [`set_edge_feedback_weights_by_key`]: GraphDBTrait::set_edge_feedback_weights_by_key
+    /// [`set_edge_feedback_weights_resolved`]: GraphDBTrait::set_edge_feedback_weights_resolved
     async fn set_edge_feedback_weights(
         &self,
         updates: &HashMap<String, f64>,
     ) -> GraphDBResult<HashMap<String, bool>> {
-        let mut out: HashMap<String, bool> = updates.keys().map(|id| (id.clone(), false)).collect();
         if updates.is_empty() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
         let ids: Vec<String> = updates.keys().cloned().collect();
         let found = self.find_edges_by_object_id(&ids).await?;
-        let mut by_key: HashMap<EdgeKey, f64> = HashMap::with_capacity(found.len());
-        for (id, edge) in &found {
-            if let Some(weight) = updates.get(id) {
-                by_key.insert(edge.key.clone(), *weight);
-            }
-        }
-        if by_key.is_empty() {
+        self.set_edge_feedback_weights_resolved(updates, &found)
+            .await
+    }
+
+    /// [`set_edge_feedback_weights`] for ids a caller already resolved with
+    /// [`find_edges_by_object_id`]: `found` maps ids to their edges (it may
+    /// hold more ids than `updates`), so nothing is looked up again. Writes
+    /// the weights through [`set_edge_feedback_weights_by_key`] and stores
+    /// the id on an edge `found` matched by its generated id
+    /// (`stored_object_id == false`).
+    ///
+    /// Returns `edge_object_id -> success` for every id of `updates`: `false`
+    /// when `found` lacks it or the write failed.
+    ///
+    /// [`set_edge_feedback_weights`]: GraphDBTrait::set_edge_feedback_weights
+    /// [`find_edges_by_object_id`]: GraphDBTrait::find_edges_by_object_id
+    /// [`set_edge_feedback_weights_by_key`]: GraphDBTrait::set_edge_feedback_weights_by_key
+    async fn set_edge_feedback_weights_resolved(
+        &self,
+        updates: &HashMap<String, f64>,
+        found: &HashMap<String, crate::EdgeObjectMatch>,
+    ) -> GraphDBResult<HashMap<String, bool>> {
+        let mut out: HashMap<String, bool> = updates.keys().map(|id| (id.clone(), false)).collect();
+        let targets: Vec<(&String, &crate::EdgeObjectMatch, f64)> = updates
+            .iter()
+            .filter_map(|(id, weight)| found.get(id).map(|edge| (id, edge, *weight)))
+            .collect();
+        if targets.is_empty() {
             return Ok(out);
         }
+        let by_key: HashMap<EdgeKey, f64> = targets
+            .iter()
+            .map(|(_, edge, weight)| (edge.key.clone(), *weight))
+            .collect();
         let written = self.set_edge_feedback_weights_by_key(&by_key).await?;
-        for (id, edge) in &found {
+        for (id, edge, _) in targets {
             if written.get(&edge.key).copied().unwrap_or(false) {
                 out.insert(id.clone(), true);
                 if !edge.stored_object_id

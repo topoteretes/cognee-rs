@@ -358,6 +358,27 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
             .await
     }
 
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[EdgeKey],
+    ) -> GraphDBResult<HashMap<EdgeKey, f64>> {
+        self.engine()
+            .await?
+            .get_edge_feedback_weights_by_key(keys)
+            .await
+    }
+
+    async fn set_edge_feedback_weights_resolved(
+        &self,
+        updates: &HashMap<String, f64>,
+        found: &HashMap<String, crate::EdgeObjectMatch>,
+    ) -> GraphDBResult<HashMap<String, bool>> {
+        self.engine()
+            .await?
+            .set_edge_feedback_weights_resolved(updates, found)
+            .await
+    }
+
     async fn get_id_filtered_graph_data(
         &self,
         node_ids: &[String],

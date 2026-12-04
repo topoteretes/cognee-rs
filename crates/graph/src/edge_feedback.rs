@@ -17,15 +17,29 @@
 //! triple generates. An edge that stores one is matched by that value alone,
 //! as in Python, even when it differs from the generated id.
 //!
+//! Not every edge written since then carries one either: as in Python, the
+//! DLT row edges, the web-page edges and the global context index edges are
+//! written straight to the graph without the default properties (see
+//! `cognee_cognify::persist`), so they stay unstamped in a graph written
+//! entirely after PR 1.
+//!
 //! A backend reads the edges carrying one of the wanted ids first; only when
 //! some id is still unmatched does it read the edges without a stored id and
-//! generate theirs. A graph written entirely after PR 1 has none of those, so
-//! the second read returns no rows. Writing a weight to such an edge also
-//! stores its id (see [`GraphDBTrait::set_edge_feedback_weights`]), so each
-//! old edge is generated at most until its first weight write.
+//! generate theirs. That second read covers every unstamped edge of the graph,
+//! so a caller with many ids resolves them in one call rather than one per id
+//! group: the `improve()` feedback-weights stage resolves the edge ids of all
+//! its rows once per run, then reads and writes the weights by edge key
+//! ([`GraphDBTrait::get_edge_feedback_weights_by_key`],
+//! [`GraphDBTrait::set_edge_feedback_weights_resolved`]). An id no edge has
+//! (a deleted edge, or one in another dataset's graph) always leaves an id
+//! unmatched, so it always costs that read. Writing a weight to an unstamped
+//! edge also stores its id (see [`GraphDBTrait::set_edge_feedback_weights`]),
+//! so each such edge is generated at most until its first weight write.
 //!
 //! [`GraphDBTrait::find_edges_by_object_id`]: crate::GraphDBTrait::find_edges_by_object_id
 //! [`GraphDBTrait::set_edge_feedback_weights`]: crate::GraphDBTrait::set_edge_feedback_weights
+//! [`GraphDBTrait::get_edge_feedback_weights_by_key`]: crate::GraphDBTrait::get_edge_feedback_weights_by_key
+//! [`GraphDBTrait::set_edge_feedback_weights_resolved`]: crate::GraphDBTrait::set_edge_feedback_weights_resolved
 
 use std::collections::{HashMap, HashSet};
 

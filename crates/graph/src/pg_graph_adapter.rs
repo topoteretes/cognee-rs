@@ -156,6 +156,11 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 ///   Python. A kept node keeps the dataset id it was first written with; no
 ///   reader takes a dataset from it (`index_schema` drops it).
 ///
+/// The learned properties ([`crate::LEARNED_NODE_PROPERTIES`]) are left out
+/// on every type: `improve()` writes them after ingestion and a re-add
+/// carries only their defaults, so they never make a node differ — and a
+/// rewrite keeps them anyway (see [`node_upsert`]).
+///
 /// The `metadata` keys are removed only when `metadata` is an object, and the
 /// dataset ids only when `belongs_to_set` is an array; any other shape is
 /// compared as it is (a `#-` path into a JSON array would raise an error).
@@ -167,7 +172,10 @@ macro_rules! comparable_node_properties {
             $properties,
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
-                         'source_content_hash', 'description', 'relations', 'is_a']) \
+                         'source_content_hash', 'description', 'relations', 'is_a', \
+                         ",
+            learned_node_keys!(),
+            "]) \
                     || CASE WHEN jsonb_typeof(",
             $properties,
             " -> 'metadata') = 'object' \
@@ -189,21 +197,77 @@ macro_rules! comparable_node_properties {
             $properties,
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
-                         'source_content_hash'] \
+                         'source_content_hash', ",
+            learned_node_keys!(),
+            "] \
              END"
         )
     };
 }
 
-/// The node upsert, through `ON CONFLICT (id) DO UPDATE SET`. Every column
-/// travels as one array parameter (see [`PgGraphAdapter::upsert_nodes`]).
-macro_rules! node_upsert {
+/// The SQL list of [`crate::LEARNED_NODE_PROPERTIES`], quoted (pinned by
+/// `the_sql_learned_key_lists_match_the_crate_lists`).
+macro_rules! learned_node_keys {
     () => {
-        "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
+        "'feedback_weight', 'truth_alignment', 'truth_epoch'"
+    };
+}
+
+/// The SQL list of [`crate::LEARNED_EDGE_PROPERTIES`], quoted.
+macro_rules! learned_edge_keys {
+    () => {
+        "'feedback_weight'"
+    };
+}
+
+/// `$stored` (the stored row's `jsonb` properties) narrowed to the keys
+/// `$keys` lists: the object an upsert writes over the incoming properties
+/// with `||`, so a stored learned value wins over the incoming one (Python
+/// `_with_learned`; see [`crate::learned_properties`]). A key the stored
+/// object does not hold is left out, a stored JSON `null` is kept, and a
+/// stored value that is not an object holds nothing.
+macro_rules! stored_learned {
+    ($stored:literal, $keys:expr) => {
+        concat!(
+            "(SELECT COALESCE(jsonb_object_agg(learned.key, learned.value), '{}'::jsonb) \
+               FROM jsonb_each(CASE WHEN jsonb_typeof(",
+            $stored,
+            ") = 'object' THEN ",
+            $stored,
+            " ELSE '{}'::jsonb END) AS learned \
+               WHERE learned.key IN (",
+            $keys,
+            "))"
+        )
+    };
+}
+
+/// The node upsert, through `ON CONFLICT (id) DO UPDATE SET`, writing
+/// `$properties` over a stored row's properties. Every column travels as one
+/// array parameter (see [`PgGraphAdapter::upsert_nodes`]).
+macro_rules! node_upsert {
+    ($properties:expr) => {
+        concat!(
+            "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
              SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], \
                                   $5::text[]::timestamptz[], $6::text[]::timestamptz[]) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, type = EXCLUDED.type, \
-               properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP"
+               properties = ",
+            $properties,
+            ", updated_at = CURRENT_TIMESTAMP"
+        )
+    };
+}
+
+/// The properties a node write stores over a stored row: the incoming ones,
+/// keeping the stored learned ones ([`stored_learned`]), so a re-add never
+/// resets what `improve()` learned.
+macro_rules! incoming_keeping_learned {
+    () => {
+        concat!(
+            "EXCLUDED.properties || ",
+            stored_learned!("graph_node.properties", learned_node_keys!())
+        )
     };
 }
 
@@ -236,7 +300,7 @@ macro_rules! node_upsert {
 /// deliberately does not (SDK-1694 D5). An `ontology_valid` entity whose real
 /// description equals its name is taken for a placeholder too.
 const NODE_UPSERT_KEEPING: &str = concat!(
-    node_upsert!(),
+    node_upsert!(incoming_keeping_learned!()),
     " WHERE (graph_node.name, graph_node.type) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.type) \
         OR (",
     comparable_node_properties!("graph_node.properties"),
@@ -255,8 +319,17 @@ const NODE_UPSERT_KEEPING: &str = concat!(
 );
 
 /// [`GraphDBTrait::replace_nodes_raw`]'s upsert: every stored node is
-/// rewritten with the incoming one (Python `add_nodes(replace=True)`).
-const NODE_UPSERT_REPLACING: &str = node_upsert!();
+/// rewritten with the incoming one (Python `add_nodes(replace=True)`), its
+/// learned properties kept.
+const NODE_UPSERT_REPLACING: &str = node_upsert!(incoming_keeping_learned!());
+
+/// The upsert of this adapter's own property setters
+/// ([`GraphDBTrait::update_node_property`],
+/// [`GraphDBTrait::set_node_feedback_weights`],
+/// [`GraphDBTrait::set_node_truth_state`]): they write the stored row back
+/// with deliberately changed properties, learned ones included, so the
+/// incoming properties are stored exactly as given.
+const NODE_UPSERT_OVERWRITING: &str = node_upsert!("EXCLUDED.properties");
 
 // ---------------------------------------------------------------------------
 // Table / column identifiers for sea_query
@@ -731,8 +804,9 @@ impl PgGraphAdapter {
         })
     }
 
-    /// Upsert `nodes` with `statement`, [`NODE_UPSERT_KEEPING`] or
-    /// [`NODE_UPSERT_REPLACING`]: the one write path of every node.
+    /// Upsert `nodes` with `statement`, [`NODE_UPSERT_KEEPING`],
+    /// [`NODE_UPSERT_REPLACING`] or [`NODE_UPSERT_OVERWRITING`]: the one write
+    /// path of every node.
     async fn upsert_nodes(&self, nodes: Vec<Value>, statement: &'static str) -> GraphDBResult<()> {
         if nodes.is_empty() {
             return Ok(());
@@ -1125,8 +1199,9 @@ impl GraphDBTrait for PgGraphAdapter {
         updates: &HashMap<String, crate::NodeTruthState>,
     ) -> GraphDBResult<HashMap<String, bool>> {
         // Fetch current full property maps in one round-trip, merge the two
-        // truth-state fields into each, then upsert via `replace_nodes_raw`
-        // (`INSERT ... ON CONFLICT DO UPDATE`), which never touches edges — so
+        // truth-state fields into each, then upsert with
+        // [`NODE_UPSERT_OVERWRITING`] (`INSERT ... ON CONFLICT DO UPDATE`),
+        // which never touches edges — so
         // unlike the default's per-property delete+re-add it cannot drop edges.
         let ids: Vec<String> = updates.keys().cloned().collect();
         let nodes = self.get_nodes(&ids).await?;
@@ -1153,10 +1228,11 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
-        // The replacing upsert: the stored row plus two deliberately changed
-        // properties, which must land whatever they are.
+        // The overwriting upsert: the stored row plus two deliberately changed
+        // learned properties, which must land whatever they are (the
+        // replacing one would keep the stored ones).
         if !merged.is_empty() {
-            self.replace_nodes_raw(merged).await?;
+            self.upsert_nodes(merged, NODE_UPSERT_OVERWRITING).await?;
         }
         Ok(out)
     }
@@ -1170,11 +1246,12 @@ impl GraphDBTrait for PgGraphAdapter {
     /// transaction. An interruption between the delete and the re-add loses the
     /// node *and* its edges, and the edge read is `unwrap_or_default()`, so a
     /// failed read silently drops every edge on the recreate. This override
-    /// merges the property into the fetched map and upserts through
-    /// `replace_nodes_raw` (`INSERT ... ON CONFLICT DO UPDATE`), which never touches
-    /// the edge table — the approach `set_node_truth_state` above already uses.
+    /// merges the property into the fetched map and upserts with
+    /// [`NODE_UPSERT_OVERWRITING`] (`INSERT ... ON CONFLICT DO UPDATE`), which
+    /// never touches the edge table — the approach `set_node_truth_state` above
+    /// already uses.
     ///
-    /// Going through `replace_nodes_raw` rather than a raw `jsonb ||` update keeps
+    /// Going through the node upsert rather than a raw `jsonb ||` update keeps
     /// `serialize_node_to_row`'s split between the core `id`/`name`/`type`
     /// columns and the `properties` JSONB, so `key` lands exactly where
     /// `parse_node_row` reads it back from.
@@ -1202,11 +1279,13 @@ impl GraphDBTrait for PgGraphAdapter {
         }
         obj.insert(key.to_string(), value);
 
-        // The replacing upsert (SDK-1694 F1): the comparing one would keep the
+        // The overwriting upsert (SDK-1694 F1): the comparing one would keep the
         // stored row when `key` is one it leaves out — an `Entity`'s
-        // `description`, a timestamp, a `source_*` stamp — and this call
-        // changes `key` on purpose.
-        self.replace_nodes_raw(vec![Value::Object(obj)]).await
+        // `description`, a timestamp, a `source_*` stamp — and the replacing one
+        // would keep a stored learned property; this call changes `key` on
+        // purpose.
+        self.upsert_nodes(vec![Value::Object(obj)], NODE_UPSERT_OVERWRITING)
+            .await
     }
 
     /// One round-trip for the whole batch, versus the default's `get_node` per
@@ -1273,9 +1352,9 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
-        // The replacing upsert, as in `set_node_truth_state`.
+        // The overwriting upsert, as in `set_node_truth_state`.
         if !merged.is_empty() {
-            self.replace_nodes_raw(merged).await?;
+            self.upsert_nodes(merged, NODE_UPSERT_OVERWRITING).await?;
         }
         Ok(out)
     }
@@ -1531,6 +1610,60 @@ impl GraphDBTrait for PgGraphAdapter {
         Ok(matcher.finish())
     }
 
+    /// One primary-key join per `ID_BATCH` keys instead of the default's
+    /// `get_edges` per source. Keys are sanitized as `has_edges` sanitizes
+    /// them and reported under the caller's own key.
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[crate::traits::EdgeKey],
+    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
+        let mut by_stored: HashMap<crate::traits::EdgeKey, Vec<&crate::traits::EdgeKey>> =
+            HashMap::with_capacity(keys.len());
+        for key in keys {
+            let stored = (
+                sanitize_str(&key.0).into_owned(),
+                sanitize_str(&key.1).into_owned(),
+                sanitize_str(&key.2).into_owned(),
+            );
+            let callers = by_stored.entry(stored).or_default();
+            if !callers.contains(&key) {
+                callers.push(key);
+            }
+        }
+        let stored_keys: Vec<&crate::traits::EdgeKey> = by_stored.keys().collect();
+        let mut out = HashMap::with_capacity(keys.len());
+        for chunk in stored_keys.chunks(ID_BATCH) {
+            let sources: Vec<String> = chunk.iter().map(|k| k.0.clone()).collect();
+            let targets: Vec<String> = chunk.iter().map(|k| k.1.clone()).collect();
+            let rels: Vec<String> = chunk.iter().map(|k| k.2.clone()).collect();
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT e.source_id AS s, e.target_id AS t, e.relationship_name AS r, \
+                            e.properties -> 'feedback_weight' AS w \
+                     FROM graph_edge e \
+                     JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(s, t, r) \
+                       ON e.source_id = v.s AND e.target_id = v.t AND e.relationship_name = v.r",
+                    [sources.into(), targets.into(), rels.into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let get = |column: &str| -> GraphDBResult<String> {
+                    row.try_get("", column)
+                        .map_err(|e| GraphDBError::QueryError(e.to_string()))
+                };
+                let stored = (get("s")?, get("t")?, get("r")?);
+                let weight: Option<Value> = row.try_get("", "w").unwrap_or(None);
+                let weight = crate::feedback_weight_or_default(weight.as_ref());
+                for caller in by_stored.get(&stored).into_iter().flatten() {
+                    out.insert((*caller).clone(), weight);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// One round-trip for the whole batch, replacing the base trait's default
     /// (one `update_edge_property` per edge, which on this backend used to be
     /// the warning-only no-op and so reported success without writing).
@@ -1717,25 +1850,28 @@ impl GraphDBTrait for PgGraphAdapter {
                 dst.push(t);
                 rel.push(r);
             }
-            self
-                .execute_tuned(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
+            self.execute_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                concat!(
                     "INSERT INTO graph_edge (source_id, target_id, relationship_name, properties, \
                                              created_at, updated_at) \
                      SELECT s, t, r, p, $5::timestamptz, $5::timestamptz \
                      FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[]) AS u(s, t, r, p) \
                      ON CONFLICT (source_id, target_id, relationship_name) \
-                     DO UPDATE SET properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP",
-                    [
-                        sea_orm::Value::from(src),
-                        sea_orm::Value::from(dst),
-                        sea_orm::Value::from(rel),
-                        sea_orm::Value::from(props),
-                        sea_orm::Value::from(now.clone()),
-                    ],
-                ))
-                .await
-                .map_err(|e| GraphDBError::EdgeError(format!("Failed to upsert edges: {e}")))?;
+                     DO UPDATE SET properties = EXCLUDED.properties || ",
+                    stored_learned!("graph_edge.properties", learned_edge_keys!()),
+                    ", updated_at = CURRENT_TIMESTAMP"
+                ),
+                [
+                    sea_orm::Value::from(src),
+                    sea_orm::Value::from(dst),
+                    sea_orm::Value::from(rel),
+                    sea_orm::Value::from(props),
+                    sea_orm::Value::from(now.clone()),
+                ],
+            ))
+            .await
+            .map_err(|e| GraphDBError::EdgeError(format!("Failed to upsert edges: {e}")))?;
         }
         if survivors.len() >= ANALYZE_MIN_ROWS {
             self.analyze_if_never_analyzed("graph_edge").await;
@@ -3645,5 +3781,31 @@ mod temporal_sql_tests {
             sql.contains("THEN btrim(n.properties->>'time_at')::bigint"),
             "the guarded string must still be cast to bigint: {sql}"
         );
+    }
+}
+
+#[cfg(test)]
+mod learned_property_sql_tests {
+    /// The SQL key lists the upserts keep and the node comparison skips are
+    /// the crate's lists, so a key added there cannot be missed here.
+    #[test]
+    fn the_sql_learned_key_lists_match_the_crate_lists() {
+        let quoted = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(learned_node_keys!(), quoted(crate::LEARNED_NODE_PROPERTIES));
+        assert_eq!(learned_edge_keys!(), quoted(crate::LEARNED_EDGE_PROPERTIES));
+        assert!(!super::NODE_UPSERT_OVERWRITING.contains("jsonb_object_agg"));
+        for statement in [super::NODE_UPSERT_KEEPING, super::NODE_UPSERT_REPLACING] {
+            assert!(
+                statement.contains(
+                    "properties = EXCLUDED.properties || (SELECT COALESCE(jsonb_object_agg"
+                ),
+                "{statement}"
+            );
+        }
     }
 }

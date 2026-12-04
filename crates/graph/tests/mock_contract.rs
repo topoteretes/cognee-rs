@@ -32,3 +32,5 @@ mock_test!(test_replace_nodes_overwrites);
 mock_test!(test_edge_feedback_weight_round_trip);
 mock_test!(test_edge_feedback_weight_finds_unstamped_edges);
 mock_test!(test_edge_feedback_weight_rejects_non_finite);
+// The default keyed weight read (`get_edges` per source).
+mock_test!(test_edge_feedback_weights_by_key);

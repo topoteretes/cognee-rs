@@ -34,6 +34,10 @@
 //! form an earlier Rust release recorded (Python never wrote it) is mapped to
 //! the object id of that triple ([`edge_object_id_for`]), in the row's ids and
 //! in its bookkeeping alike, so such a row still moves its edges, once.
+//! A run resolves the edge ids of all its rows to edges once, with one
+//! lookup, so the lookup's read of the edges that store no id happens at most
+//! once per run (see `EdgeResolver`); each row still reads the weights it
+//! moves fresh, by edge key.
 //!
 //! A QA entry's id is its `qa_id`, read back through
 //! [`cognee_session::qa_entry_uuid`]: the UUID it parses to (case and
@@ -56,7 +60,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cognee_graph::GraphDBTrait;
+use cognee_graph::{EdgeKey, EdgeObjectMatch, GraphDBTrait};
 use cognee_session::{
     SessionManager, SessionQAEntry, SessionQAUpdate, SessionStore, UsedGraphElementIds,
     build_implicit_rating_map, valid_rating,
@@ -386,11 +390,56 @@ async fn update_node_weights(
     Ok(outcome)
 }
 
-/// [`update_node_weights`] for edges, by `edge_object_id`. The graph reads
-/// an edge without a stored weight as 0.5, so only an id no edge has is
-/// pruned.
+/// The edges a run's rows address, resolved once per run.
+///
+/// Resolving an `edge_object_id` may read every edge that stores none (see
+/// [`cognee_graph::edge_feedback`]); resolving each row's ids on its own, and
+/// again in the setter, repeated that read for every rated row. On the first
+/// row that has edges to move, every edge id of the run's rows is resolved in
+/// one [`GraphDBTrait::find_edges_by_object_id`] call; each row then reads its
+/// weights by key ([`GraphDBTrait::get_edge_feedback_weights_by_key`], fresh,
+/// so a weight an earlier row moved is read as moved) and writes through
+/// [`GraphDBTrait::set_edge_feedback_weights_resolved`], which looks nothing
+/// up again. A failed lookup is that row's graph error and the next row tries
+/// again, as when every row looked up its own ids.
+struct EdgeResolver {
+    /// Every edge id of the run's rows, as [`edge_object_id_for`] maps it.
+    ids: Vec<String>,
+    resolved: Option<HashMap<String, EdgeObjectMatch>>,
+}
+
+impl EdgeResolver {
+    fn new(items: &[FeedbackItem]) -> Self {
+        let ids: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.used_graph_element_ids.as_ref())
+            .flat_map(|used| used.edge_ids.iter().map(|id| edge_object_id_for(id)))
+            .collect();
+        Self {
+            ids: dedup_sorted(ids.iter()),
+            resolved: None,
+        }
+    }
+
+    /// The run's edges by id, looked up on the first call.
+    async fn resolve(
+        &mut self,
+        graph_db: &dyn GraphDBTrait,
+    ) -> Result<&mut HashMap<String, EdgeObjectMatch>, FeedbackError> {
+        let resolved = match self.resolved.take() {
+            Some(resolved) => resolved,
+            None => graph_db.find_edges_by_object_id(&self.ids).await?,
+        };
+        Ok(self.resolved.insert(resolved))
+    }
+}
+
+/// [`update_node_weights`] for edges, by `edge_object_id`, through the run's
+/// [`EdgeResolver`]. The graph reads an edge without a stored weight as 0.5,
+/// so only an id no edge has is pruned.
 async fn update_edge_weights(
     graph_db: &dyn GraphDBTrait,
+    resolver: &mut EdgeResolver,
     edge_ids: &[String],
     normalized_rating: f64,
     alpha: f64,
@@ -399,10 +448,23 @@ async fn update_edge_weights(
     if edge_ids.is_empty() {
         return Ok(outcome);
     }
-    let existing = graph_db.get_edge_feedback_weights(edge_ids).await?;
+    let resolved = resolver.resolve(graph_db).await?;
+    let keys: Vec<EdgeKey> = edge_ids
+        .iter()
+        .filter_map(|id| resolved.get(id).map(|edge| edge.key.clone()))
+        .collect();
+    let existing = if keys.is_empty() {
+        HashMap::new()
+    } else {
+        graph_db.get_edge_feedback_weights_by_key(&keys).await?
+    };
     let mut updates: HashMap<String, f64> = HashMap::new();
     for id in edge_ids {
-        match existing.get(id).copied() {
+        match resolved
+            .get(id)
+            .and_then(|edge| existing.get(&edge.key))
+            .copied()
+        {
             Some(prev) => {
                 updates.insert(
                     id.clone(),
@@ -415,9 +477,16 @@ async fn update_edge_weights(
     if updates.is_empty() {
         return Ok(outcome);
     }
-    let results = graph_db.set_edge_feedback_weights(&updates).await?;
+    let results = graph_db
+        .set_edge_feedback_weights_resolved(&updates, resolved)
+        .await?;
     for id in edge_ids.iter().filter(|id| updates.contains_key(*id)) {
         if results.get(id).copied().unwrap_or(false) {
+            // The write stored the id on an edge matched by its generated id
+            // (or logged why not); a later row need not store it again.
+            if let Some(edge) = resolved.get_mut(id) {
+                edge.stored_object_id = true;
+            }
             outcome.applied.push(id.clone());
         } else {
             outcome.failed.push(id.clone());
@@ -504,6 +573,7 @@ async fn process_feedback_item(
     alpha: f64,
     user_id: &str,
     graph_db: &dyn GraphDBTrait,
+    edges: &mut EdgeResolver,
     session_manager: &SessionManager,
 ) -> Result<ItemOutcome, (ItemOutcome, FeedbackError)> {
     let metadata = &item.memify_metadata;
@@ -605,8 +675,14 @@ async fn process_feedback_item(
     match update_node_weights(graph_db, &pending_nodes, normalized_rating, effective_alpha).await {
         Ok(outcome) => {
             node_outcome = outcome;
-            match update_edge_weights(graph_db, &pending_edges, normalized_rating, effective_alpha)
-                .await
+            match update_edge_weights(
+                graph_db,
+                edges,
+                &pending_edges,
+                normalized_rating,
+                effective_alpha,
+            )
+            .await
             {
                 Ok(outcome) => edge_outcome = outcome,
                 Err(error) => graph_error = Some(error),
@@ -760,8 +836,11 @@ pub async fn apply_feedback_weights(
         return Err(FeedbackError::InvalidAlpha(alpha));
     }
     let mut result = FeedbackApplyResult::default();
+    let mut edges = EdgeResolver::new(items);
     for item in items {
-        match process_feedback_item(item, alpha, user_id, graph_db, session_manager).await {
+        match process_feedback_item(item, alpha, user_id, graph_db, &mut edges, session_manager)
+            .await
+        {
             Ok(outcome) => {
                 if outcome.processed {
                     result.processed += 1;
