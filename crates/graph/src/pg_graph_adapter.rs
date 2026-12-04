@@ -140,6 +140,11 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 ///
 /// - `metadata.chunk_id` and `metadata.original_node_id`, the chunk that
 ///   extracted this copy and the extractor's own node id;
+/// - `topological_rank`, the pipeline slot of the stamp that ranked the node.
+///   Python's extraction stamp gives an entity none (`0`), and so does Rust's
+///   since SDK-1828 N7; an entity stored before then holds `3` and would
+///   differ from every new copy and be rewritten, losing its first
+///   description;
 /// - `metadata.original_name`, the extractor's spelling of an entity the
 ///   ontology resolved to a canonical individual. The ontology match is fuzzy,
 ///   so two documents can spell one individual differently;
@@ -173,7 +178,7 @@ macro_rules! comparable_node_properties {
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
                          'source_content_hash', 'description', 'relations', 'is_a', \
-                         ",
+                         'topological_rank', ",
             learned_node_keys!(),
             "]) \
                     || CASE WHEN jsonb_typeof(",

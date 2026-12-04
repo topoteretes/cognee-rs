@@ -205,6 +205,15 @@ pub fn classify_documents(data_items: &[Data]) -> Vec<Document> {
             // Port of classify_documents.py:144-146 — coalesce None to 0.5.
             base.importance_weight = Some(data.importance_weight.unwrap_or(0.5));
             base.set_metadata("index_fields", json!(["name"]));
+            // The data item's content hash, Python's `source_content_hash` on
+            // the document node: `run_tasks_base._extract_content_hash` reads
+            // `Data.content_hash` off the classify task's input and the
+            // provenance stamp writes it on every Document it yields
+            // (`run_tasks_base.py:132-147,203`). Chunks and summaries copy it
+            // from here, as Python's stamp propagates it down the pipeline.
+            if !data.content_hash.is_empty() {
+                base.source_content_hash = Some(data.content_hash.clone());
+            }
 
             // Python: `json.dumps(data_item.external_metadata, indent=4)`
             // (`classify_documents.py:171`). A row without metadata reads as
@@ -1060,6 +1069,21 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert!(docs[0].base.belongs_to_set.is_none());
         assert!(docs[0].base.source_node_set.is_none());
+    }
+
+    /// The document carries its data item's content hash as
+    /// `source_content_hash`, Python's provenance stamp from `Data.content_hash`
+    /// (`run_tasks_base.py:132-147,203`); a row without a hash gets none.
+    #[test]
+    fn classify_documents_stamps_the_data_content_hash() {
+        let data = vec![make_data("text/plain", "txt")];
+        let docs = classify_documents(&data);
+        assert_eq!(docs[0].base.source_content_hash.as_deref(), Some("hash123"));
+
+        let mut unhashed = make_data("text/plain", "txt");
+        unhashed.content_hash = String::new();
+        let docs = classify_documents(std::slice::from_ref(&unhashed));
+        assert_eq!(docs[0].base.source_content_hash, None);
     }
 
     #[test]

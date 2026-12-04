@@ -663,7 +663,10 @@ pub async fn extract_chunks_from_documents(
         .await;
 
         let chunks = match outcome {
-            Ok(chunks) => chunks,
+            Ok(mut chunks) => {
+                inherit_content_hash(&mut chunks, document);
+                chunks
+            }
             Err(e) => {
                 warn!(
                     data_id = %document.data_id,
@@ -719,6 +722,24 @@ pub async fn extract_chunks_from_documents(
         tenant_id: input.tenant_id,
         failures,
     })
+}
+
+/// Copy the document's `source_content_hash` (its data item's content hash)
+/// onto each of its chunks.
+///
+/// Python's chunking task reads the hash off its input Document
+/// (`run_tasks_base._extract_content_hash`) and its provenance stamp writes it
+/// on every chunk it yields (`run_tasks_base.py:132-147,203`). Rust copies it
+/// here, once for both of `chunk_one_document`'s exits (DLT rows and loaded
+/// text), so every later write of a chunk carries it whichever stage writes
+/// it.
+fn inherit_content_hash(chunks: &mut [DocumentChunk], document: &Document) {
+    let Some(hash) = document.base.source_content_hash.as_deref() else {
+        return;
+    };
+    for chunk in chunks {
+        chunk.base.source_content_hash = Some(hash.to_string());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1018,8 @@ async fn extract_graphs_via_backend(
                             // drops out of every node_name-scoped search.
                             summary.base.importance_weight = chunk.base.importance_weight;
                             summary.base.belongs_to_set = chunk.base.belongs_to_set.clone();
+                            summary.base.source_content_hash =
+                                chunk.base.source_content_hash.clone();
                             out.summaries.push(summary);
                         }
                     }
@@ -1108,8 +1131,8 @@ pub(crate) async fn build_extracted_graph(
     // 1-based pipeline position written to `topological_rank` on every
     // Entity / EntityType created below, at construction, so every later
     // write of them carries it. `None` leaves the rank at its `0` sentinel.
-    // The default pipeline passes `Some(EXTRACT_GRAPH_TASK_RANK)` via
-    // `make_extract_graph_task`.
+    // The cognify pipeline passes `None`: Python's extraction stamp writes no
+    // rank on these nodes (see `stamp_entity_provenance`).
     task_rank: Option<i32>,
 ) -> Result<ExtractedGraphData, CognifyError> {
     if input.chunks.is_empty() {
@@ -3681,11 +3704,20 @@ pub(crate) fn stamp_provenance(
 /// [`stamp_provenance`] on every entity and every one of its types — an
 /// entity several documents typed carries several EntityTypes, and each is a
 /// node of its own.
+///
+/// No `topological_rank` is written: Python stamps the nodes graph extraction
+/// constructs in `extract_graph_from_data`'s own `_stamp_provenance_deep`,
+/// which sets only the pipeline and the task
+/// (`extract_graph_from_data.py:90-113,213-220`), and the runner's ranked
+/// stamp never reaches them (it skips the chunks they hang off). Their rank
+/// stays at the `0` sentinel and the visualization falls back to their stage
+/// order. `source_user` is still stamped here, where Python leaves it unset: a
+/// documented divergence (SDK-1828 N6), since dropping it would make Rust's
+/// provenance less complete.
 pub(crate) fn stamp_entity_provenance(
     entities: &mut [GraphNodePair],
     task: &str,
     user: Option<&str>,
-    rank: i32,
 ) {
     for pair in entities {
         stamp_provenance(
@@ -3693,7 +3725,7 @@ pub(crate) fn stamp_entity_provenance(
             COGNIFY_PIPELINE_STAMP_NAME,
             task,
             user,
-            rank,
+            0,
         );
         for entity_type in pair.entity_types_mut() {
             stamp_provenance(
@@ -3701,7 +3733,7 @@ pub(crate) fn stamp_entity_provenance(
                 COGNIFY_PIPELINE_STAMP_NAME,
                 task,
                 user,
-                rank,
+                0,
             );
         }
     }
@@ -7181,6 +7213,13 @@ pub const COGNIFY_DOCUMENTS_TASK_NAME: &str = "extract_graph_summarize_and_add_d
 /// type a different column in each SDK. Sharing 3 was already the answer, which
 /// is why fusing them changed no rank.)
 ///
+/// That is the list with early chunk indexing **off**. On (the default),
+/// Python adds `find_indexed_chunks` as slot 3, so the fused task is 4 and
+/// `add_data_points` 5; the default pipeline's document stage stamps those
+/// then ([`cognify_documents_task_ranks`],
+/// [`EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK`]). The constants here stay the
+/// off values the standalone factories use.
+///
 /// # How the value actually reaches the DataPoint
 ///
 /// Both the convenience [`cognify`] entry point and an explicit
@@ -7222,6 +7261,18 @@ pub const SUMMARIZE_TEXT_TASK_RANK: i32 = 3;
 /// graph+summarize stage takes only slot 3. See
 /// [`CLASSIFY_DOCUMENTS_TASK_RANK`].
 pub const ADD_DATA_POINTS_TASK_RANK: i32 = 4;
+/// `topological_rank` for Python's `find_indexed_chunks`, the task early
+/// chunk indexing adds after chunking (`cognify.py:1018-1029`). It stamps
+/// nothing new (the chunks it yields are ranked already); it only moves the
+/// tasks after it one slot on. See [`cognify_documents_task_ranks`].
+pub const FIND_INDEXED_CHUNKS_TASK_RANK: i32 = 3;
+/// [`EXTRACT_GRAPH_TASK_RANK`] / [`SUMMARIZE_TEXT_TASK_RANK`] when early
+/// chunk indexing is on: Python's `extract_graph_and_summarize` follows
+/// `find_indexed_chunks`. See [`cognify_documents_task_ranks`].
+pub const EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK: i32 = 4;
+/// [`ADD_DATA_POINTS_TASK_RANK`] when early chunk indexing is on. See
+/// [`cognify_documents_task_ranks`].
+pub const EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK: i32 = 5;
 
 /// Pipeline name carried by cognify task stamps (locked Decision 14 of
 /// LIB-06), matching Python's `pipeline_name="cognify_pipeline"` argument to
@@ -7455,10 +7506,11 @@ pub fn make_extract_graph_task(
 
 /// [`make_extract_graph_task`] with a caller-chosen `topological_rank`.
 ///
-/// `rank` is threaded all the way into graph building (and from there into
-/// `expand_with_nodes_and_edges`) rather than only being applied to the task
-/// body's own stamp loop, so every Entity / EntityType carries it from
-/// construction.
+/// `rank` is stamped on what the stage emits besides the extracted graph: the
+/// summaries a graph backend produces and the nodes of a custom graph schema.
+/// The Entities, EntityTypes and Timestamps graph building constructs carry no
+/// rank, as in Python, whose extraction stamp writes none
+/// (`extract_graph_from_data.py:90-113`; see [`stamp_entity_provenance`]).
 ///
 /// The stage writes nothing: it builds the graph and, when
 /// [`CognifyConfig::create_web_page_nodes`] is on, the WebPage / WebSite
@@ -7491,6 +7543,8 @@ pub fn make_extract_graph_task_with_rank(
                 let extracted = extract_dynamic_graphs_from_data(&input, llm, &config).await?;
                 attach_dynamic_graphs(&input, extracted, config.chunk_attachment)
             } else {
+                // No rank for the extracted nodes: Python's extraction stamp
+                // writes none (see `stamp_entity_provenance`).
                 build_extracted_graph(
                     &input,
                     llm,
@@ -7498,7 +7552,7 @@ pub fn make_extract_graph_task_with_rank(
                     ontology_resolver,
                     &config,
                     user_label.as_deref(),
-                    (rank > 0).then_some(rank),
+                    None,
                 )
                 .await?
             };
@@ -7515,7 +7569,6 @@ pub fn make_extract_graph_task_with_rank(
                 &mut graph_data.entities,
                 EXTRACT_GRAPH_TASK_NAME,
                 user_label.as_deref(),
-                rank,
             );
             for attributed in &mut graph_data.dynamic_graphs {
                 for node in &mut attributed.graph.nodes {
@@ -7911,12 +7964,7 @@ fn finish_persisted_result(
             rank,
         );
     }
-    stamp_entity_provenance(
-        &mut result.entities,
-        ADD_DATA_POINTS_TASK_NAME,
-        user_label,
-        rank,
-    );
+    stamp_entity_provenance(&mut result.entities, ADD_DATA_POINTS_TASK_NAME, user_label);
     for summary in &mut result.summaries {
         stamp_provenance(
             &mut summary.base,
@@ -7970,7 +8018,9 @@ fn finish_persisted_result(
 /// of the two tasks it replaces, with their own ranks:
 ///
 /// - entities, entity types and custom nodes: `source_task =
-///   `[`EXTRACT_GRAPH_TASK_NAME`], rank `extract_rank`;
+///   `[`EXTRACT_GRAPH_TASK_NAME`]; custom nodes get rank `extract_rank`,
+///   entities and entity types none (`0`, as Python's extraction stamp; see
+///   [`stamp_entity_provenance`]);
 /// - summaries: [`EXTRACT_GRAPH_AND_SUMMARIZE_TASK_NAME`], rank `extract_rank`;
 /// - anything still unstamped on the result: [`ADD_DATA_POINTS_TASK_NAME`],
 ///   rank `persist_rank`, and `EdgeType`s with rank 0.
@@ -7992,6 +8042,7 @@ pub fn make_cognify_documents_task(
     ontology_resolver: Arc<dyn OntologyResolver>,
     config: CognifyConfig,
 ) -> TypedTask<ExtractedChunks, CognifyResult> {
+    let (extract_rank, persist_rank) = cognify_documents_task_ranks(&config);
     make_cognify_documents_task_with_ranks(
         llm,
         graph_db,
@@ -8000,9 +8051,31 @@ pub fn make_cognify_documents_task(
         db,
         ontology_resolver,
         config,
-        EXTRACT_GRAPH_TASK_RANK,
-        ADD_DATA_POINTS_TASK_RANK,
+        extract_rank,
+        persist_rank,
     )
+}
+
+/// The `(extract, add_data_points)` ranks [`make_cognify_documents_task`]
+/// stamps for `config`.
+///
+/// Python's cognify task list puts `find_indexed_chunks` between chunking and
+/// `extract_graph_and_summarize` when early chunk indexing is on
+/// (`get_default_tasks`, `cognify.py:1018-1046`), so its fused task is slot
+/// **4** and `add_data_points` slot **5**; with it off they are 3 and 4.
+/// Rust indexes the chunks early exactly when [`CognifyConfig::early_indexing`]
+/// is set ([`crate::cognify`] sets it from
+/// [`CognifyConfig::early_chunk_indexing`]; a pipeline of the caller's own
+/// leaves it unset and indexes nothing early), so the ranks follow it.
+pub fn cognify_documents_task_ranks(config: &CognifyConfig) -> (i32, i32) {
+    if config.early_indexing.is_some() {
+        (
+            EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK,
+            EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK,
+        )
+    } else {
+        (EXTRACT_GRAPH_TASK_RANK, ADD_DATA_POINTS_TASK_RANK)
+    }
 }
 
 /// [`make_cognify_documents_task`] with caller-chosen ranks: `extract_rank`
@@ -9226,6 +9299,7 @@ mod tests {
         let mut base = DataPoint::new("TextDocument", None);
         base.id = doc_id;
         base.importance_weight = Some(0.9);
+        base.source_content_hash = Some("data-hash".to_string());
         base.set_metadata("index_fields", serde_json::json!(["name"]));
         let doc = Document {
             base,
@@ -9268,6 +9342,52 @@ mod tests {
                 .iter()
                 .all(|c| c.base.importance_weight == Some(0.9)),
             "every chunk must inherit the document's importance_weight"
+        );
+        // So does the data item's content hash (Python's provenance stamp,
+        // SDK-1828 N1).
+        assert!(
+            result
+                .chunks
+                .iter()
+                .all(|c| c.base.source_content_hash.as_deref() == Some("data-hash")),
+            "every chunk must inherit the document's source_content_hash"
+        );
+    }
+
+    /// A summary carries its chunk's `source_content_hash`, as Python's
+    /// provenance stamp copies it from the chunk the summary task read
+    /// (SDK-1828 N1).
+    #[tokio::test]
+    async fn summarize_text_copies_the_chunk_content_hash() {
+        use cognee_test_utils::MockLlm;
+
+        let mut chunk = DocumentChunk::new(
+            Uuid::new_v4(),
+            "Alice works at Acme in Berlin.".to_string(),
+            6,
+            0,
+            "paragraph_end".to_string(),
+            Uuid::new_v4(),
+        );
+        chunk.base.source_content_hash = Some("data-hash".to_string());
+        let input = ExtractedChunks {
+            chunks: vec![chunk],
+            documents: vec![],
+            dataset_id: Uuid::new_v4(),
+            user_id: None,
+            tenant_id: None,
+            failures: FailureReport::default(),
+        };
+        let llm: Arc<dyn Llm> = Arc::new(MockLlm::empty().with_summary_response(
+            serde_json::json!({"summary": "Alice at Acme.", "description": "Short."}).to_string(),
+        ));
+        let result = summarize_text(&input, llm, &CognifyConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(
+            result.summaries[0].base.source_content_hash.as_deref(),
+            Some("data-hash")
         );
     }
 
@@ -11656,7 +11776,7 @@ mod tests {
         pair.extra_entity_types.push(fruit);
         let mut entities = vec![pair];
 
-        stamp_entity_provenance(&mut entities, ADD_DATA_POINTS_TASK_NAME, Some("user"), 4);
+        stamp_entity_provenance(&mut entities, ADD_DATA_POINTS_TASK_NAME, Some("user"));
 
         for entity_type in entities[0].entity_types() {
             assert_eq!(
@@ -11665,7 +11785,9 @@ mod tests {
                 "{}",
                 entity_type.name
             );
-            assert_eq!(entity_type.base.topological_rank, Some(4));
+            assert_eq!(entity_type.base.source_user.as_deref(), Some("user"));
+            // Python's extraction stamp writes no rank (SDK-1828 N7).
+            assert_eq!(entity_type.base.topological_rank, Some(0));
         }
     }
 
@@ -13348,10 +13470,8 @@ mod tests {
             out.summaries[0].base.source_task.as_deref(),
             Some(EXTRACT_GRAPH_AND_SUMMARIZE_TASK_NAME)
         );
-        assert_eq!(
-            out.entities[0].entity.base.topological_rank,
-            Some(EXTRACT_GRAPH_TASK_RANK)
-        );
+        // Python's extraction stamp writes no rank on entities (SDK-1828 N7).
+        assert_eq!(out.entities[0].entity.base.topological_rank, Some(0));
         assert_eq!(
             out.summaries[0].base.topological_rank,
             Some(SUMMARIZE_TEXT_TASK_RANK)

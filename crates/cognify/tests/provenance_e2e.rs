@@ -261,9 +261,12 @@ async fn cognify_e2e_stamps_with_expected_task_names() {
 
     // ── Step 4: per-type `topological_rank` cross-check ──────────────────
     // Literal values taken from Python's deduplicated `task_sequence`
-    // (`run_tasks_base.py:181-190`) over the default task list
-    // (`cognify.py:350-375`): classify=1, chunks=2, the fused
-    // `extract_graph_and_summarize`=3, add_data_points=4. Deliberately NOT
+    // (`run_tasks_base.py:181-190`) over the default task list, early chunk
+    // indexing on (`get_default_tasks`, `cognify.py:1018-1046`): classify=1,
+    // chunks=2, find_indexed_chunks=3, the fused
+    // `extract_graph_and_summarize`=4, add_data_points=5. Entities and their
+    // types get no rank: Python's extraction stamp writes none and the
+    // runner's never reaches them (SDK-1828 N7). Deliberately NOT
     // the `*_TASK_RANK` constants and NOT derived from `source_task` — an
     // expectation read out of the same code under test cannot fail.
     // Authoritative offline coverage: `topological_rank_parity.rs`.
@@ -277,20 +280,20 @@ async fn cognify_e2e_stamps_with_expected_task_names() {
     for pair in &result.entities {
         assert_eq!(
             pair.entity.base.topological_rank,
-            Some(3),
-            "Entity comes from Python's fused extract_graph_and_summarize stage"
+            Some(0),
+            "Entity keeps the unranked sentinel, as Python's"
         );
         assert_eq!(
             pair.entity_type.as_ref().unwrap().base.topological_rank,
-            Some(3),
-            "EntityType comes from the same fused Python stage"
+            Some(0),
+            "EntityType keeps the unranked sentinel, as Python's"
         );
     }
     for s in &result.summaries {
         assert_eq!(
             s.base.topological_rank,
-            Some(3),
-            "TextSummary shares Python's fused stage 3 with graph extraction"
+            Some(4),
+            "TextSummary is stamped by Python's fused stage, slot 4 after find_indexed_chunks"
         );
     }
     for doc in &result.documents_for_dlt {

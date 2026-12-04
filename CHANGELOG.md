@@ -3175,6 +3175,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a list left empty becomes `null`. This applies to the HTML render and to
   the JSON payloads built from `preprocess`. Stored graphs are unchanged.
 
+- **Cognify provenance matches Python's: the content hash, and no rank on
+  extracted entities (SDK-1828, behaviour change).**
+  - The document node carries its data item's content hash as
+    `source_content_hash`, and its chunks and summaries copy it, as Python's
+    provenance stamp does (`run_tasks_base._extract_content_hash`). Entities
+    and entity types carry none, as in Python. Vector payloads are unchanged
+    (they keep Python's `IndexSchema` default, `null`).
+  - The Entities, EntityTypes and Timestamps that graph extraction builds no
+    longer get a `topological_rank` (it stays `0`); the visualization falls
+    back to their stage order, as it does for Python's, whose extraction stamp
+    writes no rank. `make_extract_graph_task_with_rank` and
+    `make_cognify_documents_task_with_ranks` still rank what else their stage
+    emits (summaries, custom-schema nodes). The Postgres graph adapter leaves
+    `topological_rank` out of an entity's "same node" comparison, so an
+    entity stored before this (rank 3) keeps its first description.
+  - With early chunk indexing on (the default), the default pipeline ranks
+    summaries and custom-schema nodes 4 and what `add_data_points` stamps 5,
+    as Python, whose task list then has `find_indexed_chunks` as slot 3; with
+    it off they stay 3 and 4. New: `tasks::cognify_documents_task_ranks`,
+    `FIND_INDEXED_CHUNKS_TASK_RANK`, `EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK`
+    and `EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK`. The `*_TASK_RANK`
+    constants keep the early-indexing-off values the standalone factories use.
+  - `cognee::api::remember_code_with_user_email` runs `remember_code` with the
+    owner's email, so its runs' provenance label is Python's
+    `user.email or str(user.id)`; `remember_code` keeps the owner's id. The
+    code nodes carry no `source_user` either way, as Python's.
+
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's

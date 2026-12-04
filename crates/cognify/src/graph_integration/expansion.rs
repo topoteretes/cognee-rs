@@ -326,9 +326,11 @@ fn resolve_endpoint(
 /// two unrelated callers with different correct answers:
 ///
 /// - the graph-expansion path below, reached from the extract-graph task,
-///   which passes that task's rank (the standalone `extract_graph_from_data`
-///   persists entities before any task body could stamp them, so the rank has
-///   to be right here);
+///   which passes its caller's `task_rank` (the standalone
+///   `extract_graph_from_data` persists entities before any task body could
+///   stamp them, so a rank has to be set here if at all). The cognify
+///   pipeline passes `None`: Python's extraction stamp writes no rank on
+///   Entities / EntityTypes (SDK-1828 N7);
 /// - the persistence layer (`crate::persist`), which pre-stamps
 ///   freshly-counted `EdgeType` DataPoints and passes `None` — Python's
 ///   `index_graph_edges.py:50` builds those `EdgeType` objects without ever
@@ -399,10 +401,10 @@ pub(crate) fn pre_stamp_extraction(
 ///   "individuals". A [`NoOpOntologyResolver`] leaves everything unvalidated.
 /// * `task_rank` - 1-based position of the calling task in its pipeline,
 ///   written to `topological_rank` on every created Entity / EntityType (see
-///   [`pre_stamp_extraction`]). Pass
-///   `Some(`[`crate::tasks::EXTRACT_GRAPH_TASK_RANK`]`)` for the default
-///   cognify pipeline, the task's real position for a custom pipeline, or
-///   `None` to leave the rank unstamped.
+///   [`pre_stamp_extraction`]), or `None` to leave it at the `0` sentinel.
+///   The cognify pipeline passes `None`, as Python's extraction stamp writes
+///   no rank on these nodes (SDK-1828 N7); a caller that wants a rank passes
+///   its own.
 ///
 /// # Returns
 /// Tuple of (graph_nodes, graph_edges, claimed_existing_edges, producers) for
