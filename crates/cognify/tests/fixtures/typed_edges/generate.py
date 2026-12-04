@@ -9,9 +9,17 @@ The schema is what Python's own `graph_model_to_graph_schema` writes for the
 Python cognify runs: `resolve_graph_model` rebuilds the model,
 `datapoint_model_to_basemodel` builds the prompt model (whose JSON schema is
 recorded as `prompt_schema`), `content_graph_to_data_point` resolves the edge
-rows, and `get_graph_from_model` gives the stored nodes and edges. The
-`refusals` replay `resolve_graph_model` on bad schemas and record whether it
-raised a 400 (`CogneeValidationError`) and its message.
+rows, and `get_graph_from_model` gives the stored nodes and edges.
+
+The `refusals` replay bad schemas through `resolve_graph_model` and then the
+prompt model, recording the error, its status code, its message and the
+`stage` that raised it. Only a `resolve_graph_model` refusal is a 400 in
+Python's API: `/cognify` and `/remember` call it before the run starts. The
+prompt model is built later, inside the pipeline's graph extraction, so a
+`prompt model` refusal (an edge endpoint or a FromIdentity target without
+exactly one identity field) surfaces as an HTTP 500 from a blocking run and as
+an errored background run, although the error itself carries a 400. Rust
+refuses those up front with a 400, deliberately.
 
 Run with a Python that has cognee (origin/dev 1a4862999 or later) importable:
 
@@ -141,17 +149,27 @@ def refusals(schema):
                 identity_fields=["name", "id"]
             )
         ),
+        # Role is only a FromIdentity target (Person.role), never an edge endpoint.
+        "reference target without one identity field": edited(
+            lambda s: s["$defs"]["Role"]["properties"]["metadata"]["default"].update(
+                identity_fields=["name", "id"]
+            )
+        ),
     }
     out = {}
     for name, case in cases.items():
+        stage = "resolve_graph_model"
         try:
             model = resolve_graph_model(case)
-            # The prompt model is where an endpoint's identity is checked.
+            # The prompt model is where an endpoint's or a FromIdentity
+            # target's identity is checked, inside the pipeline.
+            stage = "prompt model"
             datapoint_model_to_basemodel(model)
             out[name] = {"schema": case, "error": None}
         except Exception as error:  # noqa: BLE001 - the error is the record
             out[name] = {
                 "schema": case,
+                "stage": stage,
                 "error": type(error).__name__,
                 "status_code": getattr(error, "status_code", None),
                 "message": getattr(error, "message", str(error)),

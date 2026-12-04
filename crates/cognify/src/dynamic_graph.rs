@@ -1347,6 +1347,25 @@ fn single_identity_field(
     }
 }
 
+/// The JSON type Pydantic gives a `Literal` of these choices: it names one only
+/// when every choice has the same type, telling a bool from an integer and an
+/// integer from a float (`Literal[1.5, 2]` gets none).
+fn literal_json_type(choices: &[Value]) -> Option<&'static str> {
+    let kind = |value: &Value| match value {
+        Value::String(_) => Some("string"),
+        Value::Bool(_) => Some("boolean"),
+        Value::Number(number) if number.is_f64() => Some("number"),
+        Value::Number(_) => Some("integer"),
+        Value::Null => Some("null"),
+        Value::Array(_) | Value::Object(_) => None,
+    };
+    let first = kind(choices.first()?)?;
+    choices
+        .iter()
+        .all(|choice| kind(choice) == Some(first))
+        .then_some(first)
+}
+
 /// Check every typed edge field the way Python's `_edge_row_model_for` does
 /// and give the LLM Python's row model for it: `<FieldPascal>Edge` with the
 /// `source` and `target` identity strings (described as Python describes
@@ -1402,9 +1421,8 @@ fn resolve_typed_edges(
                 EdgeNaming::Choices(choices) => {
                     let mut rule =
                         Map::from_iter([("enum".to_string(), Value::Array(choices.clone()))]);
-                    // Pydantic types a `Literal` of strings as a string.
-                    if choices.iter().all(Value::is_string) {
-                        rule.insert("type".to_string(), Value::from("string"));
+                    if let Some(json_type) = literal_json_type(choices) {
+                        rule.insert("type".to_string(), Value::from(json_type));
                     }
                     Some(Value::Object(rule))
                 }
@@ -6744,8 +6762,20 @@ mod typed_edge_tests {
         let fixture = fixture();
         let refusals = fixture["refusals"].as_object().unwrap();
         assert!(!refusals.is_empty());
+        let mut prompt_model_refusals = Vec::new();
         for (case, refusal) in refusals {
-            assert_eq!(refusal["status_code"], json!(400), "{case}");
+            match refusal["stage"].as_str() {
+                // Python's API refuses these before the run with a 400.
+                Some("resolve_graph_model") => {
+                    assert_eq!(refusal["status_code"], json!(400), "{case}");
+                }
+                // Python builds the prompt model inside the pipeline, so these
+                // fail the run (HTTP 500 when blocking). Rust refuses them at
+                // compile time, before the run, on purpose: same message, but
+                // its 400 is Rust's own, not Python's.
+                Some("prompt model") => prompt_model_refusals.push(case.as_str()),
+                other => panic!("{case}: unknown stage {other:?}"),
+            }
             let error = DynamicGraphSchema::compile(&refusal["schema"]).expect_err(case);
             match error {
                 // Rust's own wording for the title.
@@ -6755,6 +6785,14 @@ mod typed_edge_tests {
                 other => assert_eq!(other.to_string(), refusal["message"], "{case}"),
             }
         }
+        prompt_model_refusals.sort_unstable();
+        assert_eq!(
+            prompt_model_refusals,
+            [
+                "endpoint without one identity field",
+                "reference target without one identity field"
+            ]
+        );
     }
 
     fn graph_with(rows_field: Value, row_def: Option<Value>, extra: Value) -> Value {
@@ -6878,6 +6916,45 @@ mod typed_edge_tests {
             compiled.llm_schema()["$defs"]["TiesEdge"]["required"],
             json!(["source", "target"])
         );
+    }
+
+    #[test]
+    fn a_literal_rule_is_typed_like_pydantic_types_it() {
+        // Each `(choices, rule)` is the `relationship_type` of Python's prompt
+        // row (pydantic 2.14, cognee origin/dev 1a4862999) for an
+        // `Edge[P, P, Literal[...]]` with these choices, field `title` aside.
+        let cases = [
+            (
+                json!(["a", "b"]),
+                json!({"enum": ["a", "b"], "type": "string"}),
+            ),
+            (json!([1, 2]), json!({"enum": [1, 2], "type": "integer"})),
+            (
+                json!([true, false]),
+                json!({"enum": [true, false], "type": "boolean"}),
+            ),
+            (
+                json!([1.5, 2.5]),
+                json!({"enum": [1.5, 2.5], "type": "number"}),
+            ),
+            // Mixed choices get no type: an int is not a float, nor a bool an int.
+            (json!([1.5, 2]), json!({"enum": [1.5, 2]})),
+            (json!([1, "a"]), json!({"enum": [1, "a"]})),
+            (json!([1, true]), json!({"enum": [1, true]})),
+        ];
+        for (choices, expected) in cases {
+            let schema = graph_with(
+                ties_field(),
+                Some(row(Some(json!({"enum": choices})))),
+                json!({}),
+            );
+            let compiled = DynamicGraphSchema::compile(&schema).unwrap();
+            assert_eq!(
+                compiled.llm_schema()["$defs"]["TiesEdge"]["properties"]["relationship_type"],
+                expected,
+                "{choices}"
+            );
+        }
     }
 
     #[test]

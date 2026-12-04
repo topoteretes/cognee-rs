@@ -830,8 +830,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   class's identity id, skipping an unresolved row with a warning. A `Literal`
   name is kept, a free one goes through `generate_edge_name`, and none names
   the edge after the field. `"x-cognee-from-identity": "<Class>"` on the flat
-  string property is accepted next to `true` on a `$ref`. Tests replay a
-  fixture Python generated (`crates/cognify/tests/fixtures/typed_edges`). See
+  string property is accepted next to `true` on a `$ref`. An `enum` rule
+  reaches the LLM typed as Pydantic types the `Literal` (`string`, `integer`,
+  `boolean`, `number`, or no type for mixed choices). An endpoint or
+  FromIdentity target without exactly one `identity_fields` entry is refused
+  at compile time with Python's message, a deliberate difference: Python
+  refuses it only when the pipeline builds the prompt model. Tests replay a
+  fixture Python generated (`crates/cognify/tests/fixtures/typed_edges`),
+  which records the stage that refused each bad schema. See
   `docs/guides/custom-graph-schema.md`.
 
 - **Ontology guide, rdflib differences and wiring tests (SDK-1064 O7).**

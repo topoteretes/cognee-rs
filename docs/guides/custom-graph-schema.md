@@ -424,6 +424,31 @@ endpoint class declares exactly one `identity_fields` entry
 would not validate (not an object, a non-string `source`/`target`, a missing
 or unlisted `relationship_type` under a rule) fails the chunk's extraction.
 
+The `enum` of a `relationship_type` reaches the LLM typed as Pydantic types the
+`Literal`: `"type": "string"`, `"integer"`, `"boolean"` or `"number"` when every
+choice has that JSON type, and no `type` for mixed choices (`[1.5, 2]`,
+`[1, "a"]`, `[1, true]`).
+
+### Known differences from Python
+
+- **An endpoint or FromIdentity target without exactly one `identity_fields`
+  entry is refused up front, on purpose.** Python's `resolve_graph_model`
+  accepts such a schema; the check lives in the prompt model
+  (`_single_identity_field`, reached from `_edge_row_model_for` and
+  `_llm_identity_field_for`), which Python builds inside the pipeline's graph
+  extraction. So Python's `/cognify` or `/remember` starts the run and it
+  fails there: an HTTP 500 for a blocking run, an errored run in the
+  background. Rust checks it when the schema is compiled, so the request is
+  refused with a 400 carrying Python's `InvalidReferenceTypeError` message
+  before anything runs. The other schema refusals (title, `$defs`, root,
+  `x-cognee-edge` shape, unknown class) are Python's own 400s from
+  `resolve_graph_model`; the fixture's `refusals` record which stage refused
+  each case.
+- **An empty typed-edge field or plain relationship list is not stored as a
+  node property.** Python keeps an empty list (`ties: []`, `people: []`) among
+  the node's plain fields, so its node carries a `[]` property for it; Rust,
+  as for every relationship field, stores neither.
+
 ### Spec DSL
 
 A custom graph model can also be written in the hand-writable spec DSL that
