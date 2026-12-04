@@ -49,6 +49,10 @@ impl Entity {
     /// Index fields to embed for vector search.
     pub const INDEX_FIELDS: &'static [&'static str] = &["name"];
 
+    /// Fields the id derives from: Python's `Entity.metadata`
+    /// `identity_fields` (`Entity.py`), stored with the node.
+    pub const IDENTITY_FIELDS: &'static [&'static str] = &["name"];
+
     /// Deterministic, class-namespaced id for an Entity identity value.
     ///
     /// Mirrors Python's `Entity.id_for(value)` (`identity_fields=["name"]`):
@@ -78,6 +82,10 @@ impl Entity {
         metadata.insert(
             "index_fields".to_string(),
             serde_json::json!(Self::INDEX_FIELDS),
+        );
+        metadata.insert(
+            "identity_fields".to_string(),
+            serde_json::json!(Self::IDENTITY_FIELDS),
         );
 
         // Deterministic, class-namespaced id derived from the identity value

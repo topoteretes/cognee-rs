@@ -68,9 +68,10 @@ from the docs is correct). The four memory-API CLI verbs (`remember` / `recall` 
   post-extraction canonicalization, and entity-description consolidation (guides/POCs). Not ported.
 - **Hybrid external-metadata producer/backfill** — the query-time consumer is ported: normal and
   DLT passage hits remove raw metadata by default and can expose only caller-allowlisted keys.
-  SDK-1057 still owns copying document metadata into vector payloads (including `DltRow_text`,
-  whose payload shape is otherwise Python's). Existing datasets require re-cognification after
-  that producer lands; SDK-1045 provides no migration or backfill.
+  Document chunks now carry their document's metadata (`DocumentChunk.external_metadata`, as
+  Python's do), and so does their `DocumentChunk_text` payload (SDK-1828). SDK-1057 still owns
+  the `DltRow_text` payload, whose shape is otherwise Python's. Datasets cognified before then
+  require re-cognification; SDK-1045 provides no migration or backfill.
 - **DLT source ingestion and some DLT graph detail** — cognify produces Python's `DltRow` nodes
   (`DltRow_text`), `SchemaTable` / `SchemaRelationship` nodes (`*_name`, `*_description`) and
   `DltColumn` cell-value nodes (`DltColumn_properties`) from documents whose `external_metadata`

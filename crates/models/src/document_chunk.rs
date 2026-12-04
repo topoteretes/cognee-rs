@@ -45,6 +45,27 @@ pub struct DocumentChunk {
     /// (DLT rows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunker_id: Option<String>,
+    /// Hex SHA-256 of `text` (Python's `DocumentChunk.content_hash`, from
+    /// `chunk_id.chunk_content_hash`). Set by the paragraph chunker, as only
+    /// Python's `TextChunker` sets it; `None` on every other chunk. The chunk
+    /// id is not derived from it here (Python's is, see `chunk_id.py`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    /// Token budget the chunk was cut against (Python's
+    /// `DocumentChunk.max_chunk_tokens`). Set by the paragraph chunker, as
+    /// only Python's `TextChunker` sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunk_tokens: Option<usize>,
+    /// Display name of the source document: its name, else the basename of
+    /// its location (Python's `DocumentChunk.document_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_name: Option<String>,
+    /// The source document's `external_metadata` as compact JSON text, `None`
+    /// when the document carries no non-empty object (Python's
+    /// `DocumentChunk.external_metadata`, see
+    /// [`crate::normalize_external_metadata`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_metadata: Option<String>,
 }
 
 impl DocumentChunk {
@@ -78,6 +99,10 @@ impl DocumentChunk {
             is_part_of: Some(document_id),
             contains: vec![],
             chunker_id: None,
+            content_hash: None,
+            max_chunk_tokens: None,
+            document_name: None,
+            external_metadata: None,
         }
     }
 
@@ -112,6 +137,26 @@ impl DocumentChunk {
     /// Whether this chunk is a DLT row (its type name is [`DLT_ROW_TYPE`]).
     pub fn is_dlt_row(&self) -> bool {
         self.base.data_type == DLT_ROW_TYPE
+    }
+
+    /// Copy `document`'s display name and normalized `external_metadata`
+    /// onto each of its `chunks`.
+    ///
+    /// Python passes `document_name = document.name or
+    /// basename(raw_data_location)` to every chunk it builds (each chunker and
+    /// `DltSourceDocument.read`), and the `DocumentChunk` validator
+    /// `_inherit_document_external_metadata` copies the document's metadata,
+    /// normalized, onto each (`DocumentChunk.py:88-100`), so no construction
+    /// site can forget it. Rust's chunkers do not see the document, so every
+    /// producer calls this once it has the chunks.
+    pub fn inherit_document_refs(chunks: &mut [Self], document: &crate::Document) {
+        let document_name = document.display_name();
+        let external_metadata =
+            crate::normalize_external_metadata(document.external_metadata.as_deref());
+        for chunk in chunks {
+            chunk.document_name = Some(document_name.to_string());
+            chunk.external_metadata = external_metadata.clone();
+        }
     }
 }
 

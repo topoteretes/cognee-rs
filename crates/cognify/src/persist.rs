@@ -267,10 +267,13 @@ struct EntityVersion {
 }
 
 impl EntityVersion {
-    fn of(entity: &cognee_models::Entity) -> Self {
+    /// `owns_relations`: whether the entity owns a new relationship edge in
+    /// the write, which leaves `relations` off its stored node
+    /// ([`StoredNode::stored_node_owning`]).
+    fn of(entity: &cognee_models::Entity, owns_relations: bool) -> Self {
         let graph = fingerprint(
             &entity
-                .stored_node()
+                .stored_node_owning(owns_relations)
                 .and_then(|node| serde_json::to_vec(&node))
                 .unwrap_or_default(),
         );
@@ -501,7 +504,12 @@ struct EntityPlan {
 }
 
 impl EntityPlan {
-    fn new(entities: &[GraphNodePair], versions: Option<&Versions>, tracker: &Tracker<'_>) -> Self {
+    fn new(
+        entities: &[GraphNodePair],
+        versions: Option<&Versions>,
+        tracker: &Tracker<'_>,
+        relation_sources: &HashSet<Uuid>,
+    ) -> Self {
         let mut plan = Self {
             graph: Vec::new(),
             new_vectors: Vec::new(),
@@ -523,7 +531,7 @@ impl EntityPlan {
                 plan.versions.push(None);
                 continue;
             };
-            let now = EntityVersion::of(&pair.entity);
+            let now = EntityVersion::of(&pair.entity, relation_sources.contains(&id));
             let earlier = versions.entities.get(&id);
             if new_node || earlier.is_none_or(|v| v.graph != now.graph) {
                 plan.graph.push(position);
@@ -562,7 +570,15 @@ pub(crate) async fn persist_group(
         indexed_fields: run_indexed_fields,
     } = state;
     let mut tracker = Tracker::new(run_written);
-    let plan = EntityPlan::new(group.entities, versions.as_ref(), &tracker);
+    // The entities (and ontology classes) that own a new relationship edge in
+    // this group: their stored nodes carry no `relations`, as Python's.
+    let relation_sources = crate::stored_node::relation_sources(group.edges);
+    let plan = EntityPlan::new(
+        group.entities,
+        versions.as_ref(),
+        &tracker,
+        &relation_sources,
+    );
 
     // ── Prepare: pure computation over the group, no I/O ────────────────────
     // Discovering the structural edges (`get_graph_from_model`) is what lets
@@ -719,7 +735,12 @@ pub(crate) async fn persist_group(
                     .into_iter()
                     .flatten()
                     .map(|data_id| {
-                        crate::tasks::entity_ledger_row(context.ledger, entity, *data_id)
+                        crate::tasks::entity_ledger_row(
+                            context.ledger,
+                            entity,
+                            *data_id,
+                            relation_sources.contains(&entity.base.id),
+                        )
                     })
                     .filter(|row| !group_entity_rows.contains(&row.id))
             })
@@ -750,7 +771,14 @@ pub(crate) async fn persist_group(
         .iter()
         .map(|position| &group.entities[*position].entity)
         .collect();
-    write_typed_nodes_as_given(graph_db, &mut tracker, &entity_refs, |e| e.base.id).await?;
+    write_typed_nodes_owning(
+        graph_db,
+        &mut tracker,
+        &entity_refs,
+        |e| e.base.id,
+        &relation_sources,
+    )
+    .await?;
     if let Some(versions) = versions.as_mut() {
         for position in &plan.graph {
             if let Some(version) = plan.versions[*position] {
@@ -792,8 +820,14 @@ pub(crate) async fn persist_group(
     // One write per type id: many entities share a type.
     let entity_types = unique_entity_types(group.entities);
     if !group.entities.is_empty() {
-        let written =
-            write_typed_nodes(graph_db, &mut tracker, &entity_types, |t| t.base.id).await?;
+        let written = write_fresh_typed_nodes_owning(
+            graph_db,
+            &mut tracker,
+            &entity_types,
+            |t| t.base.id,
+            &relation_sources,
+        )
+        .await?;
         info!("Stored {written} entity types as graph nodes");
     }
     // Documents. Python reaches them by recursively walking each chunk's
@@ -1049,6 +1083,7 @@ pub(crate) async fn persist_extraction(
         ledger,
         &graph.entities,
         &type_owners,
+        &crate::stored_node::relation_sources(&graph.edges),
     ));
     let (node_rows, edge_rows) = write_ledger(db, &mut tracker, nodes, edges).await?;
     if node_rows + edge_rows > 0 {
@@ -1057,9 +1092,17 @@ pub(crate) async fn persist_extraction(
              {edge_rows} semantic edges before writing them"
         );
     }
+    let relation_sources = crate::stored_node::relation_sources(&graph.edges);
     let entity_refs: Vec<&cognee_models::Entity> =
         graph.entities.iter().map(|pair| &pair.entity).collect();
-    write_typed_nodes(graph_db, &mut tracker, &entity_refs, |e| e.base.id).await?;
+    write_fresh_typed_nodes_owning(
+        graph_db,
+        &mut tracker,
+        &entity_refs,
+        |e| e.base.id,
+        &relation_sources,
+    )
+    .await?;
     let timestamp_refs: Vec<&cognee_models::Timestamp> = graph
         .timestamps
         .iter()
@@ -1070,7 +1113,14 @@ pub(crate) async fn persist_extraction(
         info!("Upserted {written} Timestamp nodes");
     }
     let entity_types = unique_entity_types(&graph.entities);
-    let written = write_typed_nodes(graph_db, &mut tracker, &entity_types, |t| t.base.id).await?;
+    let written = write_fresh_typed_nodes_owning(
+        graph_db,
+        &mut tracker,
+        &entity_types,
+        |t| t.base.id,
+        &relation_sources,
+    )
+    .await?;
     if written > 0 {
         info!("Stored {written} entity types as graph nodes");
     }
@@ -1221,30 +1271,46 @@ async fn write_typed_nodes<T: StoredNode + Sync>(
     nodes: &[&T],
     id: impl Fn(&T) -> Uuid,
 ) -> Result<usize, CognifyError> {
+    write_fresh_typed_nodes_owning(graph_db, tracker, nodes, id, &HashSet::new()).await
+}
+
+/// [`write_typed_nodes`] for nodes of which those in `relation_sources` own a
+/// new relationship edge in the write ([`StoredNode::stored_node_owning`]).
+async fn write_fresh_typed_nodes_owning<T: StoredNode + Sync>(
+    graph_db: &dyn GraphDBTrait,
+    tracker: &mut Tracker<'_>,
+    nodes: &[&T],
+    id: impl Fn(&T) -> Uuid,
+    relation_sources: &HashSet<Uuid>,
+) -> Result<usize, CognifyError> {
     let fresh: Vec<&T> = nodes
         .iter()
         .copied()
         .filter(|node| tracker.new_node(&id(node).to_string()))
         .collect();
-    write_typed_nodes_as_given(graph_db, tracker, &fresh, id).await
+    write_typed_nodes_owning(graph_db, tracker, &fresh, id, relation_sources).await
 }
 
 /// Write `nodes`, whether or not an earlier group wrote them; return how many.
 ///
 /// Each is stored in its [`StoredNode`] form: without the relation fields
 /// Python stores only as edges and the Rust-only fields nothing reads back.
-async fn write_typed_nodes_as_given<T: StoredNode + Sync>(
+///
+/// Those in `relation_sources` own a new relationship edge in the write and
+/// are stored without `relations` ([`StoredNode::stored_node_owning`]).
+async fn write_typed_nodes_owning<T: StoredNode + Sync>(
     graph_db: &dyn GraphDBTrait,
     tracker: &mut Tracker<'_>,
     nodes: &[&T],
     id: impl Fn(&T) -> Uuid,
+    relation_sources: &HashSet<Uuid>,
 ) -> Result<usize, CognifyError> {
     if nodes.is_empty() {
         return Ok(0);
     }
     let values = nodes
         .iter()
-        .map(|node| node.stored_node())
+        .map(|node| node.stored_node_owning(relation_sources.contains(&id(node))))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
             CognifyError::from(cognee_graph::GraphDBError::QueryError(format!(
@@ -2215,7 +2281,50 @@ pub(crate) mod tests {
         let split = Stores::new().await;
         let split_outputs = split.persist(&data, &groups, config).await;
 
-        let (one_sets, split_sets) = (one.snapshot().await, split.snapshot().await);
+        // Whether an entity (or class) carries `relations` depends on the
+        // write: Python strips it from one that owns a new relationship edge
+        // in its batch (`StoredNode::stored_node_owning`), so a document that
+        // only mentions an entity stores it with `relations: []` where the
+        // whole run in one batch does not. Everything else must match.
+        fn without_relations(
+            sets: BTreeMap<String, BTreeSet<String>>,
+        ) -> BTreeMap<String, BTreeSet<String>> {
+            fn strip(value: &mut Value) {
+                if let Value::Object(map) = value {
+                    if matches!(
+                        map.get("type").and_then(Value::as_str),
+                        Some("Entity" | "EntityType")
+                    ) {
+                        // Rebuilt rather than removed in place, which would
+                        // reorder the canonical (sorted) keys.
+                        *map = std::mem::take(map)
+                            .into_iter()
+                            .filter(|(key, _)| key != "relations")
+                            .collect();
+                    }
+                    map.values_mut().for_each(strip);
+                }
+            }
+            sets.into_iter()
+                .map(|(section, rows)| {
+                    let rows = rows
+                        .into_iter()
+                        .map(|row| match serde_json::from_str::<Value>(&row) {
+                            Ok(mut value) => {
+                                strip(&mut value);
+                                value.to_string()
+                            }
+                            Err(_) => row,
+                        })
+                        .collect();
+                    (section, rows)
+                })
+                .collect()
+        }
+        let (one_sets, split_sets) = (
+            without_relations(one.snapshot().await),
+            without_relations(split.snapshot().await),
+        );
         assert!(one_sets.contains_key("graph_nodes") && one_sets.contains_key("nodes"));
         assert_eq!(
             one_sets.keys().collect::<Vec<_>>(),
@@ -2280,6 +2389,79 @@ pub(crate) mod tests {
         };
         assert_eq!(edge_type_ids(&split_outputs), edge_type_ids(&one_outputs));
         assert_eq!(split_outputs.edge_types.len(), one_outputs.edge_types.len());
+    }
+
+    /// An entity (or ontology class) that owns a new relationship edge in the
+    /// write is stored without `relations`, in the graph and in its ledger
+    /// rows, as Python strips the field once `attach_new_edges_to_data_points`
+    /// filled it; every other entity keeps `relations: []` (SDK-1828).
+    #[tokio::test]
+    async fn a_node_that_owns_a_new_relationship_is_stored_without_relations() {
+        let config = CognifyConfig::default();
+        let data = run_data(&config).await;
+        let group = PersistGroup {
+            chunks: &data.chunks,
+            documents: &data.documents,
+            summaries: &data.summaries,
+            entities: &data.entities,
+            timestamps: &data.timestamps,
+            edges: &data.edges,
+            claimed_existing_edges: &data.claimed_existing_edges,
+            producers: &data.producers,
+            dynamic_graphs: &data.dynamic_graphs,
+            web_pages: &data.handoff.web_pages,
+            dlt: None,
+        };
+        let stores = Stores::new().await;
+        stores.persist(&data, &[group], &config).await;
+        let sources: HashSet<String> = data
+            .edges
+            .iter()
+            .map(|edge| edge.source_entity_id.to_string())
+            .collect();
+
+        let (nodes, _) = stores.graph.get_graph_data().await.unwrap();
+        let (mut owning, mut not_owning) = (0, 0);
+        for (id, node) in &nodes {
+            if !matches!(
+                node.get("type").and_then(Value::as_str),
+                Some("Entity" | "EntityType")
+            ) {
+                continue;
+            }
+            if sources.contains(id) {
+                owning += 1;
+                assert!(node.get("relations").is_none(), "{id}: {node:?}");
+            } else {
+                not_owning += 1;
+                assert_eq!(node.get("relations"), Some(&json!([])), "{id}: {node:?}");
+            }
+        }
+        assert!(owning > 0 && not_owning > 0, "{owning} / {not_owning}");
+
+        let rows = JsonValue::find_by_statement(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT slug, attributes FROM nodes WHERE type IN ('Entity', 'EntityType')",
+        ))
+        .all(&stores.db)
+        .await
+        .unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            // The ledger stores the slug as bare hex.
+            let slug = Uuid::parse_str(row["slug"].as_str().unwrap())
+                .unwrap()
+                .to_string();
+            let attributes: Value = match &row["attributes"] {
+                Value::String(text) => serde_json::from_str(text).unwrap(),
+                other => other.clone(),
+            };
+            assert_eq!(
+                attributes.get("relations").is_none(),
+                sources.contains(&slug),
+                "ledger row of {slug}: {attributes}"
+            );
+        }
     }
 
     /// The first (or only) group of a run is written through as borrowed:

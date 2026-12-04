@@ -3219,6 +3219,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out of its "same node" comparison, so such an entity keeps its first
   description.
 
+- **Cognify stores Python's chunk and entity fields (SDK-1828).**
+  - Document chunks carry `document_name` (the document's name, else the
+    basename of its location) and `external_metadata` (the document's
+    metadata as Python's one-line JSON, `None` unless it is a non-empty
+    object), as Python's chunks do; chunks cut by the paragraph chunker (the
+    default, Python's `TextChunker`) also carry `content_hash` (hex SHA-256 of
+    the text) and `max_chunk_tokens`. Cognify and the standalone
+    `ExtractTextChunksPipeline` both stamp them. New public helpers:
+    `cognee_models::normalize_external_metadata`,
+    `DocumentChunk::inherit_document_refs`, `Document::display_name` and
+    `cognee_chunking::chunk_content_hash`. A document's `external_metadata`
+    text now escapes DEL as `\u007f`, as Python's `json.dumps` does. The
+    `DocumentChunk_text` vector
+    payload now carries the chunk's `external_metadata` instead of `null`.
+    Chunk ids are unchanged (still positional; Python derives them from the
+    content hash).
+  - `Entity` and `EntityType` carry Python's `metadata.identity_fields`
+    (`["name"]`), and their stored graph nodes and ledger rows carry
+    `relations: []` (the relations themselves stay edges), except one that
+    owns a new relationship edge in the write (an ontology edge, for a
+    class), which carries no `relations`, as Python strips the field once
+    `attach_new_edges_to_data_points` filled it. Like Python's, that depends
+    on the batch: a document that only mentions the entity stores `[]`. The Postgres graph
+    adapter leaves `metadata.identity_fields` out of its "same node"
+    comparison, so an entity stored before this keeps its first description.
+
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's

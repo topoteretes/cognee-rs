@@ -29,9 +29,13 @@
 //! A graph written before this keeps those properties; every reader tolerates
 //! both shapes.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
+use crate::graph_integration::GraphEdgePair;
 use crate::summarization::TextSummary;
 use cognee_models::{Document, DocumentChunk, Entity, EntityType, Timestamp};
 
@@ -44,6 +48,10 @@ pub(crate) trait StoredNode: Serialize {
     const DROPPED: &'static [&'static str] = &[];
     /// Keys left out of the stored node's `metadata` map.
     const DROPPED_METADATA: &'static [&'static str] = &[];
+    /// List fields Python's model declares and Rust's does not, stored as `[]`
+    /// when absent: Python stores such a field on the node while it names no
+    /// node, and Rust writes what it would hold only as edges.
+    const EMPTY_LISTS: &'static [&'static str] = &[];
 
     /// The node's properties as the graph and the ledger store them.
     fn stored_node(&self) -> serde_json::Result<Value> {
@@ -62,15 +70,48 @@ pub(crate) trait StoredNode: Serialize {
             for key in Self::DROPPED {
                 map.remove(*key);
             }
+            for key in Self::EMPTY_LISTS {
+                map.entry(*key).or_insert_with(|| Value::Array(Vec::new()));
+            }
             if let Some(Value::Object(metadata)) = map.get_mut("metadata") {
                 for key in Self::DROPPED_METADATA {
                     metadata.remove(*key);
                 }
+                // `DataPoint.metadata` is a `HashMap`, whose order differs
+                // between two copies of one node; sorted, a node serialises
+                // to the same bytes every time (the persist step fingerprints
+                // them).
+                metadata.sort_keys();
             }
         }
         Ok(value)
     }
+
+    /// [`Self::stored_node`] in a write where this node does (`true`) or does
+    /// not own a new relationship edge.
+    ///
+    /// Python appends every new relationship edge of an extraction batch,
+    /// ontology edges included, to its source's `relations`
+    /// (`attach_new_edges_to_data_points`, `expand_with_nodes_and_edges.py:346-366`;
+    /// an edge the graph already holds is not attached), and
+    /// `_graph_node_from` strips a field that names a node. So the stored
+    /// form of a node that owns one has no `relations`; every other one keeps
+    /// the `[]` [`Self::EMPTY_LISTS`] gives it. A type without a `relations`
+    /// list is stored as it is.
+    fn stored_node_owning(&self, owns_relations: bool) -> serde_json::Result<Value> {
+        let mut value = self.stored_node()?;
+        if owns_relations
+            && Self::EMPTY_LISTS.contains(&RELATIONS_KEY)
+            && let Value::Object(map) = &mut value
+        {
+            map.remove(RELATIONS_KEY);
+        }
+        Ok(value)
+    }
 }
+
+/// Python's `Entity.relations` / `EntityType.relations`.
+const RELATIONS_KEY: &str = "relations";
 
 /// Python's `DocumentChunk.is_part_of` (a Document) and `contains` (entities)
 /// are edges.
@@ -79,10 +120,16 @@ impl StoredNode for DocumentChunk {
 }
 
 /// Python's `Entity.is_a` (an EntityType) is an edge. The two metadata keys
-/// record which chunk and extractor node produced this copy.
+/// record which chunk and extractor node produced this copy. Python's
+/// `Entity.relations` holds the entity's relationship edges; Rust has only
+/// the edges, so the stored node carries `relations: []`, what Python's
+/// carries while the list names no node. An entity that owns a new
+/// relationship in the write is stored without it
+/// ([`StoredNode::stored_node_owning`]).
 impl StoredNode for Entity {
     const RELATIONS: &'static [&'static str] = &["is_a"];
     const DROPPED_METADATA: &'static [&'static str] = &["chunk_id", "original_node_id"];
+    const EMPTY_LISTS: &'static [&'static str] = &["relations"];
 }
 
 /// Python's `TextSummary.made_from` (a DocumentChunk) is an edge; it has no
@@ -98,9 +145,20 @@ impl StoredNode for Document {
     const DROPPED: &'static [&'static str] = &["document_type", "extension", "data_id"];
 }
 
-impl StoredNode for EntityType {}
+/// Python's `EntityType.relations`: `[]` on a stored node, absent on one that
+/// owns a new ontology edge in the write
+/// ([`StoredNode::stored_node_owning`]).
+impl StoredNode for EntityType {
+    const EMPTY_LISTS: &'static [&'static str] = &["relations"];
+}
 
 impl StoredNode for Timestamp {}
+
+/// The sources of `edges`, the new relationship edges of one write: the
+/// nodes stored without `relations` ([`StoredNode::stored_node_owning`]).
+pub(crate) fn relation_sources(edges: &[GraphEdgePair]) -> HashSet<Uuid> {
+    edges.iter().map(|edge| edge.source_entity_id).collect()
+}
 
 #[cfg(test)]
 #[allow(
@@ -193,7 +251,10 @@ mod tests {
         let stored = entity.stored_node().unwrap();
 
         assert!(stored.get("is_a").is_none(), "{stored}");
-        assert_eq!(stored["metadata"], json!({"index_fields": ["name"]}));
+        assert_eq!(
+            stored["metadata"],
+            json!({"identity_fields": ["name"], "index_fields": ["name"]})
+        );
         assert_eq!(stored["name"], json!("Alice"));
         assert_eq!(stored["description"], json!("An engineer."));
         let full = serde_json::to_value(&entity).unwrap();
@@ -254,11 +315,121 @@ mod tests {
     }
 
     #[test]
-    fn an_entity_type_is_stored_whole() {
+    fn an_entity_type_is_stored_whole_with_empty_relations() {
         let entity_type = EntityType::new("person", "A person.", None);
+        let stored = entity_type.stored_node().unwrap();
+        let full = serde_json::to_value(&entity_type).unwrap();
+        let mut expected = keys(&full);
+        expected.push("relations");
+        expected.sort_unstable();
+        assert_eq!(keys(&stored), expected);
+        // Python's `EntityType.relations` and `metadata.identity_fields`.
+        assert_eq!(stored["relations"], json!([]));
         assert_eq!(
-            keys(&entity_type.stored_node().unwrap()),
-            keys(&serde_json::to_value(&entity_type).unwrap())
+            stored["metadata"],
+            json!({"identity_fields": ["name"], "index_fields": ["name"]})
         );
+    }
+
+    #[test]
+    fn an_entity_is_stored_with_python_relations_and_identity_fields() {
+        let entity = Entity::new("Alice", Some(Uuid::new_v4()), "An engineer.", None);
+
+        let stored = entity.stored_node().unwrap();
+
+        // Python's `Entity.relations` names no node on a stored node: Rust
+        // writes the relations only as edges.
+        assert_eq!(stored["relations"], json!([]), "{stored}");
+        assert_eq!(stored["metadata"]["identity_fields"], json!(["name"]));
+        // The model itself has no `relations` field.
+        assert!(
+            serde_json::to_value(&entity)
+                .unwrap()
+                .get("relations")
+                .is_none()
+        );
+    }
+
+    /// Python strips `relations` from an entity (or entity type) that owns a
+    /// new relationship edge in the write, and keeps `[]` on every other one.
+    #[test]
+    fn a_node_that_owns_a_relationship_is_stored_without_relations() {
+        let alice = Entity::new("Alice", None, "An engineer.", None);
+        let acme = Entity::new("Acme", None, "A company.", None);
+        let person = EntityType::new("person", "A person.", None);
+        let edges = [
+            GraphEdgePair::new(alice.base.id, acme.base.id, "works_at"),
+            GraphEdgePair::new(person.base.id, acme.base.id, "subclass_of"),
+        ];
+        let sources = relation_sources(&edges);
+        let owning = |id: Uuid| sources.contains(&id);
+
+        let source = alice.stored_node_owning(owning(alice.base.id)).unwrap();
+        let target = acme.stored_node_owning(owning(acme.base.id)).unwrap();
+        let typed = person.stored_node_owning(owning(person.base.id)).unwrap();
+
+        assert!(source.get("relations").is_none(), "{source}");
+        assert!(typed.get("relations").is_none(), "{typed}");
+        assert_eq!(target["relations"], json!([]), "{target}");
+        // Everything else is the node's stored form.
+        let mut expected = alice.stored_node().unwrap();
+        expected.as_object_mut().unwrap().remove("relations");
+        assert_eq!(source, expected);
+        assert_eq!(target, acme.stored_node().unwrap());
+        // A type without a `relations` list is stored as it is.
+        let chunk = DocumentChunk::new(
+            Uuid::new_v4(),
+            "text".into(),
+            1,
+            0,
+            "sentence_end".into(),
+            Uuid::new_v4(),
+        );
+        assert_eq!(
+            chunk.stored_node_owning(true).unwrap(),
+            chunk.stored_node().unwrap()
+        );
+    }
+
+    #[test]
+    fn stored_metadata_has_one_key_order() {
+        let entity = Entity::new("Alice", None, "An engineer.", None);
+        let order = |value: &Value| -> Vec<String> {
+            value["metadata"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let first = order(&entity.stored_node().unwrap());
+        assert_eq!(first, ["identity_fields", "index_fields"]);
+        for _ in 0..16 {
+            let other = Entity::new("Alice", None, "An engineer.", None);
+            assert_eq!(order(&other.stored_node().unwrap()), first);
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_stored_with_its_python_fields() {
+        let mut chunk = DocumentChunk::new(
+            Uuid::new_v4(),
+            "text".into(),
+            1,
+            0,
+            "sentence_end".into(),
+            Uuid::new_v4(),
+        );
+        chunk.content_hash = Some("abc".into());
+        chunk.max_chunk_tokens = Some(512);
+        chunk.document_name = Some("notes.txt".into());
+        chunk.external_metadata = Some(r#"{"a": 1}"#.into());
+
+        let stored = chunk.stored_node().unwrap();
+
+        assert_eq!(stored["content_hash"], json!("abc"));
+        assert_eq!(stored["max_chunk_tokens"], json!(512));
+        assert_eq!(stored["document_name"], json!("notes.txt"));
+        assert_eq!(stored["external_metadata"], json!(r#"{"a": 1}"#));
     }
 }

@@ -116,7 +116,20 @@ pub fn chunk_text<C: TokenCounter>(
         ));
     }
 
+    // Python's `TextChunker` stamps each chunk with its text's hash and the
+    // budget it was cut against (`TextChunker.py:51-52`).
+    for chunk in &mut result {
+        chunk.content_hash = Some(chunk_content_hash(&chunk.text));
+        chunk.max_chunk_tokens = Some(max_chunk_size);
+    }
     result
+}
+
+/// Hex SHA-256 of a chunk's exact text, Python's `chunk_content_hash`
+/// (`cognee/modules/chunking/chunk_id.py`).
+pub fn chunk_content_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 #[cfg(test)]
@@ -128,6 +141,30 @@ pub fn chunk_text<C: TokenCounter>(
 mod tests {
     use super::*;
     use crate::token_counter::WordCounter;
+
+    #[test]
+    fn chunks_carry_pythons_content_hash_and_budget() {
+        // Python: `sha256("hello".encode("utf-8")).hexdigest()`.
+        assert_eq!(
+            chunk_content_hash("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        let chunks = chunk_text(
+            Uuid::new_v4(),
+            "First paragraph here.\n\nSecond paragraph there.",
+            4,
+            &WordCounter,
+            TokenCountMode::default(),
+        );
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert_eq!(
+                chunk.content_hash.as_deref(),
+                Some(chunk_content_hash(&chunk.text).as_str())
+            );
+            assert_eq!(chunk.max_chunk_tokens, Some(4));
+        }
+    }
 
     #[test]
     fn empty_input() {

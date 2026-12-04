@@ -391,6 +391,8 @@ mod first_description {
                 let metadata = props["metadata"].as_object_mut().unwrap();
                 metadata.remove("chunk_id");
                 metadata.remove("original_node_id");
+                // SDK-1828 N3: a new copy carries Python's identity fields.
+                metadata.insert("identity_fields".into(), json!(["name"]));
                 db.add_nodes_raw(vec![new]).await.unwrap();
 
                 assert_eq!(Value::Object(stored(&db, "e").await), old);

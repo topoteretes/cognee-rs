@@ -130,8 +130,9 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 /// they differ on every write of the same node; an `Entity` is described again
 /// by every document that mentions it, so its `description` and `relations`
 /// are left out for that type only. On any other type those two are content.
-/// Rust's `Entity` has no `relations` field; it is listed so a raw node that
-/// carries one is compared as Python compares it.
+/// Rust's `Entity` model has no `relations` field, but its stored node carries
+/// `relations: []` as Python's does (SDK-1828), and an entity stored before
+/// then has none, so it is compared as Python compares it.
 ///
 /// On an `Entity` this also leaves out what a Rust node carries, or carried,
 /// and Python's does not, so the comparison sees what Python's sees. Each is
@@ -150,6 +151,9 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 ///   Python's extraction stamp gives an entity none (`0`), and so does Rust's
 ///   since SDK-1828 N7; an entity stored before then holds `3` and would
 ///   differ from every new copy, as above;
+/// - `metadata.identity_fields`, always `["name"]`: Python's entities carry it
+///   and so do Rust's since SDK-1828 N3. An entity stored before then lacks it
+///   and would differ from every new copy, as above;
 /// - `metadata.original_name`, the extractor's spelling of an entity the
 ///   ontology resolved to a canonical individual. The ontology match is fuzzy,
 ///   so two documents can spell one individual differently;
@@ -186,7 +190,8 @@ macro_rules! comparable_node_properties {
             " -> 'metadata') = 'object' \
                             THEN jsonb_build_object('metadata', (",
             $properties,
-            " -> 'metadata') - ARRAY['chunk_id', 'original_node_id', 'original_name']) \
+            " -> 'metadata') - ARRAY['chunk_id', 'original_node_id', 'original_name', \
+                                                         'identity_fields']) \
                             ELSE '{}'::jsonb END \
                     || CASE WHEN jsonb_typeof(",
             $properties,

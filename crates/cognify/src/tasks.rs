@@ -505,6 +505,7 @@ async fn chunk_one_document(
         }
         // Propagate importance_weight (always Some after classify) — unconditional.
         chunk.base.importance_weight = document.base.importance_weight;
+        DocumentChunk::inherit_document_refs(std::slice::from_mut(&mut chunk), document);
         // Token count write-back
         if let Some(db) = db
             && let Err(e) = cognee_database::ProvenanceDb::update_data_token_count(
@@ -573,6 +574,7 @@ async fn chunk_one_document(
     for chunk in &mut chunks {
         chunk.base.importance_weight = document.base.importance_weight;
     }
+    DocumentChunk::inherit_document_refs(&mut chunks, document);
 
     // Accumulate token count and write back to the Data record.
     // Mirrors Python: update_document_token_count(document.id, document_token_count)
@@ -5295,6 +5297,9 @@ fn entity_provenance_rows(
     // `entity_document_map`).
     stamp_documents: &HashMap<Uuid, Uuid>,
     producers: &ArtifactProducers,
+    // The entities that own a new relationship edge in this write (see
+    // `StoredNode::stored_node_owning`).
+    relation_sources: &HashSet<Uuid>,
 ) -> Vec<cognee_database::GraphNode> {
     let mut rows = Vec::new();
 
@@ -5338,11 +5343,9 @@ fn entity_provenance_rows(
             data_ids.push(fallback);
         }
 
-        rows.extend(
-            data_ids
-                .into_iter()
-                .map(|data_id| entity_ledger_row(id, entity, data_id)),
-        );
+        rows.extend(data_ids.into_iter().map(|data_id| {
+            entity_ledger_row(id, entity, data_id, relation_sources.contains(&entity_id))
+        }));
     }
 
     rows
@@ -5351,10 +5354,14 @@ fn entity_provenance_rows(
 /// The ownership row of `entity` for the data item `data_id`. Its `attributes`
 /// serialize the entity as it is now: a per-document writer rewrites the rows of
 /// earlier documents through it when a later one changes the entity.
+///
+/// `owns_relations`: whether the entity owns a new relationship edge in the
+/// write, as its graph node is stored ([`StoredNode::stored_node_owning`]).
 pub(crate) fn entity_ledger_row(
     id: LedgerIdentity,
     entity: &cognee_models::Entity,
     data_id: Uuid,
+    owns_relations: bool,
 ) -> cognee_database::GraphNode {
     let indexed_fields = entity
         .base
@@ -5382,7 +5389,7 @@ pub(crate) fn entity_ledger_row(
         label: Some(label),
         node_type: entity.base.data_type.clone(),
         indexed_fields,
-        attributes: entity.stored_node().ok(),
+        attributes: entity.stored_node_owning(owns_relations).ok(),
         created_at: Utc::now(),
     }
 }
@@ -6014,8 +6021,14 @@ pub(crate) fn extraction_ownership_rows(
     let stamp_documents = run_chunk_documents.unwrap_or(&chunk_data_map);
     let entity_data_map = entity_document_map(entities, stamp_documents);
 
-    let mut prov_nodes =
-        entity_provenance_rows(id, entities, &chunk_data_map, stamp_documents, producers);
+    let mut prov_nodes = entity_provenance_rows(
+        id,
+        entities,
+        &chunk_data_map,
+        stamp_documents,
+        producers,
+        &crate::stored_node::relation_sources(edges),
+    );
     let type_owners = entity_type_owners(
         entities,
         &prov_nodes,
@@ -6132,10 +6145,14 @@ pub(crate) fn chunk_provenance_rows<'a>(
 /// The ownership rows of the EntityType nodes of `entities`: one row per
 /// owning document in `type_owners` ([`entity_type_owners`]), built from the
 /// run's first copy of each type, as the graph write takes it.
+///
+/// A type in `relation_sources` owns a new ontology edge in the write and
+/// is stored without `relations` ([`StoredNode::stored_node_owning`]).
 pub(crate) fn entity_type_provenance_rows(
     id: LedgerIdentity,
     entities: &[GraphNodePair],
     type_owners: &[(Uuid, Vec<Uuid>)],
+    relation_sources: &HashSet<Uuid>,
 ) -> Vec<cognee_database::GraphNode> {
     let LedgerIdentity {
         tenant_id,
@@ -6157,7 +6174,9 @@ pub(crate) fn entity_type_provenance_rows(
             .get_metadata("index_fields")
             .cloned()
             .unwrap_or(json!(["name"]));
-        let attributes = et.stored_node().ok();
+        let attributes = et
+            .stored_node_owning(relation_sources.contains(&et.base.id))
+            .ok();
         for data_id in data_ids {
             prov_nodes.push(cognee_database::GraphNode {
                 id: provenance_node_id(tenant_id, user_id, dataset_id, *data_id, et.base.id),
@@ -6232,8 +6251,15 @@ pub(crate) fn provenance_rows(
     // Entities. `extraction_ownership_rows` builds the same rows, with the same
     // ids; both are written, so these rows are upserted twice per group
     // (idempotent), as before O4a.
-    let mut prov_nodes: Vec<GraphNode> =
-        entity_provenance_rows(id, entities, &chunk_data_map, stamp_documents, producers);
+    let relation_sources = crate::stored_node::relation_sources(edges);
+    let mut prov_nodes: Vec<GraphNode> = entity_provenance_rows(
+        id,
+        entities,
+        &chunk_data_map,
+        stamp_documents,
+        producers,
+        &relation_sources,
+    );
     let type_owners = entity_type_owners(
         entities,
         &prov_nodes,
@@ -6285,7 +6311,12 @@ pub(crate) fn provenance_rows(
     // document's delete does, as in Python (`get_data_related_nodes`). A nil
     // row is still a claim, so the types of a database written before then
     // stay until their dataset is deleted.
-    prov_nodes.extend(entity_type_provenance_rows(id, entities, &type_owners));
+    prov_nodes.extend(entity_type_provenance_rows(
+        id,
+        entities,
+        &type_owners,
+        &relation_sources,
+    ));
 
     // Documents. Python reaches the Document node by recursively walking each
     // DocumentChunk's `is_part_of` (a full Document DataPoint), so the Document
@@ -6577,19 +6608,6 @@ async fn reuse_or_embed(
         .collect()
 }
 
-/// A document's display name, as Python's chunkers stamp it on
-/// `DocumentChunk.document_name`: `name or basename(raw_data_location)`
-/// (`TextChunker.py:18`).
-fn document_display_name(doc: &Document) -> &str {
-    if !doc.name.is_empty() {
-        return &doc.name;
-    }
-    doc.raw_data_location
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(doc.raw_data_location.as_str())
-}
-
 /// The `IndexSchema` reference scalars a custom (dynamic) model carries as its
 /// own properties. Python copies them with `getattr(data_point, name, None)`
 /// (`LanceDBAdapter.py:1696-1701`), so a custom model that declares e.g. a
@@ -6795,7 +6813,7 @@ async fn index_data_points_windowed_except(
     // `DocumentChunk.document_name` (`name or basename(raw_data_location)`).
     let document_names: HashMap<Uuid, &str> = documents
         .iter()
-        .map(|doc| (doc.base.id, document_display_name(doc)))
+        .map(|doc| (doc.base.id, doc.display_name()))
         .collect();
 
     // 1. Index the chunks' `text` field: document chunks into
@@ -6833,12 +6851,13 @@ async fn index_data_points_windowed_except(
                 .map(|(chunk, vector)| {
                     // Python's `IndexSchema` row. The text is moved into the
                     // payload as the one copy we have to make (SDK-507).
-                    // `external_metadata` stays null: Rust chunks do not carry
-                    // their document's metadata yet (SDK-1057).
+                    // `external_metadata` is the chunk's copy of its
+                    // document's, as Python's `getattr` reads it.
                     let refs = IndexRefs {
                         document_id: Some(chunk.document_id),
                         document_name: document_names.get(&chunk.document_id).copied(),
                         chunk_index: Some(chunk.chunk_index),
+                        external_metadata: chunk.external_metadata.as_deref(),
                         ..IndexRefs::default()
                     };
                     VectorPoint {
@@ -9405,6 +9424,25 @@ mod tests {
         max_chunk_size: usize,
         config: &CognifyConfig,
     ) -> Result<ExtractedChunks, CognifyError> {
+        chunk_with_metadata(
+            content,
+            document_type,
+            registry,
+            max_chunk_size,
+            config,
+            None,
+        )
+        .await
+    }
+
+    async fn chunk_with_metadata(
+        content: &str,
+        document_type: &str,
+        registry: &LoaderRegistry,
+        max_chunk_size: usize,
+        config: &CognifyConfig,
+        external_metadata: Option<&str>,
+    ) -> Result<ExtractedChunks, CognifyError> {
         let storage = Arc::new(MockStorage::new());
         let location = storage.store(content.as_bytes(), "doc.txt").await.unwrap();
         let doc_id = Uuid::new_v4();
@@ -9421,7 +9459,7 @@ mod tests {
                 mime_type: "text/plain".to_string(),
                 extension: "txt".to_string(),
                 data_id: doc_id,
-                external_metadata: None,
+                external_metadata: external_metadata.map(str::to_owned),
             }],
             dataset_id: Uuid::new_v4(),
             user_id: None,
@@ -9497,6 +9535,58 @@ mod tests {
                 .iter()
                 .all(|id| *id == Some(cognee_chunking::TEXT_CHUNKER_ID))
         );
+    }
+
+    /// Every chunk carries Python's `document_name` and its document's
+    /// normalized `external_metadata`; only the paragraph chunker (Python's
+    /// `TextChunker`) adds `content_hash` and `max_chunk_tokens`.
+    #[tokio::test]
+    async fn chunks_carry_pythons_document_fields() {
+        let metadata =
+            "{\n    \"source\": \"manual\",\n    \"tags\": [\n        \"\\u00e9\"\n    ]\n}";
+        let text = chunk_with_metadata(
+            "Hello world. This is a test.",
+            "text",
+            &LoaderRegistry::default(),
+            100,
+            &CognifyConfig::default(),
+            Some(metadata),
+        )
+        .await
+        .unwrap();
+        assert!(!text.chunks.is_empty());
+        for chunk in &text.chunks {
+            assert_eq!(chunk.document_name.as_deref(), Some("doc.txt"));
+            // Python: `json.dumps(json.loads(document.external_metadata))`.
+            assert_eq!(
+                chunk.external_metadata.as_deref(),
+                Some(r#"{"source": "manual", "tags": ["\u00e9"]}"#)
+            );
+            assert_eq!(
+                chunk.content_hash.as_deref(),
+                Some(cognee_chunking::chunk_content_hash(&chunk.text).as_str())
+            );
+            assert_eq!(chunk.max_chunk_tokens, Some(100));
+        }
+
+        let rows = chunk_with(
+            "a: 1\nb: 2",
+            "rows",
+            &rows_registry(),
+            100,
+            &CognifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!rows.chunks.is_empty());
+        for chunk in &rows.chunks {
+            assert_eq!(chunk.document_name.as_deref(), Some("doc.txt"));
+            // No metadata on the document: none on the chunk.
+            assert_eq!(chunk.external_metadata, None);
+            // Python's `CsvChunker` sets neither.
+            assert_eq!(chunk.content_hash, None);
+            assert_eq!(chunk.max_chunk_tokens, None);
+        }
     }
 
     /// The validation row for extraction-22: `chunk_strategy = Recursive`
@@ -11460,6 +11550,9 @@ mod tests {
         chunk.base.source_task = Some("extract_chunks_from_documents".into());
         chunk.base.topological_rank = Some(2);
         chunk.base.version = 4;
+        // The document's metadata as the chunk stage copies it.
+        chunk.external_metadata =
+            cognee_models::normalize_external_metadata(document.external_metadata.as_deref());
         chunk.base.importance_weight = Some(0.7);
         chunk.base.belongs_to_set = Some(vec![
             json!({"id": Uuid::new_v4().to_string(), "name": "fixture_set", "type": "NodeSet"}),
@@ -11524,10 +11617,9 @@ mod tests {
             assert_eq!(rust["dataset_id"], json!(dataset_id.to_string()));
 
             for (key, py_value) in py {
-                // Rust chunks do not carry their document's external metadata
-                // yet (SDK-1057), so the chunk row has `null` there.
+                // The chunk carries its document's metadata, as Python's does.
                 if collection == "DocumentChunk_text" && key == "external_metadata" {
-                    assert_eq!(rust[key], serde_json::Value::Null);
+                    assert_eq!(&rust[key], py_value);
                     continue;
                 }
                 assert_eq!(
