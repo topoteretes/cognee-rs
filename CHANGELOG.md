@@ -3167,6 +3167,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparison no longer counts those keys as a difference, and the adapter's
   own property setters write through a new overwriting upsert.
 
+- **Visualization no longer shows the dataset id in `belongs_to_set`
+  (SDK-1828).** `DataPoint::new` seeds `belongs_to_set` with the dataset id,
+  so every rendered node listed it, and a node with no NodeSet showed
+  `["<dataset id>"]` where Python shows `null`. `preprocess` now removes bare
+  dashed-UUID strings from `belongs_to_set`; NodeSet names and objects stay,
+  and a list left empty becomes `null`. This applies to the HTML render and to
+  the JSON payloads built from `preprocess`. Stored graphs are unchanged.
+
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's
