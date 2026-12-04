@@ -17,9 +17,10 @@ prompt model, recording the error, its status code, its message and the
 Python's API: `/cognify` and `/remember` call it before the run starts. The
 prompt model is built later, inside the pipeline's graph extraction, so a
 `prompt model` refusal (an edge endpoint or a FromIdentity target without
-exactly one identity field) surfaces as an HTTP 500 from a blocking run and as
-an errored background run, although the error itself carries a 400. Rust
-refuses those up front with a 400, deliberately.
+exactly one identity field) errors the run although the error itself carries
+a 400: a blocking `/cognify` answers HTTP 500, a blocking `/remember` answers
+409 with the errored result (its data already stored), and a background run
+ends errored. Rust refuses those up front with a 400, deliberately.
 
 Run with a Python that has cognee (origin/dev 1a4862999 or later) importable:
 

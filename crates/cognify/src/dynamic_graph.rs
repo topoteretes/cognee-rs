@@ -6770,7 +6770,8 @@ mod typed_edge_tests {
                     assert_eq!(refusal["status_code"], json!(400), "{case}");
                 }
                 // Python builds the prompt model inside the pipeline, so these
-                // fail the run (HTTP 500 when blocking). Rust refuses them at
+                // fail the run (HTTP 500 from a blocking `/cognify`, 409 from a
+                // blocking `/remember`). Rust refuses them at
                 // compile time, before the run, on purpose: same message, but
                 // its 400 is Rust's own, not Python's.
                 Some("prompt model") => prompt_model_refusals.push(case.as_str()),

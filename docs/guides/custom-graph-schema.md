@@ -437,10 +437,11 @@ choice has that JSON type, and no `type` for mixed choices (`[1.5, 2]`,
   (`_single_identity_field`, reached from `_edge_row_model_for` and
   `_llm_identity_field_for`), which Python builds inside the pipeline's graph
   extraction. So Python's `/cognify` or `/remember` starts the run and it
-  fails there: an HTTP 500 for a blocking run, an errored run in the
-  background. Rust checks it when the schema is compiled, so the request is
-  refused with a 400 carrying Python's `InvalidReferenceTypeError` message
-  before anything runs. The other schema refusals (title, `$defs`, root,
+  fails there: a blocking `/cognify` answers HTTP 500, a blocking `/remember`
+  answers 409 with the errored result after its data is stored, and a
+  background run ends errored. Rust checks it when the schema is compiled, so
+  the request is refused with a 400 carrying Python's
+  `InvalidReferenceTypeError` message before anything runs or is stored. The other schema refusals (title, `$defs`, root,
   `x-cognee-edge` shape, unknown class) are Python's own 400s from
   `resolve_graph_model`; the fixture's `refusals` record which stage refused
   each case.
