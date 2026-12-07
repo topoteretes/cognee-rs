@@ -128,6 +128,12 @@ jobs:
       # with exit 0 when OPENAI_URL/OPENAI_TOKEN are missing, and a failed
       # RecordingLlm flush only warns) is treated as a failure: otherwise the
       # deleted cassette would be staged and pushed as a deletion.
+      # A cassette is also replayed offline (COGNEE_TEST_REPLAY=1, recording
+      # off, MissPolicy::Error) before it is accepted, exactly as the CI test
+      # job will: a target whose tests use one recorder each can flush an early
+      # test's entries and lose a later one's (a failed flush only warns), which
+      # leaves valid JSON that still misses responses. The replay reuses the
+      # build and makes no API calls.
       - name: Record cassettes
         env:
           OPENAI_URL: https://api.openai.com/v1
@@ -144,11 +150,13 @@ jobs:
             echo "::group::Record $crate --test $test -> $cassette"
             rm -f "$cassette"
             if cargo test -p "$crate" --test "$test" -- --test-threads=1 \
-              && [ -s "$cassette" ] && jq empty "$cassette" 2>/dev/null; then
+              && [ -s "$cassette" ] && jq empty "$cassette" 2>/dev/null \
+              && COGNEE_RECORD_LLM= COGNEE_TEST_REPLAY=1 \
+                cargo test -p "$crate" --test "$test" -- --test-threads=1; then
               echo "::endgroup::"
             else
               echo "::endgroup::"
-              echo "::error::$crate --test $test failed or wrote no valid cassette; keeping the committed $cassette"
+              echo "::error::$crate --test $test failed, wrote no valid cassette, or does not replay from it; keeping the committed $cassette"
               git checkout HEAD -- "$cassette" 2>/dev/null || rm -f "$cassette"
               failed+=("$crate/$test")
             fi
