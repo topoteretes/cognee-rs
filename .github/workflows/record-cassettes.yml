@@ -26,13 +26,16 @@ env:
   CCACHE_COMPILERCHECK: content
   # Record mode: wrap the real adapter and write/merge each cassette on drop.
   COGNEE_RECORD_LLM: "1"
-  # Integration cassettes are baselined on Baseten's gpt-oss-120b — a non-strict
-  # tool-caller — so replay exercises the same fallback path real edge/self-host
-  # users hit (see issue #66). Requires a BASETEN_KEY repo/org secret; the only
-  # other LLM secret is OPENAI_KEY, which cannot reach this endpoint.
-  OPENAI_URL: https://inference.baseten.co/v1
-  OPENAI_TOKEN: ${{ secrets.BASETEN_KEY }}
-  OPENAI_MODEL: baseten/openai/gpt-oss-120b
+  # Cassettes are recorded on OpenAI's gpt-4.1-mini via the OPENAI_KEY secret —
+  # the model every committed cassette was recorded with (#292, #389, #470).
+  # Recording used to target Baseten's gpt-oss-120b (a non-strict tool-caller,
+  # issue #66), but Baseten refuses one chunk with HTTP 501 "Error making
+  # prediction" for minutes at a time, so the workflow never completed and the
+  # cassettes were re-recorded locally instead (#211, SDK-938). The non-strict
+  # fallback path stays covered by the crates/llm tests that pin Baseten's
+  # responses (openai_json_schema_mode.rs, retry_parity.rs).
+  # The OPENAI_* variables are set on the "Record cassettes" step only, so the
+  # key never reaches the third-party setup/cache actions.
 
 jobs:
   record:
@@ -103,47 +106,76 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # Record each cassette-backed test against the live API. --test-threads=1
-      # so tests in the same file merge into one cassette without racing the
-      # final atomic write. The deterministic embedding engine is chosen in-code
-      # (no MOCK_EMBEDDING env needed), so embeddings match replay exactly.
-      # Delete first so each recording is clean: RecordingLlm merges into an
-      # existing file, which would keep now-orphaned entries after a prompt/schema
-      # change (mirrors record-perf-cassette.yml). The refreshed files are what
-      # gets committed below. Delete only the cassettes this step regenerates (NOT
-      # a `*.json` wildcard) so a cassette owned by a test not listed here isn't
-      # wiped without being re-recorded — keep this list in sync with the --test
-      # targets below.
-      - name: Record cognify cassettes
+      # Record each cassette-backed test against the live API, one --test
+      # target at a time, and keep every recording that succeeds even when
+      # another one fails (#211): a single failed target used to fail the step
+      # and skip the commit, discarding the good recordings with it.
+      # --test-threads=1 so tests in the same file merge into one cassette
+      # without racing the final atomic write. The deterministic embedding
+      # engine is chosen in-code (no MOCK_EMBEDDING env needed), so embeddings
+      # match replay exactly.
+      # Each cassette is deleted before its target runs so the recording is
+      # clean: RecordingLlm merges into an existing file, which would keep
+      # now-orphaned entries after a prompt/schema change (mirrors
+      # record-perf-cassette.yml). When a target fails, its cassette is put back
+      # to the committed version (or removed, if it is new): RecordingLlm only
+      # records successful calls, so the file a failed run leaves behind is
+      # partial and would fail the next replay. Only the cassettes listed here
+      # are touched (NOT a `*.json` wildcard), so a cassette owned by a test not
+      # listed here is never wiped — keep this list in sync with the tests that
+      # call create_llm_from_env.
+      # A target that exits 0 without writing a valid cassette (the tests skip
+      # with exit 0 when OPENAI_URL/OPENAI_TOKEN are missing, and a failed
+      # RecordingLlm flush only warns) is treated as a failure: otherwise the
+      # deleted cassette would be staged and pushed as a deletion.
+      - name: Record cassettes
+        env:
+          OPENAI_URL: https://api.openai.com/v1
+          OPENAI_TOKEN: ${{ secrets.OPENAI_KEY }}
+          OPENAI_MODEL: gpt-4.1-mini
         run: |
-          cd crates/cognify/tests/fixtures/cassettes
-          rm -f fact_extraction.json summarization.json triplet_vector_cleanup.json \
-                delete_preview_accuracy.json shared_entity_graph_delete.json lifecycle_loop.json
-          cd - >/dev/null
-          cargo test -p cognee-cognify \
-            --test integration_fact_extraction \
-            --test integration_summarization \
-            --test e2e_triplet_vector_cleanup \
-            --test e2e_delete_preview_accuracy \
-            --test e2e_shared_entity_graph_delete \
-            --test e2e_lifecycle_loop \
-            -- --test-threads=1
-
-      - name: Record search cassettes
-        run: |
-          rm -f crates/search/tests/fixtures/cassettes/last_accessed_update.json
-          cargo test -p cognee-search --test last_accessed_update -- --test-threads=1
-
-      - name: Record delete cassettes
-        run: |
-          rm -f crates/delete/tests/fixtures/cassettes/hard_mode_orphan_sweep.json
-          cargo test -p cognee-delete --test hard_mode_orphan_sweep -- --test-threads=1
+          if [ -z "$OPENAI_TOKEN" ]; then
+            echo "::error::The OPENAI_KEY secret is not set; refusing to record (the tests would skip and every cassette would be deleted)."
+            exit 1
+          fi
+          failed=()
+          record() {
+            local crate=$1 test=$2 cassette=$3
+            echo "::group::Record $crate --test $test -> $cassette"
+            rm -f "$cassette"
+            if cargo test -p "$crate" --test "$test" -- --test-threads=1 \
+              && [ -s "$cassette" ] && jq empty "$cassette" 2>/dev/null; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::$crate --test $test failed or wrote no valid cassette; keeping the committed $cassette"
+              git checkout HEAD -- "$cassette" 2>/dev/null || rm -f "$cassette"
+              failed+=("$crate/$test")
+            fi
+          }
+          c=crates/cognify/tests/fixtures/cassettes
+          record cognee-cognify integration_fact_extraction     "$c/fact_extraction.json"
+          record cognee-cognify integration_summarization       "$c/summarization.json"
+          record cognee-cognify e2e_triplet_vector_cleanup      "$c/triplet_vector_cleanup.json"
+          record cognee-cognify e2e_delete_preview_accuracy     "$c/delete_preview_accuracy.json"
+          record cognee-cognify e2e_shared_entity_graph_delete  "$c/shared_entity_graph_delete.json"
+          record cognee-cognify e2e_lifecycle_loop              "$c/lifecycle_loop.json"
+          record cognee-search  last_accessed_update  crates/search/tests/fixtures/cassettes/last_accessed_update.json
+          record cognee-delete  hard_mode_orphan_sweep crates/delete/tests/fixtures/cassettes/hard_mode_orphan_sweep.json
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::Recording failed for: ${failed[*]} (successful recordings are still committed)"
+            exit 1
+          fi
 
       - name: Commit refreshed cassettes
+        # Runs even when a recording failed, so the cassettes that did record
+        # are kept; the job still ends red through the step above. Failed
+        # targets were reset to their committed cassettes, so they add nothing.
+        if: ${{ !cancelled() }}
         # Pass the user-controlled ref through an env var, never interpolated
         # directly into the shell — `${{ … }}` is substituted as raw text before
         # bash parses it, so a crafted ref would be a script-injection sink on a
-        # runner holding contents:write + BASETEN_KEY.
+        # runner holding contents:write + OPENAI_KEY.
         env:
           REF: ${{ github.event.inputs.ref }}
         run: |
