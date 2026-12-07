@@ -9,12 +9,19 @@
 //! # What is guaranteed: structural parity only
 //!
 //! PDF extraction guarantees **structural (page-envelope) parity** with Python's
-//! `pypdf_loader.py`, and nothing finer. Every backend, like Python, produces
-//! the same structure: one `"Page N:\n{text}\n"` block per page that has text,
-//! pages numbered from 1 in document order, blocks joined with `"\n"`, and
-//! pages with no text (or that failed) left out (`format::format_pages`, a port
-//! of topoteretes/cognee@351fc327
+//! `pypdf_loader.py` for a document that extracts, and nothing finer. Every
+//! backend, like Python, produces the same structure: one `"Page N:\n{text}\n"`
+//! block per page that has text, pages numbered from 1 in document order,
+//! blocks joined with `"\n"`, and pages with no text left out
+//! (`format::format_pages`, a port of topoteretes/cognee@351fc327
 //! `cognee/infrastructure/loaders/external/pypdf_loader.py:71-87`).
+//!
+//! Failure handling is **not** the same across backends. `pdf-pdfium` and
+//! Python read each page on its own, so a page that fails is left out and the
+//! rest of the document is kept. `pdf-pure-rust` has no per-page error
+//! recovery: `pdf-extract` parses the document as a whole, so a parse error
+//! fails the whole extraction (and the add of that file) instead of dropping
+//! one page. See `pure_rust::extract_text`.
 //!
 //! The whitespace *inside* a page's text is **not** guaranteed: line endings
 //! and leading blank lines may differ between `pdf-pdfium`, `pdf-pure-rust` and
