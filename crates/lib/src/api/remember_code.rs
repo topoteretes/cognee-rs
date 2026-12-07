@@ -304,7 +304,28 @@ fn repo_spec(input: &DataInput) -> Option<String> {
 /// ([`ApiError::CodeRepository`], [`ApiError::CodeRepositoryForbidden`],
 /// [`ApiError::Ingestion`] — also a failed embedding connection test — or
 /// [`ApiError::Cognify`]).
+///
+/// The runs' provenance label is the owner's id; a caller that knows the
+/// owner's email passes it through [`remember_code_with_user_email`].
 pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult, ApiError> {
+    remember_code_with_user_email(params, None).await
+}
+
+/// [`remember_code`] for an owner whose email is known.
+///
+/// `user_email` goes into each `code_graph_pipeline` run's context, whose
+/// provenance label is the email, or the owner's id when it is `None`, as
+/// Python's is `user.email or str(user.id)` (`run_tasks_base.py`,
+/// `handle_task`). The code nodes carry no `source_user` either way: the code
+/// route writes them unstamped, and Python's hold `null`.
+///
+/// # Errors
+///
+/// As [`remember_code`].
+pub async fn remember_code_with_user_email(
+    params: RememberCodeParams,
+    user_email: Option<String>,
+) -> Result<RememberResult, ApiError> {
     let start = Instant::now();
     let RememberCodeParams {
         data,
@@ -455,7 +476,7 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
     let target = CodeGraphRunTarget {
         dataset_id,
         user_id: Some(owner_id),
-        user_email: None,
+        user_email,
         tenant_id,
         storage: Arc::clone(&storage),
         graph_db: Arc::clone(&graph_db),

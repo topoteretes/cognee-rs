@@ -15,15 +15,27 @@
 //!
 //! | Python task                    | index | Rust task(s)                                |
 //! |--------------------------------|-------|---------------------------------------------|
-//! | `classify_documents`           | 1     | `classify_documents`                        |
-//! | `extract_chunks_from_documents`| 2     | `extract_chunks_from_documents`             |
-//! | `extract_graph_and_summarize`  | 3     | `extract_graph_from_data` + `summarize_text` |
-//! | `add_data_points`              | 4     | `add_data_points`                           |
-//! | `extract_dlt_fk_edges`         | 5     | post-pipeline teardown (emits no DataPoints) |
+//! | Python task                    | index (early indexing off / on) | Rust task(s)            |
+//! |--------------------------------|------|----------------------------------------------------|
+//! | `classify_documents`           | 1 / 1 | `classify_documents`                              |
+//! | `extract_chunks_from_documents`| 2 / 2 | `extract_chunks_from_documents`                   |
+//! | `find_indexed_chunks`          | – / 3 | early chunk indexing inside the document stage    |
+//! | `extract_graph_and_summarize`  | 3 / 4 | `extract_graph_from_data` + `summarize_text`      |
+//! | `add_data_points`              | 4 / 5 | `add_data_points`                                 |
 //!
-//! Rust splits Python's fused stage 3 in two, so **both halves carry rank 3**
-//! and `add_data_points` keeps Python's 4 — otherwise the same node type would
-//! land in a different column in each SDK.
+//! Python adds `find_indexed_chunks` only with early chunk indexing on (the
+//! default; `get_default_tasks`, `cognify.py:1018-1046`, `config.py:33`), and
+//! that shifts every later task one slot. Rust splits Python's fused stage in
+//! two, so **both halves carry its rank** and `add_data_points` keeps
+//! Python's — otherwise the same node type would land in a different column
+//! in each SDK.
+//!
+//! The Entities and EntityTypes graph extraction builds carry **no** rank (the
+//! `0` sentinel): Python stamps them in `extract_graph_from_data`'s own
+//! `_stamp_provenance_deep`, which writes only the pipeline and the task
+//! (`extract_graph_from_data.py:90-113,213-220`), and the runner's ranked
+//! stamp never reaches them. The visualization falls back to their stage
+//! order (SDK-1828 N7).
 //!
 //! The expected values below are written as literals derived from that Python
 //! table, never from the Rust constants or from `source_task`, so the
@@ -37,8 +49,10 @@
 use std::sync::Arc;
 
 use cognee_cognify::tasks::{
-    ADD_DATA_POINTS_TASK_RANK, CLASSIFY_DOCUMENTS_TASK_RANK, EXTRACT_CHUNKS_TASK_RANK,
-    EXTRACT_GRAPH_TASK_RANK, SUMMARIZE_TEXT_TASK_RANK, make_extract_graph_task_with_rank,
+    ADD_DATA_POINTS_TASK_RANK, CLASSIFY_DOCUMENTS_TASK_RANK,
+    EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK, EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK,
+    EXTRACT_CHUNKS_TASK_RANK, EXTRACT_GRAPH_TASK_RANK, SUMMARIZE_TEXT_TASK_RANK,
+    make_extract_graph_task_with_rank,
 };
 use cognee_cognify::{CognifyConfig, ExtractedChunks, ExtractedGraphData, cognify};
 use cognee_core::Task;
@@ -55,15 +69,26 @@ use serde_json::json;
 use uuid::Uuid;
 
 // ── Python-observed ranks (see the module table) ───────────────────────────
+//
+// The early-indexing-off values unless named otherwise.
 
 /// `classify_documents` — Python `task_sequence` slot 1.
 const PY_DOCUMENT_RANK: i32 = 1;
 /// `extract_chunks_from_documents` — Python `task_sequence` slot 2.
 const PY_CHUNK_RANK: i32 = 2;
-/// `extract_graph_and_summarize` — Python `task_sequence` slot 3.
-const PY_ENTITY_RANK: i32 = 3;
-/// Same fused Python task as [`PY_ENTITY_RANK`], hence the same number.
+/// `extract_graph_and_summarize` — Python `task_sequence` slot 3, the rank
+/// of what the fused stage yields to the runner (summaries).
+const PY_EXTRACT_STAGE_RANK: i32 = 3;
+/// Same fused Python task as [`PY_EXTRACT_STAGE_RANK`], hence the same number.
 const PY_SUMMARY_RANK: i32 = 3;
+/// The fused task's slot with early chunk indexing on: `find_indexed_chunks`
+/// is slot 3.
+const PY_EARLY_INDEXING_SUMMARY_RANK: i32 = 4;
+/// `add_data_points` with early chunk indexing on.
+const PY_EARLY_INDEXING_ADD_DATA_POINTS_RANK: i32 = 5;
+/// Entities and EntityTypes: stamped by extraction's own walk, which writes no
+/// rank, so they keep the `DataPoint` default — the `0` sentinel.
+const PY_ENTITY_RANK: i32 = 0;
 /// `add_data_points` — Python `task_sequence` slot 4 (not 5: the fused
 /// graph+summarize task occupies only one slot).
 const PY_ADD_DATA_POINTS_RANK: i32 = 4;
@@ -81,9 +106,17 @@ const PY_EDGE_TYPE_RANK: i32 = 0;
 fn rank_constants_match_python_task_sequence() {
     assert_eq!(CLASSIFY_DOCUMENTS_TASK_RANK, PY_DOCUMENT_RANK);
     assert_eq!(EXTRACT_CHUNKS_TASK_RANK, PY_CHUNK_RANK);
-    assert_eq!(EXTRACT_GRAPH_TASK_RANK, PY_ENTITY_RANK);
+    assert_eq!(EXTRACT_GRAPH_TASK_RANK, PY_EXTRACT_STAGE_RANK);
     assert_eq!(SUMMARIZE_TEXT_TASK_RANK, PY_SUMMARY_RANK);
     assert_eq!(ADD_DATA_POINTS_TASK_RANK, PY_ADD_DATA_POINTS_RANK);
+    assert_eq!(
+        EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK,
+        PY_EARLY_INDEXING_SUMMARY_RANK
+    );
+    assert_eq!(
+        EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK,
+        PY_EARLY_INDEXING_ADD_DATA_POINTS_RANK
+    );
     assert_eq!(
         EXTRACT_GRAPH_TASK_RANK, SUMMARIZE_TEXT_TASK_RANK,
         "Python fuses graph extraction and summarization into one task, so both \
@@ -113,8 +146,25 @@ fn canned_graph_response() -> String {
     .to_string()
 }
 
+/// The default config: early chunk indexing on, as in Python.
 #[tokio::test]
 async fn cognify_stamps_the_python_topological_ranks() {
+    assert_cognify_ranks(&CognifyConfig::default(), PY_EARLY_INDEXING_SUMMARY_RANK).await;
+}
+
+/// Early chunk indexing off: Python has no `find_indexed_chunks` slot.
+#[tokio::test]
+async fn cognify_without_early_indexing_stamps_the_python_topological_ranks() {
+    assert_cognify_ranks(
+        &CognifyConfig::default().with_early_chunk_indexing(false),
+        PY_SUMMARY_RANK,
+    )
+    .await;
+}
+
+/// Run cognify over one chunk with `config` and check every rank, the
+/// summaries' against `summary_rank`.
+async fn assert_cognify_ranks(config: &CognifyConfig, summary_rank: i32) {
     // Schema-routed, not FIFO: graph extraction and summarization are one fused
     // stage that dispatches both concurrently, so "extraction first" is no
     // longer a property a response queue can rely on.
@@ -167,6 +217,7 @@ async fn cognify_stamps_the_python_topological_ranks() {
     let thread_pool: Arc<dyn cognee_core::CpuPool> =
         Arc::new(cognee_core::RayonThreadPool::with_default_threads().expect("RayonThreadPool"));
 
+    let stored_graph = Arc::clone(&graph_db);
     let result = cognify(
         vec![data_item],
         dataset_id,
@@ -186,7 +237,7 @@ async fn cognify_stamps_the_python_topological_ranks() {
             as Arc<dyn cognee_database::PipelineRunRepository>,
         thread_pool,
         Arc::new(NoOpOntologyResolver::new()),
-        &CognifyConfig::default(),
+        config,
     )
     .await
     .expect("cognify must succeed against the mock backends");
@@ -229,13 +280,13 @@ async fn cognify_stamps_the_python_topological_ranks() {
         assert_eq!(
             pair.entity.base.topological_rank,
             Some(PY_ENTITY_RANK),
-            "Entity '{}' comes from Python's fused extract_graph_and_summarize (slot 3)",
+            "Entity '{}' gets no rank from Python's extraction stamp",
             pair.entity.name
         );
         assert_eq!(
             pair.entity_type.as_ref().unwrap().base.topological_rank,
             Some(PY_ENTITY_RANK),
-            "EntityType '{}' comes from the same fused Python task (slot 3)",
+            "EntityType '{}' gets no rank from Python's extraction stamp",
             pair.entity_type.as_ref().unwrap().name
         );
     }
@@ -248,9 +299,9 @@ async fn cognify_stamps_the_python_topological_ranks() {
     for summary in &result.summaries {
         assert_eq!(
             summary.base.topological_rank,
-            Some(PY_SUMMARY_RANK),
-            "TextSummary shares Python's fused stage 3 with graph extraction — it \
-             must NOT be numbered 4"
+            Some(summary_rank),
+            "TextSummary shares Python's fused stage with graph extraction — it must \
+             NOT be numbered one past it"
         );
     }
 
@@ -268,17 +319,55 @@ async fn cognify_stamps_the_python_topological_ranks() {
             edge_type.relationship_name
         );
     }
+
+    // ── What the graph stores: ranks and the content hash (SDK-1828) ──────
+    // Python stamps the data item's `content_hash` on the document and copies
+    // it down to its chunks and summaries; the extracted entities and their
+    // types get neither the hash nor a rank (`run_tasks_base.py:132-147,203`,
+    // `extract_graph_from_data.py:90-113`).
+    let (nodes, _) = stored_graph.get_graph_data().await.expect("graph data");
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, node) in &nodes {
+        let node_type = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let hash = node.get("source_content_hash").and_then(|v| v.as_str());
+        let rank = node.get("topological_rank").and_then(|v| v.as_i64());
+        match node_type {
+            "TextDocument" | "DocumentChunk" | "TextSummary" => {
+                assert_eq!(hash, Some("test-hash-rank"), "{node_type} carries the hash");
+                let expected = match node_type {
+                    "TextDocument" => PY_DOCUMENT_RANK,
+                    "DocumentChunk" => PY_CHUNK_RANK,
+                    _ => summary_rank,
+                };
+                assert_eq!(rank, Some(i64::from(expected)), "stored {node_type} rank");
+            }
+            "Entity" | "EntityType" => {
+                assert_eq!(hash, None, "{node_type} carries no content hash");
+                assert_eq!(rank, Some(i64::from(PY_ENTITY_RANK)), "{node_type} rank");
+            }
+            _ => continue,
+        }
+        seen.insert(node_type.to_string());
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [
+            "DocumentChunk",
+            "Entity",
+            "EntityType",
+            "TextDocument",
+            "TextSummary"
+        ],
+        "every node type was stored and checked"
+    );
 }
 
-/// A custom pipeline can move `extract_graph_from_data` to another position
-/// and get the right rank on Entity / EntityType.
-///
-/// This is the hazard the fixed factories close: the rank is stamped in-body
-/// (and, for entities, deep inside `expand_with_nodes_and_edges` *before* the
-/// nodes are persisted), so without an override an embedder placing the stage
-/// second would silently emit the default pipeline's rank 3.
+/// Wherever a custom pipeline puts `extract_graph_from_data`, the Entities and
+/// EntityTypes it builds carry no rank, as in Python: the stage's rank is for
+/// what the runner stamps (backend summaries, custom-schema nodes), and
+/// Python's runner never reaches the extracted entities (SDK-1828 N7).
 #[tokio::test]
-async fn extract_graph_rank_is_overridable_for_custom_pipelines() {
+async fn extract_graph_leaves_entities_unranked_at_any_position() {
     /// The position a custom pipeline puts graph extraction at — deliberately
     /// different from [`EXTRACT_GRAPH_TASK_RANK`].
     const CUSTOM_RANK: i32 = 7;
@@ -341,16 +430,21 @@ async fn extract_graph_rank_is_overridable_for_custom_pipelines() {
     for pair in &graph_data.entities {
         assert_eq!(
             pair.entity.base.topological_rank,
-            Some(CUSTOM_RANK),
-            "Entity '{}' must carry the caller-supplied rank, not the default \
-             pipeline's {EXTRACT_GRAPH_TASK_RANK}",
+            Some(PY_ENTITY_RANK),
+            "Entity '{}' must carry no rank, neither the caller's {CUSTOM_RANK} \
+             nor the default pipeline's {EXTRACT_GRAPH_TASK_RANK}",
             pair.entity.name
         );
         assert_eq!(
             pair.entity_type.as_ref().unwrap().base.topological_rank,
-            Some(CUSTOM_RANK),
-            "EntityType '{}' must carry the caller-supplied rank",
+            Some(PY_ENTITY_RANK),
+            "EntityType '{}' must carry no rank",
             pair.entity_type.as_ref().unwrap().name
+        );
+        assert_eq!(
+            pair.entity.base.source_task.as_deref(),
+            Some("extract_graph_from_data"),
+            "the extraction stamp itself still lands"
         );
     }
 }

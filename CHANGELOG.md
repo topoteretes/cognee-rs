@@ -3167,6 +3167,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparison no longer counts those keys as a difference, and the adapter's
   own property setters write through a new overwriting upsert.
 
+- **Visualization no longer shows the dataset id in `belongs_to_set`
+  (SDK-1828).** `DataPoint::new` seeds `belongs_to_set` with the dataset id,
+  so every rendered node listed it, and a node with no NodeSet showed
+  `["<dataset id>"]` where Python shows `null`. `preprocess` now removes bare
+  dashed-UUID strings from `belongs_to_set`; NodeSet names and objects stay,
+  and a list left empty becomes `null`. This applies to the HTML render and to
+  the JSON payloads built from `preprocess`. Stored graphs are unchanged.
+
+- **Cognify provenance matches Python's: the content hash, and no rank on
+  extracted entities (SDK-1828, behaviour change).**
+  - The document node carries its data item's content hash as
+    `source_content_hash`, and its chunks and summaries copy it, as Python's
+    provenance stamp does (`run_tasks_base._extract_content_hash`). Entities
+    and entity types carry none, as in Python. Vector payloads are unchanged
+    (they keep Python's `IndexSchema` default, `null`).
+  - The Entities, EntityTypes and Timestamps that graph extraction builds no
+    longer get a `topological_rank` (it stays `0`); the visualization falls
+    back to their stage order, as it does for Python's, whose extraction stamp
+    writes no rank. `make_extract_graph_task_with_rank` and
+    `make_cognify_documents_task_with_ranks` still rank what else their stage
+    emits (summaries, custom-schema nodes). The Postgres graph adapter leaves
+    `topological_rank` out of an entity's "same node" comparison, so an
+    entity stored before this (rank 3) keeps its first description.
+  - With early chunk indexing on (the default), the default pipeline ranks
+    summaries and custom-schema nodes 4 and what `add_data_points` stamps 5,
+    as Python, whose task list then has `find_indexed_chunks` as slot 3; with
+    it off they stay 3 and 4. New: `tasks::cognify_documents_task_ranks`,
+    `FIND_INDEXED_CHUNKS_TASK_RANK`, `EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK`
+    and `EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK`. The `*_TASK_RANK`
+    constants keep the early-indexing-off values the standalone factories use.
+  - `cognee::api::remember_code_with_user_email` runs `remember_code` with the
+    owner's email, so its runs' provenance label is Python's
+    `user.email or str(user.id)`; `remember_code` keeps the owner's id. The
+    code nodes carry no `source_user` either way, as Python's.
+
+- **Cognify stores nodes with Python's fields (SDK-1828, behaviour
+  change).** Graph nodes and their ownership-ledger `attributes` no longer
+  carry the relation fields Python stores only as edges: a chunk's
+  `is_part_of` and `contains`, an entity's `is_a`, a summary's `made_from`.
+  One that names no node yields no edge in Python and stays on its node, so
+  it does here too: a chunk with no entities keeps `contains: []`, an
+  untyped entity `is_a: null`. Nor do they carry the Rust-only fields
+  nothing reads back from a stored node: a document's `document_type`,
+  `extension` and `data_id` (its id is the data item's id), a summary's
+  `model` and `description`, and an entity's `metadata.chunk_id` and
+  `metadata.original_node_id`. The edges, the vector
+  payloads and the models themselves (and so binding output) are unchanged.
+  A graph written before keeps these properties and every reader accepts
+  both shapes; the Postgres graph adapter still leaves the old entity keys
+  out of its "same node" comparison, so such an entity keeps its first
+  description.
+
+- **Cognify stores Python's chunk and entity fields (SDK-1828).**
+  - Document chunks carry `document_name` (the document's name, else the
+    basename of its location) and `external_metadata` (the document's
+    metadata as Python's one-line JSON, `None` unless it is a non-empty
+    object), as Python's chunks do; chunks cut by the paragraph chunker (the
+    default, Python's `TextChunker`) also carry `content_hash` (hex SHA-256 of
+    the text) and `max_chunk_tokens`. Cognify and the standalone
+    `ExtractTextChunksPipeline` both stamp them. New public helpers:
+    `cognee_models::normalize_external_metadata`,
+    `DocumentChunk::inherit_document_refs`, `Document::display_name` and
+    `cognee_chunking::chunk_content_hash`. A document's `external_metadata`
+    text now escapes DEL as `\u007f`, as Python's `json.dumps` does. The
+    `DocumentChunk_text` vector
+    payload now carries the chunk's `external_metadata` instead of `null`.
+    Chunk ids are unchanged (still positional; Python derives them from the
+    content hash).
+  - `Entity` and `EntityType` carry Python's `metadata.identity_fields`
+    (`["name"]`), and their stored graph nodes and ledger rows carry
+    `relations: []` (the relations themselves stay edges), except one that
+    owns a new relationship edge in the write (an ontology edge, for a
+    class), which carries no `relations`, as Python strips the field once
+    `attach_new_edges_to_data_points` filled it. Like Python's, that depends
+    on the batch: a document that only mentions the entity stores `[]`. The Postgres graph
+    adapter leaves `metadata.identity_fields` out of its "same node"
+    comparison, so an entity stored before this keeps its first description.
+
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it
     truncates and unlinks the store, still under the path claim and lbug's

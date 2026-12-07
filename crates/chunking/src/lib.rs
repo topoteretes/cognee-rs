@@ -47,7 +47,7 @@ pub use cognify_pipeline::ExtractTextChunksPipeline;
 pub use config::TokenCounterKind;
 pub use cut_type::CutType;
 pub use error::ChunkingError;
-pub use text_chunker::{NAMESPACE_OID, chunk_text};
+pub use text_chunker::{NAMESPACE_OID, chunk_content_hash, chunk_text};
 #[cfg(feature = "hf-tokenizer")]
 pub use token_counter::HuggingFaceTokenCounter;
 #[cfg(feature = "tiktoken")]

@@ -74,6 +74,7 @@ use crate::graph_integration::{
 };
 use crate::pipeline::{CognifyResult, IndexedFieldsStats};
 use crate::rollback;
+use crate::stored_node::StoredNode;
 use crate::summarization::{SummaryExtractor, TextSummary};
 use cognee_models::DataPoint;
 
@@ -504,6 +505,7 @@ async fn chunk_one_document(
         }
         // Propagate importance_weight (always Some after classify) — unconditional.
         chunk.base.importance_weight = document.base.importance_weight;
+        DocumentChunk::inherit_document_refs(std::slice::from_mut(&mut chunk), document);
         // Token count write-back
         if let Some(db) = db
             && let Err(e) = cognee_database::ProvenanceDb::update_data_token_count(
@@ -572,6 +574,7 @@ async fn chunk_one_document(
     for chunk in &mut chunks {
         chunk.base.importance_weight = document.base.importance_weight;
     }
+    DocumentChunk::inherit_document_refs(&mut chunks, document);
 
     // Accumulate token count and write back to the Data record.
     // Mirrors Python: update_document_token_count(document.id, document_token_count)
@@ -663,7 +666,10 @@ pub async fn extract_chunks_from_documents(
         .await;
 
         let chunks = match outcome {
-            Ok(chunks) => chunks,
+            Ok(mut chunks) => {
+                inherit_content_hash(&mut chunks, document);
+                chunks
+            }
             Err(e) => {
                 warn!(
                     data_id = %document.data_id,
@@ -719,6 +725,24 @@ pub async fn extract_chunks_from_documents(
         tenant_id: input.tenant_id,
         failures,
     })
+}
+
+/// Copy the document's `source_content_hash` (its data item's content hash)
+/// onto each of its chunks.
+///
+/// Python's chunking task reads the hash off its input Document
+/// (`run_tasks_base._extract_content_hash`) and its provenance stamp writes it
+/// on every chunk it yields (`run_tasks_base.py:132-147,203`). Rust copies it
+/// here, once for both of `chunk_one_document`'s exits (DLT rows and loaded
+/// text), so every later write of a chunk carries it whichever stage writes
+/// it.
+fn inherit_content_hash(chunks: &mut [DocumentChunk], document: &Document) {
+    let Some(hash) = document.base.source_content_hash.as_deref() else {
+        return;
+    };
+    for chunk in chunks {
+        chunk.base.source_content_hash = Some(hash.to_string());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1021,8 @@ async fn extract_graphs_via_backend(
                             // drops out of every node_name-scoped search.
                             summary.base.importance_weight = chunk.base.importance_weight;
                             summary.base.belongs_to_set = chunk.base.belongs_to_set.clone();
+                            summary.base.source_content_hash =
+                                chunk.base.source_content_hash.clone();
                             out.summaries.push(summary);
                         }
                     }
@@ -1108,8 +1134,8 @@ pub(crate) async fn build_extracted_graph(
     // 1-based pipeline position written to `topological_rank` on every
     // Entity / EntityType created below, at construction, so every later
     // write of them carries it. `None` leaves the rank at its `0` sentinel.
-    // The default pipeline passes `Some(EXTRACT_GRAPH_TASK_RANK)` via
-    // `make_extract_graph_task`.
+    // The cognify pipeline passes `None`: Python's extraction stamp writes no
+    // rank on these nodes (see `stamp_entity_provenance`).
     task_rank: Option<i32>,
 ) -> Result<ExtractedGraphData, CognifyError> {
     if input.chunks.is_empty() {
@@ -1872,7 +1898,7 @@ pub(crate) fn web_page_graph(pages: &[WebPage]) -> (Vec<serde_json::Value>, Vec<
 /// edge the graph already holds is not written again. The chunks need not be
 /// stored beforehand. A chunk the graph already holds is left as stored, not
 /// overwritten with the copy passed here, which may lack what an earlier write
-/// stored (such as the `contains` list on the chunks
+/// stored (such as the provenance stamps on the chunks
 /// [`extract_graph_from_data`] returns). The cognify pipeline does not call
 /// this: its extraction stage carries the artifacts to the persistence step
 /// instead.
@@ -3681,11 +3707,20 @@ pub(crate) fn stamp_provenance(
 /// [`stamp_provenance`] on every entity and every one of its types — an
 /// entity several documents typed carries several EntityTypes, and each is a
 /// node of its own.
+///
+/// No `topological_rank` is written: Python stamps the nodes graph extraction
+/// constructs in `extract_graph_from_data`'s own `_stamp_provenance_deep`,
+/// which sets only the pipeline and the task
+/// (`extract_graph_from_data.py:90-113,213-220`), and the runner's ranked
+/// stamp never reaches them (it skips the chunks they hang off). Their rank
+/// stays at the `0` sentinel and the visualization falls back to their stage
+/// order. `source_user` is still stamped here, where Python leaves it unset: a
+/// documented divergence (SDK-1828 N6), since dropping it would make Rust's
+/// provenance less complete.
 pub(crate) fn stamp_entity_provenance(
     entities: &mut [GraphNodePair],
     task: &str,
     user: Option<&str>,
-    rank: i32,
 ) {
     for pair in entities {
         stamp_provenance(
@@ -3693,7 +3728,7 @@ pub(crate) fn stamp_entity_provenance(
             COGNIFY_PIPELINE_STAMP_NAME,
             task,
             user,
-            rank,
+            0,
         );
         for entity_type in pair.entity_types_mut() {
             stamp_provenance(
@@ -3701,7 +3736,7 @@ pub(crate) fn stamp_entity_provenance(
                 COGNIFY_PIPELINE_STAMP_NAME,
                 task,
                 user,
-                rank,
+                0,
             );
         }
     }
@@ -5262,6 +5297,9 @@ fn entity_provenance_rows(
     // `entity_document_map`).
     stamp_documents: &HashMap<Uuid, Uuid>,
     producers: &ArtifactProducers,
+    // The entities that own a new relationship edge in this write (see
+    // `StoredNode::stored_node_owning`).
+    relation_sources: &HashSet<Uuid>,
 ) -> Vec<cognee_database::GraphNode> {
     let mut rows = Vec::new();
 
@@ -5305,11 +5343,9 @@ fn entity_provenance_rows(
             data_ids.push(fallback);
         }
 
-        rows.extend(
-            data_ids
-                .into_iter()
-                .map(|data_id| entity_ledger_row(id, entity, data_id)),
-        );
+        rows.extend(data_ids.into_iter().map(|data_id| {
+            entity_ledger_row(id, entity, data_id, relation_sources.contains(&entity_id))
+        }));
     }
 
     rows
@@ -5318,10 +5354,14 @@ fn entity_provenance_rows(
 /// The ownership row of `entity` for the data item `data_id`. Its `attributes`
 /// serialize the entity as it is now: a per-document writer rewrites the rows of
 /// earlier documents through it when a later one changes the entity.
+///
+/// `owns_relations`: whether the entity owns a new relationship edge in the
+/// write, as its graph node is stored ([`StoredNode::stored_node_owning`]).
 pub(crate) fn entity_ledger_row(
     id: LedgerIdentity,
     entity: &cognee_models::Entity,
     data_id: Uuid,
+    owns_relations: bool,
 ) -> cognee_database::GraphNode {
     let indexed_fields = entity
         .base
@@ -5349,7 +5389,7 @@ pub(crate) fn entity_ledger_row(
         label: Some(label),
         node_type: entity.base.data_type.clone(),
         indexed_fields,
-        attributes: serde_json::to_value(entity).ok(),
+        attributes: entity.stored_node_owning(owns_relations).ok(),
         created_at: Utc::now(),
     }
 }
@@ -5390,7 +5430,7 @@ fn timestamp_provenance_rows(
                 label: Some(timestamp.name.clone()),
                 node_type: timestamp.base.data_type.clone(),
                 indexed_fields: json!([]),
-                attributes: serde_json::to_value(timestamp).ok(),
+                attributes: timestamp.stored_node().ok(),
                 created_at: Utc::now(),
             });
         }
@@ -5981,8 +6021,14 @@ pub(crate) fn extraction_ownership_rows(
     let stamp_documents = run_chunk_documents.unwrap_or(&chunk_data_map);
     let entity_data_map = entity_document_map(entities, stamp_documents);
 
-    let mut prov_nodes =
-        entity_provenance_rows(id, entities, &chunk_data_map, stamp_documents, producers);
+    let mut prov_nodes = entity_provenance_rows(
+        id,
+        entities,
+        &chunk_data_map,
+        stamp_documents,
+        producers,
+        &crate::stored_node::relation_sources(edges),
+    );
     let type_owners = entity_type_owners(
         entities,
         &prov_nodes,
@@ -6089,7 +6135,7 @@ pub(crate) fn chunk_provenance_rows<'a>(
                 label: Some(format!("chunk_{}", chunk.chunk_index)),
                 node_type: chunk.base.data_type.clone(),
                 indexed_fields,
-                attributes: serde_json::to_value(chunk).ok(),
+                attributes: chunk.stored_node().ok(),
                 created_at: Utc::now(),
             }
         })
@@ -6099,10 +6145,14 @@ pub(crate) fn chunk_provenance_rows<'a>(
 /// The ownership rows of the EntityType nodes of `entities`: one row per
 /// owning document in `type_owners` ([`entity_type_owners`]), built from the
 /// run's first copy of each type, as the graph write takes it.
+///
+/// A type in `relation_sources` owns a new ontology edge in the write and
+/// is stored without `relations` ([`StoredNode::stored_node_owning`]).
 pub(crate) fn entity_type_provenance_rows(
     id: LedgerIdentity,
     entities: &[GraphNodePair],
     type_owners: &[(Uuid, Vec<Uuid>)],
+    relation_sources: &HashSet<Uuid>,
 ) -> Vec<cognee_database::GraphNode> {
     let LedgerIdentity {
         tenant_id,
@@ -6124,7 +6174,9 @@ pub(crate) fn entity_type_provenance_rows(
             .get_metadata("index_fields")
             .cloned()
             .unwrap_or(json!(["name"]));
-        let attributes = serde_json::to_value(et).ok();
+        let attributes = et
+            .stored_node_owning(relation_sources.contains(&et.base.id))
+            .ok();
         for data_id in data_ids {
             prov_nodes.push(cognee_database::GraphNode {
                 id: provenance_node_id(tenant_id, user_id, dataset_id, *data_id, et.base.id),
@@ -6199,8 +6251,15 @@ pub(crate) fn provenance_rows(
     // Entities. `extraction_ownership_rows` builds the same rows, with the same
     // ids; both are written, so these rows are upserted twice per group
     // (idempotent), as before O4a.
-    let mut prov_nodes: Vec<GraphNode> =
-        entity_provenance_rows(id, entities, &chunk_data_map, stamp_documents, producers);
+    let relation_sources = crate::stored_node::relation_sources(edges);
+    let mut prov_nodes: Vec<GraphNode> = entity_provenance_rows(
+        id,
+        entities,
+        &chunk_data_map,
+        stamp_documents,
+        producers,
+        &relation_sources,
+    );
     let type_owners = entity_type_owners(
         entities,
         &prov_nodes,
@@ -6240,7 +6299,7 @@ pub(crate) fn provenance_rows(
             label: Some(format!("summary_{}", summary.base.id)),
             node_type: summary.base.data_type.clone(),
             indexed_fields,
-            attributes: serde_json::to_value(summary).ok(),
+            attributes: summary.stored_node().ok(),
             created_at: Utc::now(),
         });
     }
@@ -6252,7 +6311,12 @@ pub(crate) fn provenance_rows(
     // document's delete does, as in Python (`get_data_related_nodes`). A nil
     // row is still a claim, so the types of a database written before then
     // stay until their dataset is deleted.
-    prov_nodes.extend(entity_type_provenance_rows(id, entities, &type_owners));
+    prov_nodes.extend(entity_type_provenance_rows(
+        id,
+        entities,
+        &type_owners,
+        &relation_sources,
+    ));
 
     // Documents. Python reaches the Document node by recursively walking each
     // DocumentChunk's `is_part_of` (a full Document DataPoint), so the Document
@@ -6287,7 +6351,7 @@ pub(crate) fn provenance_rows(
             label: Some(label),
             node_type: document.base.data_type.clone(),
             indexed_fields,
-            attributes: serde_json::to_value(document).ok(),
+            attributes: document.stored_node().ok(),
             created_at: Utc::now(),
         });
     }
@@ -6544,19 +6608,6 @@ async fn reuse_or_embed(
         .collect()
 }
 
-/// A document's display name, as Python's chunkers stamp it on
-/// `DocumentChunk.document_name`: `name or basename(raw_data_location)`
-/// (`TextChunker.py:18`).
-fn document_display_name(doc: &Document) -> &str {
-    if !doc.name.is_empty() {
-        return &doc.name;
-    }
-    doc.raw_data_location
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(doc.raw_data_location.as_str())
-}
-
 /// The `IndexSchema` reference scalars a custom (dynamic) model carries as its
 /// own properties. Python copies them with `getattr(data_point, name, None)`
 /// (`LanceDBAdapter.py:1696-1701`), so a custom model that declares e.g. a
@@ -6762,7 +6813,7 @@ async fn index_data_points_windowed_except(
     // `DocumentChunk.document_name` (`name or basename(raw_data_location)`).
     let document_names: HashMap<Uuid, &str> = documents
         .iter()
-        .map(|doc| (doc.base.id, document_display_name(doc)))
+        .map(|doc| (doc.base.id, doc.display_name()))
         .collect();
 
     // 1. Index the chunks' `text` field: document chunks into
@@ -6800,12 +6851,13 @@ async fn index_data_points_windowed_except(
                 .map(|(chunk, vector)| {
                     // Python's `IndexSchema` row. The text is moved into the
                     // payload as the one copy we have to make (SDK-507).
-                    // `external_metadata` stays null: Rust chunks do not carry
-                    // their document's metadata yet (SDK-1057).
+                    // `external_metadata` is the chunk's copy of its
+                    // document's, as Python's `getattr` reads it.
                     let refs = IndexRefs {
                         document_id: Some(chunk.document_id),
                         document_name: document_names.get(&chunk.document_id).copied(),
                         chunk_index: Some(chunk.chunk_index),
+                        external_metadata: chunk.external_metadata.as_deref(),
                         ..IndexRefs::default()
                     };
                     VectorPoint {
@@ -7181,6 +7233,13 @@ pub const COGNIFY_DOCUMENTS_TASK_NAME: &str = "extract_graph_summarize_and_add_d
 /// type a different column in each SDK. Sharing 3 was already the answer, which
 /// is why fusing them changed no rank.)
 ///
+/// That is the list with early chunk indexing **off**. On (the default),
+/// Python adds `find_indexed_chunks` as slot 3, so the fused task is 4 and
+/// `add_data_points` 5; the default pipeline's document stage stamps those
+/// then ([`cognify_documents_task_ranks`],
+/// [`EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK`]). The constants here stay the
+/// off values the standalone factories use.
+///
 /// # How the value actually reaches the DataPoint
 ///
 /// Both the convenience [`cognify`] entry point and an explicit
@@ -7222,6 +7281,18 @@ pub const SUMMARIZE_TEXT_TASK_RANK: i32 = 3;
 /// graph+summarize stage takes only slot 3. See
 /// [`CLASSIFY_DOCUMENTS_TASK_RANK`].
 pub const ADD_DATA_POINTS_TASK_RANK: i32 = 4;
+/// `topological_rank` for Python's `find_indexed_chunks`, the task early
+/// chunk indexing adds after chunking (`cognify.py:1018-1029`). It stamps
+/// nothing new (the chunks it yields are ranked already); it only moves the
+/// tasks after it one slot on. See [`cognify_documents_task_ranks`].
+pub const FIND_INDEXED_CHUNKS_TASK_RANK: i32 = 3;
+/// [`EXTRACT_GRAPH_TASK_RANK`] / [`SUMMARIZE_TEXT_TASK_RANK`] when early
+/// chunk indexing is on: Python's `extract_graph_and_summarize` follows
+/// `find_indexed_chunks`. See [`cognify_documents_task_ranks`].
+pub const EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK: i32 = 4;
+/// [`ADD_DATA_POINTS_TASK_RANK`] when early chunk indexing is on. See
+/// [`cognify_documents_task_ranks`].
+pub const EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK: i32 = 5;
 
 /// Pipeline name carried by cognify task stamps (locked Decision 14 of
 /// LIB-06), matching Python's `pipeline_name="cognify_pipeline"` argument to
@@ -7455,10 +7526,11 @@ pub fn make_extract_graph_task(
 
 /// [`make_extract_graph_task`] with a caller-chosen `topological_rank`.
 ///
-/// `rank` is threaded all the way into graph building (and from there into
-/// `expand_with_nodes_and_edges`) rather than only being applied to the task
-/// body's own stamp loop, so every Entity / EntityType carries it from
-/// construction.
+/// `rank` is stamped on what the stage emits besides the extracted graph: the
+/// summaries a graph backend produces and the nodes of a custom graph schema.
+/// The Entities, EntityTypes and Timestamps graph building constructs carry no
+/// rank, as in Python, whose extraction stamp writes none
+/// (`extract_graph_from_data.py:90-113`; see [`stamp_entity_provenance`]).
 ///
 /// The stage writes nothing: it builds the graph and, when
 /// [`CognifyConfig::create_web_page_nodes`] is on, the WebPage / WebSite
@@ -7491,6 +7563,8 @@ pub fn make_extract_graph_task_with_rank(
                 let extracted = extract_dynamic_graphs_from_data(&input, llm, &config).await?;
                 attach_dynamic_graphs(&input, extracted, config.chunk_attachment)
             } else {
+                // No rank for the extracted nodes: Python's extraction stamp
+                // writes none (see `stamp_entity_provenance`).
                 build_extracted_graph(
                     &input,
                     llm,
@@ -7498,7 +7572,7 @@ pub fn make_extract_graph_task_with_rank(
                     ontology_resolver,
                     &config,
                     user_label.as_deref(),
-                    (rank > 0).then_some(rank),
+                    None,
                 )
                 .await?
             };
@@ -7515,7 +7589,6 @@ pub fn make_extract_graph_task_with_rank(
                 &mut graph_data.entities,
                 EXTRACT_GRAPH_TASK_NAME,
                 user_label.as_deref(),
-                rank,
             );
             for attributed in &mut graph_data.dynamic_graphs {
                 for node in &mut attributed.graph.nodes {
@@ -7911,12 +7984,7 @@ fn finish_persisted_result(
             rank,
         );
     }
-    stamp_entity_provenance(
-        &mut result.entities,
-        ADD_DATA_POINTS_TASK_NAME,
-        user_label,
-        rank,
-    );
+    stamp_entity_provenance(&mut result.entities, ADD_DATA_POINTS_TASK_NAME, user_label);
     for summary in &mut result.summaries {
         stamp_provenance(
             &mut summary.base,
@@ -7970,7 +8038,9 @@ fn finish_persisted_result(
 /// of the two tasks it replaces, with their own ranks:
 ///
 /// - entities, entity types and custom nodes: `source_task =
-///   `[`EXTRACT_GRAPH_TASK_NAME`], rank `extract_rank`;
+///   `[`EXTRACT_GRAPH_TASK_NAME`]; custom nodes get rank `extract_rank`,
+///   entities and entity types none (`0`, as Python's extraction stamp; see
+///   [`stamp_entity_provenance`]);
 /// - summaries: [`EXTRACT_GRAPH_AND_SUMMARIZE_TASK_NAME`], rank `extract_rank`;
 /// - anything still unstamped on the result: [`ADD_DATA_POINTS_TASK_NAME`],
 ///   rank `persist_rank`, and `EdgeType`s with rank 0.
@@ -7992,6 +8062,7 @@ pub fn make_cognify_documents_task(
     ontology_resolver: Arc<dyn OntologyResolver>,
     config: CognifyConfig,
 ) -> TypedTask<ExtractedChunks, CognifyResult> {
+    let (extract_rank, persist_rank) = cognify_documents_task_ranks(&config);
     make_cognify_documents_task_with_ranks(
         llm,
         graph_db,
@@ -8000,9 +8071,31 @@ pub fn make_cognify_documents_task(
         db,
         ontology_resolver,
         config,
-        EXTRACT_GRAPH_TASK_RANK,
-        ADD_DATA_POINTS_TASK_RANK,
+        extract_rank,
+        persist_rank,
     )
+}
+
+/// The `(extract, add_data_points)` ranks [`make_cognify_documents_task`]
+/// stamps for `config`.
+///
+/// Python's cognify task list puts `find_indexed_chunks` between chunking and
+/// `extract_graph_and_summarize` when early chunk indexing is on
+/// (`get_default_tasks`, `cognify.py:1018-1046`), so its fused task is slot
+/// **4** and `add_data_points` slot **5**; with it off they are 3 and 4.
+/// Rust indexes the chunks early exactly when [`CognifyConfig::early_indexing`]
+/// is set ([`crate::cognify`] sets it from
+/// [`CognifyConfig::early_chunk_indexing`]; a pipeline of the caller's own
+/// leaves it unset and indexes nothing early), so the ranks follow it.
+pub fn cognify_documents_task_ranks(config: &CognifyConfig) -> (i32, i32) {
+    if config.early_indexing.is_some() {
+        (
+            EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK,
+            EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK,
+        )
+    } else {
+        (EXTRACT_GRAPH_TASK_RANK, ADD_DATA_POINTS_TASK_RANK)
+    }
 }
 
 /// [`make_cognify_documents_task`] with caller-chosen ranks: `extract_rank`
@@ -9226,6 +9319,7 @@ mod tests {
         let mut base = DataPoint::new("TextDocument", None);
         base.id = doc_id;
         base.importance_weight = Some(0.9);
+        base.source_content_hash = Some("data-hash".to_string());
         base.set_metadata("index_fields", serde_json::json!(["name"]));
         let doc = Document {
             base,
@@ -9269,6 +9363,52 @@ mod tests {
                 .all(|c| c.base.importance_weight == Some(0.9)),
             "every chunk must inherit the document's importance_weight"
         );
+        // So does the data item's content hash (Python's provenance stamp,
+        // SDK-1828 N1).
+        assert!(
+            result
+                .chunks
+                .iter()
+                .all(|c| c.base.source_content_hash.as_deref() == Some("data-hash")),
+            "every chunk must inherit the document's source_content_hash"
+        );
+    }
+
+    /// A summary carries its chunk's `source_content_hash`, as Python's
+    /// provenance stamp copies it from the chunk the summary task read
+    /// (SDK-1828 N1).
+    #[tokio::test]
+    async fn summarize_text_copies_the_chunk_content_hash() {
+        use cognee_test_utils::MockLlm;
+
+        let mut chunk = DocumentChunk::new(
+            Uuid::new_v4(),
+            "Alice works at Acme in Berlin.".to_string(),
+            6,
+            0,
+            "paragraph_end".to_string(),
+            Uuid::new_v4(),
+        );
+        chunk.base.source_content_hash = Some("data-hash".to_string());
+        let input = ExtractedChunks {
+            chunks: vec![chunk],
+            documents: vec![],
+            dataset_id: Uuid::new_v4(),
+            user_id: None,
+            tenant_id: None,
+            failures: FailureReport::default(),
+        };
+        let llm: Arc<dyn Llm> = Arc::new(MockLlm::empty().with_summary_response(
+            serde_json::json!({"summary": "Alice at Acme.", "description": "Short."}).to_string(),
+        ));
+        let result = summarize_text(&input, llm, &CognifyConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(
+            result.summaries[0].base.source_content_hash.as_deref(),
+            Some("data-hash")
+        );
     }
 
     // -- Chunker selection (SDK-1042) ---------------------------------------
@@ -9283,6 +9423,25 @@ mod tests {
         registry: &LoaderRegistry,
         max_chunk_size: usize,
         config: &CognifyConfig,
+    ) -> Result<ExtractedChunks, CognifyError> {
+        chunk_with_metadata(
+            content,
+            document_type,
+            registry,
+            max_chunk_size,
+            config,
+            None,
+        )
+        .await
+    }
+
+    async fn chunk_with_metadata(
+        content: &str,
+        document_type: &str,
+        registry: &LoaderRegistry,
+        max_chunk_size: usize,
+        config: &CognifyConfig,
+        external_metadata: Option<&str>,
     ) -> Result<ExtractedChunks, CognifyError> {
         let storage = Arc::new(MockStorage::new());
         let location = storage.store(content.as_bytes(), "doc.txt").await.unwrap();
@@ -9300,7 +9459,7 @@ mod tests {
                 mime_type: "text/plain".to_string(),
                 extension: "txt".to_string(),
                 data_id: doc_id,
-                external_metadata: None,
+                external_metadata: external_metadata.map(str::to_owned),
             }],
             dataset_id: Uuid::new_v4(),
             user_id: None,
@@ -9376,6 +9535,58 @@ mod tests {
                 .iter()
                 .all(|id| *id == Some(cognee_chunking::TEXT_CHUNKER_ID))
         );
+    }
+
+    /// Every chunk carries Python's `document_name` and its document's
+    /// normalized `external_metadata`; only the paragraph chunker (Python's
+    /// `TextChunker`) adds `content_hash` and `max_chunk_tokens`.
+    #[tokio::test]
+    async fn chunks_carry_pythons_document_fields() {
+        let metadata =
+            "{\n    \"source\": \"manual\",\n    \"tags\": [\n        \"\\u00e9\"\n    ]\n}";
+        let text = chunk_with_metadata(
+            "Hello world. This is a test.",
+            "text",
+            &LoaderRegistry::default(),
+            100,
+            &CognifyConfig::default(),
+            Some(metadata),
+        )
+        .await
+        .unwrap();
+        assert!(!text.chunks.is_empty());
+        for chunk in &text.chunks {
+            assert_eq!(chunk.document_name.as_deref(), Some("doc.txt"));
+            // Python: `json.dumps(json.loads(document.external_metadata))`.
+            assert_eq!(
+                chunk.external_metadata.as_deref(),
+                Some(r#"{"source": "manual", "tags": ["\u00e9"]}"#)
+            );
+            assert_eq!(
+                chunk.content_hash.as_deref(),
+                Some(cognee_chunking::chunk_content_hash(&chunk.text).as_str())
+            );
+            assert_eq!(chunk.max_chunk_tokens, Some(100));
+        }
+
+        let rows = chunk_with(
+            "a: 1\nb: 2",
+            "rows",
+            &rows_registry(),
+            100,
+            &CognifyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!rows.chunks.is_empty());
+        for chunk in &rows.chunks {
+            assert_eq!(chunk.document_name.as_deref(), Some("doc.txt"));
+            // No metadata on the document: none on the chunk.
+            assert_eq!(chunk.external_metadata, None);
+            // Python's `CsvChunker` sets neither.
+            assert_eq!(chunk.content_hash, None);
+            assert_eq!(chunk.max_chunk_tokens, None);
+        }
     }
 
     /// The validation row for extraction-22: `chunk_strategy = Recursive`
@@ -11339,6 +11550,9 @@ mod tests {
         chunk.base.source_task = Some("extract_chunks_from_documents".into());
         chunk.base.topological_rank = Some(2);
         chunk.base.version = 4;
+        // The document's metadata as the chunk stage copies it.
+        chunk.external_metadata =
+            cognee_models::normalize_external_metadata(document.external_metadata.as_deref());
         chunk.base.importance_weight = Some(0.7);
         chunk.base.belongs_to_set = Some(vec![
             json!({"id": Uuid::new_v4().to_string(), "name": "fixture_set", "type": "NodeSet"}),
@@ -11403,10 +11617,9 @@ mod tests {
             assert_eq!(rust["dataset_id"], json!(dataset_id.to_string()));
 
             for (key, py_value) in py {
-                // Rust chunks do not carry their document's external metadata
-                // yet (SDK-1057), so the chunk row has `null` there.
+                // The chunk carries its document's metadata, as Python's does.
                 if collection == "DocumentChunk_text" && key == "external_metadata" {
-                    assert_eq!(rust[key], serde_json::Value::Null);
+                    assert_eq!(&rust[key], py_value);
                     continue;
                 }
                 assert_eq!(
@@ -11656,7 +11869,7 @@ mod tests {
         pair.extra_entity_types.push(fruit);
         let mut entities = vec![pair];
 
-        stamp_entity_provenance(&mut entities, ADD_DATA_POINTS_TASK_NAME, Some("user"), 4);
+        stamp_entity_provenance(&mut entities, ADD_DATA_POINTS_TASK_NAME, Some("user"));
 
         for entity_type in entities[0].entity_types() {
             assert_eq!(
@@ -11665,7 +11878,9 @@ mod tests {
                 "{}",
                 entity_type.name
             );
-            assert_eq!(entity_type.base.topological_rank, Some(4));
+            assert_eq!(entity_type.base.source_user.as_deref(), Some("user"));
+            // Python's extraction stamp writes no rank (SDK-1828 N7).
+            assert_eq!(entity_type.base.topological_rank, Some(0));
         }
     }
 
@@ -12882,7 +13097,7 @@ mod tests {
 
     /// A chunk the graph already holds keeps its stored version: a caller that
     /// passes an older copy (the chunks it handed to `extract_graph_from_data`,
-    /// without the `contains` list the stored ones carry) must not overwrite
+    /// without the provenance stamps the stored ones carry) must not overwrite
     /// it, because both graph backends replace a node's whole property set on
     /// conflict. The edge to it is still written.
     #[tokio::test]
@@ -12895,9 +13110,8 @@ mod tests {
             Some(url_metadata("https://example.com/stored-chunk")),
         )];
         let chunk_id = Uuid::new_v4();
-        let entity_id = Uuid::new_v4().to_string();
         let mut stored = test_chunk(chunk_id, doc_id, "content");
-        stored.contains = vec![json!(entity_id)];
+        stored.base.source_task = Some("extract_graph_from_data".into());
         graph.add_nodes(&[&stored]).await.unwrap();
 
         let dataset_id = Uuid::new_v4();
@@ -12913,9 +13127,10 @@ mod tests {
             .await
             .unwrap()
             .expect("the chunk is still stored");
-        assert!(
-            serde_json::to_string(&node).unwrap().contains(&entity_id),
-            "the stored `contains` list survives: {node:?}"
+        assert_eq!(
+            node.get("source_task"),
+            Some(&json!("extract_graph_from_data")),
+            "the stored stamp survives: {node:?}"
         );
         assert_eq!(graph.node_count(), 3, "WebPage, WebSite and the chunk");
         assert_eq!(graph.edge_count(), 2, "both edges written");
@@ -13348,10 +13563,8 @@ mod tests {
             out.summaries[0].base.source_task.as_deref(),
             Some(EXTRACT_GRAPH_AND_SUMMARIZE_TASK_NAME)
         );
-        assert_eq!(
-            out.entities[0].entity.base.topological_rank,
-            Some(EXTRACT_GRAPH_TASK_RANK)
-        );
+        // Python's extraction stamp writes no rank on entities (SDK-1828 N7).
+        assert_eq!(out.entities[0].entity.base.topological_rank, Some(0));
         assert_eq!(
             out.summaries[0].base.topological_rank,
             Some(SUMMARIZE_TEXT_TASK_RANK)

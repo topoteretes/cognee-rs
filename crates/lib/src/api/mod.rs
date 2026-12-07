@@ -54,7 +54,7 @@ pub use remember::{
 };
 pub use remember_code::{
     RememberCodeParams, RememberContentType, RememberOptionCheck, remember_code,
-    validate_remember_options,
+    remember_code_with_user_email, validate_remember_options,
 };
 pub use update::{UpdateResult, update};
 pub use user::get_or_create_default_user;

@@ -77,7 +77,9 @@ pub struct DataPoint {
     /// `cognee_core::provenance::stamp_tree`) only when still unset —
     /// `None` or `Some(0)` — mirroring Python's
     /// `run_tasks_base.py::_stamp_provenance` guard
-    /// (`if current_rank is None or current_rank == 0`).
+    /// (`if current_rank is None or current_rank == 0`). The Entities and
+    /// EntityTypes cognify extracts keep `Some(0)`, as Python's do: the
+    /// runner's ranked stamp never reaches them.
     ///
     /// Emitted unconditionally (no `skip_serializing_if`): Python always
     /// writes the key, and the visualization JS reads it off every node.
@@ -111,8 +113,10 @@ pub struct DataPoint {
     pub source_user: Option<String>,
 
     /// Content hash of the raw `Data` artefact that produced this DataPoint.
-    /// Propagates from upstream `Data.content_hash` through every task in
-    /// the cognify pipeline, enabling content-addressed lineage queries.
+    /// Cognify sets it from `Data.content_hash` on the document and copies it
+    /// to the document's chunks and their summaries, as Python's provenance
+    /// stamp does; the extracted entities and entity types carry none, as in
+    /// Python (their only stamp is extraction's own, which writes no hash).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_content_hash: Option<String>,
 

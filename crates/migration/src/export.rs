@@ -430,17 +430,14 @@ mod tests {
         // SDK-1694: an entity several documents typed differently has one
         // `is_a` edge per type. Each must come out as its own fact whose ends
         // are both in the archive, or Python's importer drops that type.
+        // Cognify stores the types only as edges (SDK-1828 N2), as Python
+        // does: the entity node carries no `is_a` property.
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("archive");
         let nodes = vec![
             node(
                 "apple",
-                &[
-                    ("type", json!("Entity")),
-                    ("name", json!("apple")),
-                    ("is_a", json!("t-company")),
-                    ("extra_types", json!(["t-fruit"])),
-                ],
+                &[("type", json!("Entity")), ("name", json!("apple"))],
             ),
             node(
                 "t-company",
@@ -478,13 +475,56 @@ mod tests {
         types.sort_unstable();
         assert_eq!(types, ["t-company", "t-fruit"]);
 
-        // The entity's raw node keeps its type list verbatim.
+        // The entity's raw node is exported as stored: no type property.
+        let apple = raw
+            .iter()
+            .find(|node| node["id"] == json!("apple"))
+            .unwrap();
+        assert!(apple.get("is_a").is_none(), "{apple}");
+        assert!(apple.get("extra_types").is_none(), "{apple}");
+    }
+
+    #[test]
+    fn an_entity_stored_with_a_type_property_exports_it_verbatim() {
+        // A graph cognified before SDK-1828 N2 still holds `is_a` (and, before
+        // SDK-1694 O6, `extra_types`) on the entity node. The raw node keeps
+        // them as stored; the facts still come from the `is_a` edges.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("archive");
+        let nodes = vec![
+            node(
+                "apple",
+                &[
+                    ("type", json!("Entity")),
+                    ("name", json!("apple")),
+                    ("is_a", json!("t-company")),
+                    ("extra_types", json!(["t-fruit"])),
+                ],
+            ),
+            node(
+                "t-company",
+                &[("type", json!("EntityType")), ("name", json!("company"))],
+            ),
+        ];
+        let edges = vec![(
+            "apple".to_string(),
+            "t-company".to_string(),
+            "is_a".to_string(),
+            HashMap::new(),
+        )];
+
+        write_cogx(&nodes, &edges, &out, &ExportOptions::default()).unwrap();
+
+        let raw = read_lines(&out, RAW_NODES_FILE);
         let apple = raw
             .iter()
             .find(|node| node["id"] == json!("apple"))
             .unwrap();
         assert_eq!(apple["is_a"], json!("t-company"));
         assert_eq!(apple["extra_types"], json!(["t-fruit"]));
+        let facts = read_lines(&out, "facts.jsonl");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["object_ref"], json!("t-company"));
     }
 
     #[test]

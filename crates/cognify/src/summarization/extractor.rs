@@ -270,7 +270,9 @@ impl SummaryExtractor {
     ///
     /// The summary inherits the chunk's `importance_weight` and
     /// `belongs_to_set` (Python `summarize_text.py:79,81`), so it is scoped
-    /// exactly like its chunk.
+    /// exactly like its chunk, and its `source_content_hash`, which Python's
+    /// provenance stamp copies from the chunk the summary task read
+    /// (`run_tasks_base.py:132-147,203`).
     pub(crate) fn summary_call(
         &self,
         chunk: &DocumentChunk,
@@ -283,6 +285,7 @@ impl SummaryExtractor {
         let chunk_id = chunk.base.id;
         let importance_weight = chunk.base.importance_weight;
         let belongs_to_set = chunk.base.belongs_to_set.clone();
+        let content_hash = chunk.base.source_content_hash.clone();
         async move {
             let summarized =
                 summarize_one(&llm, &summary_schema, &text, custom_prompt.as_deref()).await?;
@@ -290,6 +293,7 @@ impl SummaryExtractor {
                 TextSummary::from_summarized_content(chunk_id, summarized, model_name);
             summary.base.importance_weight = importance_weight;
             summary.base.belongs_to_set = belongs_to_set;
+            summary.base.source_content_hash = content_hash;
             Ok(summary)
         }
     }

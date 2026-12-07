@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cognee::api::{ApiError, RememberCodeParams, RememberStatus, remember_code};
+use cognee::api::{
+    ApiError, RememberCodeParams, RememberStatus, remember_code, remember_code_with_user_email,
+};
 use cognee_code_graph::{CodeGraphConfig, CodeNodeType};
 use cognee_cognify::CognifyConfig;
 use cognee_cognify::routing::{CognifyRoute, cognify_route_for};
@@ -182,6 +184,45 @@ fn code_types() -> HashSet<String> {
 
 fn path_input(path: &Path) -> DataInput {
     DataInput::FilePath(path.to_string_lossy().into_owned())
+}
+
+/// A caller that knows the owner's email can pass it (SDK-1828 G1), and the
+/// run completes with or without one.
+///
+/// What this does **not** prove is that the email reaches the run: it goes
+/// only into the `code_graph_pipeline` run's context, whose label stamps
+/// provenance on the DataPoints the executor walks, and the code route
+/// yields none (its output is a report, and the code nodes are written
+/// unstamped, as Python's hold `null` `source_user`; the `cognee-code-graph`
+/// README's unset-`DataPoint`-fields note). Nothing stored, logged or
+/// returned depends on it, so no test can observe it today. What is
+/// observable, and pinned here, is that it changes nothing stored: no code
+/// node gains a `source_user`.
+#[tokio::test(flavor = "multi_thread")]
+async fn remember_code_accepts_the_owner_email_and_stores_no_source_user() {
+    for email in [Some("owner@example.com"), None] {
+        let root = TempDir::new().unwrap();
+        let repo = project(root.path(), "shop", "snapshot:basic");
+        let stack = Stack::new().await;
+        let params = stack.params(vec![path_input(&repo)], true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            remember_code_with_user_email(params, email.map(str::to_string)),
+        )
+        .await
+        .expect("remember_code finished")
+        .expect("remember the repository");
+        assert_eq!(result.status, RememberStatus::Completed, "{result}");
+
+        let nodes = stack.nodes().await;
+        assert!(!nodes.is_empty(), "the code graph was stored");
+        assert!(
+            nodes
+                .iter()
+                .all(|(_, node)| node.get("source_user").is_none()),
+            "code nodes carry no source_user, as Python's (email {email:?})"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

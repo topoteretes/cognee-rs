@@ -42,6 +42,8 @@ pub mod pipeline;
 pub mod rollback;
 /// Cognify routing policy: which task route a data item takes.
 pub mod routing;
+/// The properties a cognify node is stored with (SDK-1828 N2, N5).
+mod stored_node;
 /// Summarization module.
 pub mod summarization;
 /// Pipeline tasks module.
