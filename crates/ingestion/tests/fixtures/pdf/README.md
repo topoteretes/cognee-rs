@@ -101,6 +101,14 @@ cargo test -p cognee-ingestion --features pdf-pure-rust \
 Each failure prints the mismatch, and the module docs on `loaders::pdf` record
 how the two backends differ.
 
+**The two expected files differ by design.** PDF extraction guarantees only
+structural (page-envelope) parity — page blocks, numbering, order and the
+`Page N:` envelope — between the backends and with Python's pypdf; the
+whitespace inside a page (CRLF vs LF, leading blank lines) is allowed to differ
+and is not normalised (decided 2026-10-06, SDK-667). Do not "fix" one file to
+match the other, merge them, or add a whitespace normalisation to make them
+agree.
+
 ## Encrypted copies: `sample.encrypted-*.pdf`
 
 `sample.encrypted-rc4-128.pdf`, `sample.encrypted-aes-128.pdf` and

@@ -6,22 +6,49 @@
 //! - If both are enabled, pdfium takes priority
 //! - If neither is enabled, this module is not compiled
 //!
-//! Both backends wrap their pages in the same `"Page N:\n{text}\n"` envelope,
-//! which is what matches the Python `pypdf_loader.py:70-84` format — but the
-//! page *text* they put inside it is not identical, and this module used to
-//! claim it was. MEASURED over `tests/fixtures/pdf/sample.pdf` (PDFium builds
-//! 7690 and 7961, `pdf-extract` as pinned):
+//! # What is guaranteed: structural parity only
+//!
+//! PDF extraction guarantees **structural (page-envelope) parity** with Python's
+//! `pypdf_loader.py`, and nothing finer. Every backend, like Python, produces
+//! the same structure: one `"Page N:\n{text}\n"` block per page that has text,
+//! pages numbered from 1 in document order, blocks joined with `"\n"`, and
+//! pages with no text (or that failed) left out (`format::format_pages`, a port
+//! of topoteretes/cognee@351fc327
+//! `cognee/infrastructure/loaders/external/pypdf_loader.py:71-87`).
+//!
+//! The whitespace *inside* a page's text is **not** guaranteed: line endings
+//! and leading blank lines may differ between `pdf-pdfium`, `pdf-pure-rust` and
+//! Python's pypdf, and no normalisation is applied to make them match. This is
+//! a decision, not a bug (SDK-667, 2026-10-06): byte parity would change the
+//! ingested text of every PDF on every surface, while the downstream effect of
+//! these differences on chunking and graph extraction is negligible and within
+//! the cross-SDK structural tolerances. Do not "fix" it by normalising here, or
+//! by making one backend's expected file match the other's.
+//!
+//! MEASURED over `tests/fixtures/pdf/sample.pdf` (PDFium builds 7690 and 7961,
+//! `pdf-extract` as pinned, pypdf 6.18.1):
 //!
 //! - PDFium separates lines within a page with `\r\n` and adds nothing else.
 //! - `pdf-extract` separates them with `\n` and prefixes every page's text with
 //!   two blank lines.
+//! - Python's pypdf separates them with `\n` and adds no leading blank lines.
 //!
-//! So text ingested through a `pdf-pure-rust` build (the Python, TS and Java
-//! bindings, `android-default`, and any container build that wants no native
-//! library) does not byte-match the same document ingested through a
-//! `pdf-pdfium` build. Chunk boundaries, and therefore embeddings and extracted
-//! graph nodes, can differ between the two. `tests/pdf_fixture_extraction.rs`
-//! and `tests/pdf_pure_rust_fixture_extraction.rs` pin each backend's output.
+//! So the same document ingested through a `pdf-pure-rust` build (the Python,
+//! TS and Java bindings, `android-default`, and any container build that wants
+//! no native library), through a `pdf-pdfium` build (the default SDK and CLI)
+//! and through Python yields text that is structurally the same but not
+//! byte-identical. Chunk boundaries, and therefore embeddings and extracted
+//! graph nodes, can differ slightly between them. The dedup key is unaffected:
+//! `content_hash` is the hash of the original PDF bytes (MD5 by default), so
+//! the same PDF still dedups to one row whichever backend (or SDK) extracted
+//! it, and the stored text keeps the name `text_<content_hash>.txt`. Only
+//! `raw_content_hash`, the hash of the extracted text, can differ with the
+//! backend — and only for newly extracted text: once a
+//! `text_<content_hash>.txt` is stored, later adds reuse it (Python's
+//! `overwrite=False`), so they inherit the first extractor's text and hash.
+//! `tests/pdf_fixture_extraction.rs` and
+//! `tests/pdf_pure_rust_fixture_extraction.rs` pin each backend's output
+//! against its own expected file; the two files differ by design.
 //!
 //! Both backends also share one rule, in `format::format_document`: a document
 //! with no pages, or whose every page failed, is
