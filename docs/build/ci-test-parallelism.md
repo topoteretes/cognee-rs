@@ -133,7 +133,12 @@ COGNEE_RECORD_LLM=1 cargo test -p cognee-cognify --test <name> -- --test-threads
 
 or trigger the **Record LLM cassettes** workflow
 (`.github/workflows/record-cassettes.yml`, `workflow_dispatch`), which records
-against the live API and commits the refreshed cassettes back to the branch.
+against the live API (OpenAI `gpt-4.1-mini` via the `OPENAI_KEY` secret, the
+model the committed cassettes are recorded with) and commits the refreshed
+cassettes back to the branch. Each new cassette must also replay offline
+(`COGNEE_TEST_REPLAY=1`) before it is accepted. A target that fails either way
+keeps its committed cassette; the ones that recorded are still committed, and
+the run ends red.
 
 ## Actions cache budget (why Lint sometimes goes cold)
 

@@ -1634,13 +1634,16 @@ impl OpenAIAdapter {
     /// - Network-level failures (connection refused, timeout, etc.)
     /// - HTTP 429 (rate limit exceeded), unless the body reads as quota/billing
     ///   exhaustion, which no wait can fix
-    /// - HTTP 5xx (server errors) **except 501**
+    /// - HTTP 5xx (server errors), including a 501 on an unconstrained request
+    ///   (a failed answer such as Baseten's "Error making prediction", which
+    ///   succeeds when re-sent; Python retries it too)
     ///
-    /// Errors on HTTP 400, 401, 402, 404 and 501 are returned immediately
-    /// without retrying. 501 is the odd one in that list and is load-bearing:
-    /// HTTP defines it as the server lacking the capability, and the
-    /// structured-output demotion ladder needs to *see* it — retried, it would
-    /// arrive as `MaxRetriesExceeded`, which that cascade treats as fatal.
+    /// Errors on HTTP 400, 401, 402 and 404, and a 501 on a constrained
+    /// (`response_format: json_schema`) request, are returned immediately
+    /// without retrying. The constrained 501 is load-bearing: it is the
+    /// endpoint refusing that request shape, and the structured-output
+    /// demotion ladder needs to *see* it — retried, it would arrive as
+    /// `MaxRetriesExceeded`, which that cascade treats as fatal.
     async fn call_api(&self, request_body: Value) -> LlmResult<OpenAIResponse> {
         self.call_api_before(request_body, None).await
     }
