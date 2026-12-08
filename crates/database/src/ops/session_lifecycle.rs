@@ -21,7 +21,7 @@
 //!     marker.
 //!   * The effective-status helper computes `now - threshold` in Rust
 //!     and binds it as a parameter (mirrors Python at
-//!     `metrics.py:281-282`), so no SQL function for elapsed time is
+//!     `metrics.py:353-354`), so no SQL function for elapsed time is
 //!     needed and the expression is portable across SQLite / Postgres.
 //!   * Duration aggregation pulls `(started_at, ended_at,
 //!     last_activity_at)` rows and folds in Rust — Python does the same
@@ -48,7 +48,7 @@ use crate::types::DatabaseError;
 use crate::uuid_hex;
 
 /// The default abandonment threshold in seconds (30 min) — Decision 12,
-/// Python's `_abandon_after_seconds` default at `metrics.py:47-52`. Callers
+/// Python's `_abandon_after_seconds` default at `metrics.py:53-59`. Callers
 /// pass the configured `session.abandon_after_seconds`
 /// (`SESSION_ABANDON_AFTER_SECONDS`).
 pub const DEFAULT_ABANDON_AFTER_SECONDS: u64 = 1800;
@@ -77,7 +77,7 @@ fn abandon_threshold_ts(abandon_after_seconds: u64) -> DateTime<Utc> {
 /// timestamp) so callers can splice it into larger statements.
 ///
 /// Matches Python's `get_effective_status_sql` at
-/// `cognee/modules/session_lifecycle/metrics.py:271-292`.
+/// `cognee/modules/session_lifecycle/metrics.py:343-364`.
 fn effective_status_sql_fragment(threshold: DateTime<Utc>) -> (String, Value) {
     // Both SQLite (sqlx-sqlite) and Postgres (sqlx-postgres) support
     // CASE WHEN ... THEN ... ELSE ... END; the bound timestamp is
@@ -383,7 +383,7 @@ pub async fn accumulate_usage(
 /// Every `session_records` row for `session_id` the caller may see: its own
 /// (`user_id == caller`) or one whose dataset is in `permitted_dataset_ids`.
 /// An empty permitted set leaves only the caller's own rows. Mirrors Python
-/// `metrics.py:315-324` and the `visible` filter of `recall.py:231-234`.
+/// `metrics.py:388-393` and the `visible` filter of `recall.py:231-234`.
 /// Rows come back in the database's order, as Python's unordered `select`.
 async fn visible_session_rows(
     db: &DatabaseConnection,
@@ -442,7 +442,7 @@ pub async fn get_session_row(
     }
 
     // prefer_other_owner: when multiple rows match the visibility OR,
-    // return one whose owner is NOT the caller. Python `metrics.py:329-332`.
+    // return one whose owner is NOT the caller. Python `metrics.py:406-409`.
     let chosen = if prefer_other_owner {
         rows.iter()
             .find(|r| r.user_id != user_hex)
@@ -581,7 +581,7 @@ fn compute_effective_status(row: &session_record::Model, threshold: DateTime<Utc
 // ---------------------------------------------------------------------------
 
 /// Map an `order_by` string to a real column. Anything unrecognized
-/// falls back to `last_activity_at` (Python `metrics.py:415-423`).
+/// falls back to `last_activity_at` (Python `metrics.py:495-503`).
 fn sortable_column(order_by: &str) -> &'static str {
     match order_by {
         "started_at" => "started_at",

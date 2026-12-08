@@ -61,7 +61,7 @@ impl UsageKind {
 
 /// Filters for `SessionLifecycleDb::list_session_rows`. Field-for-field
 /// parity with Python's `list_session_rows` keyword arguments at
-/// `cognee/modules/session_lifecycle/metrics.py:365-374`.
+/// `cognee/modules/session_lifecycle/metrics.py:442-453`.
 #[derive(Debug, Clone)]
 pub struct SessionListFilters {
     /// Visibility scope: caller's own sessions are always included.
@@ -83,7 +83,7 @@ pub struct SessionListFilters {
     /// Column to sort by. Recognized: `last_activity_at`, `started_at`,
     /// `ended_at`, `cost_usd`, `tokens_in`, `tokens_out`. Anything else
     /// silently falls back to `last_activity_at` (mirrors Python's
-    /// `sortable.get(order_by, ...)` lookup at `metrics.py:415-423`).
+    /// `sortable.get(order_by, ...)` lookup at `metrics.py:495-503`).
     pub order_by: String,
     /// Direction. `true` → DESC.
     pub descending: bool,
@@ -96,7 +96,7 @@ pub struct SessionListFilters {
 /// Wraps a stored `session_records` row plus the read-time effective
 /// status (`abandoned` for stale running rows). Mirrors Python's
 /// `SessionRowWithStatus` dataclass at
-/// `cognee/modules/session_lifecycle/metrics.py:336-348`.
+/// `cognee/modules/session_lifecycle/metrics.py:413-425`.
 #[derive(Debug, Clone)]
 pub struct SessionRowWithStatus {
     pub record: session_record::Model,
@@ -119,7 +119,7 @@ impl SessionRowWithStatus {
 }
 
 /// Paginated envelope returned by `list_session_rows`. Parity with
-/// Python's `SessionListPage` dataclass at `metrics.py:351-362`.
+/// Python's `SessionListPage` dataclass at `metrics.py:428-439`.
 #[derive(Debug, Clone)]
 pub struct SessionListPage {
     pub sessions: Vec<SessionRowWithStatus>,
@@ -130,7 +130,7 @@ pub struct SessionListPage {
 
 impl SessionListPage {
     /// `true` when pagination has more rows beyond the current page.
-    /// Matches Python's `has_more` property at `metrics.py:360-362`.
+    /// Matches Python's `has_more` property at `metrics.py:437-439`.
     pub fn has_more(&self) -> bool {
         let returned = i64::try_from(self.sessions.len()).unwrap_or(i64::MAX);
         let offset = i64::from(self.offset);
@@ -221,7 +221,7 @@ pub trait SessionLifecycleDb: Send + Sync {
         errored: bool,
     ) -> Result<(), DatabaseError>;
 
-    /// Visibility-checked single-row read. Mirrors `metrics.py:295-333`.
+    /// Visibility-checked single-row read. Mirrors `metrics.py:367-410`.
     async fn get_session_row(
         &self,
         session_id: &str,
@@ -270,7 +270,7 @@ pub trait SessionLifecycleDb: Send + Sync {
     ) -> Result<Option<DateTime<Utc>>, DatabaseError>;
 
     /// Paginated list with `effective_status` filter support. Mirrors
-    /// `metrics.py:365-438`.
+    /// `metrics.py:442-518`.
     async fn list_session_rows(
         &self,
         filters: SessionListFilters,
