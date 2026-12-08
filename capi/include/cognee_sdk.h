@@ -833,7 +833,7 @@ void cg_sdk_wait_for_background_tasks(const CgSdk*        sdk,
  * Delete data from the knowledge graph.
  *
  * target_json  — ForgetTarget discriminated union (required, see above).
- * opts_json    — NULL or JSON object (reserved for future tenant support).
+ * opts_json    — NULL or JSON object with optional "tenant" (UUID string).
  *
  * result_json on success: ForgetResult JSON object.
  *

@@ -16,7 +16,7 @@ use cognee_cognify::{
     persist_sessions_in_knowledge_graph,
 };
 use cognee_core::{CpuPool, DatasetLocks};
-use cognee_database::{PipelineRunRepository, RelationalDb};
+use cognee_database::{AclDb, PipelineRunRepository, RelationalDb};
 use cognee_embedding::EmbeddingEngine;
 use cognee_graph::GraphDBTrait;
 use cognee_ingestion::{AddParams, AddPipeline};
@@ -274,6 +274,10 @@ pub(crate) struct ImproveStages<'a> {
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub session_manager: Option<Arc<SessionManager>>,
     pub add_pipeline: Option<&'a AddPipeline>,
+    /// The ACL store the run's dataset was authorized through (the caller's,
+    /// else the add pipeline's): the session summary's in-place update
+    /// re-checks `write` through it.
+    pub acl_db: Option<Arc<dyn AclDb>>,
     /// The registry the run holds its dataset in (the session summary's
     /// in-place update re-enters that hold).
     pub dataset_locks: Arc<DatasetLocks>,
@@ -992,6 +996,7 @@ impl ImproveStages<'_> {
             thread_pool: Arc::clone(thread_pool),
             cognify_config: self.cognify_config,
             dataset_locks: Arc::clone(&self.dataset_locks),
+            acl_db: self.acl_db.clone(),
             added: std::sync::Mutex::new(Vec::new()),
         };
         cognee_session::publish_session_summary(
