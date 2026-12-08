@@ -659,6 +659,19 @@ async fn entry_with_db(
     session_id: &str,
     owner: Uuid,
 ) -> Result<cognee::api::remember::RememberResult, ApiError> {
+    entry_in_tenant(db, acl, dataset_name, dataset_id, session_id, owner, None).await
+}
+
+/// [`entry_with_db`] as a caller acting in `tenant`.
+async fn entry_in_tenant(
+    db: &Arc<dyn cognee_database::RelationalDb>,
+    acl: Option<Arc<dyn cognee_database::AclDb>>,
+    dataset_name: &str,
+    dataset_id: Option<Uuid>,
+    session_id: &str,
+    owner: Uuid,
+    tenant: Option<Uuid>,
+) -> Result<cognee::api::remember::RememberResult, ApiError> {
     let (store, sm) = make_sm();
     remember_entry(
         qa_entry(),
@@ -666,7 +679,7 @@ async fn entry_with_db(
         dataset_id,
         session_id,
         owner,
-        None,
+        tenant,
         Some(Arc::clone(db)),
         acl,
         None,
@@ -883,4 +896,120 @@ async fn test_entry_on_bound_session_after_losing_write_access() {
         .expect_err("bound dataset no longer writable");
     assert!(matches!(err, ApiError::PermissionDenied(_)), "{err:?}");
     assert_eq!(bound_dataset(&db, "sess-revoked", owner).await, Some(id));
+}
+
+/// Scenario: without an ACL, an entry names by id a dataset the caller owns
+/// in another tenant (and, the other way round, a dataset of the caller's
+/// tenant while it acts outside any tenant).
+/// Expected: ownership stands in for the grant only within the caller's
+/// tenant, so both are `PermissionDenied` and no session row is bound.
+#[tokio::test]
+async fn test_entry_refuses_own_dataset_of_another_tenant_without_acl() {
+    let db = binding_db().await;
+    let owner = Uuid::new_v4();
+    let tenant = Uuid::new_v4();
+    let in_tenant = entry_in_tenant(&db, None, "tenant-ds", None, "sess-t", owner, Some(tenant))
+        .await
+        .expect("dataset in the tenant")
+        .dataset_id
+        .expect("tenant dataset id");
+    let untenanted = entry_with_db(&db, None, "own-ds", None, "sess-u", owner)
+        .await
+        .expect("dataset outside any tenant")
+        .dataset_id
+        .expect("untenanted dataset id");
+
+    for (label, id, caller_tenant) in [
+        ("tenant dataset, no tenant", in_tenant, None),
+        ("untenanted dataset, a tenant", untenanted, Some(tenant)),
+        (
+            "tenant dataset, another tenant",
+            in_tenant,
+            Some(Uuid::new_v4()),
+        ),
+    ] {
+        let err = entry_in_tenant(&db, None, "x", Some(id), "sess-x", owner, caller_tenant)
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(&err, ApiError::PermissionDenied(msg) if msg.contains(&id.to_string())),
+            "{label}: {err:?}"
+        );
+    }
+    assert!(
+        db.get_session_row("sess-x", owner, &[], false, 1800)
+            .await
+            .expect("read session row")
+            .is_none(),
+        "a refused entry binds nothing"
+    );
+
+    // The same id in the caller's own tenant is accepted.
+    let ok = entry_in_tenant(
+        &db,
+        None,
+        "x",
+        Some(in_tenant),
+        "sess-x",
+        owner,
+        Some(tenant),
+    )
+    .await
+    .expect("own dataset in its tenant");
+    assert_eq!(ok.dataset_id, Some(in_tenant));
+}
+
+/// Scenario: an entry targets a session whose row exists, unbound, but is no
+/// longer running (ended before its first entry).
+/// Expected: the upsert leaves a non-running row untouched, so the re-read
+/// finds no binding and the entry is refused with `InvalidArgument` (Python's
+/// `_bind_session_dataset` "cannot be bound"); the row stays unbound.
+#[tokio::test]
+async fn test_entry_on_ended_unbound_session_cannot_bind() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let conn = Arc::new(
+        cognee::database::connect("sqlite::memory:")
+            .await
+            .expect("connect in-memory sqlite"),
+    );
+    cognee::database::initialize(&conn)
+        .await
+        .expect("initialize schema");
+    let db: Arc<dyn cognee_database::RelationalDb> = conn.clone();
+    let owner = Uuid::new_v4();
+
+    db.ensure_and_touch_session("sess-ended", owner, None, None)
+        .await
+        .expect("unbound session row");
+    conn.execute(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "UPDATE session_records SET status = 'completed' \
+             WHERE session_id = 'sess-ended' AND user_id = '{}'",
+            owner.simple()
+        ),
+    ))
+    .await
+    .expect("end the session");
+
+    let err = entry_with_db(&db, None, "late", None, "sess-ended", owner)
+        .await
+        .expect_err("an ended session cannot be bound");
+    match err {
+        ApiError::InvalidArgument(msg) => {
+            assert!(msg.contains("cannot be bound"), "{msg}")
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+    assert_eq!(
+        db.get_session_row("sess-ended", owner, &[], false, 1800)
+            .await
+            .expect("read session row")
+            .expect("row still there")
+            .record
+            .dataset_id,
+        None,
+        "the ended session stays unbound"
+    );
 }
