@@ -45,7 +45,11 @@ public final class CogneeConfig {
         cognee.dispatchVoid(h -> Native.configSetGraphDbConfig(h, Json.toJson(values)));
     }
 
-    /** Read-back of the current settings (secret fields blanked, snake_case keys). */
+    /**
+     * Read-back of the current settings (secret fields blanked, snake_case keys). The password
+     * embedded in any other value, such as a connection URL, is masked too. Display only: passing a
+     * masked value back to {@code set} stores the marker, which for a URL breaks the connection.
+     */
     public Map<String, Object> get() {
         String json = cognee.dispatch(h -> Native.getConfig(h));
         return Json.fromJson(json, new TypeReference<Map<String, Object>>() {});

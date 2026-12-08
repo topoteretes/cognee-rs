@@ -795,14 +795,18 @@ impl ConfigSchema {
     /// its default), keyed canonically. With `mask = Some(marker)`, every
     /// secret that is set ([`secret_is_set`](crate::secret_is_set): not null
     /// and not `""`) is replaced by `marker`; an unset one keeps its `null` or
-    /// `""`.
+    /// `""`. Every other value is shown with the credentials embedded in it
+    /// masked ([`redact_json_credentials`](crate::redact_json_credentials)):
+    /// a connection URL is a non-secret key, but `postgres://u:pw@h/db` must
+    /// not come back with `pw`. `mask = None` returns every value verbatim.
     pub fn snapshot(&self, values: &ConfigValues, mask: Option<&str>) -> ConfigValues {
         self.key_defs()
             .map(|def| {
                 let value = values.get(def.key).cloned().unwrap_or_else(def.default);
                 let shown = match mask {
                     Some(marker) if def.secret => crate::mask_secret(value, marker),
-                    _ => value,
+                    Some(_) => crate::redact_json_credentials(value),
+                    None => value,
                 };
                 (def.key.to_string(), shown)
             })
@@ -1162,6 +1166,29 @@ mod tests {
             );
         }
         assert!(format!("{conn:?}").contains("password: \"\""));
+    }
+
+    /// The masked snapshot (what a binding's `config.get()` returns) shows a
+    /// non-secret connection URL without its password; the unmasked one keeps
+    /// every value verbatim.
+    #[test]
+    fn masked_snapshot_masks_credentials_in_non_secret_values() {
+        let mut schema = ConfigSchema::new();
+        schema.add(Conn::schema()).expect("no collision");
+        let mut values = ConfigValues::new();
+        values.insert("conn.url".into(), json!("postgres://u:pw@h/db"));
+        values.insert("conn.password".into(), json!("hunter2"));
+
+        let masked = schema.snapshot(&values, Some(crate::REDACTED));
+        assert_eq!(
+            masked["conn.url"],
+            json!("postgres://u:***REDACTED***@h/db")
+        );
+        assert_eq!(masked["conn.password"], json!(crate::REDACTED));
+
+        let raw = schema.snapshot(&values, None);
+        assert_eq!(raw["conn.url"], json!("postgres://u:pw@h/db"));
+        assert_eq!(raw["conn.password"], json!("hunter2"));
     }
 
     #[test]

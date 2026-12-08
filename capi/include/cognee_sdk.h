@@ -1190,7 +1190,10 @@ CgErrorCode cg_sdk_config_set_graph_db_config(const CgSdk* sdk,
  * The redacted fields are: llm_api_key, embedding_api_key, vector_db_key,
  * vector_db_password, graph_database_key, graph_database_password,
  * db_password, cache_password, default_user_password,
- * otel_exporter_otlp_headers.
+ * otel_exporter_otlp_headers. The password embedded in any other value
+ * (a connection URL such as postgres://u:pw@h/db) is masked the same way.
+ * The result is for display only: writing a masked value back with
+ * cg_sdk_config_set stores the marker, which for a URL breaks the connection.
  *
  * On success `*out_json` is set to a heap-allocated UTF-8 JSON string.
  * The caller must free it with `cg_string_destroy`.
