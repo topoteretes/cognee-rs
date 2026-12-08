@@ -105,6 +105,14 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
         self.engine().await?.query(query, params).await
     }
 
+    async fn query_read_only(
+        &self,
+        query: &str,
+        params: Option<HashMap<Cow<'static, str>, serde_json::Value>>,
+    ) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+        self.engine().await?.query_read_only(query, params).await
+    }
+
     async fn delete_graph(&self) -> GraphDBResult<()> {
         self.engine().await?.delete_graph().await
     }

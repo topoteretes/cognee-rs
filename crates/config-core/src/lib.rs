@@ -33,8 +33,8 @@ pub use redact::{
 };
 pub use section::{
     CallSection, ConfigSchema, ConfigSection, ConfigValue, ConfigValues, KeyDef, KeyError,
-    LenientReport, SchemaError, SectionFieldDebug, SectionSchema, StrictBool, replace_section,
-    section_from_object, unknown_key,
+    LenientReport, OptInBool, SchemaError, SectionFieldDebug, SectionSchema, StrictBool,
+    replace_section, section_from_object, unknown_key,
 };
 
 /// Read-only view over an environment.

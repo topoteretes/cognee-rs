@@ -185,6 +185,8 @@ fn machine_readable_stdout_is_exactly_the_payload() {
             .env("COGNEE_LOGS_DIR", dir.path())
             .env("COGNEE_CONFIG_HOME", dir.path())
             .env("MOCK_EMBEDDING", "true")
+            // CYPHER is refused unless allowed, as in Python.
+            .env("ALLOW_CYPHER_QUERY", "true")
             .env_remove("LOG_FILE_NAME")
             .env_remove("RUST_LOG")
             .env_remove("LOG_LEVEL")

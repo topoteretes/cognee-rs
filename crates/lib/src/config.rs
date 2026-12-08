@@ -3578,28 +3578,20 @@ mod tests {
         );
     }
 
-    /// An unrecognised boolean in one of the two fail-safe engine flags keeps
-    /// its default instead of reading as `false`: a typo in
-    /// `RAISE_INCREMENTAL_LOADING_ERRORS` stays fail-fast, and only an
-    /// explicit falsy `ALLOW_CYPHER_QUERY` disables graph queries (Python
-    /// disables only on `false`).
+    /// An unrecognised boolean in `RAISE_INCREMENTAL_LOADING_ERRORS` keeps its
+    /// default instead of reading as `false`: a typo stays fail-fast.
     #[test]
     fn engine_flags_ignore_unrecognised_booleans() {
         use cognee_cognify::FailureStop;
 
         for raw in ["ture", "2", "enabled", "  "] {
             let mut s = Settings::default();
-            s.overlay_from(
-                &MapEnv::new()
-                    .with("RAISE_INCREMENTAL_LOADING_ERRORS", raw)
-                    .with("ALLOW_CYPHER_QUERY", raw),
-            );
+            s.overlay_from(&MapEnv::new().with("RAISE_INCREMENTAL_LOADING_ERRORS", raw));
             assert_eq!(
                 s.cognify_config().failure_stop,
                 FailureStop::FailFast,
                 "{raw:?}"
             );
-            assert!(s.search_tuning().allow_cypher_query, "{raw:?}");
         }
         for (raw, stop) in [
             ("true", FailureStop::FailFast),
@@ -3608,17 +3600,43 @@ mod tests {
             ("off", FailureStop::RunToEnd),
         ] {
             let mut s = Settings::default();
-            s.overlay_from(
-                &MapEnv::new()
-                    .with("RAISE_INCREMENTAL_LOADING_ERRORS", raw)
-                    .with("ALLOW_CYPHER_QUERY", raw),
-            );
+            s.overlay_from(&MapEnv::new().with("RAISE_INCREMENTAL_LOADING_ERRORS", raw));
             assert_eq!(s.cognify_config().failure_stop, stop, "{raw:?}");
-            assert_eq!(
-                s.search_tuning().allow_cypher_query,
-                stop == FailureStop::FailFast,
-                "{raw:?}"
-            );
+        }
+    }
+
+    /// `ALLOW_CYPHER_QUERY` is off unless set, and only `true|1|yes` turns it
+    /// on: everything else, `on` and typos included, leaves graph queries
+    /// refused, as Python's `cypher_queries_allowed`
+    /// (topoteretes/cognee@351fc3274
+    /// `cognee/modules/search/search_type_policy.py:10-12`) (SDK-2000).
+    #[test]
+    fn cypher_queries_are_opt_in_as_in_python() {
+        assert!(!Settings::default().search_tuning().allow_cypher_query);
+        let mut unset = Settings::default();
+        unset.overlay_from(&MapEnv::new());
+        assert!(!unset.search_tuning().allow_cypher_query);
+
+        for (raw, allowed) in [
+            ("true", true),
+            ("TRUE ", true),
+            ("1", true),
+            ("yes", true),
+            (" Yes", true),
+            ("on", false),
+            ("ON", false),
+            ("ture", false),
+            ("2", false),
+            ("enabled", false),
+            ("  ", false),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+        ] {
+            let mut s = Settings::default();
+            s.overlay_from(&MapEnv::new().with("ALLOW_CYPHER_QUERY", raw));
+            assert_eq!(s.search_tuning().allow_cypher_query, allowed, "{raw:?}");
         }
     }
 
