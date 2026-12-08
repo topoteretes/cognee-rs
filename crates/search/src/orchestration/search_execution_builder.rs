@@ -156,7 +156,12 @@ impl SearchBuilder {
 
     /// Wire in an ACL backend so explicit `SearchRequest.dataset_ids` are
     /// authorized against the caller's `read` grants rather than ownership.
-    /// See [`SearchOrchestrator::with_acl_db`].
+    /// It authorizes only: over the shared store (per-dataset storage off)
+    /// one unscoped search still runs after the check, so results are not
+    /// narrowed to the authorized datasets (Python parity). Limiting results
+    /// to the caller's datasets needs [`Self::with_per_dataset_storage`]
+    /// (`ENABLE_BACKEND_ACCESS_CONTROL=true`). See
+    /// [`SearchOrchestrator::with_acl_db`].
     pub fn with_acl_db(mut self, acl_db: Arc<dyn AclDb>) -> Self {
         self.acl_db = Some(acl_db);
         self
@@ -170,7 +175,9 @@ impl SearchBuilder {
 
     /// See [`SearchOrchestrator::with_per_dataset_storage`]: on when the
     /// engines handed to [`Self::new`] are per-dataset storage's routing
-    /// engines (`ComponentManager::dataset_storage` is `Some`).
+    /// engines (`ComponentManager::dataset_storage` is `Some`). Off, an ACL
+    /// from [`Self::with_acl_db`] authorizes the named datasets but the one
+    /// search over the shared store is not narrowed to them.
     pub fn with_per_dataset_storage(mut self, enabled: bool) -> Self {
         self.per_dataset_storage = enabled;
         self

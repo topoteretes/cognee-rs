@@ -2030,6 +2030,21 @@ How a search is scoped depends on storage, not on the ACL:
   again. `SearchOrchestrator::refuses_dataset_scope` is always `false`.
   `CYPHER` and `NATURAL_LANGUAGE` stay gated by `ALLOW_CYPHER_QUERY`.
 
+**An `AclDb` alone does not limit results to the caller's datasets.** Over the
+shared store it is a gate, not a filter: the datasets a request names are
+authorized (`PermissionDenied` if any is not readable), then one unscoped
+search runs over the shared graph and vector stores, so results can come from
+datasets the caller cannot read; a request that names no dataset runs that same
+search. This is what Python does with `ENABLE_BACKEND_ACCESS_CONTROL` off — it
+authorizes, then searches once with no dataset context ("Scoping to specific
+datasets requires `ENABLE_BACKEND_ACCESS_CONTROL`",
+`cognee/modules/search/methods/search.py` at topoteretes/cognee@351fc327) — and
+Rust follows it rather than refusing the configuration. **An embedder that
+attaches an `AclDb` and needs results limited to the caller's datasets must set
+`ENABLE_BACKEND_ACCESS_CONTROL=true`** (`enable_access_control`), as in Python.
+Storage that cannot isolate datasets is then an error at the first component
+build, never a silent fall-back to the shared store.
+
 The per-dataset checks outside search — `DatasetManager` (`list_data`,
 `has_data`, `empty_dataset`, `delete_data`), `AuthorizedDeleteService` and
 `cognee::api::update` — use `AclDb::has_permission_in_tenant` with the caller's
