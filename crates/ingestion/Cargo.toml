@@ -72,7 +72,7 @@ pdf-pure-rust = ["dep:pdf-extract"]
 csv-loader = ["dep:csv"]
 # HTML file loading + URL crawling/ingestion (shared scraper/toml machinery).
 html-loader = ["dep:scraper", "dep:toml", "dep:texting_robots", "dep:reqwest", "dep:url", "dep:futures-util", "dep:encoding_rs"]
-unstructured-xlsx = ["dep:calamine"]
+unstructured-xlsx = ["dep:calamine", "dep:zip"]
 unstructured-docx = ["dep:quick-xml", "dep:zip"]
 unstructured-pptx = ["dep:quick-xml", "dep:zip"]
 unstructured-epub = ["dep:quick-xml", "dep:zip", "dep:scraper"]

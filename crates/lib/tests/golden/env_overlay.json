@@ -2579,6 +2579,36 @@
   "COGNEE_LOG_SEARCH_HISTORY=\"{\\\"ssl\\\":true}\"": {
     "log_search_history": false
   },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"  \"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"-1\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"0\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"1\"": {
+    "ingestion.max_extracted_bytes": 1
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"1.5\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"42\"": {
+    "ingestion.max_extracted_bytes": 42
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"5000000000\"": {
+    "ingestion.max_extracted_bytes": 5000000000
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"70000\"": {
+    "ingestion.max_extracted_bytes": 70000
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"TRUE\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"[1]\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"abc\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"false\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"no\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"on\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"require\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"true\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"v\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"yes\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"a\\\":1}\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"ssl\\\":true}\"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"  \"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"\"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"-1\"": {},

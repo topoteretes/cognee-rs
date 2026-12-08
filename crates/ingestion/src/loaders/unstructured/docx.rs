@@ -4,7 +4,7 @@
 //! and extracts text from `<w:t>` elements within `<w:p>` paragraphs.
 //! Paragraphs are joined with `"\n\n"`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -14,21 +14,19 @@ use super::super::LoaderError;
 
 const WORD_NS: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
-/// Extract text from a DOCX file.
-pub(crate) fn extract(bytes: &[u8]) -> Result<String, LoaderError> {
+/// Extract text from a DOCX file, decompressing at most
+/// `max_extracted_bytes` of `word/document.xml`.
+pub(crate) fn extract(bytes: &[u8], max_extracted_bytes: usize) -> Result<String, LoaderError> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| LoaderError::ExtractionFailed(format!("Failed to open DOCX as ZIP: {e}")))?;
 
-    let mut xml_content = String::new();
-    {
-        let mut file = archive.by_name("word/document.xml").map_err(|e| {
+    let xml_content = {
+        let file = archive.by_name("word/document.xml").map_err(|e| {
             LoaderError::ExtractionFailed(format!("Failed to find word/document.xml in DOCX: {e}"))
         })?;
-        file.read_to_string(&mut xml_content).map_err(|e| {
-            LoaderError::ExtractionFailed(format!("Failed to read word/document.xml: {e}"))
-        })?;
-    }
+        super::ExtractBudget::new(max_extracted_bytes).read_entry(file, "word/document.xml")?
+    };
 
     parse_docx_xml(&xml_content)
 }
@@ -108,6 +106,7 @@ fn resolve_xml_entity(name: &[u8]) -> &'static str {
 )]
 mod tests {
     use super::*;
+    use crate::loaders::DEFAULT_MAX_EXTRACTED_BYTES;
 
     #[test]
     fn parse_simple_docx_xml() {
@@ -163,7 +162,7 @@ mod tests {
 
     #[test]
     fn invalid_zip_returns_error() {
-        let result = extract(b"not a zip file");
+        let result = extract(b"not a zip file", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -174,7 +173,36 @@ mod tests {
 
     #[test]
     fn empty_bytes_returns_error() {
-        let result = extract(b"");
+        let result = extract(b"", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
+    }
+
+    fn docx_with_text(text: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        super::super::test_zip::zip_of(&[("word/document.xml", xml.as_bytes())])
+    }
+
+    /// SDK-2007: `word/document.xml` inflating past the budget is an error;
+    /// the archive itself is a few KB.
+    #[test]
+    fn document_xml_past_the_budget_is_limit_exceeded() {
+        let bytes = docx_with_text(&"a".repeat(2 * 1024 * 1024));
+        assert!(bytes.len() < 64 * 1024, "deflate shrinks the bomb");
+        match extract(&bytes, 1024) {
+            Err(LoaderError::LimitExceeded { limit, .. }) => assert_eq!(limit, 1024),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+    }
+
+    /// Under the budget the text is unchanged.
+    #[test]
+    fn document_under_the_budget_extracts_unchanged() {
+        let bytes = docx_with_text("Hello world");
+        assert_eq!(
+            extract(&bytes, DEFAULT_MAX_EXTRACTED_BYTES).unwrap(),
+            "Hello world"
+        );
     }
 }

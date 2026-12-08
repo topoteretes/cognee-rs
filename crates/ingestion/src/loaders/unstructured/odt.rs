@@ -4,7 +4,7 @@
 //! extracts text from `<text:p>` elements. Paragraphs are joined
 //! with `"\n\n"`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
@@ -14,21 +14,19 @@ use super::super::LoaderError;
 
 const ODF_TEXT_NS: &[u8] = b"urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 
-/// Extract text from an ODT file.
-pub(crate) fn extract(bytes: &[u8]) -> Result<String, LoaderError> {
+/// Extract text from an ODT file, decompressing at most
+/// `max_extracted_bytes` of `content.xml`.
+pub(crate) fn extract(bytes: &[u8], max_extracted_bytes: usize) -> Result<String, LoaderError> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| LoaderError::ExtractionFailed(format!("Failed to open ODT as ZIP: {e}")))?;
 
-    let mut xml_content = String::new();
-    {
-        let mut file = archive.by_name("content.xml").map_err(|e| {
+    let xml_content = {
+        let file = archive.by_name("content.xml").map_err(|e| {
             LoaderError::ExtractionFailed(format!("Failed to find content.xml in ODT: {e}"))
         })?;
-        file.read_to_string(&mut xml_content).map_err(|e| {
-            LoaderError::ExtractionFailed(format!("Failed to read content.xml: {e}"))
-        })?;
-    }
+        super::ExtractBudget::new(max_extracted_bytes).read_entry(file, "content.xml")?
+    };
 
     parse_odf_content(&xml_content)
 }
@@ -113,6 +111,7 @@ fn resolve_xml_entity(name: &[u8]) -> &'static str {
 )]
 mod tests {
     use super::*;
+    use crate::loaders::DEFAULT_MAX_EXTRACTED_BYTES;
 
     #[test]
     fn parse_simple_odf_content() {
@@ -152,7 +151,7 @@ mod tests {
 
     #[test]
     fn invalid_zip_returns_error() {
-        let result = extract(b"not a zip file");
+        let result = extract(b"not a zip file", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -163,7 +162,34 @@ mod tests {
 
     #[test]
     fn empty_bytes_returns_error() {
-        let result = extract(b"");
+        let result = extract(b"", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
+    }
+
+    fn odt_with_text(text: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><text:p>{text}</text:p></office:body></office:document-content>"#
+        );
+        super::super::test_zip::zip_of(&[("content.xml", xml.as_bytes())])
+    }
+
+    /// SDK-2007: `content.xml` inflating past the budget is an error.
+    #[test]
+    fn content_xml_past_the_budget_is_limit_exceeded() {
+        let bytes = odt_with_text(&"a".repeat(2 * 1024 * 1024));
+        match extract(&bytes, 1024) {
+            Err(LoaderError::LimitExceeded { limit, .. }) => assert_eq!(limit, 1024),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+    }
+
+    /// Under the budget the text is unchanged.
+    #[test]
+    fn content_under_the_budget_extracts_unchanged() {
+        let bytes = odt_with_text("Hello world");
+        assert_eq!(
+            extract(&bytes, DEFAULT_MAX_EXTRACTED_BYTES).unwrap(),
+            "Hello world"
+        );
     }
 }

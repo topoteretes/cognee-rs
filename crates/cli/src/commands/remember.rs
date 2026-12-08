@@ -234,7 +234,10 @@ fn run_code(
             .with_vector_db(Arc::clone(&vector_db))
             .with_database(Arc::clone(&database))
             // Remote repositories are cloned under `code_graph.clones_dir`.
-            .with_repo_sources(repo_sources),
+            .with_repo_sources(repo_sources)
+            // The configured registry, so `ingestion.max_extracted_bytes`
+            // bounds what this path loads, as on every other `add`.
+            .with_loader_registry(cm.add_loader_registry().await),
         );
         let cognify_config = Arc::new(cm.settings().cognify_config());
         let skip_connection_test = cm.settings().skip_connection_test;

@@ -79,6 +79,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to this rule: an `https://` proxy that fails to resolve is still a retried
   connection error, and its blocked addresses are dropped as before.
 
+- **CSV and ZIP-backed documents are held to a per-document extraction
+  budget (SDK-2007).** The new `ingestion.max_extracted_bytes` setting (env
+  `COGNEE_MAX_EXTRACTED_BYTES`, default 256 MiB, must be positive) bounds the
+  text the CSV loader may produce (formatted rows plus their `"\n\n"`
+  joiners) and what the docx/epub/odp/odt/pptx extractors may decompress,
+  every ZIP entry and repeated epub spine read included; xlsx/ods are checked
+  by the uncompressed sizes their central directory declares. It applies at
+  `add` and at cognify. A document past it now fails with the new
+  `LoaderError::LimitExceeded { what, limit }` instead of being loaded, and
+  is never truncated; output under the budget is unchanged. Rust-only: Python
+  bounds none of this. `LoaderError` gains that variant, so an exhaustive
+  `match` needs an arm for it. `CsvLoader` and `UnstructuredLoader` are no
+  longer unit structs: build them with `CsvLoader::new(max_extracted_bytes)`
+  / `UnstructuredLoader::new(max_extracted_bytes)` or `::default()` (the
+  default budget) instead of the bare `CsvLoader` / `UnstructuredLoader`.
+  `LoaderRegistry::default_registry_with_max_extracted_bytes` builds a
+  registry with a given budget, and `CognifyConfig` gains
+  `max_extracted_bytes` (`with_max_extracted_bytes`), so a struct literal
+  adds that field.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

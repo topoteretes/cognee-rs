@@ -1032,6 +1032,37 @@ Differences from Python: there is no periodic re-check inside the library (a
 long-running server calls `recover_stale_pipeline_runs` itself on an
 interval), and recovery sends no `Pipeline Run Errored` telemetry event.
 
+## Ingestion — extraction limits
+
+A per-document budget on what the document loaders may produce, at `add` and
+again at cognify. It is a cognee-wide `Settings` key, so `ConfigManager::set`,
+every binding's `set` and `cognee-cli config` reach it.
+
+| Env var | Key | Default |
+|---|---|---|
+| `COGNEE_MAX_EXTRACTED_BYTES` | `ingestion.max_extracted_bytes` | `268435456` (256 MiB) |
+
+* **CSV**: the formatted rows (`col: val, …`, counted as cognify joins them,
+  with `"\n\n"` between rows) may total at most this many bytes. A row repeats
+  every header, so a wide header over many short rows can expand far past the
+  file's own size.
+* **docx, epub, odp, odt, pptx**: the ZIP entries read for one document
+  (all of a pptx's slides; an epub's container, OPF and every spine chapter,
+  a repeated chapter counted each time) may decompress to at most this many
+  bytes in total.
+* **xlsx, ods**: calamine decompresses these itself, so the uncompressed sizes
+  the archive *declares* are summed against the budget before it opens the
+  file. That is best effort: declared sizes are written by whoever made the
+  file and can lie. An `.xls` (not a ZIP) is not checked.
+
+A document past the budget fails with `LoaderError::LimitExceeded`; nothing is
+truncated. The value must be positive: `0` is an error from the setter and is
+ignored from the environment. This is a Rust-only hardening — Python bounds
+neither its CSV output nor what `unstructured` decompresses, so a document
+larger than the budget fails here where Python would try to hold it in memory.
+Output under the budget is unchanged. Python's 131072-character per-field CSV
+limit (`csv.field_size_limit`) is deliberately not mirrored.
+
 ## Chunking & tokenizer
 
 Read by [`crates/chunking/src/config.rs`](../crates/chunking/src/config.rs).

@@ -8155,15 +8155,13 @@ pub fn make_cognify_documents_task_with_ranks(
 /// feature-gated media loaders that have the required handles available.
 ///
 /// Used by [`build_cognify_pipeline`].
-// `llm` is consumed only by the image loader and `config` only by the audio
-// loader; when neither feature is enabled both are genuinely unused.
-#[cfg_attr(
-    not(any(feature = "image-loader", feature = "audio-loader")),
-    allow(unused_variables)
-)]
+// `llm` is consumed only by the image loader; when that feature is off it is
+// genuinely unused.
+#[cfg_attr(not(feature = "image-loader"), allow(unused_variables))]
 fn build_loader_registry(llm: &Arc<dyn Llm>, config: &CognifyConfig) -> LoaderRegistry {
     #[allow(unused_mut)]
-    let mut registry = LoaderRegistry::default_registry();
+    let mut registry =
+        LoaderRegistry::default_registry_with_max_extracted_bytes(config.max_extracted_bytes);
     #[cfg(feature = "image-loader")]
     registry.register("image", Arc::new(ImageLoader::new(Arc::clone(llm))));
     #[cfg(feature = "audio-loader")]
