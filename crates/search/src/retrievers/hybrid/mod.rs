@@ -832,9 +832,11 @@ impl HybridRetriever {
 
         // Passages that did not fit and have no summary yet: ask the answering
         // model for one, then rebuild the context with them in. Only the
-        // passages this question actually pushed out are summarized, and only
-        // once each — `overflow::known()` above already carries everything
-        // earlier questions paid for.
+        // passages this question actually pushed out are summarized. Summaries
+        // from single-passage calls are cached, so `overflow::known()` above
+        // already carries those from earlier questions; batched summaries
+        // (`summarize_batch > 1`) are never cached and are paid again on every
+        // question that pushes the same passages out.
         if budgeted && !unsummarized.is_empty() && self.budget.summarize_overflow {
             let to_summarize: Vec<(String, String)> = unsummarized
                 .iter()
