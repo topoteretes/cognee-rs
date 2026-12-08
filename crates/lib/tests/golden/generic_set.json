@@ -9566,6 +9566,69 @@
     "err": "TypeMismatch",
     "key": "improve.trace_windows_per_run"
   },
+  "ingestion.max_extracted_bytes <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- -1": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 0": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 1": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 1
+    }
+  },
+  "ingestion.max_extracted_bytes <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 5000000000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 5000000000
+    }
+  },
+  "ingestion.max_extracted_bytes <- 70000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 70000
+    }
+  },
+  "ingestion.max_extracted_bytes <- [1]": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- false": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- null": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- true": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
   "llm.answer_streaming <- \"\"": {
     "err": "TypeMismatch",
     "key": "llm.answer_streaming"

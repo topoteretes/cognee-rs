@@ -96,6 +96,7 @@
     "improve.stages_disabled",
     "improve.trace_window_steps",
     "improve.trace_windows_per_run",
+    "ingestion.max_extracted_bytes",
     "llm.answer_streaming",
     "llm.anthropic.base_url",
     "llm.api_key",
@@ -213,6 +214,7 @@
     "chunk_engine",
     "chunk_size",
     "chunk_overlap",
+    "ingestion.max_extracted_bytes",
     "db_sslmode",
     "default_system_prompt_path",
     "auto_feedback",
@@ -8248,6 +8250,57 @@
     "err": true
   },
   "set improve.trace_windows_per_run <- {\"a\":1}": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"1\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"s\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"true\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- -1": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 0": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 1": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 1
+    }
+  },
+  "set ingestion.max_extracted_bytes <- 1.5": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 5000000000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 5000000000
+    }
+  },
+  "set ingestion.max_extracted_bytes <- 70000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 70000
+    }
+  },
+  "set ingestion.max_extracted_bytes <- [1]": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- false": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- null": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- true": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- {\"a\":1}": {
     "err": true
   },
   "set llm.answer_streaming <- \"\"": {
@@ -17363,6 +17416,13 @@
     }
   },
   "unset improve.trace_windows_per_run": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
+  "unset ingestion.max_extracted_bytes": {
     "ok": {
       "chunk_size": 7,
       "llm.model": "changed",

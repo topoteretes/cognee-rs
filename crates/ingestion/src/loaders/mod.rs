@@ -44,7 +44,28 @@ pub enum LoaderError {
 
     #[error("Extraction failed: {0}")]
     ExtractionFailed(String),
+
+    /// The document would expand past the per-document extraction budget
+    /// (`ingestion.max_extracted_bytes`). Rust-only: Python bounds neither its
+    /// CSV output nor the ZIP entries it decompresses, so a document this
+    /// large fails here where Python would try to hold it all in memory.
+    #[error(
+        "Extraction limit exceeded: {what} expands past {limit} bytes \
+         (raise `ingestion.max_extracted_bytes` to allow it)"
+    )]
+    LimitExceeded {
+        /// What hit the limit (a CSV's formatted rows, a ZIP entry, …).
+        what: String,
+        /// The per-document budget, in bytes.
+        limit: usize,
+    },
 }
+
+/// Default per-document extraction budget, in bytes (256 MiB): the most text
+/// the CSV loader may produce, and the most the ZIP-backed extractors (docx,
+/// epub, odp, odt, pptx; xlsx/ods by declared size) may decompress, for one
+/// document. Settable as `ingestion.max_extracted_bytes`.
+pub const DEFAULT_MAX_EXTRACTED_BYTES: usize = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -166,7 +187,23 @@ impl LoaderRegistry {
     /// is enabled. If a feature is disabled, the corresponding
     /// document type simply has no registered loader and will produce
     /// an `UnsupportedDocumentType` error at dispatch time.
+    ///
+    /// The CSV and unstructured loaders get the default extraction budget,
+    /// [`DEFAULT_MAX_EXTRACTED_BYTES`]; see
+    /// [`Self::default_registry_with_max_extracted_bytes`].
     pub fn default_registry() -> Self {
+        Self::default_registry_with_max_extracted_bytes(DEFAULT_MAX_EXTRACTED_BYTES)
+    }
+
+    /// [`Self::default_registry`] with a per-document extraction budget of
+    /// `max_extracted_bytes` (`ingestion.max_extracted_bytes`) for the CSV and
+    /// unstructured loaders. A document that would expand past it fails with
+    /// [`LoaderError::LimitExceeded`].
+    #[cfg_attr(
+        not(any(feature = "csv-loader", feature = "unstructured")),
+        allow(unused_variables)
+    )]
+    pub fn default_registry_with_max_extracted_bytes(max_extracted_bytes: usize) -> Self {
         let mut registry = Self::new();
         registry.register("text", Arc::new(text::TextLoader));
         registry.register("code", Arc::new(code::CodeLoader));
@@ -178,10 +215,16 @@ impl LoaderRegistry {
         registry.register("pdf", Arc::new(pdf::PdfLoader));
 
         #[cfg(feature = "csv-loader")]
-        registry.register("csv", Arc::new(csv_loader::CsvLoader));
+        registry.register(
+            "csv",
+            Arc::new(csv_loader::CsvLoader::new(max_extracted_bytes)),
+        );
 
         #[cfg(feature = "unstructured")]
-        registry.register("unstructured", Arc::new(unstructured::UnstructuredLoader));
+        registry.register(
+            "unstructured",
+            Arc::new(unstructured::UnstructuredLoader::new(max_extracted_bytes)),
+        );
 
         registry
     }

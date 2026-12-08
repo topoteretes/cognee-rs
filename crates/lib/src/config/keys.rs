@@ -135,10 +135,6 @@ mod kind {
             .ok_or_else(|| mismatch(key, "expected a string"))
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the `u64` row kind; no row needs it today"
-    )]
     pub(super) fn as_u64(key: &str, value: &Value) -> Result<u64, ConfigError> {
         value
             .as_u64()
@@ -414,6 +410,35 @@ static KEYS: &[KeySpec] = &[
     // Rust extension, no Python counterpart. `null` restores auto-sizing.
     row!(chunk_size: opt_u32, env ["COGNEE_CHUNK_SIZE", "CHUNK_SIZE"]),
     row!(chunk_overlap: u32, env ["COGNEE_CHUNK_OVERLAP", "CHUNK_OVERLAP"]),
+    // -- Ingestion ----------------------------------------------------------
+    // Rust-only hardening (SDK-2007), no Python counterpart. Must be positive:
+    // 0 is an error from the setter and ignored from env, like a value that
+    // does not parse.
+    KeySpec {
+        key: MAX_EXTRACTED_BYTES_KEY,
+        key_aliases: &[],
+        env: MAX_EXTRACTED_BYTES_ENV,
+        secret: false,
+        persisted: true,
+        overlay: |s, env| {
+            if let Some(n) = first_set(env, MAX_EXTRACTED_BYTES_ENV)
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+            {
+                s.max_extracted_bytes = n;
+            }
+        },
+        set: |s, key, v| {
+            let n = kind::as_u64(key, &v)?;
+            if n == 0 {
+                return Err(mismatch(key, "expected a positive byte count"));
+            }
+            s.max_extracted_bytes = n;
+            Ok(())
+        },
+        get: |s| Value::from(s.max_extracted_bytes),
+        reset: |s, d| s.max_extracted_bytes = d.max_extracted_bytes,
+    },
     // -- Relational database ------------------------------------------------
     KeySpec {
         key: "db_sslmode",
@@ -540,6 +565,11 @@ static KEYS: &[KeySpec] = &[
     row!(skip_preflight: bool, env ["COGNEE_SKIP_PREFLIGHT"]),
     row!(skip_connection_test: bool, env ["COGNEE_SKIP_CONNECTION_TEST"]),
 ];
+
+/// The `Settings` key of the per-document extraction budget; the field is
+/// `Settings::max_extracted_bytes`, serialized under this name.
+const MAX_EXTRACTED_BYTES_KEY: &str = "ingestion.max_extracted_bytes";
+const MAX_EXTRACTED_BYTES_ENV: &[&str] = &["COGNEE_MAX_EXTRACTED_BYTES"];
 
 /// [`builtin_schema`], once something has built it. `Settings`' `Debug` reads
 /// it with `get()`, so formatting never builds the component registry.

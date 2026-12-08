@@ -193,6 +193,17 @@ pub struct Settings {
     pub chunk_size: Option<u32>,
     pub chunk_overlap: u32,
 
+    // -- Ingestion ----------------------------------------------------------------
+    /// Per-document extraction budget in bytes (`ingestion.max_extracted_bytes`,
+    /// env `COGNEE_MAX_EXTRACTED_BYTES`; default 256 MiB): the most text the
+    /// CSV loader may produce and the most the ZIP-backed extractors (docx,
+    /// epub, odp, odt, pptx; xlsx/ods by declared size) may decompress for one
+    /// document, at `add` and at cognify. Past it a document fails with
+    /// `LoaderError::LimitExceeded`; nothing is truncated. Rust-only: Python
+    /// has no such cap. Must be positive.
+    #[serde(rename = "ingestion.max_extracted_bytes")]
+    pub max_extracted_bytes: u64,
+
     /// libpq-style TLS mode appended to every Postgres URL cognee *builds*
     /// (relational + pgvector + Postgres-graph). Empty string means: append
     /// nothing (local no-TLS Postgres, or sqlite). Managed providers such as
@@ -494,6 +505,12 @@ impl Settings {
         )
     }
 
+    /// `ingestion.max_extracted_bytes` as a `usize` for the loaders (a value
+    /// past the address space is no tighter than `usize::MAX`).
+    pub fn max_extracted_bytes_usize(&self) -> usize {
+        usize::try_from(self.max_extracted_bytes).unwrap_or(usize::MAX)
+    }
+
     pub fn cognify_config(&self) -> cognee_cognify::CognifyConfig {
         use cognee_cognify::{FailureStop, RollbackScope};
 
@@ -590,6 +607,7 @@ impl Settings {
         cfg = cfg.with_run_ownership_dir(self.run_ownership_dir());
         // The CODE_REPO route runs enola with the `code_graph.*` section.
         cfg = cfg.with_code_graph(self.code_graph());
+        cfg = cfg.with_max_extracted_bytes(self.max_extracted_bytes_usize());
         if let Some(schema) = &self.summarization_schema {
             // Validated when it was set; checked again because a bulk-loaded
             // config could still carry one that fails.
@@ -1320,6 +1338,8 @@ impl Default for Settings {
             chunk_engine: "DEFAULT_ENGINE".to_string(),
             chunk_size: None,
             chunk_overlap: 10,
+
+            max_extracted_bytes: cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES as u64,
 
             db_sslmode: String::new(),
 
@@ -3308,6 +3328,33 @@ mod tests {
             "the transport knob must not move the structured-output one — \
              sharing a value is the defect SDK-624 fixed"
         );
+    }
+
+    /// SDK-2007: `ingestion.max_extracted_bytes` reaches cognify's loaders
+    /// (`CognifyConfig`) and the add pipeline's (`Settings` lowering), from
+    /// `ConfigManager::set` and from env; 0 is rejected.
+    #[test]
+    fn max_extracted_bytes_reaches_the_loaders() {
+        let cm = ConfigManager::new(Settings::default());
+        assert_eq!(
+            cm.read().cognify_config().max_extracted_bytes,
+            cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES
+        );
+        cm.set("ingestion.max_extracted_bytes", serde_json::json!(4096))
+            .unwrap();
+        assert_eq!(cm.read().cognify_config().max_extracted_bytes, 4096);
+        assert_eq!(cm.read().max_extracted_bytes_usize(), 4096);
+        assert!(
+            cm.set("ingestion.max_extracted_bytes", serde_json::json!(0))
+                .is_err()
+        );
+        assert_eq!(cm.read().max_extracted_bytes_usize(), 4096);
+
+        let mut s = Settings::default();
+        s.overlay_from(&MapEnv::new().with("COGNEE_MAX_EXTRACTED_BYTES", "1024"));
+        assert_eq!(s.max_extracted_bytes, 1024);
+        s.overlay_from(&MapEnv::new().with("COGNEE_MAX_EXTRACTED_BYTES", "0"));
+        assert_eq!(s.max_extracted_bytes, 1024, "0 from env is ignored");
     }
 
     /// `overlay_from` reads only the `EnvSource` it is given — no process-env
