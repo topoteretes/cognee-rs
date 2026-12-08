@@ -51,6 +51,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only an LLM sets `last_model`. Pass `None` / `0, 0.0, UsageKind::Llm` to
   keep the old behaviour.
 
+- **CYPHER and NATURAL_LANGUAGE search are off by default and read-only
+  (SDK-2000).** `search.allow_cypher_query` (`ALLOW_CYPHER_QUERY`) now
+  defaults to `false`, as in Python, and only `true`/`1`/`yes` enable it;
+  every other value, `on` and typos included, leaves both types refused
+  (`SearchTuning::default()` and `CypherSearchRetriever::new` /
+  `NaturalLanguageRetriever::new` now refuse too, so a hand-built
+  orchestrator opts in with `allow_cypher_query: true` or
+  `with_allow_cypher_query(true)`). While it is off, FEELING_LUCKY falls back
+  instead of picking either type. When allowed, the query now runs through
+  the new `GraphDBTrait::query_read_only`, which Ladybug implements by
+  refusing anything that is not a single read-only statement or that would
+  touch files, extensions or other databases. Its default implementation
+  refuses every query, so an external graph backend serves these two types
+  only once it overrides it (see `docs/guides/external-providers.md`).
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

@@ -115,8 +115,8 @@ LLM API key, recall still routes: `CHUNKS_LEXICAL` and `CODING_RULES` run as
 they are, and any other routed type falls back to `HYBRID_COMPLETION`; it and an
 explicit `HYBRID_COMPLETION`, `GRAPH_COMPLETION` or `RAG_COMPLETION` return
 their context instead of an answer (`only_context`). No rule routes to
-`CYPHER` or `NATURAL_LANGUAGE`; requested explicitly with
-`ALLOW_CYPHER_QUERY=false`, they are refused. When no graph was ever built for
+`CYPHER` or `NATURAL_LANGUAGE`; requested explicitly, they are refused unless
+`ALLOW_CYPHER_QUERY=true`, and when allowed their query runs read-only. When no graph was ever built for
 the datasets, or the last build failed, a graph-only recall returns a `system`
 note saying so instead of searching
 ([configuration](configuration.md#recall--warm-up-short-circuit)). It is session-aware (reads

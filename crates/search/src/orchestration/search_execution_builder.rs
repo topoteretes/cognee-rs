@@ -11,7 +11,7 @@ use cognee_vector::VectorDB;
 use crate::engine_override::{RoutedEmbedding, RoutedLlm};
 use crate::graph_warmup::GraphWarmup;
 use crate::orchestration::{SearchOrchestrator, SearchTypeRegistry, SessionSearchMode};
-use crate::query_router::RoutingConstraints;
+use crate::query_router::{CYPHER_TYPES, RoutingConstraints};
 use crate::retrievers::{
     ChunksRetriever, CodeRetriever, CodingRulesRetriever, CompletionRetriever,
     CypherSearchRetriever, FeedbackRetriever, FeelingLuckyRetriever,
@@ -28,7 +28,10 @@ use crate::user_preferences::PreferenceConfig;
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchTuning {
     /// Allow the CYPHER and NATURAL_LANGUAGE search types to run graph queries
-    /// (Python's `ALLOW_CYPHER_QUERY`). Default `true`.
+    /// (Python's `ALLOW_CYPHER_QUERY`). Default `false`, as Python's
+    /// `cypher_queries_allowed` (topoteretes/cognee@351fc3274
+    /// `cognee/modules/search/search_type_policy.py:10-12`); when `false`
+    /// FEELING_LUCKY never picks either type.
     pub allow_cypher_query: bool,
     /// Neighbours expanded per seed node in triplet search; `None` (the
     /// default) is uncapped. See
@@ -68,7 +71,7 @@ pub struct SearchTuning {
 impl Default for SearchTuning {
     fn default() -> Self {
         Self {
-            allow_cypher_query: true,
+            allow_cypher_query: false,
             triplet_neighbor_cap: None,
             hybrid: HybridBudget::default(),
             access_tracking: false,
@@ -448,7 +451,16 @@ impl SearchBuilder {
             Arc::new(CodingRulesRetriever::new(Arc::clone(&graph_db), None)),
         );
 
-        let feeling_lucky_retrievers = retrievers.clone();
+        let mut feeling_lucky_retrievers = retrievers.clone();
+        // Python drops CYPHER and NATURAL_LANGUAGE from the lucky choice when
+        // they are disabled (topoteretes/cognee@351fc3274
+        // `cognee/modules/search/operations/select_search_type.py:36-37`): a
+        // pick outside this pool falls back instead of being refused.
+        if !tuning.allow_cypher_query {
+            for search_type in CYPHER_TYPES {
+                feeling_lucky_retrievers.remove(&search_type);
+            }
+        }
         retrievers.insert(
             SearchType::FeelingLucky,
             Arc::new(FeelingLuckyRetriever::new(
@@ -1059,9 +1071,16 @@ mod tests {
     /// and `allow_cypher_query`.
     #[test]
     fn routing_constraints_come_from_the_llm_and_the_cypher_setting() {
-        let unconstrained = builder().build().routing_constraints();
+        let unconstrained = builder()
+            .with_tuning(super::SearchTuning {
+                allow_cypher_query: true,
+                ..super::SearchTuning::default()
+            })
+            .build()
+            .routing_constraints();
         assert_eq!(unconstrained, RoutingConstraints::default());
 
+        // Cypher is off unless allowed, as Python's `ALLOW_CYPHER_QUERY`.
         let constrained = SearchBuilder::new(
             Arc::new(TestVectorDb),
             Arc::new(TestEmbedding),
@@ -1069,10 +1088,6 @@ mod tests {
             Arc::new(cognee_llm::UnconfiguredLlm::new("openai")),
             Arc::new(TestDatabase),
         )
-        .with_tuning(super::SearchTuning {
-            allow_cypher_query: false,
-            ..super::SearchTuning::default()
-        })
         .build()
         .routing_constraints();
         let expected = RoutingConstraints {
@@ -1606,6 +1621,40 @@ mod tests {
         }
     }
 
+    /// FEELING_LUCKY never picks CYPHER or NATURAL_LANGUAGE while Cypher is
+    /// disallowed: the pick falls back to RAG_COMPLETION, as Python's
+    /// `select_search_type` excludes them (SDK-2000).
+    #[tokio::test]
+    async fn feeling_lucky_skips_cypher_types_unless_allowed() {
+        use super::{SearchTuning, StandardEngines};
+
+        for (answer, allowed, expected) in [
+            ("CYPHER", false, SearchType::RagCompletion),
+            ("NATURAL_LANGUAGE", false, SearchType::RagCompletion),
+            ("CYPHER", true, SearchType::Cypher),
+            ("NATURAL_LANGUAGE", true, SearchType::NaturalLanguage),
+        ] {
+            let retrievers = SearchBuilder::standard_retrievers(
+                StandardEngines {
+                    vector_db: Arc::new(TestVectorDb),
+                    embedding_engine: Arc::new(TestEmbedding),
+                    graph_db: Arc::new(TestGraphDb),
+                    llm: NamedLlm::new(answer),
+                },
+                &SearchTuning {
+                    allow_cypher_query: allowed,
+                    ..SearchTuning::default()
+                },
+            );
+            let picked = retrievers[&SearchType::FeelingLucky]
+                .resolve_for_query("MATCH (n) RETURN n")
+                .await
+                .unwrap()
+                .expect("FEELING_LUCKY resolves to a retriever");
+            assert_eq!(picked.search_type(), expected, "{answer} allowed={allowed}");
+        }
+    }
+
     /// `with_tuning` must reach every standard retriever that consumes a
     /// knob: each is wired by a hand-written builder call, so a dropped one
     /// would silently fall back to the default for that search type.
@@ -1616,7 +1665,7 @@ mod tests {
         use crate::retrievers::HybridBudget;
 
         let tuning = SearchTuning {
-            allow_cypher_query: false,
+            allow_cypher_query: true,
             triplet_neighbor_cap: Some(7),
             hybrid: HybridBudget {
                 max_context_tokens: Some(321),

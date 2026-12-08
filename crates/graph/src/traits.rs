@@ -246,6 +246,36 @@ pub trait GraphDBTrait: Send + Sync {
         params: Option<HashMap<Cow<'static, str>, serde_json::Value>>,
     ) -> GraphDBResult<Vec<Vec<serde_json::Value>>>;
 
+    /// Execute a raw query that must not change anything: not the graph, and
+    /// nothing outside it (no file written or read, no extension installed or
+    /// loaded, no database attached). A query that would is refused with an
+    /// error before it runs.
+    ///
+    /// The CYPHER and NATURAL_LANGUAGE search types run their query text,
+    /// which comes from the caller or from an LLM, through this method rather
+    /// than [`query`](Self::query).
+    ///
+    /// The default **fails closed**: it refuses every query, so a backend
+    /// that has not opted in serves no raw query to those search types. A
+    /// backend that can enforce read-only execution overrides it. This is a
+    /// Rust-only hardening: Python (topoteretes/cognee@351fc3274
+    /// `cognee/modules/retrieval/cypher_search_retriever.py:64`) runs the
+    /// query on its normal, writable adapter; for a query that only reads,
+    /// the rows are the same.
+    async fn query_read_only(
+        &self,
+        query: &str,
+        params: Option<HashMap<Cow<'static, str>, serde_json::Value>>,
+    ) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+        let _ = (query, params);
+        Err(crate::GraphDBError::QueryError(
+            "this graph backend does not support read-only raw queries \
+             (GraphDBTrait::query_read_only), so it cannot serve the CYPHER and \
+             NATURAL_LANGUAGE search types"
+                .to_string(),
+        ))
+    }
+
     /// Delete the entire graph (all nodes and edges).
     ///
     async fn delete_graph(&self) -> GraphDBResult<()>;
@@ -1735,6 +1765,19 @@ mod tests {
         let mut ids: Vec<String> = nodes.iter().map(|(id, _)| id.clone()).collect();
         ids.sort();
         ids
+    }
+
+    /// A backend that does not override `query_read_only` refuses every raw
+    /// query there, a plain read included: an external provider is never
+    /// handed caller or LLM query text until it opts in (SDK-2000).
+    #[tokio::test]
+    async fn default_query_read_only_fails_closed() {
+        let db = DefaultImplDb::default();
+        let err = db
+            .query_read_only("MATCH (n) RETURN n", None)
+            .await
+            .expect_err("the default refuses");
+        assert!(err.to_string().contains("query_read_only"), "{err}");
     }
 
     /// The contract says "every edge whose endpoints are both in that resolved

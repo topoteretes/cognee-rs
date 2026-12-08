@@ -3,28 +3,30 @@
   "ALLOW_CYPHER_QUERY=\"  \"": {},
   "ALLOW_CYPHER_QUERY=\"\"": {},
   "ALLOW_CYPHER_QUERY=\"-1\"": {},
-  "ALLOW_CYPHER_QUERY=\"0\"": {
-    "search.allow_cypher_query": false
+  "ALLOW_CYPHER_QUERY=\"0\"": {},
+  "ALLOW_CYPHER_QUERY=\"1\"": {
+    "search.allow_cypher_query": true
   },
-  "ALLOW_CYPHER_QUERY=\"1\"": {},
   "ALLOW_CYPHER_QUERY=\"1.5\"": {},
   "ALLOW_CYPHER_QUERY=\"42\"": {},
   "ALLOW_CYPHER_QUERY=\"5000000000\"": {},
   "ALLOW_CYPHER_QUERY=\"70000\"": {},
-  "ALLOW_CYPHER_QUERY=\"TRUE\"": {},
+  "ALLOW_CYPHER_QUERY=\"TRUE\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"[1]\"": {},
   "ALLOW_CYPHER_QUERY=\"abc\"": {},
-  "ALLOW_CYPHER_QUERY=\"false\"": {
-    "search.allow_cypher_query": false
-  },
-  "ALLOW_CYPHER_QUERY=\"no\"": {
-    "search.allow_cypher_query": false
-  },
+  "ALLOW_CYPHER_QUERY=\"false\"": {},
+  "ALLOW_CYPHER_QUERY=\"no\"": {},
   "ALLOW_CYPHER_QUERY=\"on\"": {},
   "ALLOW_CYPHER_QUERY=\"require\"": {},
-  "ALLOW_CYPHER_QUERY=\"true\"": {},
+  "ALLOW_CYPHER_QUERY=\"true\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"v\"": {},
-  "ALLOW_CYPHER_QUERY=\"yes\"": {},
+  "ALLOW_CYPHER_QUERY=\"yes\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"{\\\"a\\\":1}\"": {},
   "ALLOW_CYPHER_QUERY=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
   "ALLOW_CYPHER_QUERY=\"{\\\"ssl\\\":true}\"": {},

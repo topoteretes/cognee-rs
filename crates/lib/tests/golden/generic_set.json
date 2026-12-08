@@ -44,16 +44,16 @@
     "key": "allow_cypher_query"
   },
   "allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "allow_cypher_query <- null": {
     "err": "TypeMismatch",
     "key": "allow_cypher_query"
   },
   "allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "allow_cypher_query <- {\"a\":1}": {
     "err": "TypeMismatch",
@@ -16347,16 +16347,16 @@
     "key": "search.allow_cypher_query"
   },
   "search.allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "search.allow_cypher_query <- null": {
     "err": "TypeMismatch",
     "key": "search.allow_cypher_query"
   },
   "search.allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "search.allow_cypher_query <- {\"a\":1}": {
     "err": "TypeMismatch",

@@ -141,6 +141,26 @@ backend. Do not read environment variables in `build()` — a caller that
 constructed the context by hand (tests, embedded uses, the HTTP server) would
 silently get different behaviour.
 
+## Raw graph queries: `query_read_only`
+
+The CYPHER and NATURAL_LANGUAGE search types (off unless `ALLOW_CYPHER_QUERY`
+is `true`/`1`/`yes`) run query text that comes from the caller or from an LLM.
+They send it through `GraphDBTrait::query_read_only`, not `query`. The trait's
+default implementation **refuses every query**, so a graph backend that does
+not override it simply cannot serve those two search types; everything else
+keeps working, and you do not have to implement it.
+
+Override it only if your backend can guarantee the query changes nothing: not
+the graph, and nothing outside it (no file written or read, no extension
+loaded, no database attached). The built-in Ladybug adapter prepares the text
+as a single statement, refuses one the engine does not class as read-only, and
+also refuses statement families the engine classes as read-only but which act
+outside the graph (`COPY`, `EXPORT`, `IMPORT`, `LOAD`, `INSTALL`, `ATTACH`,
+`DETACH`, `USE`, option-setting and writing `CALL`s). The built-in Postgres
+graph adapter keeps the refusing default, as it serves no raw query at all.
+If your backend cannot enforce this (for example, a read-only transaction or
+a read-only connection), leave the default in place.
+
 ## If the seam does not fit
 
 Two things make a provider unreachable, and both are bugs here rather than

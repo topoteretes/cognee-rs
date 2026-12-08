@@ -82,16 +82,26 @@ MATCH (n:Entity {'name': 'John'})--(neighbor)
 RETURN n, neighbor";
 
 /// Refuse when graph-query search types are disabled (`search.allow_cypher_query`,
-/// Python's `ALLOW_CYPHER_QUERY`).
-fn ensure_cypher_queries_enabled(allowed: bool) -> Result<(), SearchError> {
+/// Python's `ALLOW_CYPHER_QUERY`, off unless set). The message follows Python's
+/// `CYPHER_DISABLED_MESSAGE` / `CYPHER_DISABLED_REMEDIATION`
+/// (topoteretes/cognee@351fc3274
+/// `cognee/modules/search/methods/get_search_type_retriever_instance.py:60-64`).
+fn ensure_cypher_queries_enabled(
+    allowed: bool,
+    search_type: SearchType,
+) -> Result<(), SearchError> {
     if allowed {
         Ok(())
     } else {
-        Err(SearchError::InvalidInput(
-            "Cypher query search types are disabled (search.allow_cypher_query / \
-             ALLOW_CYPHER_QUERY=false)"
-                .to_string(),
-        ))
+        let name = serde_json::to_value(search_type)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| format!("{search_type:?}"));
+        Err(SearchError::InvalidInput(format!(
+            "{name} search is disabled by default for security reasons. Set \
+             search.allow_cypher_query (ALLOW_CYPHER_QUERY=true), and only do so \
+             when every user of this deployment is trusted."
+        )))
     }
 }
 
@@ -155,12 +165,14 @@ impl CypherSearchRetriever {
     pub fn new(graph_db: Arc<dyn GraphDBTrait>) -> Self {
         Self {
             graph_db,
-            allow_cypher_query: true,
+            allow_cypher_query: false,
         }
     }
 
     /// Allow or refuse running queries (`search.allow_cypher_query`;
-    /// allowed by default).
+    /// refused by default, as Python's `cypher_queries_allowed`). An allowed
+    /// query still runs through [`GraphDBTrait::query_read_only`], so one
+    /// that writes is refused.
     #[must_use]
     pub fn with_allow_cypher_query(mut self, allowed: bool) -> Self {
         self.allow_cypher_query = allowed;
@@ -191,13 +203,13 @@ impl SearchRetriever for CypherSearchRetriever {
         query: &str,
         _params: &SearchParams,
     ) -> Result<SearchContext, SearchError> {
-        ensure_cypher_queries_enabled(self.allow_cypher_query)?;
+        ensure_cypher_queries_enabled(self.allow_cypher_query, SearchType::Cypher)?;
 
         if self.graph_db.is_empty().await? {
             return Ok(vec![]);
         }
 
-        let rows = self.graph_db.query(query, None).await?;
+        let rows = self.graph_db.query_read_only(query, None).await?;
         Ok(rows_to_context(rows))
     }
 
@@ -211,11 +223,11 @@ impl SearchRetriever for CypherSearchRetriever {
         let output_context = match context {
             Some(existing_context) => existing_context,
             None => {
-                ensure_cypher_queries_enabled(self.allow_cypher_query)?;
+                ensure_cypher_queries_enabled(self.allow_cypher_query, SearchType::Cypher)?;
                 if self.graph_db.is_empty().await? {
                     vec![]
                 } else {
-                    let rows = self.graph_db.query(query, None).await?;
+                    let rows = self.graph_db.query_read_only(query, None).await?;
                     rows_to_context(rows)
                 }
             }
@@ -247,12 +259,14 @@ impl NaturalLanguageRetriever {
             llm,
             max_attempts: max_attempts.unwrap_or(DEFAULT_NL_MAX_ATTEMPTS),
             generation_options,
-            allow_cypher_query: true,
+            allow_cypher_query: false,
         }
     }
 
     /// Allow or refuse running generated queries (`search.allow_cypher_query`;
-    /// allowed by default).
+    /// refused by default, as Python's `cypher_queries_allowed`). An allowed
+    /// query still runs through [`GraphDBTrait::query_read_only`], so a
+    /// generated one that writes is refused.
     #[must_use]
     pub fn with_allow_cypher_query(mut self, allowed: bool) -> Self {
         self.allow_cypher_query = allowed;
@@ -351,11 +365,17 @@ impl NaturalLanguageRetriever {
             // Drop every row that contains an internal node
             // (`natural_language_retriever.py:145-148`); a query left with no
             // rows counts as an empty result and is retried.
-            let filtered = self.graph_db.query(&cypher_query, None).await.map(|rows| {
-                rows.into_iter()
-                    .filter(|row| !row.iter().any(contains_internal_node))
-                    .collect::<Vec<_>>()
-            });
+            // The LLM's query runs read-only: a generated (or prompt-injected)
+            // write is refused and retried like any rejected query.
+            let filtered = self
+                .graph_db
+                .query_read_only(&cypher_query, None)
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|row| !row.iter().any(contains_internal_node))
+                        .collect::<Vec<_>>()
+                });
             match filtered {
                 Ok(context) if !context.is_empty() => return Ok(context),
                 Ok(_) => {
@@ -423,7 +443,7 @@ impl SearchRetriever for NaturalLanguageRetriever {
         query: &str,
         _params: &SearchParams,
     ) -> Result<SearchContext, SearchError> {
-        ensure_cypher_queries_enabled(self.allow_cypher_query)?;
+        ensure_cypher_queries_enabled(self.allow_cypher_query, SearchType::NaturalLanguage)?;
 
         if self.graph_db.is_empty().await? {
             return Ok(vec![]);
@@ -509,6 +529,14 @@ mod tests {
                 )),
                 None => Ok(vec![]),
             }
+        }
+
+        async fn query_read_only(
+            &self,
+            query: &str,
+            params: Option<std::collections::HashMap<Cow<'static, str>, Value>>,
+        ) -> GraphDBResult<Vec<Vec<Value>>> {
+            self.query(query, params).await
         }
 
         async fn delete_graph(&self) -> GraphDBResult<()> {
@@ -692,7 +720,7 @@ mod tests {
             )]),
         });
 
-        let retriever = CypherSearchRetriever::new(graph_db);
+        let retriever = CypherSearchRetriever::new(graph_db).with_allow_cypher_query(true);
         let output = retriever
             .get_completion(
                 "MATCH (n) RETURN n",
@@ -764,7 +792,8 @@ mod tests {
             "MATCH (n) WHERE n.name = 'Alice' RETURN n",
         ]));
 
-        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None);
+        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None)
+            .with_allow_cypher_query(true);
         let output = retriever
             .get_completion(
                 "Find Alice",
@@ -862,7 +891,8 @@ mod tests {
             "MATCH (n) WHERE n.name = 'Alice' RETURN n",
         ));
 
-        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None);
+        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None)
+            .with_allow_cypher_query(true);
         let output = retriever
             .get_completion(
                 "Find Alice",
@@ -907,7 +937,8 @@ mod tests {
         // LLM fails on all 3 attempts
         let llm = Arc::new(FailThenSucceedLlm::new(3, "should not reach this"));
 
-        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None);
+        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None)
+            .with_allow_cypher_query(true);
         let output = retriever
             .get_completion(
                 "Find Alice",
@@ -962,7 +993,8 @@ mod tests {
             "MATCH (n:Entity {name: 'John'}) RETURN n",
         ]));
 
-        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None);
+        let retriever = NaturalLanguageRetriever::new(graph_db, llm, Some(3), None)
+            .with_allow_cypher_query(true);
         let err = retriever
             .get_context("Where does John work?", &SearchParams::default())
             .await
@@ -1075,7 +1107,8 @@ mod tests {
             Arc::clone(&llm) as Arc<dyn Llm>,
             Some(3),
             None,
-        );
+        )
+        .with_allow_cypher_query(true);
         let output = retriever
             .get_completion(
                 "What is in the graph?",
@@ -1102,5 +1135,130 @@ mod tests {
         );
         assert!(!prompts[1].contains("No attempts yet"));
         assert!(!prompts[1].contains("\\n"), "no literal backslash-n");
+    }
+
+    /// A real Ladybug store holding one node, for the read-only tests.
+    async fn seeded_ladybug() -> (Arc<cognee_graph::LadybugAdapter>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = cognee_graph::LadybugAdapter::new(dir.path().join("graph").to_str().unwrap())
+            .await
+            .unwrap();
+        graph.initialize().await.unwrap();
+        graph
+            .add_nodes_raw(vec![json!({"id": "a", "name": "original", "type": "T"})])
+            .await
+            .unwrap();
+        (Arc::new(graph), dir)
+    }
+
+    async fn ladybug_nodes(graph: &cognee_graph::LadybugAdapter) -> Vec<Vec<Value>> {
+        graph
+            .query("MATCH (n) RETURN n.id, n.name ORDER BY n.id", None)
+            .await
+            .unwrap()
+    }
+
+    /// A retriever built without `with_allow_cypher_query` refuses, as
+    /// Python's `ALLOW_CYPHER_QUERY` is off unless set (SDK-2000).
+    #[tokio::test]
+    async fn cypher_search_types_are_refused_by_default() {
+        let (graph, _dir) = seeded_ladybug().await;
+        let cypher = CypherSearchRetriever::new(Arc::clone(&graph) as Arc<dyn GraphDBTrait>);
+        let err = cypher
+            .get_context("MATCH (n) RETURN n.id", &SearchParams::default())
+            .await
+            .expect_err("refused by default");
+        assert!(
+            matches!(&err, SearchError::InvalidInput(m) if m.contains("CYPHER search is disabled by default")),
+            "{err:?}"
+        );
+
+        let llm = Arc::new(TestLlm::new(vec!["MATCH (n) RETURN n.id"]));
+        let natural = NaturalLanguageRetriever::new(
+            Arc::clone(&graph) as Arc<dyn GraphDBTrait>,
+            Arc::clone(&llm) as Arc<dyn Llm>,
+            Some(1),
+            None,
+        );
+        let err = natural
+            .get_context("what is there?", &SearchParams::default())
+            .await
+            .expect_err("refused by default");
+        assert!(
+            matches!(&err, SearchError::InvalidInput(m) if m.contains("NATURAL_LANGUAGE search is disabled by default")),
+            "{err:?}"
+        );
+        assert!(llm.system_prompts.lock().unwrap().is_empty(), "no LLM call");
+    }
+
+    /// With Cypher allowed, a caller's query still cannot change the graph:
+    /// it runs read-only (SDK-2000).
+    #[tokio::test]
+    async fn an_allowed_cypher_query_cannot_write() {
+        let (graph, _dir) = seeded_ladybug().await;
+        let retriever = CypherSearchRetriever::new(Arc::clone(&graph) as Arc<dyn GraphDBTrait>)
+            .with_allow_cypher_query(true);
+
+        let rows = retriever
+            .get_context("MATCH (n:Node) RETURN n.id", &SearchParams::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+
+        for query in [
+            "CREATE (n:Node {id: 'x', name: 'x', type: 'T'})",
+            "MATCH (n:Node) SET n.name = 'changed'",
+            "MATCH (n:Node) DETACH DELETE n",
+            "MERGE (n:Node {id: 'z'})",
+            "MATCH (n) RETURN n; MATCH (n:Node) DETACH DELETE n",
+        ] {
+            let context = retriever.get_context(query, &SearchParams::default()).await;
+            assert!(context.is_err(), "{query:?} ran: {context:?}");
+            let completion = retriever
+                .get_completion(
+                    query,
+                    None,
+                    &SessionContext::default(),
+                    &SearchParams::default(),
+                )
+                .await;
+            assert!(completion.is_err(), "{query:?} ran: {completion:?}");
+        }
+        assert_eq!(
+            ladybug_nodes(&graph).await,
+            vec![vec![json!("a"), json!("original")]]
+        );
+    }
+
+    /// With Cypher allowed, a query the LLM writes (or is steered into
+    /// writing) cannot change the graph either (SDK-2000).
+    #[tokio::test]
+    async fn a_generated_write_is_refused() {
+        let (graph, _dir) = seeded_ladybug().await;
+        let llm = Arc::new(TestLlm::new(vec![
+            "MATCH (n:Node) DETACH DELETE n",
+            "CREATE (n:Node {id: 'x', name: 'x', type: 'T'})",
+        ]));
+        let retriever = NaturalLanguageRetriever::new(
+            Arc::clone(&graph) as Arc<dyn GraphDBTrait>,
+            Arc::clone(&llm) as Arc<dyn Llm>,
+            Some(2),
+            None,
+        )
+        .with_allow_cypher_query(true);
+
+        let result = retriever
+            .get_context("delete everything", &SearchParams::default())
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            llm.system_prompts.lock().unwrap().len(),
+            2,
+            "both generated queries reached the graph"
+        );
+        assert_eq!(
+            ladybug_nodes(&graph).await,
+            vec![vec![json!("a"), json!("original")]]
+        );
     }
 }

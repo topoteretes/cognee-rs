@@ -1407,7 +1407,7 @@ cognee hands them to `SearchBuilder::with_tuning` (`Settings::search_tuning`).
 
 | Env var | Key (alias) | Default | Effect |
 |---|---|---|---|
-| `ALLOW_CYPHER_QUERY` | `search.allow_cypher_query` (`allow_cypher_query`) | `true` | `false` (or `0`/`no`/`off`) refuses the CYPHER and NATURAL_LANGUAGE search types (Python's flag). Any other value is ignored with a warning and keeps them allowed, as Python disables only on `false`. |
+| `ALLOW_CYPHER_QUERY` | `search.allow_cypher_query` (`allow_cypher_query`) | `false` | Allows the CYPHER and NATURAL_LANGUAGE search types (Python's flag). Off by default; only `true`/`1`/`yes` (trimmed, any case) turn it on, and every other value, `on` included, leaves them refused, as in Python. FEELING_LUCKY never picks either type while it is off. An allowed query still runs read-only: the graph backend refuses one that writes ([external providers](guides/external-providers.md#raw-graph-queries-query_read_only)). Only allow it when every user of the deployment is trusted. |
 | `COGNEE_HYBRID_MAX_CONTEXT_TOKENS` | `search.hybrid.max_context_tokens` | _(unset — the LLM's context length)_ | HYBRID_COMPLETION context budget in tokens; `0` turns budgeting off. |
 | `COGNEE_HYBRID_SUMMARIZE_OVERFLOW` | `search.hybrid.summarize_overflow` | `false` | Summarize passages that overflow the budget instead of dropping them. |
 | `COGNEE_HYBRID_SUMMARIZE_BATCH` | `search.hybrid.summarize_batch` | `1` | Overflow passages per summarization call. |

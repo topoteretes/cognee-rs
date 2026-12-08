@@ -427,15 +427,15 @@
     "err": true
   },
   "set allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "set allow_cypher_query <- null": {
     "err": true
   },
   "set allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "set allow_cypher_query <- {\"a\":1}": {
     "err": true
@@ -13790,15 +13790,15 @@
     "err": true
   },
   "set search.allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "set search.allow_cypher_query <- null": {
     "err": true
   },
   "set search.allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "set search.allow_cypher_query <- {\"a\":1}": {
     "err": true
