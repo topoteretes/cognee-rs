@@ -4,6 +4,7 @@
 //! Wraps the seven dashboard operations that live in Python's
 //! `cognee/modules/session_lifecycle/metrics.py`:
 //!   * `ensure_and_touch_session` — upsert + bump activity (idempotent)
+//!   * `set_session_agent` — fill-if-null agent attribution
 //!   * `accumulate_usage` — atomic counter add to session row + per-model
 //!     `session_model_usage` row
 //!   * `get_session_row` — visibility-checked single-row read
@@ -30,6 +31,33 @@ use uuid::Uuid;
 
 use crate::entities::session_record;
 use crate::types::DatabaseError;
+
+/// What a usage report to [`SessionLifecycleDb::accumulate_usage`] counts:
+/// LLM completions or embeddings. Mirrors Python's `UsageKind`
+/// (`cognee/modules/session_lifecycle/metrics.py:46-50`).
+///
+/// Embedding usage goes to the session's `embedding_tokens` /
+/// `embedding_cost_usd` and never into its LLM counters, and only an LLM call
+/// sets `last_model`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageKind {
+    /// An LLM completion (Python `UsageKind.LLM`, `"llm"`).
+    #[default]
+    Llm,
+    /// An embedding call (Python `UsageKind.EMBEDDING`, `"embedding"`).
+    Embedding,
+}
+
+impl UsageKind {
+    /// The stored value, as Python's `UsageKind.value`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Embedding => "embedding",
+        }
+    }
+}
 
 /// Filters for `SessionLifecycleDb::list_session_rows`. Field-for-field
 /// parity with Python's `list_session_rows` keyword arguments at
@@ -144,19 +172,41 @@ pub struct CostByModelRow {
 
 /// Repository trait for `/api/v1/sessions/*`. See module docs.
 #[async_trait]
-#[allow(clippy::too_many_arguments)] // accumulate_usage mirrors Python kw-args at metrics.py:133-141
+#[allow(clippy::too_many_arguments)] // accumulate_usage mirrors Python kw-args at metrics.py:179-191
 pub trait SessionLifecycleDb: Send + Sync {
     /// Upsert a session row, bumping `last_activity_at` if the row is
-    /// already running. Mirrors `metrics.py:62-130`.
+    /// already running. A running row whose `dataset_id` / `agent_id` is
+    /// null adopts the given one; a set value is never overwritten.
+    /// Terminal rows are left untouched. Mirrors `metrics.py:69-146`.
     async fn ensure_and_touch_session(
         &self,
         session_id: &str,
         user_id: Uuid,
         dataset_id: Option<Uuid>,
+        agent_id: Option<&str>,
+    ) -> Result<(), DatabaseError>;
+
+    /// Attribute an existing session to an agent connection, fill-if-null:
+    /// the first agent to claim a session wins, and re-registering the same
+    /// connection is a no-op. A missing row is left alone (the session may
+    /// not have started; `ensure_and_touch_session` carries `agent_id` for
+    /// that case). Unlike the counters, it is not gated on `running`, as in
+    /// Python. Mirrors `metrics.py:149-176`.
+    async fn set_session_agent(
+        &self,
+        session_id: &str,
+        user_id: Uuid,
+        agent_id: &str,
     ) -> Result<(), DatabaseError>;
 
     /// Atomically add usage counters to the session row + per-model
-    /// row. Mirrors `metrics.py:133-241`.
+    /// row. Only running sessions change. Mirrors `metrics.py:179-313`.
+    ///
+    /// `kind` says what `model` is: an [`UsageKind::Embedding`] report adds
+    /// `embedding_tokens` / `embedding_cost_usd` to the session's embedding
+    /// columns, never to `tokens_in` / `cost_usd`, and leaves `last_model`
+    /// alone; the embedding model's per-model row counts its tokens in
+    /// `tokens_in` and its cost in `cost_usd`.
     async fn accumulate_usage(
         &self,
         session_id: &str,
@@ -165,6 +215,9 @@ pub trait SessionLifecycleDb: Send + Sync {
         tokens_in: i64,
         tokens_out: i64,
         cost_usd: f64,
+        embedding_tokens: i64,
+        embedding_cost_usd: f64,
+        kind: UsageKind,
         errored: bool,
     ) -> Result<(), DatabaseError>;
 

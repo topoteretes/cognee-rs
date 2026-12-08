@@ -9,6 +9,10 @@
 //!   `effective_status` SQL expression based on `last_activity_at`.
 //! - Aggregate counters (`tokens_in`, `tokens_out`, `cost_usd`,
 //!   `error_count`) accumulate via `LLMGateway` / `SessionManager` hooks.
+//! - Embedding usage (`embedding_tokens`, `embedding_cost_usd`) is kept apart
+//!   from the LLM counters, never added into them (SDK-1884).
+//! - `agent_id` attributes the session to the agent connection that drove it
+//!   (a registry string, not a UUID); first writer wins (SDK-1884).
 //!
 //! UUIDs (`user_id`, `dataset_id`) are persisted as 32-char hex strings to
 //! match the rest of the schema (see `uuid_hex.rs`); LIB-05's trait
@@ -33,6 +37,12 @@ pub struct Model {
     /// listing/aggregating.
     pub dataset_id: Option<String>,
 
+    /// Agent-connection id (registry string like `"my-agent-ab12cd34ef56"`,
+    /// not a UUID) the session is attributed to. Filled once, when null
+    /// (`ensure_and_touch_session` / `set_session_agent`); `None` for
+    /// sessions no agent claimed.
+    pub agent_id: Option<String>,
+
     /// Stored status. `"abandoned"` is inferred at read time, never
     /// written (see LIB-05).
     pub status: String,
@@ -44,6 +54,9 @@ pub struct Model {
     pub tokens_in: i32,
     pub tokens_out: i32,
     pub cost_usd: f64,
+    /// Embedding usage, kept apart from the LLM counters above.
+    pub embedding_tokens: i32,
+    pub embedding_cost_usd: f64,
 
     pub error_count: i32,
 
@@ -72,6 +85,7 @@ impl Model {
             "session_id": self.session_id,
             "user_id": self.user_id,
             "dataset_id": self.dataset_id,
+            "agent_id": self.agent_id,
             "status": self.status,
             "started_at": self.started_at.to_rfc3339(),
             "last_activity_at": self.last_activity_at.to_rfc3339(),
@@ -79,6 +93,8 @@ impl Model {
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "cost_usd": self.cost_usd,
+            "embedding_tokens": self.embedding_tokens,
+            "embedding_cost_usd": self.embedding_cost_usd,
             "error_count": self.error_count,
             "last_model": self.last_model,
         })

@@ -3491,7 +3491,7 @@ mod tests {
         let user = Uuid::new_v4();
         let dataset = Uuid::new_v4();
         let user_str = user.to_string();
-        db.ensure_and_touch_session("s", user, Some(dataset))
+        db.ensure_and_touch_session("s", user, Some(dataset), None)
             .await
             .unwrap();
         // No other session yet.
@@ -3499,7 +3499,7 @@ mod tests {
             resolve_unused_guidance_cutoff(&db, Some("s"), Some(&user_str), 1).await,
             None
         );
-        db.ensure_and_touch_session("newer", user, Some(dataset))
+        db.ensure_and_touch_session("newer", user, Some(dataset), None)
             .await
             .unwrap();
         assert!(
@@ -3575,7 +3575,7 @@ mod session_cache_owner_tests {
         let caller = Uuid::new_v4();
         let owner = Uuid::new_v4();
         let dataset = Uuid::new_v4();
-        db.ensure_and_touch_session("s", owner, Some(dataset))
+        db.ensure_and_touch_session("s", owner, Some(dataset), None)
             .await
             .expect("ensure");
         let caller_str = caller.to_string();
@@ -3594,7 +3594,7 @@ mod session_cache_owner_tests {
     async fn the_callers_own_row_keeps_the_callers_spelling() {
         let db = make_db().await;
         let caller = Uuid::new_v4();
-        db.ensure_and_touch_session("s", caller, None)
+        db.ensure_and_touch_session("s", caller, None, None)
             .await
             .expect("ensure");
         let spelled = caller.simple().to_string().to_uppercase();
@@ -3609,7 +3609,7 @@ mod session_cache_owner_tests {
     async fn falls_back_to_the_caller() {
         let db = make_db().await;
         let dataset = Uuid::new_v4();
-        db.ensure_and_touch_session("s", Uuid::new_v4(), Some(dataset))
+        db.ensure_and_touch_session("s", Uuid::new_v4(), Some(dataset), None)
             .await
             .expect("ensure");
         let caller = Uuid::new_v4().to_string();

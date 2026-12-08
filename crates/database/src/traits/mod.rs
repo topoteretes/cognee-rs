@@ -19,7 +19,7 @@ pub use relational_db::{DatasetDb, RelationalDb};
 pub use search_db::SearchHistoryDb;
 pub use session_lifecycle_db::{
     CostByModelRow, SessionLifecycleDb, SessionListFilters, SessionListPage, SessionRowWithStatus,
-    SessionStats,
+    SessionStats, UsageKind,
 };
 pub use session_qa_db::SessionQaDb;
 

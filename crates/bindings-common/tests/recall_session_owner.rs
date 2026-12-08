@@ -85,7 +85,7 @@ async fn seed_alice_session(state: &HandleState) -> Uuid {
         .unwrap()
         .id;
     svc.database
-        .ensure_and_touch_session(SESSION, alice, Some(dataset))
+        .ensure_and_touch_session(SESSION, alice, Some(dataset), None)
         .await
         .unwrap();
     svc.session_store

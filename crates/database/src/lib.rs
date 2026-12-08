@@ -61,7 +61,7 @@ pub use traits::{
     AclDb, CostByModelRow, DatasetConfigDb, DatasetConfiguration, DatasetConfigurationPatch,
     DatasetDatabaseDb, DatasetDatabaseRecord, DatasetDb, DatasetStorageLifecycle, DeleteDb,
     IngestDb, ProvenanceDb, RelationalDb, SearchHistoryDb, SessionLifecycleDb, SessionListFilters,
-    SessionListPage, SessionQaDb, SessionRowWithStatus, SessionStats,
+    SessionListPage, SessionQaDb, SessionRowWithStatus, SessionStats, UsageKind,
 };
 pub use types::{
     DatabaseError, EdgeEvidence, EdgeEvidenceRecord, GraphEdge, GraphMetrics, GraphNode,
