@@ -914,6 +914,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`GraphDBTrait::find_edge_type_points_in_use` (SDK-709).** The Rust port of
+  Python's `GraphDBInterface.find_edge_texts_in_use`: given retrieval texts, it
+  returns the `EdgeType_relationship_name` point ids among them that a stored
+  edge still maps to. Unlike Python it answers on point ids, which hash the
+  normalised text, so "Alice uses SQLite." keeps the point of "alice uses
+  sqlite." in use and a `works at` edge that of `works_at` (SDK-2001). The
+  default (`default_edge_type_points_in_use`, used by Ladybug) reads the whole
+  graph; pgGraph narrows in SQL to the edges that can match and lets Rust
+  decide, reading every edge instead on a non-UTF8 database or when fewer
+  edges remain than texts are asked. `DatasetRoutedGraphDB` forwards it and
+  `MockGraphDB` answers it in memory. No delete calls it yet.
+
 - **Typed edges and Python's FromIdentity spelling in custom graph schemas
   (SDK-1046 O3).** A row-list property marked `x-cognee-edge: {source,
   target}` (Python's `list[Edge[Source, Target, RelationshipType]]`, as

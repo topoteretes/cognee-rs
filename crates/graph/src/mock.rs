@@ -578,6 +578,31 @@ impl GraphDBTrait for MockGraphDB {
             .collect())
     }
 
+    /// Stands in for a backend with a native lookup, as pgGraph has: the
+    /// default's answer without a `get_graph_data` call. Recorded in the call
+    /// log as `find_edge_type_points_in_use`, so a delete test can assert it
+    /// asked the graph without loading it.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        self.call_log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push("find_edge_type_points_in_use".to_string());
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        Ok(crate::edge_type_points::points_in_use(
+            &wanted,
+            edges.iter().map(|(_, _, relationship_name, properties)| {
+                crate::stored_edge_type_point(relationship_name, properties)
+            }),
+        ))
+    }
+
     /// Stands in for the best case a real backend can manage: the exact
     /// predicate, node rows only, no edge scan. Recorded in the call log so a
     /// test can assert a caller stopped reaching for `get_graph_data`.

@@ -2656,3 +2656,149 @@ pub async fn test_entity_with_several_is_a_edges(db: &dyn GraphDBTrait) {
         .unwrap();
     assert_eq!(names.get("apple").map(String::as_str), Some("company"));
 }
+
+/// `find_edge_type_points_in_use` (SDK-709) answers on `EdgeType` point ids,
+/// so texts that normalise to one point keep each other in use (SDK-2001):
+/// case, spaces vs `_`, apostrophes, and the edge_text vs relationship-name
+/// fallback all follow `EdgeType::point_id_for`. Checked against the expected
+/// set and against the full-scan default, with a small ask (which pgGraph
+/// narrows in SQL) and with an ask of more texts than edges remain (which it
+/// reads unnarrowed). Non-ASCII texts cover the part of the narrowing that
+/// Postgres's own case folding must not decide.
+pub async fn test_find_edge_type_points_in_use_matches_default(db: &dyn GraphDBTrait) {
+    use cognee_models::EdgeType;
+    use std::collections::HashSet;
+
+    db.delete_graph().await.unwrap();
+    let ids = ["pa", "pb", "pc", "pd"];
+    db.add_nodes_raw(ids.iter().map(|id| view_node(id, "Entity")).collect())
+        .await
+        .unwrap();
+    let text = |value: serde_json::Value| HashMap::from([(Cow::Borrowed("edge_text"), value)]);
+    let mut edges: Vec<EdgeData> = vec![
+        // No edge_text: the relationship name is the retrieval text.
+        ("pa".into(), "pb".into(), "works_at".into(), HashMap::new()),
+        ("pb".into(), "pc".into(), "Lives In".into(), HashMap::new()),
+        // edge_text wins over the relationship name.
+        (
+            "pa".into(),
+            "pc".into(),
+            "knows".into(),
+            text(json!("Alice knows Carol.")),
+        ),
+        // Non-ASCII edge_text, padded with spaces.
+        (
+            "pc".into(),
+            "pd".into(),
+            "studied_at".into(),
+            text(json!("  École Normale  ")),
+        ),
+        // A non-string edge_text does not count: the name decides.
+        ("pd".into(), "pa".into(), "mentions".into(), text(json!(7))),
+        // A blank edge_text falls back to the name.
+        (
+            "pa".into(),
+            "pd".into(),
+            "blank_text".into(),
+            text(json!("   ")),
+        ),
+        // A non-ASCII name that lowercases to ASCII (KELVIN SIGN -> k).
+        (
+            "pd".into(),
+            "pb".into(),
+            "\u{212A}elvin".into(),
+            HashMap::new(),
+        ),
+        // Unicode whitespace that Rust's trim strips.
+        (
+            "pb".into(),
+            "pa".into(),
+            "padded".into(),
+            text(json!("\u{00A0}Padded Text\u{00A0}")),
+        ),
+        // ASCII control whitespace Rust's trim strips (and the SQL key must
+        // strip too: `btrim`'s default trims spaces only).
+        (
+            "pd".into(),
+            "pa".into(),
+            "tabbed".into(),
+            text(json!("\tTabbed Text\r\n")),
+        ),
+        // An apostrophe the point id drops.
+        ("pc".into(), "pa".into(), "Bob's".into(), HashMap::new()),
+    ];
+    for i in 0..12 {
+        edges.push((
+            "pd".into(),
+            "pc".into(),
+            format!("filler_{i}"),
+            HashMap::new(),
+        ));
+    }
+    db.add_edges(&edges).await.unwrap();
+
+    let in_use = [
+        "WORKS AT",
+        "lives_in",
+        "alice knows carol.",
+        "école normale",
+        "mentions",
+        "blank_text",
+        "kelvin",
+        "padded text",
+        "tabbed text",
+        "bobs",
+    ];
+    let unused = ["knows", "7", "ghost", "studied_at"];
+    let mut asked = strings(&in_use);
+    asked.extend(strings(&unused));
+    asked.extend(strings(&["", "   "]));
+    let expected: HashSet<uuid::Uuid> = in_use
+        .iter()
+        .map(|t| EdgeType::deterministic_id(t))
+        .collect();
+
+    let got = db.find_edge_type_points_in_use(&asked).await.unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(
+        got,
+        cognee_graph::default_edge_type_points_in_use(db, &asked)
+            .await
+            .unwrap()
+    );
+
+    // More texts than edges: pgGraph reads every edge instead of narrowing.
+    let mut many = asked.clone();
+    many.extend((0..40).map(|i| format!("ghost_{i}")));
+    let got_many = db.find_edge_type_points_in_use(&many).await.unwrap();
+    assert_eq!(got_many, expected);
+
+    // Only non-ASCII texts: no key is sent, and the non-ASCII edges still are.
+    let only_unicode = strings(&["ÉCOLE NORMALE"]);
+    assert_eq!(
+        db.find_edge_type_points_in_use(&only_unicode)
+            .await
+            .unwrap(),
+        HashSet::from([EdgeType::deterministic_id("école normale")])
+    );
+
+    assert!(
+        db.find_edge_type_points_in_use(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.find_edge_type_points_in_use(&strings(&["", " \t"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.delete_graph().await.unwrap();
+    assert!(
+        db.find_edge_type_points_in_use(&asked)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

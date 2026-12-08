@@ -59,6 +59,69 @@ const ID_BATCH: usize = 20_000;
 /// 13; see its own note.
 const PLAN_CACHE_LOCAL: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
 
+/// The characters Rust's `str::trim` strips from an ASCII-only string
+/// (`char::is_whitespace` on U+0000..U+007F): tab, LF, VT, FF, CR, space.
+/// Python's `str.strip` also strips U+001C..U+001F; Rust does not, and the
+/// Rust point id is what is matched here.
+const RUST_ASCII_WHITESPACE: &str = "\t\n\u{0B}\u{0C}\r ";
+
+/// Every edge's `(relationship_name, edge_text)` pair, deduplicated: the
+/// unnarrowed read of [`GraphDBTrait::find_edge_type_points_in_use`]. An
+/// `edge_text` that is not a JSON string reads as NULL, as
+/// [`crate::stored_edge_type_point`] ignores it.
+const EDGE_TYPE_TEXTS_ALL_SQL: &str = "\
+    SELECT DISTINCT relationship_name AS rel, \
+           CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                THEN properties->>'edge_text' END AS txt \
+    FROM graph_edge";
+
+/// [`EDGE_TYPE_TEXTS_ALL_SQL`] narrowed to the edges whose point can be one of
+/// the asked ones. `$1` holds the asked [`edge_type_ascii_keys`], `$2`
+/// [`RUST_ASCII_WHITESPACE`].
+///
+/// Superset argument. An edge whose `relationship_name` and string
+/// `edge_text` are both ASCII has an ASCII retrieval text, and for ASCII text
+/// the key built here (trim the Rust whitespace set, lowercase A-Z under the
+/// `"C"` collation, spaces to `_`, apostrophes removed) is byte for byte
+/// `normalize_identifier` of the Rust retrieval text: the string the point id
+/// hashes. Its point can be asked only if its key is among the asked ones,
+/// and every ASCII asked key is sent. Any edge with a non-ASCII character in
+/// either column is returned unconditionally, so Unicode case folding,
+/// Unicode whitespace and database locales never decide anything; Rust does.
+/// The ASCII test (`octet_length <> char_length`) holds on a UTF8 database
+/// only, which is why the caller narrows on UTF8 alone.
+const EDGE_TYPE_TEXTS_NARROWED_SQL: &str = "\
+    SELECT DISTINCT rel, txt FROM ( \
+        SELECT relationship_name AS rel, \
+               CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                    THEN properties->>'edge_text' END AS txt \
+        FROM graph_edge \
+    ) e \
+    WHERE octet_length(rel) <> char_length(rel) \
+       OR octet_length(txt) <> char_length(txt) \
+       OR replace(replace(lower(COALESCE(NULLIF(btrim(txt, $2), ''), btrim(rel, $2)) \
+                                COLLATE \"C\"), ' ', '_'), '''', '') = ANY($1::text[])";
+
+/// The normalised keys ([`cognee_utils::normalize_identifier`] of the trimmed
+/// text) of `edge_texts` that an ASCII edge can have: the ASCII ones, sorted
+/// and deduplicated. A non-ASCII key can only be an edge's whose text has a
+/// non-ASCII character, and those edges are read regardless. A key with a NUL
+/// is dropped: stored text has none (`sanitize_str`), and Postgres refuses a
+/// NUL inside a bound `text[]`. A key is taken from the normalised text, not
+/// the raw one, because a non-ASCII character can lowercase to ASCII (the
+/// Kelvin sign `K` becomes `k`).
+fn edge_type_ascii_keys(edge_texts: &[String]) -> Vec<String> {
+    edge_texts
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .map(cognee_utils::normalize_identifier)
+        .filter(|key| key.is_ascii() && !key.contains('\0'))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Nodes of the materialized id-set CTE `ids` plus the edges induced on it:
 /// each id's outgoing edges through the source-side index (a `LATERAL`
 /// subquery, fenced with `OFFSET 0`, so it is always a per-id index probe),
@@ -2330,6 +2393,80 @@ impl GraphDBTrait for PgGraphAdapter {
         .await
     }
 
+    /// The trait's answer from the edges that can match, instead of the whole
+    /// graph: Rust decides on the returned `(relationship_name, edge_text)`
+    /// pairs exactly as the default does ([`crate::stored_edge_type_point`]),
+    /// and SQL only narrows. The narrowing is a superset by construction (see
+    /// [`EDGE_TYPE_TEXTS_NARROWED_SQL`]); this mirrors the two lessons of
+    /// Python's `8c0de128e` ("Keep edge text lookup exact"):
+    ///
+    /// - It narrows only on a UTF8 database. On another encoding the
+    ///   non-ASCII test below does not hold, so every edge is read.
+    /// - It narrows only when more edges remain than keys are asked. After a
+    ///   large delete the asked array can be far bigger than what is left, and
+    ///   reading the few remaining edges is then cheaper than shipping and
+    ///   probing the array. The count stops at keys + 1 rows.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let keys = edge_type_ascii_keys(edge_texts);
+        let limit = i64::try_from(keys.len())
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
+            .saturating_add(1);
+        let probe = self
+            .query_one_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT (SELECT pg_encoding_to_char(encoding) = 'UTF8' FROM pg_database \
+                         WHERE datname = current_database()) AS utf8, \
+                        (SELECT count(*) FROM (SELECT 1 FROM graph_edge LIMIT $1) e) AS edges",
+                [limit.into()],
+            ))
+            .await
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
+            .ok_or_else(|| GraphDBError::QueryError("edge text probe returned no row".into()))?;
+        let utf8: Option<bool> = probe
+            .try_get("", "utf8")
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        let edges: i64 = probe
+            .try_get("", "edges")
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        if edges == 0 {
+            return Ok(HashSet::new());
+        }
+        let stmt = if utf8 == Some(true) && edges >= limit {
+            Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                EDGE_TYPE_TEXTS_NARROWED_SQL,
+                [keys.into(), RUST_ASCII_WHITESPACE.into()],
+            )
+        } else {
+            Statement::from_string(DatabaseBackend::Postgres, EDGE_TYPE_TEXTS_ALL_SQL)
+        };
+        let rows = self
+            .query_all_tuned(stmt)
+            .await
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        let mut points = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let relationship_name: String = row
+                .try_get("", "rel")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            let edge_text: Option<String> = row
+                .try_get("", "txt")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            points.push(cognee_models::EdgeType::point_id_for(
+                edge_text.as_deref(),
+                &relationship_name,
+            ));
+        }
+        Ok(crate::edge_type_points::points_in_use(&wanted, points))
+    }
+
     /// The seeds' `depth`-hop neighbourhood: every node within `depth`
     /// undirected hops and every edge whose endpoints are both in that set
     /// (stored direction preserved).
@@ -3783,5 +3920,38 @@ mod learned_property_sql_tests {
                 "{statement}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod edge_type_key_tests {
+    use super::edge_type_ascii_keys;
+
+    fn keys(texts: &[&str]) -> Vec<String> {
+        edge_type_ascii_keys(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn ascii_keys_are_normalised_sorted_and_deduplicated() {
+        assert_eq!(
+            keys(&[
+                " Alice uses SQLite. ",
+                "alice uses sqlite.",
+                "Bob's job",
+                "works at"
+            ]),
+            ["alice_uses_sqlite.", "bobs_job", "works_at"]
+        );
+    }
+
+    #[test]
+    fn blank_non_ascii_and_nul_keys_are_not_sent() {
+        assert!(keys(&["", " \t ", "École", "a\0b"]).is_empty());
+    }
+
+    #[test]
+    fn a_key_is_ascii_after_lowercasing() {
+        // KELVIN SIGN lowercases to ASCII `k`, so an ASCII edge can match it.
+        assert_eq!(keys(&["\u{212A}nows"]), ["knows"]);
     }
 }

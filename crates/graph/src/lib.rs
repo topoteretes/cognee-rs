@@ -28,6 +28,7 @@ mod dataset_routed;
 mod dedup;
 pub mod edge_feedback;
 pub mod edge_properties;
+mod edge_type_points;
 mod error;
 mod formatted;
 pub mod learned_properties;
@@ -56,6 +57,9 @@ pub use dataset_routed::{DatasetGraphResolver, DatasetRoutedGraphDB, NO_DATASET_
 pub use edge_feedback::{EdgeObjectIdMatcher, EdgeObjectMatch, feedback_weight_or_default};
 pub use edge_properties::{
     edge_updated_at_now, ensure_default_edge_properties, ensure_default_edge_property_map,
+};
+pub use edge_type_points::{
+    default_edge_type_points_in_use, edge_type_point_ids, stored_edge_type_point,
 };
 pub use error::{GraphDBError, GraphDBResult};
 pub use formatted::get_formatted_graph_data;

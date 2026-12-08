@@ -557,6 +557,36 @@ pub trait GraphDBTrait: Send + Sync {
             .collect())
     }
 
+    /// Which of the `EdgeType_relationship_name` points of `edge_texts` some
+    /// stored edge still maps to (SDK-709).
+    ///
+    /// Port of Python's `GraphDBInterface.find_edge_texts_in_use`, keyed on
+    /// point ids instead of raw text. Each of `edge_texts` is a retrieval text
+    /// (blank ones have no point and are ignored); its point is
+    /// [`cognee_models::EdgeType::deterministic_id`] of the trimmed text. A
+    /// stored edge maps to [`cognee_models::EdgeType::point_id_for`] of its
+    /// `edge_text` (when a JSON string) and its relationship name, the
+    /// derivation cognify keys the points on. The result is the set of asked
+    /// point ids that at least one stored edge maps to.
+    ///
+    /// Matching is on the point id, so it follows the id's normalisation:
+    /// "Alice uses SQLite." keeps the point of "alice uses sqlite." in use,
+    /// and a `works at` edge keeps the point of `works_at`. Python matches
+    /// raw text and can free a point a surviving edge still needs (SDK-2001).
+    /// A caller frees the point id of each asked text that is **not** in the
+    /// result (and that no surviving ledger row claims); it must not compare
+    /// the texts themselves.
+    ///
+    /// The default ([`crate::default_edge_type_points_in_use`]) reads the
+    /// whole graph through [`Self::get_graph_data`]; Ladybug uses it. pgGraph
+    /// overrides it with a query that returns only the edges that can match.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        crate::edge_type_points::default_edge_type_points_in_use(self, edge_texts).await
+    }
+
     /// Update a single property on a node.
     ///
     /// # Arguments
