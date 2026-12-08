@@ -910,6 +910,7 @@ export interface CogneeDeleteResultDetail {
   deleted_provenance_edges: number;
   deleted_orphan_entities: number;
   deleted_orphan_entity_types: number;
+  /** 0: no delete sweeps `EdgeType` graph nodes any more (SDK-709); freed `EdgeType` points count in `deleted_vector_points`. */
   deleted_orphan_edge_types: number;
   deleted_pipeline_runs: number;
   cleared_pipeline_statuses: number;

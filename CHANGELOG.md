@@ -99,6 +99,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_extracted_bytes` (`with_max_extracted_bytes`), so a struct literal
   adds that field.
 
+- **The Hard-mode `EdgeType` graph-node sweep is gone (SDK-709).**
+  `GraphDBTrait::get_zero_degree_edge_type_nodes` and
+  `GraphDBTrait::get_all_relationship_names` are removed; a backend that
+  overrode them drops the override. The sweep looked for zero-degree graph
+  nodes of type `EdgeType`, which cognify never writes (Rust and Python only
+  vector-index them), so it could delete nothing but a user's own custom model
+  named `EdgeType`, and it loaded the whole graph on every Hard delete on
+  backends without a native query (Ladybug). `DeleteResult::deleted_orphan_edge_types`
+  and `DeletePreview::orphaned_edge_types_to_delete` stay in the API and report
+  0; the `EdgeType` points a delete frees with its edges are counted in
+  `deleted_vector_points`, as before.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

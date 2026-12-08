@@ -682,7 +682,7 @@ impl PgGraphAdapter {
     /// scope of the setting: a generic plan can differ from a custom one only
     /// where there is a parameter to be costed blind. The unparameterised
     /// statements here — the `count(*)`s, `is_empty`, `get_graph_data`,
-    /// `get_all_relationship_names`, the `reltuples` probe — plan identically
+    /// the `reltuples` probe — plan identically
     /// either way, so wrapping them would buy a transaction and a round trip
     /// for nothing. `ANALYZE` could not take it at all: it cannot run inside a
     /// transaction block.
@@ -2326,40 +2326,6 @@ impl GraphDBTrait for PgGraphAdapter {
                  (SELECT 1 FROM graph_edge e WHERE e.target_id = n.id LIMIT 2) \
                ) d) = 1",
             vec![node_type.into()],
-        )
-        .await
-    }
-
-    async fn get_all_relationship_names(&self) -> GraphDBResult<HashSet<String>> {
-        let rows = self
-            .db
-            .query_all(Statement::from_string(
-                DatabaseBackend::Postgres,
-                "SELECT DISTINCT relationship_name FROM graph_edge".to_string(),
-            ))
-            .await
-            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-        rows.iter()
-            .map(|r| {
-                r.try_get("", "relationship_name")
-                    .map_err(|e| GraphDBError::QueryError(e.to_string()))
-            })
-            .collect()
-    }
-
-    /// `EdgeType` nodes with no incident edge whose `relationship_name`
-    /// property (default "") names no edge — the trait default's predicate,
-    /// evaluated in SQL instead of over the loaded graph.
-    async fn get_zero_degree_edge_type_nodes(&self) -> GraphDBResult<Vec<GraphNode>> {
-        self.graph_nodes_where(
-            "SELECT n.id, n.name, n.type, n.properties FROM graph_node n \
-             WHERE n.type = 'EdgeType' \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.source_id = n.id) \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.target_id = n.id) \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.relationship_name = \
-                   CASE WHEN jsonb_typeof(n.properties->'relationship_name') = 'string' \
-                        THEN n.properties->>'relationship_name' ELSE '' END)",
-            vec![],
         )
         .await
     }

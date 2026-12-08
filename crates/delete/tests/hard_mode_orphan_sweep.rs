@@ -483,7 +483,7 @@ async fn test_soft_mode_preserves_orphan_entities() {
     );
     assert_eq!(
         result.deleted_orphan_edge_types, 0,
-        "Soft mode should NOT sweep orphan edge types"
+        "no delete sweeps orphan EdgeType graph nodes (SDK-709)"
     );
 
     // ── Verify data was still deleted ───────────────────────────────────────

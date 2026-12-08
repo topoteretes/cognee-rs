@@ -8,7 +8,7 @@
 //! See `docs/design/per-dataset-storage.md`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -245,14 +245,6 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
 
     async fn get_degree_one_nodes(&self, node_type: &str) -> GraphDBResult<Vec<GraphNode>> {
         self.engine().await?.get_degree_one_nodes(node_type).await
-    }
-
-    async fn get_all_relationship_names(&self) -> GraphDBResult<HashSet<String>> {
-        self.engine().await?.get_all_relationship_names().await
-    }
-
-    async fn get_zero_degree_edge_type_nodes(&self) -> GraphDBResult<Vec<GraphNode>> {
-        self.engine().await?.get_zero_degree_edge_type_nodes().await
     }
 
     async fn update_node_property(
