@@ -32,7 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logged and ignored), and the result carries the resolved `dataset_id` and
   `dataset_name`. Pass `None, …, None, None` for the new arguments to get
   the name-based resolution without an ACL. The bindings' `remember_entry`
-  accepts an optional `datasetId` opt.
+  accepts an optional `datasetId` opt, and report a dataset the caller may
+  not write or a binding mismatch as a validation error (as `improve` does),
+  not a runtime error.
 
 - **Session rows: `agent_id` and embedding usage (SDK-1884).** A migration
   adds `session_records.agent_id` (nullable, index

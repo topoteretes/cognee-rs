@@ -457,7 +457,7 @@ pub async fn run_remember_entry(
     opts: &serde_json::Value,
 ) -> Result<serde_json::Value, SdkError> {
     let tenant_id = opts_tenant(opts)?;
-    let dataset_id = improve_dataset_id(opts)?;
+    let dataset_id = dataset_id_opt(opts)?;
     let entry = marshal_memory_entry(&entry_json)?;
 
     let svc = state.services().await?;
@@ -478,7 +478,11 @@ pub async fn run_remember_entry(
         Some(svc.llm.clone()),
     )
     .await
-    .map_err(|e| SdkError::Runtime(format!("remember_entry failed: {e}")))?;
+    .map_err(|e| {
+        write_refusal_error(e, |other| {
+            SdkError::Runtime(format!("remember_entry failed: {other}"))
+        })
+    })?;
 
     serde_json::to_value(&result)
         .map_err(|e| SdkError::Runtime(format!("failed to serialize RememberResult: {e}")))
@@ -513,7 +517,7 @@ pub async fn run_improve(
     // present but non-string id is rejected rather than ignored: ignoring it
     // would silently fall back to the by-name lookup among the caller's own
     // datasets.
-    let dataset_id = improve_dataset_id(opts)?;
+    let dataset_id = dataset_id_opt(opts)?;
 
     // Explicit wins; otherwise `improve()` uses `improve.feedback_alpha`.
     let feedback_alpha = opts.get("feedbackAlpha").and_then(|v| v.as_f64());
@@ -567,7 +571,7 @@ pub async fn run_improve(
             },
         )
         .await
-        .map_err(improve_dispatch_error)?;
+        .map_err(|e| write_refusal_error(e, improve_error))?;
         return Ok(improve_result_json(&running));
     }
 
@@ -697,7 +701,7 @@ fn improve_flags(opts: &serde_json::Value) -> Result<ImproveFlags, SdkError> {
 
 /// The `datasetId` opt of `improve` and `remember_entry`: `None` when absent
 /// or null, else a UUID string.
-fn improve_dataset_id(opts: &serde_json::Value) -> Result<Option<uuid::Uuid>, SdkError> {
+fn dataset_id_opt(opts: &serde_json::Value) -> Result<Option<uuid::Uuid>, SdkError> {
     match opts.get("datasetId") {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(raw)) => uuid::Uuid::parse_str(raw)
@@ -709,14 +713,22 @@ fn improve_dataset_id(opts: &serde_json::Value) -> Result<Option<uuid::Uuid>, Sd
     }
 }
 
-/// The binding error of a background `improve` refused before dispatch: a
-/// bad option, an unknown dataset id or a dataset the caller may not write is
-/// the caller's to fix.
-fn improve_dispatch_error(error: cognee::api::ApiError) -> SdkError {
+/// The binding error of a write into one dataset the caller names (a
+/// background `improve` refused before dispatch, a `remember_entry`): a bad
+/// option or a session bound to another dataset
+/// ([`ApiError::InvalidArgument`](cognee::api::ApiError::InvalidArgument)),
+/// and an unknown dataset id or a dataset the caller may not write
+/// ([`ApiError::PermissionDenied`](cognee::api::ApiError::PermissionDenied)),
+/// are the caller's to fix: a validation error carrying the message as is.
+/// Anything else goes through `otherwise`.
+fn write_refusal_error(
+    error: cognee::api::ApiError,
+    otherwise: impl FnOnce(cognee::api::ApiError) -> SdkError,
+) -> SdkError {
     match error {
         cognee::api::ApiError::InvalidArgument(message)
         | cognee::api::ApiError::PermissionDenied(message) => SdkError::Validation(message),
-        other => improve_error(other),
+        other => otherwise(other),
     }
 }
 
@@ -977,22 +989,37 @@ mod tests {
     // Python `improve(dataset=<UUID>)`: the id is taken as given; a value that
     // is not a UUID string is an error, never a silent fall back to the name.
     #[test]
-    fn improve_dataset_id_opt() {
+    fn dataset_id_opt_parses_a_uuid_string() {
         let id = uuid::Uuid::new_v4();
-        assert_eq!(improve_dataset_id(&json!({})).unwrap(), None);
+        assert_eq!(dataset_id_opt(&json!({})).unwrap(), None);
+        assert_eq!(dataset_id_opt(&json!({"datasetId": null})).unwrap(), None);
         assert_eq!(
-            improve_dataset_id(&json!({"datasetId": null})).unwrap(),
-            None
-        );
-        assert_eq!(
-            improve_dataset_id(&json!({"datasetId": id.to_string()})).unwrap(),
+            dataset_id_opt(&json!({"datasetId": id.to_string()})).unwrap(),
             Some(id)
         );
         for bad in [json!({"datasetId": "nope"}), json!({"datasetId": 7})] {
-            assert!(matches!(
-                improve_dataset_id(&bad),
-                Err(SdkError::Validation(_))
-            ));
+            assert!(matches!(dataset_id_opt(&bad), Err(SdkError::Validation(_))));
         }
+    }
+
+    // A refused write (bad argument, binding mismatch, a dataset the caller
+    // may not write) is the caller's to fix; any other failure is not.
+    #[test]
+    fn write_refusal_error_maps_refusals_to_validation() {
+        use cognee::api::ApiError;
+        let runtime = |e: ApiError| SdkError::Runtime(format!("remember_entry failed: {e}"));
+        let refusals: [fn(String) -> ApiError; 2] =
+            [ApiError::InvalidArgument, ApiError::PermissionDenied];
+        for refusal in refusals {
+            let message = "session bound to another dataset".to_string();
+            match write_refusal_error(refusal(message.clone()), runtime) {
+                SdkError::Validation(got) => assert_eq!(got, message),
+                other => panic!("expected a validation error, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            write_refusal_error(ApiError::Ingestion("db down".to_string()), runtime),
+            SdkError::Runtime(m) if m.contains("remember_entry failed") && m.contains("db down")
+        ));
     }
 }
