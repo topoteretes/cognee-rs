@@ -21,7 +21,7 @@
 //!     marker.
 //!   * The effective-status helper computes `now - threshold` in Rust
 //!     and binds it as a parameter (mirrors Python at
-//!     `metrics.py:281-282`), so no SQL function for elapsed time is
+//!     `metrics.py:353-354`), so no SQL function for elapsed time is
 //!     needed and the expression is portable across SQLite / Postgres.
 //!   * Duration aggregation pulls `(started_at, ended_at,
 //!     last_activity_at)` rows and folds in Rust — Python does the same
@@ -42,13 +42,13 @@ use crate::database_system_label;
 use crate::entities::session_record;
 use crate::traits::{
     CostByModelRow, SessionLifecycleDb, SessionListFilters, SessionListPage, SessionRowWithStatus,
-    SessionStats,
+    SessionStats, UsageKind,
 };
 use crate::types::DatabaseError;
 use crate::uuid_hex;
 
 /// The default abandonment threshold in seconds (30 min) — Decision 12,
-/// Python's `_abandon_after_seconds` default at `metrics.py:47-52`. Callers
+/// Python's `_abandon_after_seconds` default at `metrics.py:53-59`. Callers
 /// pass the configured `session.abandon_after_seconds`
 /// (`SESSION_ABANDON_AFTER_SECONDS`).
 pub const DEFAULT_ABANDON_AFTER_SECONDS: u64 = 1800;
@@ -77,7 +77,7 @@ fn abandon_threshold_ts(abandon_after_seconds: u64) -> DateTime<Utc> {
 /// timestamp) so callers can splice it into larger statements.
 ///
 /// Matches Python's `get_effective_status_sql` at
-/// `cognee/modules/session_lifecycle/metrics.py:271-292`.
+/// `cognee/modules/session_lifecycle/metrics.py:343-364`.
 fn effective_status_sql_fragment(threshold: DateTime<Utc>) -> (String, Value) {
     // Both SQLite (sqlx-sqlite) and Postgres (sqlx-postgres) support
     // CASE WHEN ... THEN ... ELSE ... END; the bound timestamp is
@@ -104,6 +104,7 @@ pub async fn ensure_and_touch_session(
     session_id: &str,
     user_id: Uuid,
     dataset_id: Option<Uuid>,
+    agent_id: Option<&str>,
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let now = Utc::now();
@@ -117,19 +118,24 @@ pub async fn ensure_and_touch_session(
     // the WHERE clause on the update or COALESCE-style backfill, so we
     // hand-roll the SQL.
     //
-    // The COALESCE on dataset_id mirrors Python's `case(...)` at
-    // `metrics.py:100-103`: if the existing row's dataset_id is NULL,
-    // adopt the new value; otherwise keep the existing one.
+    // The COALESCEs on dataset_id / agent_id mirror Python's `case(...)` at
+    // `metrics.py:110-117`: if the existing row's value is NULL, adopt the
+    // new one; otherwise keep the existing one.
+    //
+    // Every NOT NULL counter is listed, the embedding ones included: a
+    // table Python's `create_all` made has no server defaults (its defaults
+    // are client-side), so an omitted column would fail the insert.
     let sql = match backend {
         DatabaseBackend::Sqlite | DatabaseBackend::Postgres => {
             "INSERT INTO session_records (\
-                session_id, user_id, dataset_id, status, started_at, \
+                session_id, user_id, dataset_id, agent_id, status, started_at, \
                 last_activity_at, ended_at, tokens_in, tokens_out, \
-                cost_usd, error_count, last_model\
-             ) VALUES ($1, $2, $3, 'running', $4, $4, NULL, 0, 0, 0.0, 0, NULL)\
+                cost_usd, embedding_tokens, embedding_cost_usd, error_count, last_model\
+             ) VALUES ($1, $2, $3, $5, 'running', $4, $4, NULL, 0, 0, 0.0, 0, 0.0, 0, NULL)\
              ON CONFLICT (session_id, user_id) DO UPDATE SET \
                 last_activity_at = $4, \
-                dataset_id = COALESCE(session_records.dataset_id, $3) \
+                dataset_id = COALESCE(session_records.dataset_id, $3), \
+                agent_id = COALESCE(session_records.agent_id, $5) \
              WHERE session_records.status = 'running'"
         }
         DatabaseBackend::MySql => {
@@ -147,6 +153,44 @@ pub async fn ensure_and_touch_session(
             user_hex.into(),
             Value::from(dataset_hex),
             now.into(),
+            Value::from(agent_id.map(str::to_string)),
+        ],
+    ))
+    .await
+    .map_err(map_sea_err)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// set_session_agent
+// ---------------------------------------------------------------------------
+
+/// Fill-if-null agent attribution. Mirrors Python's `set_session_agent`
+/// (`metrics.py:149-176`): the `agent_id IS NULL` gate makes the first
+/// writer win, and a missing row matches nothing, so it stays missing.
+#[instrument(
+    name = "cognee.db.relational.session_lifecycle.set_session_agent",
+    level = "info",
+    skip_all,
+    fields(cognee.db.system = tracing::field::Empty),
+    err,
+)]
+pub async fn set_session_agent(
+    db: &DatabaseConnection,
+    session_id: &str,
+    user_id: Uuid,
+    agent_id: &str,
+) -> Result<(), DatabaseError> {
+    Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
+    let backend = db.get_database_backend();
+    db.execute(Statement::from_sql_and_values(
+        backend,
+        "UPDATE session_records SET agent_id = $1 \
+         WHERE session_id = $2 AND user_id = $3 AND agent_id IS NULL",
+        [
+            Value::from(agent_id.to_string()),
+            Value::from(session_id.to_string()),
+            Value::from(uuid_hex::to_hex(user_id)),
         ],
     ))
     .await
@@ -158,8 +202,16 @@ pub async fn ensure_and_touch_session(
 // accumulate_usage
 // ---------------------------------------------------------------------------
 
+/// `delta` as the `INTEGER` the counter columns hold (i32 in the SeaORM
+/// model); a delta past ~2.1B is a caller error.
+fn integer_delta(delta: i64, column: &str) -> Result<i32, DatabaseError> {
+    i32::try_from(delta).map_err(|_| {
+        DatabaseError::QueryError(format!("accumulate_usage: {column} delta overflows i32"))
+    })
+}
+
 // Argument list mirrors Python's `accumulate_usage` keyword arguments at
-// `cognee/modules/session_lifecycle/metrics.py:133-141` for line-for-line
+// `cognee/modules/session_lifecycle/metrics.py:179-191` for line-for-line
 // parity; introducing a struct just to silence clippy would diverge from
 // the reference shape without adding value.
 #[allow(clippy::too_many_arguments)]
@@ -178,14 +230,27 @@ pub async fn accumulate_usage(
     tokens_in: i64,
     tokens_out: i64,
     cost_usd: f64,
+    embedding_tokens: i64,
+    embedding_cost_usd: f64,
+    kind: UsageKind,
     errored: bool,
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
-    // Skip the no-op shortcut from Python `metrics.py:150-151`: nothing
-    // to credit, no error to count, no model to remember.
-    if tokens_in == 0 && tokens_out == 0 && cost_usd == 0.0 && !errored && model.is_none() {
+    // The no-op shortcut from Python `metrics.py:203-212`: nothing to
+    // credit (LLM or embedding), no error to count, no model to remember.
+    if tokens_in == 0
+        && tokens_out == 0
+        && cost_usd == 0.0
+        && embedding_tokens == 0
+        && embedding_cost_usd == 0.0
+        && !errored
+        && model.is_none()
+    {
         return Ok(());
     }
+    // Python tests `if model`, so an empty model name counts as none past
+    // the shortcut.
+    let model = model.filter(|m| !m.is_empty());
 
     let backend = db.get_database_backend();
     let user_hex = uuid_hex::to_hex(user_id);
@@ -195,107 +260,87 @@ pub async fn accumulate_usage(
     //
     // The `WHERE status = 'running'` gate keeps terminal sessions
     // frozen so a late straggler can't resurrect or distort them
-    // (Python `metrics.py:172-181`).
+    // (Python `metrics.py:235-245`).
     let mut set_parts: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
-    let mut next_idx: usize = 1;
 
-    let push_inc = |col: &str,
-                    delta: Value,
-                    set_parts: &mut Vec<String>,
-                    params: &mut Vec<Value>,
-                    next_idx: &mut usize| {
-        set_parts.push(format!("{col} = {col} + ${next_idx}"));
+    let mut push_inc = |col: &str, delta: Value| {
         params.push(delta);
-        *next_idx += 1;
+        set_parts.push(format!("{col} = {col} + ${}", params.len()));
     };
 
     if tokens_in != 0 {
-        // session_records.tokens_in is INTEGER (i32 in SeaORM model);
-        // i64 deltas overflow at ~2.1B which we treat as caller error.
-        let v = i32::try_from(tokens_in).map_err(|_| {
-            DatabaseError::QueryError("accumulate_usage: tokens_in delta overflows i32".to_string())
-        })?;
-        push_inc(
-            "tokens_in",
-            Value::from(v),
-            &mut set_parts,
-            &mut params,
-            &mut next_idx,
-        );
+        push_inc("tokens_in", integer_delta(tokens_in, "tokens_in")?.into());
     }
     if tokens_out != 0 {
-        let v = i32::try_from(tokens_out).map_err(|_| {
-            DatabaseError::QueryError(
-                "accumulate_usage: tokens_out delta overflows i32".to_string(),
-            )
-        })?;
         push_inc(
             "tokens_out",
-            Value::from(v),
-            &mut set_parts,
-            &mut params,
-            &mut next_idx,
+            integer_delta(tokens_out, "tokens_out")?.into(),
         );
     }
     if cost_usd != 0.0 {
+        push_inc("cost_usd", cost_usd.into());
+    }
+    // Embedding usage has columns of its own and never reaches the LLM
+    // counters above (Python `metrics.py:226-229`).
+    if embedding_tokens != 0 {
         push_inc(
-            "cost_usd",
-            Value::from(cost_usd),
-            &mut set_parts,
-            &mut params,
-            &mut next_idx,
+            "embedding_tokens",
+            integer_delta(embedding_tokens, "embedding_tokens")?.into(),
         );
     }
-    if errored {
-        set_parts.push(format!("error_count = error_count + ${next_idx}"));
-        params.push(Value::from(1_i32));
-        next_idx += 1;
+    if embedding_cost_usd != 0.0 {
+        push_inc("embedding_cost_usd", embedding_cost_usd.into());
     }
-    if let Some(m) = model {
-        set_parts.push(format!("last_model = ${next_idx}"));
+    if errored {
+        push_inc("error_count", 1_i32.into());
+    }
+    // Only an LLM is the session's model; an embedding model never
+    // overwrites it (Python `metrics.py:232-233`).
+    if let Some(m) = model
+        && kind == UsageKind::Llm
+    {
         params.push(Value::from(m.to_string()));
-        next_idx += 1;
+        set_parts.push(format!("last_model = ${}", params.len()));
     }
 
     if !set_parts.is_empty() {
         // Append WHERE bindings.
-        let where_session_idx = next_idx;
         params.push(Value::from(session_id.to_string()));
-        next_idx += 1;
-        let where_user_idx = next_idx;
+        let where_session_idx = params.len();
         params.push(Value::from(user_hex.clone()));
-        next_idx += 1;
+        let where_user_idx = params.len();
 
         let sql = format!(
             "UPDATE session_records SET {set_clause} \
-             WHERE session_id = ${sid} AND user_id = ${uid} AND status = 'running'",
+             WHERE session_id = ${where_session_idx} AND user_id = ${where_user_idx} \
+             AND status = 'running'",
             set_clause = set_parts.join(", "),
-            sid = where_session_idx,
-            uid = where_user_idx,
         );
-        let _ = next_idx;
 
         db.execute(Statement::from_sql_and_values(backend, sql, params))
             .await
             .map_err(map_sea_err)?;
     }
 
+    // An embedding model's own row counts its input tokens and cost in the
+    // ordinary columns (Python `metrics.py:248-251`). Python also tags the
+    // row with `kind`; `session_model_usage.kind` is not in this schema yet
+    // and lands with session usage tracking (SDK-2019).
+    let (model_tokens_in, model_tokens_out, model_cost_usd) = match kind {
+        UsageKind::Llm => (tokens_in, tokens_out, cost_usd),
+        UsageKind::Embedding => (embedding_tokens, 0, embedding_cost_usd),
+    };
+
     // Step 2: per-model upsert. Only when there's actual usage to
-    // credit (Python `metrics.py:184`). Errored-only or model-only
+    // credit (Python `metrics.py:254`). Errored-only or model-only
     // calls don't touch session_model_usage.
     if let Some(m) = model
-        && (tokens_in != 0 || tokens_out != 0 || cost_usd != 0.0)
+        && (model_tokens_in != 0 || model_tokens_out != 0 || model_cost_usd != 0.0)
     {
         let now = Utc::now();
-        let ti = i32::try_from(tokens_in).map_err(|_| {
-            DatabaseError::QueryError("accumulate_usage: tokens_in delta overflows i32".to_string())
-        })?;
-        let to = i32::try_from(tokens_out).map_err(|_| {
-            DatabaseError::QueryError(
-                "accumulate_usage: tokens_out delta overflows i32".to_string(),
-            )
-        })?;
+        let ti = integer_delta(model_tokens_in, "tokens_in")?;
+        let to = integer_delta(model_tokens_out, "tokens_out")?;
 
         let sql = match backend {
             DatabaseBackend::Sqlite | DatabaseBackend::Postgres => {
@@ -324,7 +369,7 @@ pub async fn accumulate_usage(
                 Value::from(m.to_string()),
                 Value::from(ti),
                 Value::from(to),
-                Value::from(cost_usd),
+                Value::from(model_cost_usd),
                 Value::from(now),
             ],
         ))
@@ -338,7 +383,7 @@ pub async fn accumulate_usage(
 /// Every `session_records` row for `session_id` the caller may see: its own
 /// (`user_id == caller`) or one whose dataset is in `permitted_dataset_ids`.
 /// An empty permitted set leaves only the caller's own rows. Mirrors Python
-/// `metrics.py:315-324` and the `visible` filter of `recall.py:231-234`.
+/// `metrics.py:388-393` and the `visible` filter of `recall.py:231-234`.
 /// Rows come back in the database's order, as Python's unordered `select`.
 async fn visible_session_rows(
     db: &DatabaseConnection,
@@ -397,7 +442,7 @@ pub async fn get_session_row(
     }
 
     // prefer_other_owner: when multiple rows match the visibility OR,
-    // return one whose owner is NOT the caller. Python `metrics.py:329-332`.
+    // return one whose owner is NOT the caller. Python `metrics.py:406-409`.
     let chosen = if prefer_other_owner {
         rows.iter()
             .find(|r| r.user_id != user_hex)
@@ -536,7 +581,7 @@ fn compute_effective_status(row: &session_record::Model, threshold: DateTime<Utc
 // ---------------------------------------------------------------------------
 
 /// Map an `order_by` string to a real column. Anything unrecognized
-/// falls back to `last_activity_at` (Python `metrics.py:415-423`).
+/// falls back to `last_activity_at` (Python `metrics.py:495-503`).
 fn sortable_column(order_by: &str) -> &'static str {
     match order_by {
         "started_at" => "started_at",
@@ -554,6 +599,7 @@ struct ListRow {
     session_id: String,
     user_id: String,
     dataset_id: Option<String>,
+    agent_id: Option<String>,
     status: String,
     started_at: DateTime<Utc>,
     last_activity_at: DateTime<Utc>,
@@ -561,6 +607,8 @@ struct ListRow {
     tokens_in: i32,
     tokens_out: i32,
     cost_usd: f64,
+    embedding_tokens: i32,
+    embedding_cost_usd: f64,
     error_count: i32,
     last_model: Option<String>,
     effective_status: String,
@@ -661,9 +709,10 @@ pub async fn list_session_rows(
     page_params.extend(where_params);
 
     let page_sql = format!(
-        "SELECT session_id, user_id, dataset_id, status, started_at, \
+        "SELECT session_id, user_id, dataset_id, agent_id, status, started_at, \
                 last_activity_at, ended_at, tokens_in, tokens_out, cost_usd, \
-                error_count, last_model, ({eff_sql}) AS effective_status \
+                embedding_tokens, embedding_cost_usd, error_count, last_model, \
+                ({eff_sql}) AS effective_status \
          FROM session_records {where_clause} \
          ORDER BY {sort_col} {direction} \
          LIMIT ? OFFSET ?"
@@ -687,6 +736,7 @@ pub async fn list_session_rows(
                 session_id: r.session_id,
                 user_id: r.user_id,
                 dataset_id: r.dataset_id,
+                agent_id: r.agent_id,
                 status: r.status,
                 started_at: r.started_at,
                 last_activity_at: r.last_activity_at,
@@ -694,6 +744,8 @@ pub async fn list_session_rows(
                 tokens_in: r.tokens_in,
                 tokens_out: r.tokens_out,
                 cost_usd: r.cost_usd,
+                embedding_tokens: r.embedding_tokens,
+                embedding_cost_usd: r.embedding_cost_usd,
                 error_count: r.error_count,
                 last_model: r.last_model,
             },
@@ -1091,8 +1143,18 @@ impl SessionLifecycleDb for DatabaseConnection {
         session_id: &str,
         user_id: Uuid,
         dataset_id: Option<Uuid>,
+        agent_id: Option<&str>,
     ) -> Result<(), DatabaseError> {
-        ensure_and_touch_session(self, session_id, user_id, dataset_id).await
+        ensure_and_touch_session(self, session_id, user_id, dataset_id, agent_id).await
+    }
+
+    async fn set_session_agent(
+        &self,
+        session_id: &str,
+        user_id: Uuid,
+        agent_id: &str,
+    ) -> Result<(), DatabaseError> {
+        set_session_agent(self, session_id, user_id, agent_id).await
     }
 
     async fn accumulate_usage(
@@ -1103,10 +1165,23 @@ impl SessionLifecycleDb for DatabaseConnection {
         tokens_in: i64,
         tokens_out: i64,
         cost_usd: f64,
+        embedding_tokens: i64,
+        embedding_cost_usd: f64,
+        kind: UsageKind,
         errored: bool,
     ) -> Result<(), DatabaseError> {
         accumulate_usage(
-            self, session_id, user_id, model, tokens_in, tokens_out, cost_usd, errored,
+            self,
+            session_id,
+            user_id,
+            model,
+            tokens_in,
+            tokens_out,
+            cost_usd,
+            embedding_tokens,
+            embedding_cost_usd,
+            kind,
+            errored,
         )
         .await
     }
@@ -1239,6 +1314,7 @@ mod session_cache_owner_tests {
             session_id: "s".to_string(),
             user_id: user.to_string(),
             dataset_id: dataset.map(str::to_string),
+            agent_id: None,
             status: "running".to_string(),
             started_at: now,
             last_activity_at: now,
@@ -1246,6 +1322,8 @@ mod session_cache_owner_tests {
             tokens_in: 0,
             tokens_out: 0,
             cost_usd: 0.0,
+            embedding_tokens: 0,
+            embedding_cost_usd: 0.0,
             error_count: 0,
             last_model: None,
         }

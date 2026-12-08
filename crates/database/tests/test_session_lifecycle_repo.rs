@@ -24,9 +24,10 @@
 )]
 
 use chrono::{Duration, Utc};
+use cognee_database::entities::session_record;
 use cognee_database::{
     DEFAULT_ABANDON_AFTER_SECONDS, DatabaseConnection, SessionLifecycleDb, SessionListFilters,
-    connect, initialize,
+    UsageKind, connect, initialize,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use uuid::Uuid;
@@ -47,7 +48,7 @@ async fn test_ensure_and_touch_session_upserts() {
     let user = Uuid::new_v4();
     let sid = "cc_proj_aaaaaaaaaaaa";
 
-    db.ensure_and_touch_session(sid, user, None)
+    db.ensure_and_touch_session(sid, user, None, None)
         .await
         .expect("first ensure");
 
@@ -65,7 +66,7 @@ async fn test_ensure_and_touch_session_upserts() {
     // Sleep enough that the new `last_activity_at` is strictly later.
     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
 
-    db.ensure_and_touch_session(sid, user, None)
+    db.ensure_and_touch_session(sid, user, None, None)
         .await
         .expect("second ensure");
 
@@ -105,7 +106,7 @@ async fn test_ensure_and_touch_session_backfills_dataset_id() {
     let sid = "cc_proj_bbbbbbbbbbbb";
 
     // First call: no dataset.
-    db.ensure_and_touch_session(sid, user, None)
+    db.ensure_and_touch_session(sid, user, None, None)
         .await
         .expect("ensure no ds");
     let r1 = db
@@ -116,7 +117,7 @@ async fn test_ensure_and_touch_session_backfills_dataset_id() {
     assert!(r1.record.dataset_id.is_none(), "no dataset on first call");
 
     // Second call: provides dataset → backfill.
-    db.ensure_and_touch_session(sid, user, Some(dataset))
+    db.ensure_and_touch_session(sid, user, Some(dataset), None)
         .await
         .expect("ensure with ds");
     let r2 = db
@@ -129,7 +130,7 @@ async fn test_ensure_and_touch_session_backfills_dataset_id() {
     // Third call with a *different* dataset must NOT overwrite the
     // backfilled one (COALESCE semantics).
     let other_dataset = Uuid::new_v4();
-    db.ensure_and_touch_session(sid, user, Some(other_dataset))
+    db.ensure_and_touch_session(sid, user, Some(other_dataset), None)
         .await
         .expect("ensure with other ds");
     let r3 = db
@@ -150,21 +151,54 @@ async fn test_accumulate_usage_increments() {
     let user = Uuid::new_v4();
     let sid = "cc_proj_cccccccccccc";
 
-    db.ensure_and_touch_session(sid, user, None)
+    db.ensure_and_touch_session(sid, user, None, None)
         .await
         .expect("ensure");
 
-    db.accumulate_usage(sid, user, Some("gpt-4o"), 100, 50, 0.012, false)
-        .await
-        .expect("accumulate 1");
-    db.accumulate_usage(sid, user, Some("gpt-4o"), 25, 5, 0.003, false)
-        .await
-        .expect("accumulate 2");
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("gpt-4o"),
+        100,
+        50,
+        0.012,
+        0,
+        0.0,
+        UsageKind::Llm,
+        false,
+    )
+    .await
+    .expect("accumulate 1");
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("gpt-4o"),
+        25,
+        5,
+        0.003,
+        0,
+        0.0,
+        UsageKind::Llm,
+        false,
+    )
+    .await
+    .expect("accumulate 2");
     // A second model should attribute separately on session_model_usage
     // but still aggregate into session_records.
-    db.accumulate_usage(sid, user, Some("gpt-4o-mini"), 10, 1, 0.0001, true)
-        .await
-        .expect("accumulate 3");
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("gpt-4o-mini"),
+        10,
+        1,
+        0.0001,
+        0,
+        0.0,
+        UsageKind::Llm,
+        true,
+    )
+    .await
+    .expect("accumulate 3");
 
     let r = db
         .get_session_row(sid, user, &[], false, DEFAULT_ABANDON_AFTER_SECONDS)
@@ -216,9 +250,20 @@ async fn test_accumulate_usage_increments() {
     .await
     .expect("flip status");
 
-    db.accumulate_usage(sid, user, Some("gpt-4o"), 9999, 9999, 9.99, true)
-        .await
-        .expect("post-terminal accumulate is a no-op on session_records");
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("gpt-4o"),
+        9999,
+        9999,
+        9.99,
+        0,
+        0.0,
+        UsageKind::Llm,
+        true,
+    )
+    .await
+    .expect("post-terminal accumulate is a no-op on session_records");
     let r2 = db
         .get_session_row(sid, user, &[], false, DEFAULT_ABANDON_AFTER_SECONDS)
         .await
@@ -238,7 +283,7 @@ async fn test_list_session_rows_pagination() {
     // distinguishable last_activity_at timestamps for stable ordering.
     for i in 0..5 {
         let sid = format!("cc_p_{i:012}");
-        db.ensure_and_touch_session(&sid, user, None)
+        db.ensure_and_touch_session(&sid, user, None, None)
             .await
             .expect("ensure");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -336,7 +381,7 @@ async fn test_list_session_rows_status_filter_with_abandoned() {
         .expect("seed stale row");
 
         // And a fresh running row via the regular path.
-        db.ensure_and_touch_session(fresh_sid, user, None)
+        db.ensure_and_touch_session(fresh_sid, user, None, None)
             .await
             .expect("ensure fresh");
 
@@ -398,15 +443,15 @@ async fn test_list_session_rows_visibility() {
     let shared_dataset = Uuid::new_v4();
 
     // Alice owns one session.
-    db.ensure_and_touch_session("cc_alice_111111111111", alice, None)
+    db.ensure_and_touch_session("cc_alice_111111111111", alice, None, None)
         .await
         .expect("alice 1");
     // Bob owns one session attached to shared_dataset.
-    db.ensure_and_touch_session("cc_bob_22222222222222", bob, Some(shared_dataset))
+    db.ensure_and_touch_session("cc_bob_22222222222222", bob, Some(shared_dataset), None)
         .await
         .expect("bob 1");
     // Bob owns another session NOT in the shared dataset.
-    db.ensure_and_touch_session("cc_bob_33333333333333", bob, None)
+    db.ensure_and_touch_session("cc_bob_33333333333333", bob, None, None)
         .await
         .expect("bob 2");
 
@@ -545,10 +590,10 @@ async fn test_cost_by_model_groups_correctly() {
     let user = Uuid::new_v4();
 
     // Two sessions, both touch gpt-4o; one also touches gpt-4o-mini.
-    db.ensure_and_touch_session("cc_s1_aaaaaaaaaaaa", user, None)
+    db.ensure_and_touch_session("cc_s1_aaaaaaaaaaaa", user, None, None)
         .await
         .expect("ensure 1");
-    db.ensure_and_touch_session("cc_s2_bbbbbbbbbbbb", user, None)
+    db.ensure_and_touch_session("cc_s2_bbbbbbbbbbbb", user, None, None)
         .await
         .expect("ensure 2");
 
@@ -559,6 +604,9 @@ async fn test_cost_by_model_groups_correctly() {
         100,
         50,
         0.10,
+        0,
+        0.0,
+        UsageKind::Llm,
         false,
     )
     .await
@@ -570,6 +618,9 @@ async fn test_cost_by_model_groups_correctly() {
         20,
         10,
         0.005,
+        0,
+        0.0,
+        UsageKind::Llm,
         false,
     )
     .await
@@ -581,6 +632,9 @@ async fn test_cost_by_model_groups_correctly() {
         80,
         40,
         0.08,
+        0,
+        0.0,
+        UsageKind::Llm,
         false,
     )
     .await
@@ -629,10 +683,10 @@ async fn test_resolve_session_cache_owner_without_visible_rows_is_none() {
     let other_other = Uuid::new_v4();
     let dataset = Uuid::new_v4();
     let sid = "shared-session";
-    db.ensure_and_touch_session(sid, other, Some(dataset))
+    db.ensure_and_touch_session(sid, other, Some(dataset), None)
         .await
         .expect("ensure other");
-    db.ensure_and_touch_session(sid, other_other, None)
+    db.ensure_and_touch_session(sid, other_other, None, None)
         .await
         .expect("ensure other_other");
 
@@ -650,7 +704,7 @@ async fn test_resolve_session_cache_owner_own_row_is_the_caller() {
     let db = make_db().await;
     let caller = Uuid::new_v4();
     let sid = "own-session";
-    db.ensure_and_touch_session(sid, caller, None)
+    db.ensure_and_touch_session(sid, caller, None, None)
         .await
         .expect("ensure");
     let owner = db
@@ -670,10 +724,10 @@ async fn test_resolve_session_cache_owner_prefers_the_row_with_a_dataset() {
     let writer = Uuid::new_v4();
     let dataset = Uuid::new_v4();
     let sid = "agent-session";
-    db.ensure_and_touch_session(sid, caller, None)
+    db.ensure_and_touch_session(sid, caller, None, None)
         .await
         .expect("ensure caller");
-    db.ensure_and_touch_session(sid, writer, Some(dataset))
+    db.ensure_and_touch_session(sid, writer, Some(dataset), None)
         .await
         .expect("ensure writer");
 
@@ -701,10 +755,10 @@ async fn test_resolve_session_cache_owner_prefers_a_non_caller_owner() {
     let caller_dataset = Uuid::new_v4();
     let writer_dataset = Uuid::new_v4();
     let sid = "two-writers";
-    db.ensure_and_touch_session(sid, caller, Some(caller_dataset))
+    db.ensure_and_touch_session(sid, caller, Some(caller_dataset), None)
         .await
         .expect("ensure caller");
-    db.ensure_and_touch_session(sid, writer, Some(writer_dataset))
+    db.ensure_and_touch_session(sid, writer, Some(writer_dataset), None)
         .await
         .expect("ensure writer");
 
@@ -734,12 +788,12 @@ async fn insert_session(
     dataset: Option<Uuid>,
     started_at: chrono::DateTime<Utc>,
 ) {
-    use cognee_database::entities::session_record;
     use sea_orm::{ActiveModelTrait, Set};
     session_record::ActiveModel {
         session_id: Set(session_id.to_string()),
         user_id: Set(hex(user)),
         dataset_id: Set(dataset.map(hex)),
+        agent_id: Set(None),
         status: Set("running".to_string()),
         started_at: Set(started_at),
         last_activity_at: Set(started_at),
@@ -747,6 +801,8 @@ async fn insert_session(
         tokens_in: Set(0),
         tokens_out: Set(0),
         cost_usd: Set(0.0),
+        embedding_tokens: Set(0),
+        embedding_cost_usd: Set(0.0),
         error_count: Set(0),
         last_model: Set(None),
     }
@@ -845,4 +901,348 @@ async fn test_unused_guidance_cutoff_without_attribution_is_none() {
             .expect("cutoff"),
         None
     );
+}
+
+// ---------------------------------------------------------------------------
+// agent_id attribution and embedding usage (SDK-1884)
+// ---------------------------------------------------------------------------
+
+async fn row_of(db: &DatabaseConnection, sid: &str, user: Uuid) -> session_record::Model {
+    db.get_session_row(sid, user, &[], false, DEFAULT_ABANDON_AFTER_SECONDS)
+        .await
+        .expect("get_session_row")
+        .expect("row exists")
+        .record
+}
+
+async fn mark_completed(db: &DatabaseConnection, sid: &str, user: Uuid) {
+    db.execute(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "UPDATE session_records SET status = 'completed' \
+             WHERE session_id = '{sid}' AND user_id = '{}'",
+            hex(user)
+        ),
+    ))
+    .await
+    .expect("flip status");
+}
+
+/// Python `metrics.py:114-117`: a running row adopts `agent_id` only while
+/// its own is null; the first value sticks.
+#[tokio::test]
+async fn test_ensure_and_touch_session_fills_agent_id_if_null() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let sid = "cc_agent_aaaaaaaaaaaa";
+
+    db.ensure_and_touch_session(sid, user, None, None)
+        .await
+        .expect("ensure without agent");
+    assert_eq!(row_of(&db, sid, user).await.agent_id, None);
+
+    db.ensure_and_touch_session(sid, user, None, Some("agent-a"))
+        .await
+        .expect("ensure with agent");
+    assert_eq!(
+        row_of(&db, sid, user).await.agent_id.as_deref(),
+        Some("agent-a")
+    );
+
+    db.ensure_and_touch_session(sid, user, None, Some("agent-b"))
+        .await
+        .expect("ensure with another agent");
+    db.ensure_and_touch_session(sid, user, None, None)
+        .await
+        .expect("ensure without agent again");
+    assert_eq!(
+        row_of(&db, sid, user).await.agent_id.as_deref(),
+        Some("agent-a"),
+        "a set agent_id is never overwritten or cleared"
+    );
+
+    // A new row carries the agent from its first write.
+    db.ensure_and_touch_session("cc_agent_bbbbbbbbbbbb", user, None, Some("agent-c"))
+        .await
+        .expect("insert with agent");
+    assert_eq!(
+        row_of(&db, "cc_agent_bbbbbbbbbbbb", user)
+            .await
+            .agent_id
+            .as_deref(),
+        Some("agent-c")
+    );
+
+    // A terminal row is left untouched, agent_id included.
+    db.ensure_and_touch_session("cc_agent_cccccccccccc", user, None, None)
+        .await
+        .expect("insert");
+    mark_completed(&db, "cc_agent_cccccccccccc", user).await;
+    db.ensure_and_touch_session("cc_agent_cccccccccccc", user, None, Some("late"))
+        .await
+        .expect("touch terminal");
+    assert_eq!(
+        row_of(&db, "cc_agent_cccccccccccc", user).await.agent_id,
+        None
+    );
+}
+
+/// Python `set_session_agent` (`metrics.py:149-176`): first writer wins, and
+/// a session that has no row yet is not created.
+#[tokio::test]
+async fn test_set_session_agent_first_writer_wins_and_missing_row_is_noop() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let sid = "cc_agent_dddddddddddd";
+
+    db.set_session_agent(sid, user, "agent-a")
+        .await
+        .expect("missing row is not an error");
+    assert!(
+        db.get_session_row(sid, user, &[], false, DEFAULT_ABANDON_AFTER_SECONDS)
+            .await
+            .expect("get")
+            .is_none(),
+        "set_session_agent must not create a row"
+    );
+
+    db.ensure_and_touch_session(sid, user, None, None)
+        .await
+        .expect("ensure");
+    db.ensure_and_touch_session(sid, other, None, None)
+        .await
+        .expect("ensure other owner");
+    db.set_session_agent(sid, user, "agent-a")
+        .await
+        .expect("first claim");
+    db.set_session_agent(sid, user, "agent-a")
+        .await
+        .expect("re-registration is a no-op");
+    db.set_session_agent(sid, user, "agent-b")
+        .await
+        .expect("second claim");
+    assert_eq!(
+        row_of(&db, sid, user).await.agent_id.as_deref(),
+        Some("agent-a")
+    );
+    assert_eq!(
+        row_of(&db, sid, other).await.agent_id,
+        None,
+        "the same session_id under another user is another row"
+    );
+}
+
+/// Python `accumulate_usage` with `kind=EMBEDDING` (`metrics.py:179-313`):
+/// embedding usage goes to the embedding columns only, `last_model` stays the
+/// LLM's, and the embedding model's per-model row counts its tokens in
+/// `tokens_in`.
+#[tokio::test]
+async fn test_accumulate_usage_embedding_never_touches_llm_counters() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let sid = "cc_embed_aaaaaaaaaaaa";
+    db.ensure_and_touch_session(sid, user, None, None)
+        .await
+        .expect("ensure");
+
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("gpt-4o"),
+        100,
+        50,
+        0.01,
+        0,
+        0.0,
+        UsageKind::Llm,
+        false,
+    )
+    .await
+    .expect("llm usage");
+    for _ in 0..2 {
+        db.accumulate_usage(
+            sid,
+            user,
+            Some("text-embedding-3-small"),
+            0,
+            0,
+            0.0,
+            40,
+            0.002,
+            UsageKind::Embedding,
+            false,
+        )
+        .await
+        .expect("embedding usage");
+    }
+
+    let r = row_of(&db, sid, user).await;
+    assert_eq!(r.tokens_in, 100, "embedding tokens never reach tokens_in");
+    assert_eq!(r.tokens_out, 50);
+    assert!((r.cost_usd - 0.01).abs() < 1e-9, "nor cost_usd");
+    assert_eq!(r.embedding_tokens, 80);
+    assert!((r.embedding_cost_usd - 0.004).abs() < 1e-9);
+    assert_eq!(
+        r.last_model.as_deref(),
+        Some("gpt-4o"),
+        "an embedding model never becomes last_model"
+    );
+
+    let rows = db
+        .query_all(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT model, tokens_in, tokens_out, cost_usd \
+             FROM session_model_usage ORDER BY model"
+                .to_string(),
+        ))
+        .await
+        .expect("model rows");
+    assert_eq!(rows.len(), 2);
+    let model: String = rows[1].try_get("", "model").expect("model");
+    assert_eq!(model, "text-embedding-3-small");
+    let ti: i32 = rows[1].try_get("", "tokens_in").expect("tokens_in");
+    let to: i32 = rows[1].try_get("", "tokens_out").expect("tokens_out");
+    let cost: f64 = rows[1].try_get("", "cost_usd").expect("cost_usd");
+    assert_eq!((ti, to), (80, 0));
+    assert!((cost - 0.004).abs() < 1e-9);
+
+    // to_dict() carries the new keys in Python's order.
+    let dict = r.to_dict();
+    assert_eq!(dict["embedding_tokens"], 80);
+    assert!(dict["agent_id"].is_null());
+
+    // Terminal sessions are frozen for embedding usage too.
+    mark_completed(&db, sid, user).await;
+    db.accumulate_usage(
+        sid,
+        user,
+        Some("text-embedding-3-small"),
+        0,
+        0,
+        0.0,
+        999,
+        9.0,
+        UsageKind::Embedding,
+        false,
+    )
+    .await
+    .expect("post-terminal");
+    assert_eq!(row_of(&db, sid, user).await.embedding_tokens, 80);
+}
+
+/// The no-op shortcut counts the embedding arguments: an embedding-only
+/// report without a model still lands, and an all-zero one writes nothing.
+#[tokio::test]
+async fn test_accumulate_usage_shortcut_accounts_for_embedding_args() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let sid = "cc_embed_bbbbbbbbbbbb";
+    db.ensure_and_touch_session(sid, user, None, None)
+        .await
+        .expect("ensure");
+
+    db.accumulate_usage(
+        sid,
+        user,
+        None,
+        0,
+        0,
+        0.0,
+        7,
+        0.0,
+        UsageKind::Embedding,
+        false,
+    )
+    .await
+    .expect("tokens only");
+    db.accumulate_usage(
+        sid,
+        user,
+        None,
+        0,
+        0,
+        0.0,
+        0,
+        0.25,
+        UsageKind::Embedding,
+        false,
+    )
+    .await
+    .expect("cost only");
+    db.accumulate_usage(
+        sid,
+        user,
+        None,
+        0,
+        0,
+        0.0,
+        0,
+        0.0,
+        UsageKind::Embedding,
+        false,
+    )
+    .await
+    .expect("nothing");
+
+    let r = row_of(&db, sid, user).await;
+    assert_eq!(r.embedding_tokens, 7);
+    assert!((r.embedding_cost_usd - 0.25).abs() < 1e-9);
+    assert_eq!(r.last_model, None);
+    let n: i64 = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS n FROM session_model_usage".to_string(),
+        ))
+        .await
+        .expect("count")
+        .expect("row")
+        .try_get("", "n")
+        .expect("n");
+    assert_eq!(n, 0, "no model, no per-model row");
+}
+
+/// `list_session_rows` reads the new columns too.
+#[tokio::test]
+async fn test_list_session_rows_carries_agent_and_embedding_columns() {
+    let db = make_db().await;
+    let user = Uuid::new_v4();
+    let sid = "cc_embed_cccccccccccc";
+    db.ensure_and_touch_session(sid, user, None, Some("agent-a"))
+        .await
+        .expect("ensure");
+    db.accumulate_usage(
+        sid,
+        user,
+        None,
+        0,
+        0,
+        0.0,
+        3,
+        0.5,
+        UsageKind::Embedding,
+        false,
+    )
+    .await
+    .expect("embedding usage");
+
+    let page = db
+        .list_session_rows(SessionListFilters {
+            user_id: user,
+            permitted_dataset_ids: vec![],
+            since: None,
+            status_filter: None,
+            limit: 10,
+            offset: 0,
+            order_by: "last_activity_at".to_string(),
+            descending: true,
+            abandon_after_seconds: DEFAULT_ABANDON_AFTER_SECONDS,
+        })
+        .await
+        .expect("list");
+    assert_eq!(page.sessions.len(), 1);
+    let record = &page.sessions[0].record;
+    assert_eq!(record.agent_id.as_deref(), Some("agent-a"));
+    assert_eq!(record.embedding_tokens, 3);
+    assert!((record.embedding_cost_usd - 0.5).abs() < 1e-9);
 }

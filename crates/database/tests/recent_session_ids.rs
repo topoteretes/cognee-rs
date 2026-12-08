@@ -32,7 +32,7 @@ async fn add(
     age_seconds: i64,
     user: Uuid,
 ) {
-    db.ensure_and_touch_session(session_id, user, dataset_id)
+    db.ensure_and_touch_session(session_id, user, dataset_id, None)
         .await
         .unwrap();
     db.execute(Statement::from_sql_and_values(

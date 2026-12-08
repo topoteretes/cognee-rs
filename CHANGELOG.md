@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Session rows: `agent_id` and embedding usage (SDK-1884).** A migration
+  adds `session_records.agent_id` (nullable, index
+  `ix_session_records_agent_id`), `embedding_tokens` and `embedding_cost_usd`
+  (`NOT NULL DEFAULT 0`), as Python's alembic `a7c2e9f4b8d1` /
+  `d4a8e2f6b1c9`, skipping what Python already added.
+  `session_record::Model` gains the three fields (a struct literal sets
+  them), and `to_dict()` emits them in Python's key order.
+  `SessionLifecycleDb::ensure_and_touch_session` takes an `agent_id:
+  Option<&str>` (filled only while the row's is null), the new
+  `set_session_agent` attributes an existing session fill-if-null, and
+  `accumulate_usage` takes `embedding_tokens`, `embedding_cost_usd` and a
+  `UsageKind`: embedding usage never reaches `tokens_in` / `cost_usd`, and
+  only an LLM sets `last_model`. Pass `None` / `0, 0.0, UsageKind::Llm` to
+  keep the old behaviour.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

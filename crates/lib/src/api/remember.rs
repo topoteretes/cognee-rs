@@ -1264,6 +1264,9 @@ pub async fn remember_entry(
             session_id,
             owner_id,
             None,
+            // Python's remember path never passes agent_id; the agents
+            // registry fills it via set_session_agent (SDK-1917).
+            None,
         )
         .await
     {
