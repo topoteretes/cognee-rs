@@ -462,7 +462,15 @@ impl SessionStore for FsSessionStore {
         let ctx_path = context_session_file(&self.base_dir, user_id, session_id);
         let context_existed = remove_if_exists(&ctx_path).await?;
 
-        Ok(existed || context_existed)
+        // And its trace steps, which count toward "existed" too: Python's
+        // Redis `delete_session` erases the trace list with the session
+        // (topoteretes/cognee@351fc3274
+        // `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:488-509`).
+        let trace_path =
+            trace_session_file(&self.base_dir, user_id.unwrap_or("default"), session_id);
+        let traces_existed = remove_if_exists(&trace_path).await?;
+
+        Ok(existed || context_existed || traces_existed)
     }
 
     async fn delete_qa_entry(
