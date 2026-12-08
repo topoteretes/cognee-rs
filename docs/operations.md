@@ -516,7 +516,11 @@ ontology lookup). An edge is counted by its `(source, target, relationship)`
 triple and goes with the last document that produced it even when both its
 endpoints stay — an `is_a` edge with the last document that declared that
 entity with that type, a semantic edge with the last document that extracted
-it — and its `EdgeType` point goes once no surviving edge produces its text.
+it — and its `EdgeType` point goes once no surviving ledger row claims its
+text and no edge left in the graph maps to its point. Edges that go with a
+deleted node free their points the same way, whether or not a ledger row names
+them (SDK-709; see `crates/delete/README.md` for the rule and for the repair of
+points leaked before).
 Only a per-document ledger row says no other document holds an edge: an edge
 only an older or Python-written row names (one row per edge, its first
 writer's) leaves the graph only with an endpoint. Ledger rows with a nil
@@ -534,7 +538,9 @@ claims is not an orphan: an ontology class such as `organization`, whose only
 edge is its `is_a`, or a type one surviving entity still has. Python never
 removes a node another ledger row names and runs its degree sweep only for
 data its ledger does not know, so what the sweep still removes is a node no
-row names. A soft delete runs no sweep.
+row names. The edge of each removed node goes with it, and its `EdgeType`
+point too under the same rule, counted in `deleted_orphan_edge_types`. A soft
+delete runs no sweep.
 
 Which entry points run hard:
 

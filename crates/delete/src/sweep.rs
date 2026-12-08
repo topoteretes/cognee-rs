@@ -5,21 +5,17 @@
 //! sweep is *told* a scope and executes it — every decision about which scope
 //! to hand it belongs to run orchestration, not here.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cognee_database::{GraphEdge, RelationalDb, RunScope};
 use cognee_graph::GraphDBTrait;
-use cognee_models::EdgeType;
 use cognee_vector::VectorDB;
 use serde::{Deserialize, Serialize};
 use tracing::{Span, error, instrument, warn};
 use uuid::Uuid;
 
-use crate::{
-    DeleteError, delete_graph_artifacts, delete_vector_artifacts, edge_retrieval_text,
-    edge_type_vector_id,
-};
+use crate::{DeleteError, delete_graph_artifacts, delete_vector_artifacts, edge_retrieval_text};
 
 /// Which ownership rows a single sweep is responsible for.
 ///
@@ -409,7 +405,18 @@ impl RunSweeper {
             &edges, &nodes, &tenants,
         ));
         let edges = crate::removed_edges(&edges, &nodes, &tenants);
-        let edge_type_ids = self.deletable_edge_type_ids(&run_scope, &edges).await?;
+        // Every edge incident to a node the sweep deletes leaves the graph
+        // with it, named by a row or not (SDK-709, SDK-1879): its text is
+        // read while it is still there, and weighed with the rows' texts.
+        let (cascaded, cascade_warning) = crate::edge_type_points::incident_edge_texts(
+            Some(&self.graph_db),
+            &crate::graph_node_ids(&nodes),
+        )
+        .await;
+        outcome.warnings.extend(cascade_warning);
+        let (edge_type_ids, edge_texts) = self
+            .deletable_edge_type_ids(&run_scope, &edges, &cascaded)
+            .await?;
 
         // 3. Artifacts first: the nodes, then the edges no document holds any
         //    more whose endpoints both stay (`delete_unowned_edges`, as
@@ -423,6 +430,17 @@ impl RunSweeper {
             .warnings
             .extend(crate::delete_unowned_edges(Some(&self.graph_db), &edges, &nodes).await?);
         outcome.graph_edges_deleted = crate::graph_edge_count(&edges);
+
+        // Of the unclaimed points, those no edge left in the graph uses.
+        let unused = crate::edge_type_points::points_no_edge_uses(
+            Some(&self.graph_db),
+            Some(&self.vector_db),
+            &edge_texts,
+            edge_type_ids,
+        )
+        .await;
+        outcome.warnings.extend(unused.warnings);
+        let edge_type_ids = unused.ids;
 
         let (vector_points, vector_warnings) =
             delete_vector_artifacts(Some(&self.vector_db), &nodes, &edges, &edge_type_ids).await?;
@@ -492,22 +510,26 @@ impl RunSweeper {
         Ok(())
     }
 
-    /// The `EdgeType` point ids `edges` may take with them: those whose
-    /// retrieval text no surviving row still claims.
+    /// The `EdgeType` point ids `edges` and the incident edges of the deleted
+    /// nodes (`cascaded`, their texts) may take with them: those no surviving
+    /// row claims a text of, compared on point ids. Returned with the
+    /// candidate texts, for the graph half of the check
+    /// ([`crate::edge_type_points::points_no_edge_uses`]).
     ///
-    /// The claimant query is skipped when there are no edges to filter: it is
+    /// The claimant query is skipped when there is nothing to filter: it is
     /// a scan, and for an empty scope it would honestly answer "everything is
     /// claimed".
     async fn deletable_edge_type_ids(
         &self,
         run_scope: &RunScope<'_>,
         edges: &[GraphEdge],
-    ) -> Result<Vec<Uuid>, DeleteError> {
-        if edges.is_empty() {
-            return Ok(Vec::new());
+        cascaded: &[String],
+    ) -> Result<(BTreeSet<Uuid>, Vec<String>), DeleteError> {
+        if edges.is_empty() && cascaded.is_empty() {
+            return Ok((BTreeSet::new(), Vec::new()));
         }
 
-        let claimed: HashSet<String> =
+        let claimed: Vec<String> =
             cognee_database::ProvenanceDb::get_edge_retrieval_texts_claimed_outside_run(
                 &*self.database,
                 run_scope,
@@ -518,24 +540,23 @@ impl RunSweeper {
                     "Failed to get the edge retrieval texts claimed outside run {}: {e}",
                     run_scope.pipeline_run_id
                 ))
-            })?
-            .into_iter()
-            .collect();
+            })?;
 
         // A row that records no text weighs the text its graph edge carries
         // too (see `graph_retrieval_texts`); the edges are still in the graph.
         let graph_texts = crate::graph_retrieval_texts(Some(&self.graph_db), edges).await;
-        let ids: BTreeSet<Uuid> = edges
+        let candidates: Vec<String> = edges
             .iter()
-            .filter(|edge| !claimed.contains(&edge_retrieval_text(edge)))
-            .filter_map(edge_type_vector_id)
-            .chain(
-                graph_texts
-                    .iter()
-                    .filter(|text| !claimed.contains(*text))
-                    .map(|text| EdgeType::deterministic_id(text)),
-            )
+            .map(edge_retrieval_text)
+            .filter(|text| !text.is_empty())
+            .chain(graph_texts)
+            .chain(cascaded.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
-        Ok(ids.into_iter().collect())
+        Ok((
+            crate::edge_type_points::unclaimed_points(&candidates, claimed),
+            candidates,
+        ))
     }
 }

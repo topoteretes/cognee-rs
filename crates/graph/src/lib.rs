@@ -59,7 +59,8 @@ pub use edge_properties::{
     edge_updated_at_now, ensure_default_edge_properties, ensure_default_edge_property_map,
 };
 pub use edge_type_points::{
-    default_edge_type_points_in_use, edge_type_point_ids, stored_edge_type_point,
+    default_edge_type_points_in_use, edge_type_point_ids, stored_edge_retrieval_text,
+    stored_edge_type_point,
 };
 pub use error::{GraphDBError, GraphDBResult};
 pub use formatted::get_formatted_graph_data;

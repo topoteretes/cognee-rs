@@ -257,6 +257,10 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
             .await
     }
 
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        self.engine().await?.get_incident_edges(node_ids).await
+    }
+
     async fn update_node_property(
         &self,
         node_id: &str,

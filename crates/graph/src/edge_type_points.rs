@@ -34,12 +34,26 @@ pub fn edge_type_point_ids(edge_texts: &[String]) -> HashSet<Uuid> {
         .collect()
 }
 
-/// The `EdgeType` point id one stored edge maps to, or `None` when both its
-/// `edge_text` and its relationship name are blank.
+/// The `EdgeType` retrieval text of one stored edge: its trimmed `edge_text`
+/// when that is a non-blank JSON string, else its trimmed relationship name.
+/// Empty when both are blank (such an edge has no point).
 ///
 /// The edge's `edge_text` counts only when it is a JSON string, the reading
 /// cognify's own writer and `edge_reindex` use; any other value falls back to
 /// the relationship name.
+pub fn stored_edge_retrieval_text(
+    relationship_name: &str,
+    properties: &HashMap<Cow<'static, str>, Value>,
+) -> String {
+    EdgeType::retrieval_text(
+        properties.get("edge_text").and_then(Value::as_str),
+        relationship_name,
+    )
+}
+
+/// The `EdgeType` point id one stored edge maps to, or `None` when both its
+/// `edge_text` and its relationship name are blank: the point of
+/// [`stored_edge_retrieval_text`].
 pub fn stored_edge_type_point(
     relationship_name: &str,
     properties: &HashMap<Cow<'static, str>, Value>,
@@ -134,6 +148,26 @@ mod tests {
         assert_eq!(number, Some(EdgeType::deterministic_id("knows")));
 
         assert_eq!(stored_edge_type_point(" ", &props(Value::Null)), None);
+    }
+
+    #[test]
+    fn stored_text_matches_the_stored_point() {
+        for (name, properties) in [
+            ("works_at", props(Value::from(" Alice works "))),
+            ("works_at", props(Value::from("   "))),
+            ("knows", props(Value::from(7))),
+            (" ", props(Value::Null)),
+        ] {
+            let text = stored_edge_retrieval_text(name, &properties);
+            assert_eq!(
+                EdgeType::point_id_for(Some(&text), ""),
+                stored_edge_type_point(name, &properties)
+            );
+        }
+        assert_eq!(
+            stored_edge_retrieval_text("works_at", &props(Value::from(" Alice works "))),
+            "Alice works"
+        );
     }
 
     #[test]

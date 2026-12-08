@@ -2802,3 +2802,79 @@ pub async fn test_find_edge_type_points_in_use_matches_default(db: &dyn GraphDBT
             .is_empty()
     );
 }
+
+/// `get_incident_edges` (SDK-709) returns every stored edge with an endpoint
+/// among the ids, once each, in its stored direction, with its properties:
+/// what a `delete_nodes` of those ids takes with it. Unknown and repeated ids
+/// add nothing, and an edge between two asked ids is not repeated.
+pub async fn test_get_incident_edges(db: &dyn GraphDBTrait) {
+    use std::collections::BTreeSet;
+
+    db.delete_graph().await.unwrap();
+    let ids = ["ia", "ib", "ic", "id", "ie"];
+    db.add_nodes_raw(ids.iter().map(|id| view_node(id, "Entity")).collect())
+        .await
+        .unwrap();
+    let text = |value: &str| HashMap::from([(Cow::Borrowed("edge_text"), json!(value))]);
+    let edges: Vec<EdgeData> = vec![
+        ("ia".into(), "ib".into(), "knows".into(), text("A knows B.")),
+        ("ib".into(), "ia".into(), "knows".into(), HashMap::new()),
+        ("ic".into(), "ia".into(), "likes".into(), HashMap::new()),
+        ("ia".into(), "ia".into(), "self".into(), text("A is A.")),
+        ("ic".into(), "id".into(), "far".into(), HashMap::new()),
+        ("id".into(), "ie".into(), "farther".into(), HashMap::new()),
+    ];
+    db.add_edges(&edges).await.unwrap();
+
+    let keys_and_texts =
+        |edges: Vec<EdgeData>| -> BTreeSet<(String, String, String, Option<String>)> {
+            edges
+                .into_iter()
+                .map(|(s, t, r, p)| {
+                    let edge_text = p
+                        .get("edge_text")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    (s, t, r, edge_text)
+                })
+                .collect()
+        };
+    // Both endpoints asked (`ia`-`ib` both ways) and a self-loop on `ia`:
+    // each still comes back once, in its stored direction.
+    let asked = strings(&["ia", "ib", "ia", "ghost"]);
+    let got = db.get_incident_edges(&asked).await.unwrap();
+    assert_eq!(got.len(), 4, "each edge once: {got:?}");
+    assert_eq!(
+        keys_and_texts(got),
+        BTreeSet::from([
+            (
+                "ia".into(),
+                "ib".into(),
+                "knows".into(),
+                Some("A knows B.".into())
+            ),
+            ("ib".into(), "ia".into(), "knows".into(), None),
+            ("ic".into(), "ia".into(), "likes".into(), None),
+            (
+                "ia".into(),
+                "ia".into(),
+                "self".into(),
+                Some("A is A.".into())
+            ),
+        ])
+    );
+
+    let target_only = db.get_incident_edges(&strings(&["ie"])).await.unwrap();
+    assert_eq!(
+        keys_and_texts(target_only),
+        BTreeSet::from([("id".into(), "ie".into(), "farther".into(), None)])
+    );
+    assert!(db.get_incident_edges(&[]).await.unwrap().is_empty());
+    assert!(
+        db.get_incident_edges(&strings(&["ghost"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.delete_graph().await.unwrap();
+}

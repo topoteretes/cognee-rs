@@ -96,3 +96,4 @@ ladybug_test!(test_get_entity_type_names_matches_default);
 ladybug_test!(test_entity_with_several_is_a_edges);
 ladybug_test!(test_has_edges_matches_labels_exactly);
 ladybug_test!(test_find_edge_type_points_in_use_matches_default);
+ladybug_test!(test_get_incident_edges);

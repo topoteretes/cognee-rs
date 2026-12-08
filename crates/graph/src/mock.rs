@@ -458,6 +458,27 @@ impl GraphDBTrait for MockGraphDB {
             .collect())
     }
 
+    /// Stands in for a backend with a batched read, as pgGraph and Ladybug
+    /// have: every stored edge with an endpoint among `node_ids`, once, in
+    /// its stored direction. Recorded in the call log as
+    /// `get_incident_edges`, so a delete test can assert it read the edges
+    /// in one call instead of one `get_edges` per node.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        self.call_log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push("get_incident_edges".to_string());
+        let wanted: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        Ok(edges
+            .iter()
+            .filter(|(src, tgt, _, _)| {
+                wanted.contains(src.as_str()) || wanted.contains(tgt.as_str())
+            })
+            .cloned()
+            .collect())
+    }
+
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>> {
         let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
         let nodes = self.nodes.lock().unwrap(); // lock poison is unrecoverable
@@ -578,10 +599,12 @@ impl GraphDBTrait for MockGraphDB {
             .collect())
     }
 
-    /// Stands in for a backend with a native lookup, as pgGraph has: the
-    /// default's answer without a `get_graph_data` call. Recorded in the call
-    /// log as `find_edge_type_points_in_use`, so a delete test can assert it
-    /// asked the graph without loading it.
+    /// Stands in for a backend with a native lookup, as Ladybug and pgGraph
+    /// have: the default's answer, read from the in-memory edges. Recorded in
+    /// the call log as `find_edge_type_points_in_use`, so a delete test can
+    /// assert it asked the graph. Since this override never calls
+    /// `get_graph_data`, a delete test on the mock cannot show that a real
+    /// backend's lookup avoids a full read; the backends' own tests do.
     async fn find_edge_type_points_in_use(
         &self,
         edge_texts: &[String],

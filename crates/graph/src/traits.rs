@@ -464,6 +464,37 @@ pub trait GraphDBTrait: Send + Sync {
     ///
     async fn get_edges(&self, node_id: &str) -> GraphDBResult<Vec<EdgeData>>;
 
+    /// Every stored edge with at least one endpoint among `node_ids`: the
+    /// edges a [`Self::delete_nodes`] of those ids takes with it.
+    ///
+    /// A delete reads them first to weigh the `EdgeType` points of the edges
+    /// that cascade with the deleted nodes (SDK-709). An edge between two of
+    /// the ids is returned once by the overrides; an unknown id adds nothing.
+    ///
+    /// The default asks [`Self::get_edges`] once per distinct id and drops
+    /// repeats of an `(source, target, relationship)` key, so on a backend
+    /// whose `get_edges` reports the queried node as the source an edge
+    /// between two of the ids can come back once per direction. pgGraph
+    /// overrides it with one batched query per chunk of ids and Ladybug with
+    /// two (one per endpoint), in the stored direction.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut seen_edges: HashSet<EdgeKey> = HashSet::new();
+        let mut out = Vec::new();
+        for id in node_ids {
+            if !seen_ids.insert(id.as_str()) {
+                continue;
+            }
+            for edge in self.get_edges(id).await? {
+                let key = (edge.0.clone(), edge.1.clone(), edge.2.clone());
+                if seen_edges.insert(key) {
+                    out.push(edge);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Get all neighboring nodes (directly connected).
     ///
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>>;
@@ -578,8 +609,9 @@ pub trait GraphDBTrait: Send + Sync {
     /// the texts themselves.
     ///
     /// The default ([`crate::default_edge_type_points_in_use`]) reads the
-    /// whole graph through [`Self::get_graph_data`]; Ladybug uses it. pgGraph
-    /// overrides it with a query that returns only the edges that can match.
+    /// whole graph through [`Self::get_graph_data`], nodes included. Ladybug
+    /// overrides it with a read of the two edge columns only (no node payload),
+    /// and pgGraph with a query that returns only the edges that can match.
     async fn find_edge_type_points_in_use(
         &self,
         edge_texts: &[String],
@@ -1939,6 +1971,32 @@ mod tests {
             .await
             .expect("candidates");
         assert_eq!(node_ids(&nodes), vec!["a", "b"]);
+    }
+
+    /// The default `get_incident_edges` reads `get_edges` once per distinct
+    /// id and returns each edge key once, whichever endpoint found it.
+    #[tokio::test]
+    async fn default_incident_edges_reads_each_edge_once() {
+        let db = DefaultImplDb::default();
+        seed(
+            &db,
+            &["a", "b", "c", "d"],
+            &[("a", "b", "calls"), ("b", "c", "uses"), ("c", "d", "far")],
+        )
+        .await;
+
+        let got = db
+            .get_incident_edges(&["a".into(), "b".into(), "a".into(), "ghost".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            edge_keys(&got),
+            [
+                ("a".to_string(), "b".to_string(), "calls".to_string()),
+                ("b".to_string(), "c".to_string(), "uses".to_string()),
+            ]
+        );
+        assert!(db.get_incident_edges(&[]).await.unwrap().is_empty());
     }
 
     /// The default edge delete removes exactly the named triples: the

@@ -1274,6 +1274,44 @@ pub async fn get_edge_retrieval_texts_claimed_outside_datasets(
     Ok(claimed)
 }
 
+/// The subset of `candidates` (`EdgeType` retrieval texts) that any edge row
+/// still claims, in `dataset_id` when given and in any dataset otherwise.
+///
+/// What the hard delete's degree-one sweep weighs before it frees the
+/// `EdgeType` points of the edges that go with the nodes it removes (SDK-709):
+/// it runs after the delete has removed its own rows, so every row left is a
+/// survivor. A nil-`data_id` row whose endpoints are both gone claims nothing
+/// ([`edge_row_is_live_claim`]). `dataset_id` narrows the claims to one
+/// dataset under per-dataset storage, as [`get_claimed_node_slugs`] does.
+#[instrument(
+    name = "cognee.db.relational.graph_storage.get_edge_retrieval_texts_claimed",
+    level = "info",
+    skip_all,
+    fields(
+        cognee.db.system = tracing::field::Empty,
+        cognee.db.row_count = tracing::field::Empty,
+    ),
+    err,
+)]
+pub async fn get_edge_retrieval_texts_claimed(
+    db: &DatabaseConnection,
+    dataset_id: Option<Uuid>,
+    candidates: &[String],
+) -> Result<Vec<String>, DatabaseError> {
+    Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
+    let dataset_hex = dataset_id.map(uuid_hex::to_hex);
+    let surviving = || {
+        let mut condition = Condition::all().add(edge_row_is_live_claim());
+        if let Some(dataset_hex) = &dataset_hex {
+            condition = condition.add(edge::Column::DatasetId.eq(dataset_hex.clone()));
+        }
+        condition
+    };
+    let claimed = candidate_texts_claimed_where(db, surviving, candidates).await?;
+    Span::current().record(COGNEE_DB_ROW_COUNT, claimed.len() as i64);
+    Ok(claimed)
+}
+
 /// The members of `candidates` that some edge row matching `surviving()`
 /// produces as its `EdgeType` retrieval text.
 ///

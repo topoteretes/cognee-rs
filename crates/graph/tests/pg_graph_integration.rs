@@ -174,6 +174,7 @@ pggraph_test!(test_get_entity_type_names_matches_default);
 pggraph_test!(test_entity_with_several_is_a_edges);
 pggraph_test!(test_has_edges_matches_labels_exactly);
 pggraph_test!(test_find_edge_type_points_in_use_matches_default);
+pggraph_test!(test_get_incident_edges);
 
 /// The same shared cases through [`PgGraphAdapter::from_connection`] — the
 /// constructor the single-shared-Postgres layout actually uses, and the one

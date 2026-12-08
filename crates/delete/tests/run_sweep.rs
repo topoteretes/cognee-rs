@@ -1353,3 +1353,92 @@ async fn a_failed_tenant_lookup_fails_the_sweep_before_anything_goes() {
         "the run's row stays for a retry"
     );
 }
+
+/// SDK-709 / SDK-1879: an edge no row names goes with the run's node it is
+/// incident to, and its `EdgeType` point goes with it once no edge left in
+/// the graph uses it. A surviving edge whose text differs only by case keeps
+/// the shared point.
+#[tokio::test]
+async fn an_edge_that_goes_with_a_swept_node_frees_its_edge_type_point() {
+    for survivor in [false, true] {
+        let f = Fixture::new().await;
+        let dataset = f.dataset("ds").await;
+        let data = f.data(dataset, "a.txt").await;
+        let run = Uuid::new_v4();
+        let mine = Uuid::new_v4();
+        f.seed_nodes(&[f.node(dataset, data, Some(run), mine)])
+            .await;
+        f.seed_artifacts(&[mine]).await;
+        let (bystander, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [bystander, other] {
+            f.graph
+                .add_node_raw(json!({ "id": id.to_string(), "name": "n" }))
+                .await
+                .expect("graph node");
+        }
+        let text = |text: &str| {
+            Some(std::collections::HashMap::from([(
+                std::borrow::Cow::Borrowed("edge_text"),
+                json!(text),
+            )]))
+        };
+        // No row names this edge: an earlier run's, or a legacy one.
+        f.graph
+            .add_edge(
+                &mine.to_string(),
+                &bystander.to_string(),
+                "knows",
+                text("Mine knows Bystander."),
+            )
+            .await
+            .expect("edge");
+        if survivor {
+            f.graph
+                .add_edge(
+                    &bystander.to_string(),
+                    &other.to_string(),
+                    "knows",
+                    text("mine knows bystander."),
+                )
+                .await
+                .expect("edge");
+        }
+        f.ensure_collection("EdgeType", "relationship_name").await;
+        let point = EdgeType::deterministic_id("Mine knows Bystander.");
+        f.vector
+            .index_points(
+                "EdgeType",
+                "relationship_name",
+                &[VectorPoint::new(point, vec![1.0, 0.0, 0.0])],
+            )
+            .await
+            .expect("index");
+
+        let outcome = f
+            .sweeper
+            .sweep(&SweepScope::whole_run(run, dataset))
+            .await
+            .expect("sweep");
+
+        assert!(!f.graph_has(mine).await);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let left = f
+            .vector
+            .retrieve("EdgeType", "relationship_name", &[point])
+            .await
+            .expect("retrieve");
+        assert_eq!(left.len(), usize::from(survivor), "survivor: {survivor}");
+        // The entity point, and the EdgeType point when it went.
+        assert_eq!(outcome.vector_points_deleted, 1 + usize::from(!survivor));
+        // The sweep read the cascaded edges with the batched read and asked
+        // the graph which points are still in use. (The mock answers both in
+        // memory; that the native reads load no node payload is shown on a
+        // real Ladybug store in cognee-graph and in the lib's cascade tests.)
+        let calls = f.graph.get_call_log();
+        assert!(calls.iter().any(|c| c == "get_incident_edges"), "{calls:?}");
+        assert!(
+            calls.iter().any(|c| c == "find_edge_type_points_in_use"),
+            "{calls:?}"
+        );
+    }
+}

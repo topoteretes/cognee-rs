@@ -2687,6 +2687,90 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(edges)
     }
 
+    /// Reads only the two edge columns a point depends on
+    /// (`relationship_name`, `properties`), never a node, instead of the
+    /// default's full [`GraphDBTrait::get_graph_data`]. The `properties` JSON
+    /// is parsed as `get_graph_data` parses it, and Rust decides each edge's
+    /// point with [`crate::stored_edge_type_point`], so the answer is the
+    /// default's. Cypher does no narrowing: the retrieval text lives inside the
+    /// JSON-encoded `properties` string, and matching it there would let the
+    /// engine's string semantics, not the point id, decide.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows = self.execute_query(
+            "MATCH (:Node)-[r:EDGE]->(:Node) RETURN r.relationship_name, r.properties",
+        )?;
+        let points = rows.iter().filter(|row| row.len() >= 2).map(|row| {
+            let relationship_name = row[0].as_str().unwrap_or("");
+            let properties = row[1]
+                .as_str()
+                .and_then(|raw| {
+                    serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                        &sanitize_json_control_chars(raw),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            crate::stored_edge_type_point(relationship_name, &properties)
+        });
+        Ok(crate::edge_type_points::points_in_use(&wanted, points))
+    }
+
+    /// Two directed matches per 500 ids (the `delete_nodes` batch), one with
+    /// the source in the chunk and one with the target in it, instead of the
+    /// default's `get_edges` per id or one match with an `OR` across both
+    /// endpoints. Every edge comes back in its stored direction, and once: an
+    /// edge both matches find (both endpoints asked, a self-loop) or whose
+    /// endpoints fall in two chunks is deduplicated by its key.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        const BATCH_SIZE: usize = 500;
+        let ids: Vec<&str> = node_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut seen: HashSet<crate::EdgeKey> = HashSet::new();
+        let mut edges = Vec::new();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let list = Self::cypher_id_list(chunk.iter().copied());
+            for endpoint in ["a", "b"] {
+                let query = format!(
+                    "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {endpoint}.id IN [{list}] \
+                     RETURN a.id, b.id, r.relationship_name, r.properties"
+                );
+                for row in self.execute_query(&query)? {
+                    if row.len() < Self::EDGE_QUERY_COLUMN_COUNT {
+                        continue;
+                    }
+                    let source_id = row[0].as_str().unwrap_or("").to_string();
+                    let target_id = row[1].as_str().unwrap_or("").to_string();
+                    let rel_name = row[2].as_str().unwrap_or("").to_string();
+                    if !seen.insert((source_id.clone(), target_id.clone(), rel_name.clone())) {
+                        continue;
+                    }
+                    let props = row[3]
+                        .as_str()
+                        .map(|raw| {
+                            serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                                &sanitize_json_control_chars(raw),
+                            )
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    edges.push((source_id, target_id, rel_name, props));
+                }
+            }
+        }
+        Ok(edges)
+    }
+
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>> {
         let query = format!(
             "MATCH (n:Node)-[r:EDGE]-(m:Node) WHERE n.id = '{}' RETURN DISTINCT m.id AS id, m.name AS name, m.type AS type, m.properties AS properties",
@@ -6169,5 +6253,55 @@ mod tests {
         releaser.await.unwrap();
         writer.await.unwrap().unwrap();
         assert!(adapter.has_node("w").await.unwrap());
+    }
+
+    /// `find_edge_type_points_in_use` reads edges only (SDK-709): a node whose
+    /// stored properties are not JSON makes `get_graph_data` (the trait
+    /// default's read) fail, but not this override, which never reads a node
+    /// payload.
+    #[tokio::test]
+    #[serial]
+    async fn edge_type_points_in_use_reads_no_node_payload() {
+        let (adapter, _dir) = setup_adapter().await;
+        adapter
+            .add_nodes_raw(vec![
+                json!({"id": "a", "name": "A", "type": "T"}),
+                json!({"id": "b", "name": "B", "type": "T"}),
+            ])
+            .await
+            .unwrap();
+        adapter
+            .add_edges(&[
+                (
+                    "a".into(),
+                    "b".into(),
+                    "knows".into(),
+                    HashMap::from([(Cow::Borrowed("edge_text"), json!("A knows B."))]),
+                ),
+                ("b".into(), "a".into(), "works at".into(), HashMap::new()),
+            ])
+            .await
+            .unwrap();
+        adapter
+            .execute_query("MATCH (n:Node) WHERE n.id = 'a' SET n.properties = 'not json {'")
+            .unwrap();
+        assert!(
+            adapter.get_graph_data().await.is_err(),
+            "precondition: a node payload that is not JSON fails a full-graph read"
+        );
+
+        let asked = vec![
+            "a knows b.".to_string(),
+            "WORKS_AT".to_string(),
+            "knows".to_string(),
+        ];
+        let got = adapter.find_edge_type_points_in_use(&asked).await.unwrap();
+        assert_eq!(
+            got,
+            HashSet::from([
+                cognee_models::EdgeType::deterministic_id("a knows b."),
+                cognee_models::EdgeType::deterministic_id("works_at"),
+            ])
+        );
     }
 }

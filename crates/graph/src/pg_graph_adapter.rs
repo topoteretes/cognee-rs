@@ -1976,6 +1976,39 @@ impl GraphDBTrait for PgGraphAdapter {
         rows.iter().map(Self::parse_edge_row).collect()
     }
 
+    /// One `= ANY($1)` probe of each endpoint index per `ID_BATCH` ids, as in
+    /// `delete_nodes`, instead of the default's `get_edges` per id. Each row
+    /// is read once per chunk; an edge whose endpoints fall in two chunks is
+    /// returned once.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        let ids: Vec<String> = node_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut seen: HashSet<crate::EdgeKey> = HashSet::new();
+        let mut out = Vec::new();
+        for chunk in ids.chunks(ID_BATCH) {
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT source_id, target_id, relationship_name, properties FROM graph_edge \
+                     WHERE source_id = ANY($1::text[]) OR target_id = ANY($1::text[])",
+                    [chunk.to_vec().into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let edge = Self::parse_edge_row(row)?;
+                if seen.insert((edge.0.clone(), edge.1.clone(), edge.2.clone())) {
+                    out.push(edge);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // -- graph query operations ----------------------------------------------
     //
     // The methods below use raw SQL because they involve recursive CTEs,

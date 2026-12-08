@@ -107,9 +107,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vector-index them), so it could delete nothing but a user's own custom model
   named `EdgeType`, and it loaded the whole graph on every Hard delete on
   backends without a native query (Ladybug). `DeleteResult::deleted_orphan_edge_types`
-  and `DeletePreview::orphaned_edge_types_to_delete` stay in the API and report
-  0; the `EdgeType` points a delete frees with its edges are counted in
-  `deleted_vector_points`, as before.
+  and `DeletePreview::orphaned_edge_types_to_delete` stay in the API; the
+  former now counts the `EdgeType` points the Hard node sweep frees (see
+  "Deletes free the `EdgeType` points of cascaded edges" under Changed), the
+  latter reports 0.
+
+- **`DeleteDb::get_edge_retrieval_texts_claimed` (SDK-709).** A new required
+  method: the candidate `EdgeType` retrieval texts any live edge row still
+  claims, in one dataset or in any. The Hard node sweep asks it before it frees
+  the `EdgeType` points of the edges that go with the nodes it removes. An
+  implementation without a provenance ledger may return an empty list.
+
+- **A delegating `GraphDBTrait` wrapper must forward the `EdgeType` point
+  reads (SDK-709).** `find_edge_type_points_in_use` and `get_incident_edges`
+  are new trait methods with defaults, so a wrapper that delegates to an inner
+  adapter still compiles without forwarding them, and silently gets the
+  defaults instead of the inner adapter's queries: a full `get_graph_data`
+  read for `find_edge_type_points_in_use`, and one `get_edges` per node for
+  `get_incident_edges`, on every delete that frees `EdgeType` points.
+  `DatasetRoutedGraphDB` forwards both.
 
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
@@ -920,11 +936,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edge still maps to. Unlike Python it answers on point ids, which hash the
   normalised text, so "Alice uses SQLite." keeps the point of "alice uses
   sqlite." in use and a `works at` edge that of `works_at` (SDK-2001). The
-  default (`default_edge_type_points_in_use`, used by Ladybug) reads the whole
-  graph; pgGraph narrows in SQL to the edges that can match and lets Rust
-  decide, reading every edge instead on a non-UTF8 database or when fewer
-  edges remain than texts are asked. `DatasetRoutedGraphDB` forwards it and
-  `MockGraphDB` answers it in memory. No delete calls it yet.
+  default (`default_edge_type_points_in_use`) reads the whole graph; Ladybug
+  reads only each edge's `relationship_name` and `properties`; pgGraph narrows
+  in SQL to the edges that can match and lets Rust decide, reading every edge
+  instead on a non-UTF8 database or when fewer edges remain than texts are
+  asked. `DatasetRoutedGraphDB` forwards it and `MockGraphDB` answers it in
+  memory. Every delete asks it before it frees an `EdgeType` point (see
+  Changed).
+
+- **`GraphDBTrait::get_incident_edges` (SDK-709).** Every stored edge with an
+  endpoint among the given node ids: the edges a `delete_nodes` of them takes
+  with it. The default asks `get_edges` once per id; pgGraph answers in one
+  query per chunk of ids and Ladybug in two (one per endpoint), in the stored
+  direction. `DatasetRoutedGraphDB` forwards it and `MockGraphDB` answers it
+  in memory.
 
 - **Typed edges and Python's FromIdentity spelling in custom graph schemas
   (SDK-1046 O3).** A row-list property marked `x-cognee-edge: {source,
@@ -1367,6 +1392,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remember's automatic improve — and report `{finished, pending}`.
 
 ### Changed
+
+- **Deletes free the `EdgeType` points of cascaded edges (SDK-709, SDK-1879,
+  behaviour change).** A graph node a delete removes takes its incident edges
+  with it, and no ledger row names some of them: an ontology or legacy edge
+  that outlived its rows, the one edge of a degree-one node the Hard sweep
+  removes. Their `EdgeType_relationship_name` points were left behind. The data
+  and dataset deletes, the run sweep and the Hard node sweep now read the
+  incident edges of the nodes they delete first (`get_incident_edges`) and
+  weigh their texts with those of the edges their rows name. A point is freed
+  only when no surviving ledger row claims its text and no edge
+  left in the graph maps to it (`find_edge_type_points_in_use`), so a point a
+  surviving edge still uses is kept even when no row names that edge (a legacy
+  bare `is_a`), and texts differing only by case or spacing protect each other.
+  The graph check is new for the edges rows name too. The graph check compares
+  point ids, not raw text; the ledger check does so only in the run sweep: the
+  data and dataset deletes and the Hard node sweep ask the ledger for the
+  candidate texts by exact trimmed text (SDK-2001's prefilter, unchanged), so
+  there a case variant protects a point only through the graph check, and not
+  at all without a graph database. Python frees no point of an edge
+  that goes with an endpoint, so Rust is stricter here. Freed points count in
+  `deleted_vector_points`, except the Hard node sweep's, which count in
+  `deleted_orphan_edge_types` (only points known to exist: when the existence
+  probe fails, the sweep still deletes the points no edge uses but does not
+  count them, and says so in a warning). The cleanup is best-effort: a failed
+  lookup keeps the points and adds a warning. Its cost: a delete that weighs an
+  existing, unclaimed point reads every edge once. Ladybug (and the closed
+  Turso adapter) reads and parses every edge's `relationship_name` and
+  `properties`, O(edges); pgGraph's SQL narrows the rows returned but still
+  scans the edge table (a sequential scan extracting `edge_text` from each
+  edge's jsonb). An indexed, normalised point key on the edges is the
+  follow-up. `crates/delete/README.md` describes the repair
+  for points leaked before, or written under the pre-1.2.0 id scheme: drop
+  `EdgeType_relationship_name` and run `cognee-cli edge-reindex --apply`.
 
 - **On the Postgres graph an entity keeps its first non-empty description
   across runs, as Python's does (SDK-1694 F1, behaviour change).** Python's
