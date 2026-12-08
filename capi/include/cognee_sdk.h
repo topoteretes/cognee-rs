@@ -725,7 +725,11 @@ void cg_sdk_remember(const CgSdk*        sdk,
  *                 {"type":"feedback","qaId":"…",…}
  * dataset_name  — target dataset name (required).
  * session_id    — session identifier (required).
- * opts_json     — NULL or JSON object with optional "tenant" (UUID string).
+ * opts_json     — NULL or JSON object with optional "tenant" (UUID string)
+ *                 and "datasetId" (UUID string: target a dataset by id
+ *                 instead of by name). The session is bound to the dataset
+ *                 of its first entry; an entry naming another dataset, or
+ *                 one the caller may not write, is a validation error.
  *
  * result_json on success: RememberResult JSON object.
  *

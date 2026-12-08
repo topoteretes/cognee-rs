@@ -576,7 +576,7 @@ export class Cognee {
     entry: CogneeMemoryEntry,
     datasetName: string,
     sessionId: string,
-    opts?: { tenant?: string }
+    opts?: { tenant?: string; datasetId?: string }
   ): Promise<CogneeRememberResult> {
     try {
       return await native.cogneeRememberEntry(this._handle, entry, datasetName, sessionId, opts);

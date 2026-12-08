@@ -11,7 +11,8 @@ use std::time::Instant;
 
 use cognee_cognify::cognify;
 use cognee_cognify::{CognifyConfig, CognifyResult};
-use cognee_database::{PipelineRunRepository, RelationalDb, SessionLifecycleDb};
+use cognee_core::DatasetLocks;
+use cognee_database::{AclDb, PipelineRunRepository, RelationalDb, SessionLifecycleDb};
 use cognee_embedding::EmbeddingEngine;
 use cognee_graph::GraphDBTrait;
 use cognee_ingestion::{AddParams, AddPipeline};
@@ -26,6 +27,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::auto_improve_debounce::session_improve_due;
+use super::dataset_access::WriteAccess;
 use super::error::ApiError;
 use super::improve::{ImproveConfig, ImproveParams, ImproveResult, improve};
 
@@ -1170,7 +1172,7 @@ pub async fn launch_session_auto_improve(request: SessionAutoImprove) -> Session
 /// method.
 ///
 /// Mirrors Python's `_dispatch_session_entry` at
-/// `cognee/api/v1/remember/remember.py:190-313`. The `entry_type` /
+/// `cognee/api/v1/remember/remember.py:610-799`. The `entry_type` /
 /// `entry_id` fields on the returned [`RememberResult`] are populated for
 /// **all three** branches; the HTTP DTO (E-02) carries them through to the
 /// wire.
@@ -1182,9 +1184,25 @@ pub async fn launch_session_auto_improve(request: SessionAutoImprove) -> Session
 ///   `CACHING=false`) returns `Err(ApiError::Session(SessionError::Disabled))`
 ///   before any other work, for every entry type (Python parity: the
 ///   "Session cache unavailable" `RuntimeError`).
-/// - Best-effort pre-upsert via [`SessionLifecycleDb::ensure_and_touch_session`];
-///   any failure is logged at `debug` level and swallowed (Python parity:
-///   `try/except` around the pre-upsert at `remember.py:232-253`).
+/// - **Dataset binding** (with a relational `db`): the entry's dataset is
+///   resolved before anything is cached, as Python's `_resolve_entry_dataset`
+///   does (`remember.py:539-584`). A session is bound to one dataset by its
+///   first write: a bound session targets its binding, an unbound one
+///   `dataset_id` or else `dataset_name` (created for the caller when it
+///   does not exist). The caller must be allowed to write the dataset
+///   (`ApiError::PermissionDenied`; an unknown id answers the same). On a
+///   bound session a `dataset_id` that disagrees with the binding is
+///   `ApiError::InvalidArgument`, and so is a `dataset_name` other than the
+///   binding's when no `dataset_id` is given, except the
+///   [`DEFAULT_DATASET_NAME`](crate::config::DEFAULT_DATASET_NAME), which
+///   cannot be told apart from no name. The session is then bound through
+///   [`SessionLifecycleDb::ensure_and_touch_session`] and, when it was
+///   unbound, re-read: a concurrent writer that bound it to another dataset
+///   first (or a session that is no longer running, so the upsert left it
+///   unbound) is `ApiError::InvalidArgument` (Python's
+///   `_bind_session_dataset`, `remember.py:587-607`). The result carries the
+///   resolved `dataset_id` and `dataset_name`. Without a `db` nothing is
+///   resolved or bound and `dataset_id` stays `None`.
 /// - `MemoryEntry::Qa` → [`SessionManager::save_qa`]; if any of
 ///   `feedback_text` / `feedback_score` / `used_graph_element_ids` is set,
 ///   a follow-up [`SessionManager::update_qa`] applies the partial update.
@@ -1225,10 +1243,13 @@ pub async fn launch_session_auto_improve(request: SessionAutoImprove) -> Session
 pub async fn remember_entry(
     entry: MemoryEntry,
     dataset_name: &str,
+    dataset_id: Option<Uuid>,
     session_id: &str,
     owner_id: Uuid,
-    _tenant_id: Option<Uuid>,
+    tenant_id: Option<Uuid>,
     db: Option<Arc<dyn RelationalDb>>,
+    acl_db: Option<Arc<dyn AclDb>>,
+    dataset_locks: Option<Arc<DatasetLocks>>,
     _session_store: Option<Arc<dyn SessionStore>>,
     session_manager: Option<Arc<SessionManager>>,
     llm: Option<Arc<dyn Llm>>,
@@ -1255,26 +1276,28 @@ pub async fn remember_entry(
         base_session_manager
     };
 
-    // Best-effort pre-upsert of the session_records row. Mirrors Python's
-    // try/except at remember.py:232-253 — any failure is logged at debug
-    // and we proceed without a dataset_id binding.
-    if let Some(ref database) = db
-        && let Err(exc) = SessionLifecycleDb::ensure_and_touch_session(
-            database.as_ref(),
-            session_id,
-            owner_id,
-            None,
-            // Python's remember path never passes agent_id; the agents
-            // registry fills it via set_session_agent (SDK-1917).
-            None,
-        )
-        .await
-    {
-        debug!(
-            session_id = session_id,
-            "remember_entry: pre-upsert session_record failed (non-fatal): {exc}"
-        );
-    }
+    // Resolve write access and bind the session before caching any content
+    // (Python's `_dispatch_session_entry`, `remember.py:711-722`). Unlike the
+    // old best-effort pre-upsert, a failure here fails the entry, as it
+    // does in Python.
+    let dataset = match db.as_deref() {
+        Some(database) => {
+            let locks = dataset_locks.unwrap_or_else(DatasetLocks::global);
+            let access = WriteAccess {
+                db: database,
+                acl: acl_db.as_deref(),
+                locks: &locks,
+                owner_id,
+                tenant_id,
+                internal: ApiError::Ingestion,
+            };
+            let (dataset, was_bound) =
+                resolve_entry_dataset(&access, session_id, dataset_name, dataset_id).await?;
+            bind_session_dataset(database, session_id, owner_id, dataset.id, was_bound).await?;
+            Some(dataset)
+        }
+        None => None,
+    };
 
     let user_id_str = owner_id.to_string();
     let entry_type_str = entry.type_str();
@@ -1404,10 +1427,14 @@ pub async fn remember_entry(
         "remember_entry: dispatched typed memory entry"
     );
 
+    let (dataset_name, dataset_id) = match dataset {
+        Some(dataset) => (dataset.name, Some(dataset.id)),
+        None => (dataset_name.to_string(), None),
+    };
     Ok(RememberResult {
         status,
-        dataset_name: dataset_name.to_string(),
-        dataset_id: None,
+        dataset_name,
+        dataset_id,
         session_ids: Some(vec![session_id.to_string()]),
         pipeline_run_id: None,
         elapsed_seconds: Some(start.elapsed().as_secs_f64()),
@@ -1424,6 +1451,119 @@ pub async fn remember_entry(
         improve_skipped: None,
         improve_launched: false,
     })
+}
+
+/// The writable dataset a typed entry in `session_id` targets, and whether
+/// the session was already bound (then always to the returned dataset).
+///
+/// Python's `_resolve_entry_dataset` (`remember.py:539-584`): the session's
+/// binding decides the target; only an unbound session addressed by name may
+/// create a dataset. A bound or explicit id is checked only, so a refused
+/// entry leaves no dataset behind. A missing dataset is refused exactly like
+/// a forbidden one, so a caller who lost access cannot learn whether it still
+/// exists. Python raises `ValueError` for a binding mismatch, which the HTTP
+/// layer answers with 400: [`ApiError::InvalidArgument`] here.
+async fn resolve_entry_dataset(
+    access: &WriteAccess<'_>,
+    session_id: &str,
+    dataset_name: &str,
+    dataset_id: Option<Uuid>,
+) -> Result<(cognee_models::Dataset, bool), ApiError> {
+    let bound_dataset_id = session_dataset_binding(access.db, session_id, access.owner_id).await?;
+
+    if let (Some(requested), Some(bound)) = (dataset_id, bound_dataset_id)
+        && requested != bound
+    {
+        return Err(ApiError::InvalidArgument(format!(
+            "Session '{session_id}' is bound to dataset {bound}, not {requested}"
+        )));
+    }
+
+    let Some(target_dataset_id) = dataset_id.or(bound_dataset_id) else {
+        return Ok((access.by_name_or_create(dataset_name).await?, false));
+    };
+
+    let dataset = access
+        .by_id(target_dataset_id, |id| {
+            ApiError::PermissionDenied(format!("write permission denied on dataset '{id}'"))
+        })
+        .await?;
+
+    // An explicit id takes precedence over the name and already matched the
+    // binding.
+    if dataset_id.is_none()
+        && bound_dataset_id.is_some()
+        && dataset_name != crate::config::DEFAULT_DATASET_NAME
+        && dataset_name != dataset.name
+    {
+        return Err(ApiError::InvalidArgument(format!(
+            "Session '{session_id}' is bound to dataset '{}', not '{dataset_name}'",
+            dataset.name
+        )));
+    }
+    Ok((dataset, bound_dataset_id.is_some()))
+}
+
+/// Bind `session_id` to `dataset_id` (or keep its binding) before a session
+/// write: Python's `_bind_session_dataset` (`remember.py:587-607`).
+///
+/// The upsert bumps the session's activity, binds an unbound session and
+/// keeps an existing binding. A session that was unbound is re-read: a
+/// concurrent writer may have bound it to another dataset first, and this
+/// entry would then land in a dataset the session never reads.
+async fn bind_session_dataset(
+    db: &dyn RelationalDb,
+    session_id: &str,
+    owner_id: Uuid,
+    dataset_id: Uuid,
+    was_bound: bool,
+) -> Result<(), ApiError> {
+    SessionLifecycleDb::ensure_and_touch_session(
+        db,
+        session_id,
+        owner_id,
+        Some(dataset_id),
+        // Python's remember path never passes agent_id; the agents registry
+        // fills it via set_session_agent (SDK-1917).
+        None,
+    )
+    .await
+    .map_err(|e| ApiError::Ingestion(format!("session binding failed: {e}")))?;
+    if !was_bound && session_dataset_binding(db, session_id, owner_id).await? != Some(dataset_id) {
+        return Err(ApiError::InvalidArgument(
+            "Session is already bound to another dataset or cannot be bound".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The dataset `session_id` of `owner_id` is bound to; `None` for a session
+/// with no row or no binding.
+async fn session_dataset_binding(
+    db: &dyn RelationalDb,
+    session_id: &str,
+    owner_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let row = SessionLifecycleDb::get_session_row(
+        db,
+        session_id,
+        owner_id,
+        &[],
+        false,
+        // Only the binding is read; the effective status is not.
+        cognee_database::DEFAULT_ABANDON_AFTER_SECONDS,
+    )
+    .await
+    .map_err(|e| ApiError::Ingestion(format!("session lookup failed: {e}")))?;
+    row.and_then(|row| row.record.dataset_id)
+        .map(|hex| {
+            Uuid::parse_str(&hex).map_err(|e| {
+                ApiError::Ingestion(format!(
+                    "session '{session_id}' has an invalid dataset_id '{hex}': {e}"
+                ))
+            })
+        })
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------

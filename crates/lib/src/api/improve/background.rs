@@ -31,6 +31,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::{ImproveConfig, ImproveParams, ImproveResult, improve, validate_feedback_alpha};
+use crate::api::dataset_access::WriteAccess;
 use crate::api::error::ApiError;
 
 /// The owned counterpart of [`ImproveParams`], for [`improve_in_background`]:
@@ -209,85 +210,23 @@ async fn resolve_dataset(params: &OwnedImproveParams) -> Result<Dataset, ApiErro
         )
     })?;
     let acl = params.acl();
-    let (owner_id, tenant_id) = (params.owner_id, params.tenant_id);
-    let lookup_failed = |what: &str, e: cognee_database::DatabaseError| {
-        ApiError::Improve(format!("dataset lookup failed for '{what}': {e}"))
-    };
-
-    if let Some(id) = params.dataset_id {
-        // With an ACL the grant is checked first, so an unknown id and a
-        // foreign one answer alike.
-        if let Some(acl) = &acl {
-            require_write(acl.as_ref(), owner_id, tenant_id, id).await?;
-        }
-        let dataset = cognee_database::IngestDb::get_dataset(&**db, id)
-            .await
-            .map_err(|e| lookup_failed(&id.to_string(), e))?
-            .ok_or_else(|| ApiError::InvalidArgument(format!("dataset '{id}' not found")))?;
-        if acl.is_none() && (dataset.owner_id != owner_id || dataset.tenant_id != tenant_id) {
-            return Err(ApiError::PermissionDenied(format!(
-                "write permission denied on dataset '{id}'"
-            )));
-        }
-        return Ok(dataset);
-    }
-
-    let name = params.dataset_name.as_str();
-    let find = || async {
-        cognee_database::IngestDb::get_dataset_by_name_in_tenant(&**db, name, owner_id, tenant_id)
-            .await
-            .map_err(|e| lookup_failed(name, e))
-    };
-    if let Some(dataset) = find().await? {
-        if let Some(acl) = &acl {
-            require_write(acl.as_ref(), owner_id, tenant_id, dataset.id).await?;
-        }
-        return Ok(dataset);
-    }
-
-    // Create it for the caller, as `add` would: under the identity lock, so a
-    // concurrent create of the same name finds the row instead of colliding.
     let locks = params.locks();
-    let _guard = cognee_ingestion::lock_dataset_identity(&locks, name, owner_id, tenant_id).await;
-    if let Some(dataset) = find().await? {
-        return Ok(dataset);
-    }
-    let id = cognee_ingestion::generate_dataset_id(name, owner_id, tenant_id);
-    let dataset = cognee_database::IngestDb::create_dataset(
-        &**db,
-        Dataset::new(name.to_string(), owner_id, tenant_id, id),
-    )
-    .await
-    .map_err(|e| ApiError::Improve(format!("failed to create dataset '{name}': {e}")))?;
-    if let Some(acl) = &acl {
-        cognee_database::ops::acl::grant_all_permissions_on_dataset_via_trait(
-            acl.as_ref(),
-            owner_id,
-            dataset.id,
-        )
-        .await
-        .map_err(|e| ApiError::Improve(format!("failed to grant dataset '{name}': {e}")))?;
-    }
-    info!(dataset_id = %dataset.id, "background improve: dataset created");
-    Ok(dataset)
-}
-
-/// Deny unless `owner_id` holds `write` on `dataset_id` in `tenant_id`.
-async fn require_write(
-    acl: &dyn AclDb,
-    owner_id: Uuid,
-    tenant_id: Option<Uuid>,
-    dataset_id: Uuid,
-) -> Result<(), ApiError> {
-    let permitted = acl
-        .has_permission_in_tenant(owner_id, dataset_id, "write", tenant_id)
-        .await
-        .map_err(|e| ApiError::Improve(format!("permission check failed: {e}")))?;
-    if permitted {
-        Ok(())
-    } else {
-        Err(ApiError::PermissionDenied(format!(
-            "write permission denied on dataset '{dataset_id}'"
-        )))
+    let access = WriteAccess {
+        db: db.as_ref(),
+        acl: acl.as_deref(),
+        locks: &locks,
+        owner_id: params.owner_id,
+        tenant_id: params.tenant_id,
+        internal: ApiError::Improve,
+    };
+    match params.dataset_id {
+        Some(id) => {
+            access
+                .by_id(id, |id| {
+                    ApiError::InvalidArgument(format!("dataset '{id}' not found"))
+                })
+                .await
+        }
+        None => access.by_name_or_create(&params.dataset_name).await,
     }
 }

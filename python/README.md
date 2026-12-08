@@ -341,7 +341,10 @@ snake_case keys are not recognised). Supported entry types:
 - `feedback`: `qaId` (required), `feedbackText`, `feedbackScore`.
 
 Unknown `type` values raise `CogneeValidationError`.
-Optional `opts` dict supports a `tenant` key.
+Optional `opts` dict supports a `tenant` key and a `datasetId` (UUID string)
+that targets a dataset by id instead of by name. The session is bound to the
+dataset of its first entry: a later entry naming another dataset, or one the
+caller may not write, raises `CogneeValidationError`.
 
 #### improve
 

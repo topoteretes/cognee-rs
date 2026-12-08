@@ -170,7 +170,7 @@ export interface NativeBindings {
     entry: CogneeMemoryEntry,
     datasetName: string,
     sessionId: string,
-    opts?: { tenant?: string }
+    opts?: { tenant?: string; datasetId?: string }
   ): Promise<CogneeRememberResult>;
   cogneeImprove(
     handle: NativeBox,

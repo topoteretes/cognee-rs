@@ -18,6 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`remember_entry` binds the session to the entry's dataset (SDK-1884).**
+  `cognee::api::remember_entry` takes three more arguments: `dataset_id:
+  Option<Uuid>` (after `dataset_name`), and `acl_db` / `dataset_locks` (after
+  `db`). With a relational `db` it now resolves the entry's dataset as
+  Python's `_resolve_entry_dataset` does: a bound session targets its
+  binding, an unbound one `dataset_id` or else `dataset_name` (created for
+  the caller when missing), the caller must hold `write`
+  (`ApiError::PermissionDenied`, also for an unknown id), and a `dataset_id`
+  or non-default `dataset_name` that disagrees with the binding is
+  `ApiError::InvalidArgument`. The session row is bound through
+  `ensure_and_touch_session` (a failure now fails the entry instead of being
+  logged and ignored), and the result carries the resolved `dataset_id` and
+  `dataset_name`. Pass `None, …, None, None` for the new arguments to get
+  the name-based resolution without an ACL. The bindings' `remember_entry`
+  accepts an optional `datasetId` opt, and report a dataset the caller may
+  not write or a binding mismatch as a validation error (as `improve` does),
+  not a runtime error.
+
 - **Session rows: `agent_id` and embedding usage (SDK-1884).** A migration
   adds `session_records.agent_id` (nullable, index
   `ix_session_records_agent_id`), `embedding_tokens` and `embedding_cost_usd`
