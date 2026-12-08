@@ -597,6 +597,22 @@ claimed, so a concurrent delete in another dataset keeps them until the add's
 rows are saved (within one process, as in Python). Rows from builds before this
 change point at random `ab/cd/` folders; they keep working as they are.
 
+**PDF text matches Python structurally, not byte for byte.** Every PDF
+backend (`pdf-pdfium`, the default SDK and CLI build; `pdf-pure-rust`, the
+Python, TS and Java bindings and `android-default`) produces Python
+`pypdf_loader`'s structure: one `Page N:` block per page with text, in page
+order, pages without text left out. The whitespace inside a page is not
+normalised and differs by design: PDFium separates lines with `\r\n`,
+`pdf-extract` with `\n` after two leading blank lines per page, pypdf with
+`\n` and no leading blank lines. So the same PDF can chunk slightly differently
+depending on the build and the SDK. Deduplication is unaffected: the content
+hash is taken over the original PDF bytes, so the same file dedups to one row
+and keeps its `text_<hash>.txt` name whichever backend extracted it. Only
+`raw_content_hash` (the hash of the extracted text) can differ, and only for
+newly extracted text: once `text_<hash>.txt` is stored, later adds reuse it
+(Python's `overwrite=False`) and inherit its hash. See the
+`loaders::pdf` module docs in [`cognee-ingestion`](../crates/ingestion/src/loaders/pdf/mod.rs).
+
 A directory path is resolved first (Python's `resolve_data_directories`). A
 directory whose root carries a project marker (`pyproject.toml`, `go.mod`,
 `package.json`, `Cargo.toml`, `.git`, ...) is a **code project**: it is added as

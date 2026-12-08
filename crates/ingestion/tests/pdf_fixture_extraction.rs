@@ -73,7 +73,10 @@ mod encrypted;
 #[path = "fixtures/pdf/support.rs"]
 mod support;
 
-/// The loader's expected output, CRLF-normalised — see [`normalise`].
+/// The loader's expected output, CRLF-normalised — see [`normalise`]. It
+/// differs from `sample.expected.pure-rust.txt` by design: PDF extraction
+/// guarantees only structural parity between backends (`loaders::pdf` docs,
+/// SDK-667).
 const EXPECTED: &str = include_str!("fixtures/pdf/sample.expected.txt");
 
 /// The *resolution* error's own prefix (`loaders::pdf::pdfium::ensure_library`),
