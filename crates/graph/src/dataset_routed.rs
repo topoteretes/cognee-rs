@@ -247,12 +247,18 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
         self.engine().await?.get_degree_one_nodes(node_type).await
     }
 
-    async fn get_all_relationship_names(&self) -> GraphDBResult<HashSet<String>> {
-        self.engine().await?.get_all_relationship_names().await
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<Uuid>> {
+        self.engine()
+            .await?
+            .find_edge_type_points_in_use(edge_texts)
+            .await
     }
 
-    async fn get_zero_degree_edge_type_nodes(&self) -> GraphDBResult<Vec<GraphNode>> {
-        self.engine().await?.get_zero_degree_edge_type_nodes().await
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        self.engine().await?.get_incident_edges(node_ids).await
     }
 
     async fn update_node_property(
@@ -570,6 +576,47 @@ mod tests {
                 .unwrap()
         );
         assert!(graph.supports_feedback_weights().await.is_err());
+    }
+
+    /// The edge-text lookup reaches the scoped engine's own override (the
+    /// mock records it) instead of the trait default's `get_graph_data`, and
+    /// sees only that dataset's edges.
+    #[tokio::test]
+    async fn edge_type_points_lookup_forwards_to_the_scoped_engine() {
+        let resolver = Arc::new(PerDataset::default());
+        let graph = DatasetRoutedGraphDB::new(resolver.clone());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mock = MockGraphDB::new();
+        resolver
+            .engines
+            .lock()
+            .unwrap()
+            .insert(a, Arc::new(mock.clone()) as Arc<dyn GraphDBTrait>);
+        dataset_scope::with_dataset(a, async {
+            graph.add_nodes_raw(vec![node("x"), node("y")]).await?;
+            graph.add_edge("x", "y", "works_at", None).await
+        })
+        .await
+        .unwrap();
+
+        let asked = vec!["Works At".to_string()];
+        let in_a = dataset_scope::with_dataset(a, graph.find_edge_type_points_in_use(&asked))
+            .await
+            .unwrap();
+        assert_eq!(
+            in_a,
+            HashSet::from([cognee_models::EdgeType::deterministic_id("works_at")])
+        );
+        assert!(
+            dataset_scope::with_dataset(b, graph.find_edge_type_points_in_use(&asked))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let calls = mock.get_call_log();
+        assert!(calls.iter().any(|c| c == "find_edge_type_points_in_use"));
+        assert!(!calls.iter().any(|c| c == "get_graph_data"), "{calls:?}");
+        assert!(graph.find_edge_type_points_in_use(&asked).await.is_err());
     }
 
     /// Outside every dataset scope the engine cannot be resolved; the probe

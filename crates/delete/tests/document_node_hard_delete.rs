@@ -12,7 +12,7 @@
 //! and `upsert_provenance` must register a provenance row for it (keyed with
 //! `data_id == document.id`) so the existing provenance-based delete cleanup
 //! removes the Document node. Without that row the Document node survived a
-//! hard delete (the orphan sweep only targets Entity/EntityType/EdgeType).
+//! hard delete (the orphan sweep only targets degree-one Entity/EntityType).
 //!
 //! The test seeds the relational + graph state directly (mirroring what the
 //! cognify pipeline writes, including the new Document provenance row) so it

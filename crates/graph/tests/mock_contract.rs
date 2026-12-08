@@ -34,3 +34,8 @@ mock_test!(test_edge_feedback_weight_finds_unstamped_edges);
 mock_test!(test_edge_feedback_weight_rejects_non_finite);
 // The default keyed weight read (`get_edges` per source).
 mock_test!(test_edge_feedback_weights_by_key);
+// The mock's in-memory `find_edge_type_points_in_use` override against the
+// trait default it stands in for.
+mock_test!(test_find_edge_type_points_in_use_matches_default);
+// The mock's batched `get_incident_edges` override.
+mock_test!(test_get_incident_edges);

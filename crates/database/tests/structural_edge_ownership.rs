@@ -17,6 +17,9 @@
 //!   `get_edge_retrieval_texts_claimed_outside_datasets` honour it, while
 //!   `ClaimantScope::SameDataset` (per-dataset storage) keeps the narrower
 //!   rule.
+//! * SDK-709: `get_edge_retrieval_texts_claimed` answers which candidate texts
+//!   any live row (in one dataset, or in any) still claims, for the hard
+//!   delete's degree-one sweep.
 //!
 //! Every case runs on in-memory SQLite and, when `TEST_POSTGRES_URL` is set,
 //! on a throwaway Postgres database, because the queries are correlated
@@ -26,7 +29,8 @@
 use chrono::Utc;
 use cognee_database::ops::datasets::create_dataset;
 use cognee_database::ops::graph_storage::{
-    delete_edges_by_ids, get_edge_retrieval_texts_claimed_outside_data,
+    delete_edges_by_ids, get_edge_retrieval_texts_claimed,
+    get_edge_retrieval_texts_claimed_outside_data,
     get_edge_retrieval_texts_claimed_outside_datasets, get_edges_by_dataset,
     get_structural_edges_for_data, get_unique_edges_for_data, get_unique_edges_for_datasets,
     get_unique_nodes_for_data, get_unique_nodes_for_datasets, upsert_edges, upsert_nodes,
@@ -623,6 +627,56 @@ async fn structural_ownership_follows_the_claimant_scope(db: &DatabaseConnection
     assert_eq!(claimed, candidates);
 }
 
+/// SDK-709: the degree-one sweep's claim check. A live row claims its text
+/// in its own dataset and store-wide; a row whose endpoints no node row names
+/// claims nothing; a text no row produces is not returned.
+async fn any_live_row_claims_its_text(db: &DatabaseConnection) {
+    let f = Fixture::new(db).await;
+    let (chunk, doc) = (Uuid::new_v4(), Uuid::new_v4());
+    f.claim(f.other_dataset, f.b, chunk).await;
+    f.edge(
+        f.other_dataset,
+        f.b,
+        chunk,
+        doc,
+        "is_a",
+        Some("  Alice is a person. "),
+    )
+    .await;
+    f.edge(
+        f.dataset,
+        Uuid::nil(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "orphan text",
+        None,
+    )
+    .await;
+    let candidates: Vec<String> = ["Alice is a person.", "orphan text", "never written"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let anywhere = get_edge_retrieval_texts_claimed(db, None, &candidates)
+        .await
+        .expect("claimed texts");
+    assert_eq!(anywhere, vec!["Alice is a person.".to_string()]);
+    let in_other = get_edge_retrieval_texts_claimed(db, Some(f.other_dataset), &candidates)
+        .await
+        .expect("claimed texts");
+    assert_eq!(in_other, anywhere);
+    let in_dataset = get_edge_retrieval_texts_claimed(db, Some(f.dataset), &candidates)
+        .await
+        .expect("claimed texts");
+    assert!(in_dataset.is_empty(), "{in_dataset:?}");
+    assert!(
+        get_edge_retrieval_texts_claimed(db, None, &[])
+            .await
+            .expect("claimed texts")
+            .is_empty()
+    );
+}
+
 async fn run_all(db: &DatabaseConnection) {
     either_endpoint_attributes_the_row(db).await;
     clear_ledger(db).await;
@@ -643,6 +697,8 @@ async fn run_all(db: &DatabaseConnection) {
     dataset_delete_keeps_texts_other_datasets_claim(db).await;
     clear_ledger(db).await;
     structural_ownership_follows_the_claimant_scope(db).await;
+    clear_ledger(db).await;
+    any_live_row_claims_its_text(db).await;
 }
 
 #[tokio::test]

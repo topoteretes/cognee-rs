@@ -286,6 +286,15 @@ impl DeleteDb for FailingDeleteDb {
         .await
     }
 
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError> {
+        DeleteDb::get_edge_retrieval_texts_claimed(self.inner.as_ref(), dataset_id, candidates)
+            .await
+    }
+
     async fn get_edge_retrieval_texts_claimed_outside_datasets(
         &self,
         dataset_ids: &[Uuid],

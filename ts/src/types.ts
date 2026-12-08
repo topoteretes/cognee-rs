@@ -910,6 +910,7 @@ export interface CogneeDeleteResultDetail {
   deleted_provenance_edges: number;
   deleted_orphan_entities: number;
   deleted_orphan_entity_types: number;
+  /** `EdgeType` vector points the Hard-mode orphan sweep freed with the edges of the degree-one nodes it removed (SDK-709); 0 for a soft delete. Points the data and dataset cleanups free count in `deleted_vector_points`. */
   deleted_orphan_edge_types: number;
   deleted_pipeline_runs: number;
   cleared_pipeline_statuses: number;

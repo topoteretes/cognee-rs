@@ -270,6 +270,19 @@ pub trait DeleteDb: Send + Sync {
         candidates: &[String],
     ) -> Result<Vec<String>, DatabaseError>;
 
+    /// The subset of `candidates` still claimed by any edge row, in
+    /// `dataset_id` when given and in any dataset otherwise: what the hard
+    /// delete's degree-one sweep keeps the `EdgeType` point of (SDK-709).
+    ///
+    /// Required, with no default, for the reason
+    /// [`Self::get_claimed_node_slugs`] is: one without a provenance ledger
+    /// has no claim and may return an empty list on purpose.
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError>;
+
     /// Delete all provenance node rows for a dataset.
     async fn delete_provenance_nodes_for_dataset(
         &self,
@@ -564,6 +577,14 @@ impl DeleteDb for DatabaseConnection {
             self, data_id, dataset_id, scope, candidates,
         )
         .await
+    }
+
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError> {
+        graph_storage::get_edge_retrieval_texts_claimed(self, dataset_id, candidates).await
     }
 
     async fn get_edge_retrieval_texts_claimed_outside_datasets(

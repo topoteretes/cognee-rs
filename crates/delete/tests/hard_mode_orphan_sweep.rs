@@ -483,7 +483,7 @@ async fn test_soft_mode_preserves_orphan_entities() {
     );
     assert_eq!(
         result.deleted_orphan_edge_types, 0,
-        "Soft mode should NOT sweep orphan edge types"
+        "Soft mode does not run the orphan sweep, so it frees no EdgeType point there"
     );
 
     // ── Verify data was still deleted ───────────────────────────────────────
