@@ -15,6 +15,7 @@
 
 pub mod auto_improve_debounce;
 pub mod cleanup;
+pub(crate) mod dataset_access;
 pub mod datasets;
 pub mod error;
 pub mod forget;

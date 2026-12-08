@@ -446,7 +446,9 @@ async fn run_remember_code(
 /// Store a single typed memory entry (QA, trace, or feedback).
 ///
 /// `entry_json` is a discriminated-union object; `opts` may be
-/// `serde_json::Value::Null` when no options were provided.
+/// `serde_json::Value::Null` when no options were provided. `opts.datasetId`
+/// (optional UUID string) targets a dataset by id; the session is bound to
+/// the resolved dataset (see [`remember_entry`]).
 pub async fn run_remember_entry(
     state: &HandleState,
     entry_json: serde_json::Value,
@@ -455,6 +457,7 @@ pub async fn run_remember_entry(
     opts: &serde_json::Value,
 ) -> Result<serde_json::Value, SdkError> {
     let tenant_id = opts_tenant(opts)?;
+    let dataset_id = improve_dataset_id(opts)?;
     let entry = marshal_memory_entry(&entry_json)?;
 
     let svc = state.services().await?;
@@ -463,10 +466,13 @@ pub async fn run_remember_entry(
     let result = remember_entry(
         entry,
         dataset_name,
+        dataset_id,
         session_id,
         owner_id,
         tenant_id,
         Some(svc.database.clone()),
+        svc.add_pipeline.acl_db().cloned(),
+        svc.add_pipeline.dataset_locks().cloned(),
         Some(svc.session_store.clone()),
         Some(svc.session_manager.clone()),
         Some(svc.llm.clone()),
@@ -689,7 +695,8 @@ fn improve_flags(opts: &serde_json::Value) -> Result<ImproveFlags, SdkError> {
     })
 }
 
-/// The `datasetId` improve opt: `None` when absent or null, else a UUID string.
+/// The `datasetId` opt of `improve` and `remember_entry`: `None` when absent
+/// or null, else a UUID string.
 fn improve_dataset_id(opts: &serde_json::Value) -> Result<Option<uuid::Uuid>, SdkError> {
     match opts.get("datasetId") {
         None | Some(serde_json::Value::Null) => Ok(None),
