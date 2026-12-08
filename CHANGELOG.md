@@ -166,6 +166,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a tenant no longer deletes the owner's tenant-less datasets, and a
   malformed tenant is a validation error.
 
+- **Session stores refuse ids that could escape or alias a key or file
+  (SDK-1999).** The Redis session store now rejects a `user_id` containing
+  `:` with `SessionError::InvalidParameter`, since user `a:b` with session
+  `c` shared a key with user `a` and session `b:c` (session ids may still
+  hold `:`). The filesystem store now encodes user and session ids that are
+  not safe as one file name, so a session whose id was stored verbatim but
+  now maps to an encoded name reads as empty after the upgrade: an id
+  starting with `%`, ending in `.traces` or `.context` or starting with
+  `_graph_context_` (case-insensitively), containing `/`, or equal to `""`,
+  `.` or `..` (and, on Windows, one with a reserved character
+  `\ < > : " | ? *` or a control character, a trailing dot or space, or a
+  device-name stem such as `con` or `COM1`). Their old files are not
+  migrated; rename them to the encoded name by hand if they matter.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

@@ -671,3 +671,199 @@ async fn fs_trace_steps_are_counted_and_read_from_the_tail() {
     assert_eq!(last[0].trace_id, "t1");
     assert_eq!(last[1].trace_id, "t2");
 }
+
+/// Every regular file under `dir`, recursively.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Traversing and absolute user and session ids stay inside the store root
+/// on every file kind (Q&A, traces, session context, legacy graph context),
+/// and still address their own data (SDK-1999).
+#[tokio::test]
+async fn traversing_ids_stay_under_the_store_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let store = setup_store(&root);
+    let abs_user = tmp.path().join("abs_user");
+    let abs_user = abs_user.to_str().unwrap();
+    let abs_session = tmp.path().join("abs_session").join("x");
+    let abs_session = abs_session.to_str().unwrap();
+
+    // Q&A files.
+    for (session, user) in [
+        ("../../escape", Some("u")),
+        ("s", Some("..")),
+        ("s", Some(abs_user)),
+        (abs_session, None),
+    ] {
+        store
+            .create_qa_entry(session, user, "q", "a", None)
+            .await
+            .unwrap();
+        let entries = store.get_all_qa_entries(session, user).await.unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "{session:?}/{user:?} reads its entry back"
+        );
+    }
+
+    // Trace files.
+    for (user, session) in [("..", "t"), ("u", "../../trace"), (abs_user, "t")] {
+        store
+            .save_trace_step(user, session, make_step("tr", "f"))
+            .await
+            .unwrap();
+        let steps = store.read_trace_steps(user, session).await.unwrap();
+        assert_eq!(steps.len(), 1, "{user:?}/{session:?} reads its step back");
+    }
+
+    // Session-context files.
+    for (session, user) in [("../../ctx", Some("u")), ("c", Some(".."))] {
+        store
+            .create_session_context_entry(session, user, guidance("g1", "rule"))
+            .await
+            .unwrap();
+        let rows = store
+            .get_session_context_entries(session, user)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{session:?}/{user:?} reads its row back");
+    }
+
+    // Deletes must not reach files outside the root: these are what the
+    // traversing ids used to resolve to.
+    let sentinels = [
+        tmp.path().join("_graph_context_x.json"),
+        tmp.path().join("x.json"),
+        tmp.path().join("x.context.json"),
+    ];
+    for s in &sentinels {
+        std::fs::write(s, "[]").unwrap();
+    }
+    let deleted = store.delete_session("x", Some("..")).await.unwrap();
+    assert!(!deleted, "the encoded user has no session x");
+    for s in &sentinels {
+        assert!(s.exists(), "{} must survive the delete", s.display());
+    }
+
+    for file in files_under(tmp.path()) {
+        assert!(
+            file.starts_with(&root) || sentinels.contains(&file),
+            "{} was written outside the store root",
+            file.display()
+        );
+    }
+}
+
+/// A session id cannot name another session's file of another kind: the
+/// trace file of `s` is not the Q&A file of `s.traces`, its context file is
+/// not the Q&A file of `s.context`, and deleting `X` leaves the Q&A of
+/// `_graph_context_X` alone (SDK-1999).
+#[tokio::test]
+async fn session_files_do_not_alias_across_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_store(dir.path());
+    let u = Some("u");
+
+    store
+        .save_trace_step("u", "s", make_step("tr", "f"))
+        .await
+        .unwrap();
+    store.delete_session("s.traces", u).await.unwrap();
+    assert_eq!(store.read_trace_steps("u", "s").await.unwrap().len(), 1);
+
+    store
+        .create_session_context_entry("s", u, guidance("g1", "rule"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_all_qa_entries("s.context", u)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_session_context_entries("s", u)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    store
+        .create_qa_entry("_graph_context_X", u, "q", "a", None)
+        .await
+        .unwrap();
+    store.delete_session("X", u).await.unwrap();
+    assert_eq!(
+        store
+            .get_all_qa_entries("_graph_context_X", u)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // An ordinary id keeps the plain layout.
+    store.create_qa_entry("s", u, "q", "a", None).await.unwrap();
+    assert!(dir.path().join("u").join("s.json").exists());
+    assert!(dir.path().join("u").join("s.traces.json").exists());
+    assert!(dir.path().join("u").join("s.context.json").exists());
+}
+
+/// Session and user ids that were valid Unix file names before the
+/// containment fix (`chat:42`, ISO timestamps) keep their plain file names,
+/// so a session written by an older release is still found (SDK-1999).
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_valid_ids_keep_their_file_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_store(dir.path());
+
+    store
+        .create_qa_entry("chat:42", Some("u"), "q", "a", None)
+        .await
+        .unwrap();
+    store
+        .create_qa_entry("2026-12-08T10:00", Some("team:7"), "q", "a", None)
+        .await
+        .unwrap();
+    assert!(dir.path().join("u").join("chat:42.json").exists());
+    assert!(
+        dir.path()
+            .join("team:7")
+            .join("2026-12-08T10:00.json")
+            .exists()
+    );
+
+    // A file an older release wrote at the plain path is read back.
+    std::fs::copy(
+        dir.path().join("u").join("chat:42.json"),
+        dir.path().join("u").join("con.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .get_all_qa_entries("con", Some("u"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
