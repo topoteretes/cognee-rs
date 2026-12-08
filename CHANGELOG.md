@@ -66,6 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses every query, so an external graph backend serves these two types
   only once it overrides it (see `docs/guides/external-providers.md`).
 
+- **URL ingestion vets every target host as Python does, proxied requests
+  included (SDK-2009).** With `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` set,
+  a domain URL (page, robots.txt probe and every redirect hop) is now resolved
+  and vetted before it is handed to the proxy; before, only IP-literal targets
+  were checked, so a domain resolving to a private address was fetched. On
+  direct and proxied requests alike, a host with *any* blocked address
+  (private, loopback, link-local, …) is now refused instead of being fetched
+  from its public addresses, and a host that does not resolve fails with a
+  non-retryable `UrlFetcherError::InvalidUrl` ("Could not resolve URL host
+  …") instead of a retried `HttpError`. The proxy's own host name is not held
+  to this rule: an `https://` proxy that fails to resolve is still a retried
+  connection error, and its blocked addresses are dropped as before.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as
