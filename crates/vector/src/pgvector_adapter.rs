@@ -26,7 +26,8 @@
 
 use async_trait::async_trait;
 use sea_orm::sea_query::{
-    Alias, Asterisk, Expr, Func, Iden, OnConflict, Order, PostgresQueryBuilder, Query, Table,
+    Alias, Asterisk, Expr, Func, Iden, IntoTableRef, OnConflict, Order, PostgresQueryBuilder,
+    Query, Table, TableRef,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
@@ -59,6 +60,15 @@ use crate::zero_norm::{warn_zero_norm_points, warn_zero_norm_query, warn_zero_no
     reason = "test code — panics are acceptable failures"
 )]
 mod vector_index_tests;
+
+#[cfg(test)]
+#[path = "pgvector_pinned_schema_tests.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code — panics are acceptable failures"
+)]
+mod pinned_schema_tests;
 
 /// Ids per `= ANY($1::uuid[])` array parameter (retrieve, score_by_ids, delete).
 const ID_BATCH: usize = 20_000;
@@ -1528,21 +1538,45 @@ async fn migrate(db: &DatabaseConnection) -> VectorDBResult<()> {
     txn.commit().await.map_err(failed)
 }
 
-/// Whether the connection's own schema is not `public` (see
-/// `PgVectorAdapter::schema_pinned`). Every pooled connection is opened with
-/// the same options, so one probe answers for the pool.
-async fn schema_pinned(db: &DatabaseConnection) -> VectorDBResult<bool> {
+/// The connection's own schema when it is not `public` (see
+/// `PgVectorAdapter::own_schema`). Every pooled connection is opened with the
+/// same options, so one probe answers for the pool.
+///
+/// Read once, here, at construction: a schema dropped *before* the adapter is
+/// built has already fallen off `search_path`, so `current_schema()` answers
+/// `public` and the adapter runs unpinned. Only a drop after construction is
+/// caught, by the qualified statements failing.
+async fn own_schema(db: &DatabaseConnection) -> VectorDBResult<Option<String>> {
+    let failed = |e: sea_orm::DbErr| {
+        VectorDBError::StorageError(format!("PGVector schema probe failed: {e}"))
+    };
     let row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT current_schema() IS DISTINCT FROM 'public' AS pinned",
+            "SELECT current_schema() AS schema",
         ))
         .await
-        .map_err(|e| VectorDBError::StorageError(format!("PGVector schema probe failed: {e}")))?;
-    row.map_or(Ok(false), |row| {
-        row.try_get::<bool>("", "pinned")
-            .map_err(|e| VectorDBError::StorageError(format!("PGVector schema probe failed: {e}")))
-    })
+        .map_err(failed)?;
+    let schema = match row {
+        Some(row) => row
+            .try_get::<Option<String>>("", "schema")
+            .map_err(failed)?,
+        None => None,
+    };
+    match schema {
+        Some(schema) if schema == "public" => Ok(None),
+        Some(schema) => Ok(Some(schema)),
+        // No schema on `search_path` exists, so there is nowhere this adapter's
+        // tables could live; the migrations above cannot have succeeded either.
+        None => Err(VectorDBError::StorageError(
+            "PGVector schema probe failed: no schema on search_path exists".to_string(),
+        )),
+    }
+}
+
+/// `name` as a double-quoted SQL identifier, with embedded quotes doubled.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// Vector database backed by PostgreSQL + pgvector extension.
@@ -1608,8 +1642,8 @@ pub struct PgVectorAdapter {
     /// until the index is built — by this adapter, which clears the entry, or
     /// by anything else, which the [`UNINDEXED_RECHECK`] re-probe notices.
     unindexed: RwLock<HashMap<String, std::time::Instant>>,
-    /// Whether this adapter's own schema (`current_schema()`, where its
-    /// migrations put its tables) is not `public` — a per-dataset schema of
+    /// This adapter's own schema (`current_schema()` at construction, where
+    /// its migrations put its tables) when it is not `public` — a per-dataset schema of
     /// the shared-database mode, pinned with `search_path = ds_…, public`
     /// (`docs/design/per-dataset-storage.md`).
     ///
@@ -1621,7 +1655,19 @@ pub struct PgVectorAdapter {
     /// its own `_vector_collections` as missing before it touches the table
     /// (see [`Self::in_own_schema`]). An adapter on `public` keeps the plain
     /// single-statement paths.
-    schema_pinned: bool,
+    ///
+    /// Every collection table, the `_vector_collections` registry and every
+    /// `DROP INDEX` of a pinned adapter is also schema-qualified with it (see
+    /// [`Self::qualified`]): if another instance drops the schema
+    /// (`delete_dataset` → `DROP SCHEMA … CASCADE`), Postgres silently skips the
+    /// missing schema on `search_path`, so bare names would start resolving to
+    /// `public` — its registry, its tables, and a `CREATE TABLE` landing there.
+    /// Qualified, they fail with "does not exist" instead. Python names its
+    /// collection tables the same way (topoteretes/cognee@351fc3274
+    /// cognee/infrastructure/databases/vector/pgvector/PGVectorAdapter.py:505-513,
+    /// `_qualified_table`); qualifying the registry (which Python does not
+    /// have) and the index drops is Rust-only hardening.
+    own_schema: Option<String>,
 }
 
 /// What [`PgVectorAdapter::probe_vector_index`] read about one collection.
@@ -1749,7 +1795,7 @@ impl PgVectorAdapter {
             .map_err(|e| VectorDBError::StorageError(format!("PGVector connect failed: {e}")))?;
 
         migrate(&db).await?;
-        let schema_pinned = schema_pinned(&db).await?;
+        let own_schema = own_schema(&db).await?;
 
         debug!("PgVectorAdapter initialised (dimension={dimension})");
         let features = probe_pgvector_features(&db).await;
@@ -1765,7 +1811,7 @@ impl PgVectorAdapter {
             iterative_scan: features.iterative_scan,
             index_checked: RwLock::new(HashSet::new()),
             unindexed: RwLock::new(HashMap::new()),
-            schema_pinned,
+            own_schema,
         })
     }
 
@@ -1783,7 +1829,7 @@ impl PgVectorAdapter {
     /// search for the privilege.
     pub async fn from_connection(db: DatabaseConnection, dimension: usize) -> VectorDBResult<Self> {
         migrate(&db).await?;
-        let schema_pinned = schema_pinned(&db).await?;
+        let own_schema = own_schema(&db).await?;
 
         let features = probe_pgvector_features(&db).await;
         Ok(Self {
@@ -1798,7 +1844,7 @@ impl PgVectorAdapter {
             iterative_scan: features.iterative_scan,
             index_checked: RwLock::new(HashSet::new()),
             unindexed: RwLock::new(HashMap::new()),
-            schema_pinned,
+            own_schema,
         })
     }
 
@@ -1959,7 +2005,7 @@ impl PgVectorAdapter {
         for coll in colls {
             if let Err(e) = self
                 .db
-                .execute_unprepared(&format!(r#"ANALYZE "{coll}""#))
+                .execute_unprepared(&format!("ANALYZE {}", self.qualified(&coll)))
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string()))
             {
@@ -1991,7 +2037,7 @@ impl PgVectorAdapter {
                     .db
                     .query_one(Statement::from_string(
                         DatabaseBackend::Postgres,
-                        format!(r#"SELECT count(*) AS n FROM "{coll}""#),
+                        format!("SELECT count(*) AS n FROM {}", self.qualified(&coll)),
                     ))
                     .await
                     .map_err(storage)?
@@ -2009,6 +2055,7 @@ impl PgVectorAdapter {
                 txn.execute_unprepared(&Self::vector_index_ddl(
                     &self.tuning,
                     &coll,
+                    &self.qualified(&coll),
                     dimension,
                     false,
                     self.halfvec,
@@ -2132,7 +2179,7 @@ impl PgVectorAdapter {
             .db
             .query_one(Statement::from_string(
                 DatabaseBackend::Postgres,
-                format!(r#"SELECT count(*) AS n FROM "{coll}""#),
+                format!("SELECT count(*) AS n FROM {}", self.qualified(coll)),
             ))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?
@@ -2342,38 +2389,44 @@ impl PgVectorAdapter {
 
     /// `coll`'s index state from the catalog, in one round trip: whether its
     /// registered dimension is indexable here, and the state (see
-    /// [`Self::vector_index_state`]) of its current and, on a pgvector with
+    /// [`Self::index_state`]) of its current and, on a pgvector with
     /// `halfvec`, its legacy full-precision index. `None` when the collection
     /// is not registered or the probe fails.
     ///
     /// Restricted to `current_schema()` for the reason given on
-    /// [`Self::vector_index_state`].
+    /// [`Self::index_state`].
     async fn probe_vector_index(&self, coll: &str) -> Option<IndexProbe> {
-        const STATE: &str = "SELECT i.indisvalid FROM pg_class c \
-                             JOIN pg_index i ON i.indexrelid = c.oid \
-                             WHERE c.relname = $1 \
-                               AND c.relnamespace = current_schema()::regnamespace";
+        let (namespace, schema) = self.namespace_filter(4);
+        let state = format!(
+            "SELECT i.indisvalid FROM pg_class c \
+             JOIN pg_index i ON i.indexrelid = c.oid \
+             WHERE c.relname = $1 \
+               AND c.relnamespace = {namespace}"
+        );
         let current = Self::vector_index_name(coll, self.halfvec);
         // Below `halfvec` the legacy name *is* the current one.
         let legacy = self.halfvec.then(|| Self::vector_index_name(coll, false));
         let sql = format!(
-            "SELECT (SELECT dimension FROM _vector_collections WHERE collection_name = $1) \
+            "SELECT (SELECT dimension FROM {registry} WHERE collection_name = $1) \
                         AS dimension,
                     ({current_state}) AS current,
                     ({legacy_state}) AS legacy",
-            current_state = STATE.replace("$1", "$2"),
-            legacy_state = STATE.replace("$1", "$3"),
+            registry = self.registry_sql(),
+            current_state = state.replace("$1", "$2"),
+            legacy_state = state.replace("$1", "$3"),
         );
+        let mut values: Vec<sea_orm::Value> = vec![
+            coll.into(),
+            current.into(),
+            legacy.unwrap_or_default().into(),
+        ];
+        values.extend(schema);
         let row = self
             .db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 sql,
-                [
-                    coll.into(),
-                    current.into(),
-                    legacy.unwrap_or_default().into(),
-                ],
+                values,
             ))
             .await
             .inspect_err(|e| debug!("could not probe the vector index of {coll}: {e}"))
@@ -2441,9 +2494,9 @@ impl PgVectorAdapter {
             .remove(coll);
     }
 
-    /// Whether `coll` may be touched by its bare name: always on `public`; on a
+    /// Whether `coll` may be touched at all: always on `public`; on a
     /// pinned schema only when it is this schema's own collection (see
-    /// [`Self::schema_pinned`]). A cache hit costs nothing; a miss is the
+    /// [`Self::own_schema`]). A cache hit costs nothing; a miss is the
     /// `has_collection` round trip the retrievers and the indexer already make.
     async fn in_own_schema(
         &self,
@@ -2451,7 +2504,7 @@ impl PgVectorAdapter {
         field_name: &str,
         coll: &str,
     ) -> VectorDBResult<bool> {
-        if !self.schema_pinned || self.is_known(coll) {
+        if self.own_schema.is_none() || self.is_known(coll) {
             return Ok(true);
         }
         self.has_collection(data_type, field_name).await
@@ -2506,6 +2559,55 @@ impl PgVectorAdapter {
         self.db.get_database_backend().build(query)
     }
 
+    /// SQL reference to the relation `name` (a collection table or an index)
+    /// in this adapter's own schema: `"<schema>"."<name>"` on a pinned schema
+    /// (see [`Self::own_schema`]), and the bare `"<name>"` — byte-identical to
+    /// the statements before qualification — on `public`.
+    fn qualified(&self, name: &str) -> String {
+        match &self.own_schema {
+            Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(name)),
+            None => format!("\"{name}\""),
+        }
+    }
+
+    /// [`Self::qualified`] for `sea_query`.
+    fn table_ref(&self, name: &str) -> TableRef {
+        match &self.own_schema {
+            Some(schema) => (Alias::new(schema.as_str()), Alias::new(name)).into_table_ref(),
+            None => Alias::new(name).into_table_ref(),
+        }
+    }
+
+    /// The `_vector_collections` registry, qualified like [`Self::table_ref`].
+    fn registry(&self) -> TableRef {
+        match &self.own_schema {
+            Some(schema) => (Alias::new(schema.as_str()), VColl::Table).into_table_ref(),
+            None => VColl::Table.into_table_ref(),
+        }
+    }
+
+    /// The `_vector_collections` registry in raw SQL, as [`Self::registry`].
+    fn registry_sql(&self) -> String {
+        match &self.own_schema {
+            Some(_) => self.qualified("_vector_collections"),
+            None => "_vector_collections".to_string(),
+        }
+    }
+
+    /// The `pg_class.relnamespace` an index probe filters on, and the bind
+    /// value it needs as parameter `$param` (none when unpinned). Pinned, it
+    /// is the own schema looked up *as data*, so a dropped schema matches no
+    /// row instead of falling back to `public` as `current_schema()` would.
+    fn namespace_filter(&self, param: usize) -> (String, Option<sea_orm::Value>) {
+        match &self.own_schema {
+            Some(schema) => (
+                format!("(SELECT oid FROM pg_namespace WHERE nspname = ${param})"),
+                Some(schema.clone().into()),
+            ),
+            None => ("current_schema()::regnamespace".to_string(), None),
+        }
+    }
+
     /// Build a validated table name from a `(data_type, field_name)` pair.
     ///
     /// Returns an error if the resulting name contains characters outside
@@ -2533,7 +2635,7 @@ impl PgVectorAdapter {
     ///
     /// Truncated to [`PG_MAX_IDENTIFIER_BYTES`] here, because Postgres would
     /// truncate it anyway when creating the index — and then
-    /// [`Self::vector_index_state`], which compares the name as *data* against
+    /// [`Self::index_state`], which compares the name as *data* against
     /// `pg_class.relname`, would be looking for the untruncated string and never
     /// match. The consequences of that mismatch are not cosmetic: the backfill
     /// would re-issue `CREATE INDEX` and re-count it on every run, and an index
@@ -2936,7 +3038,7 @@ impl PgVectorAdapter {
     /// `ORDER BY … LIMIT`, and the exact branch would only scan the table a
     /// second time.
     fn candidate_select_sql(
-        coll: &str,
+        table: &str,
         query: &str,
         order: &str,
         top_k: usize,
@@ -2945,8 +3047,7 @@ impl PgVectorAdapter {
         // `top_k` is a `usize` interpolated as a literal (see `search_similar`
         // for why it is not a bind parameter), so it carries no injection risk.
         let limit = i64::try_from(top_k).unwrap_or(i64::MAX);
-        let scored =
-            format!(r#"SELECT id, 1 - (vector <=> {query}) AS score, metadata FROM "{coll}""#);
+        let scored = format!("SELECT id, 1 - (vector <=> {query}) AS score, metadata FROM {table}");
         if !guard_short {
             return format!(
                 "SELECT id, score, metadata, false AS exact_fallback FROM \
@@ -3021,6 +3122,7 @@ impl PgVectorAdapter {
         db: &DatabaseConnection,
         tuning: &PgVectorTuning,
         coll: &str,
+        table: &str,
         dimension: usize,
         concurrently: bool,
         halfvec: bool,
@@ -3034,7 +3136,7 @@ impl PgVectorAdapter {
         }
 
         let index = Self::vector_index_name(coll, halfvec);
-        let ddl = Self::vector_index_ddl(tuning, coll, dimension, concurrently, halfvec);
+        let ddl = Self::vector_index_ddl(tuning, coll, table, dimension, concurrently, halfvec);
 
         db.execute_unprepared(&ddl)
             .await
@@ -3055,12 +3157,14 @@ impl PgVectorAdapter {
     }
 
     /// `CREATE INDEX` for `coll`'s NodeSet-membership GIN index.
-    fn set_names_index_ddl(coll: &str, concurrently: bool) -> String {
+    /// `table` is `coll`'s table as SQL (see [`Self::qualified`]). The index
+    /// name stays bare: Postgres creates an index in its table's schema.
+    fn set_names_index_ddl(coll: &str, table: &str, concurrently: bool) -> String {
         let index = Self::set_names_index_name(coll);
         let concurrent_kw = if concurrently { " CONCURRENTLY" } else { "" };
         format!(
             r#"CREATE INDEX{concurrent_kw} IF NOT EXISTS "{index}"
-               ON "{coll}" USING gin (cognee_vector_set_names(metadata))"#
+               ON {table} USING gin (cognee_vector_set_names(metadata))"#
         )
     }
 
@@ -3081,6 +3185,7 @@ impl PgVectorAdapter {
     fn vector_index_ddl(
         tuning: &PgVectorTuning,
         coll: &str,
+        table: &str,
         dimension: usize,
         concurrently: bool,
         halfvec: bool,
@@ -3098,7 +3203,7 @@ impl PgVectorAdapter {
         };
         format!(
             r#"CREATE INDEX{concurrent_kw} IF NOT EXISTS "{index}"
-               ON "{coll}" USING hnsw ({column})
+               ON {table} USING hnsw ({column})
                WITH (m = {m}, ef_construction = {ef})"#,
             m = tuning.hnsw_m,
             ef = tuning.hnsw_ef_construction,
@@ -3123,9 +3228,10 @@ impl PgVectorAdapter {
     /// actually created — collection names carry their case, coming from a
     /// `data_type` like `DocumentChunk`.
     ///
-    /// Restricted to `current_schema()`, because `relname` alone matches across
-    /// every schema in the database while every other statement here is
-    /// unqualified and so `search_path`-relative. Without the filter, two cognee
+    /// Restricted to `current_schema()` on an unpinned adapter, because
+    /// `relname` alone matches across every schema in the database while an
+    /// unpinned adapter's other statements are unqualified and so
+    /// `search_path`-relative. Without the filter, two cognee
     /// installs in one database (the shared single-database deployment) would
     /// interfere: schema A's valid index would make this report `Some(true)` for
     /// schema B, leaving B on the sequential scan — and worse, an *invalid*
@@ -3133,19 +3239,42 @@ impl PgVectorAdapter {
     /// `DROP INDEX` would resolve through `search_path` and drop B's valid one.
     /// `current_schema()` is the first entry of `search_path`, which is exactly
     /// what the unqualified DDL resolves to, so probe and DDL agree.
+    ///
+    /// A pinned adapter schema-qualifies its statements instead, so there the
+    /// filter is the pinned schema by name (see [`Self::namespace_filter`]),
+    /// matching the qualified `DROP INDEX`; probe and DDL agree the same way.
+    async fn index_state(&self, index: &str) -> VectorDBResult<Option<bool>> {
+        let (namespace, schema) = self.namespace_filter(2);
+        let mut values: Vec<sea_orm::Value> = vec![index.into()];
+        values.extend(schema);
+        Self::index_state_in(&self.db, &namespace, values).await
+    }
+
+    /// [`Self::index_state`] as an unpinned adapter answers it, for tests.
+    #[cfg(test)]
     async fn vector_index_state(
         db: &DatabaseConnection,
         index: &str,
     ) -> VectorDBResult<Option<bool>> {
+        Self::index_state_in(db, "current_schema()::regnamespace", vec![index.into()]).await
+    }
+
+    async fn index_state_in(
+        db: &DatabaseConnection,
+        namespace: &str,
+        values: Vec<sea_orm::Value>,
+    ) -> VectorDBResult<Option<bool>> {
         let row = db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT i.indisvalid AS valid
-                   FROM pg_class c
-                   JOIN pg_index i ON i.indexrelid = c.oid
-                  WHERE c.relname = $1
-                    AND c.relnamespace = current_schema()::regnamespace",
-                [index.into()],
+                format!(
+                    "SELECT i.indisvalid AS valid
+                       FROM pg_class c
+                       JOIN pg_index i ON i.indexrelid = c.oid
+                      WHERE c.relname = $1
+                        AND c.relnamespace = {namespace}"
+                ),
+                values,
             ))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
@@ -3186,7 +3315,7 @@ impl PgVectorAdapter {
     pub async fn create_missing_vector_indexes(&self) -> VectorDBResult<VectorIndexBackfill> {
         let query = Query::select()
             .columns([VColl::CollectionName, VColl::Dimension])
-            .from(VColl::Table)
+            .from(self.registry())
             .to_owned();
 
         let rows = self
@@ -3239,7 +3368,7 @@ impl PgVectorAdapter {
             // reports work actually done and an already-indexed collection is
             // not handed a redundant CONCURRENTLY build.
             let index = Self::vector_index_name(&coll, self.halfvec);
-            let state = match Self::vector_index_state(&self.db, &index).await {
+            let state = match self.index_state(&index).await {
                 Ok(state) => state,
                 Err(e) => {
                     warn!("could not read index state for collection {coll}, skipping it: {e}");
@@ -3263,7 +3392,10 @@ impl PgVectorAdapter {
                 debug!("dropping invalid index {index} left by a failed build, rebuilding");
                 if let Err(e) = self
                     .db
-                    .execute_unprepared(&format!(r#"DROP INDEX CONCURRENTLY "{index}""#))
+                    .execute_unprepared(&format!(
+                        "DROP INDEX CONCURRENTLY {}",
+                        self.qualified(&index)
+                    ))
                     .await
                 {
                     warn!("could not drop invalid index {index}, skipping {coll}: {e}");
@@ -3276,6 +3408,7 @@ impl PgVectorAdapter {
                 &self.db,
                 &self.tuning,
                 &coll,
+                &self.qualified(&coll),
                 dimension.max(0) as usize,
                 true,
                 self.halfvec,
@@ -3348,7 +3481,7 @@ impl PgVectorAdapter {
         if legacy == halfvec_index {
             return;
         }
-        match Self::vector_index_state(&self.db, &legacy).await {
+        match self.index_state(&legacy).await {
             // Nothing there (the usual case for a store created after the
             // change), so nothing to reclaim.
             Ok(None) => return,
@@ -3362,7 +3495,7 @@ impl PgVectorAdapter {
         // the caller's earlier probe: `create_vector_index` reports "ensured"
         // through `IF NOT EXISTS`, and this is the one operation here that
         // cannot be undone, so it pays for its own round trip.
-        match Self::vector_index_state(&self.db, halfvec_index).await {
+        match self.index_state(halfvec_index).await {
             Ok(Some(true)) => {}
             other => {
                 warn!(
@@ -3374,7 +3507,10 @@ impl PgVectorAdapter {
         }
         match self
             .db
-            .execute_unprepared(&format!(r#"DROP INDEX CONCURRENTLY IF EXISTS "{legacy}""#))
+            .execute_unprepared(&format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {}",
+                self.qualified(&legacy)
+            ))
             .await
         {
             Ok(_) => {
@@ -3393,7 +3529,7 @@ impl PgVectorAdapter {
     /// counted as failed rather than aborting the run).
     async fn backfill_set_names_index(&self, coll: &str, report: &mut VectorIndexBackfill) {
         let index = Self::set_names_index_name(coll);
-        let state = match Self::vector_index_state(&self.db, &index).await {
+        let state = match self.index_state(&index).await {
             Ok(state) => state,
             Err(e) => {
                 warn!("could not read the state of {index}, skipping it: {e}");
@@ -3407,7 +3543,10 @@ impl PgVectorAdapter {
         if state == Some(false)
             && let Err(e) = self
                 .db
-                .execute_unprepared(&format!(r#"DROP INDEX CONCURRENTLY "{index}""#))
+                .execute_unprepared(&format!(
+                    "DROP INDEX CONCURRENTLY {}",
+                    self.qualified(&index)
+                ))
                 .await
         {
             warn!("could not drop invalid index {index}, skipping it: {e}");
@@ -3416,7 +3555,11 @@ impl PgVectorAdapter {
         }
         match self
             .db
-            .execute_unprepared(&Self::set_names_index_ddl(coll, true))
+            .execute_unprepared(&Self::set_names_index_ddl(
+                coll,
+                &self.qualified(coll),
+                true,
+            ))
             .await
         {
             Ok(_) => report.built += 1,
@@ -3489,7 +3632,7 @@ impl PgVectorAdapter {
             && self.bulk.lock().map(|b| b.depth > 0).unwrap_or(false)
         {
             let index = Self::vector_index_name(coll, self.halfvec);
-            if Self::vector_index_state(&self.db, &index).await? == Some(true) {
+            if self.index_state(&index).await? == Some(true) {
                 let incoming = i64::try_from(points.len()).unwrap_or(i64::MAX);
                 // The live row count is read at most a handful of times per
                 // collection per load, not once per batch: most batches are
@@ -3502,7 +3645,10 @@ impl PgVectorAdapter {
                 }
                 if reached == Some(BulkDefer::Yes) {
                     self.db
-                        .execute_unprepared(&format!(r#"DROP INDEX IF EXISTS "{index}""#))
+                        .execute_unprepared(&format!(
+                            "DROP INDEX IF EXISTS {}",
+                            self.qualified(&index)
+                        ))
                         .await
                         .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
                     debug!("bulk load: dropped HNSW index on {coll} until the load ends");
@@ -3516,7 +3662,7 @@ impl PgVectorAdapter {
             && Self::is_indexable_dimension(dimension, self.halfvec)
         {
             let index = Self::vector_index_name(coll, self.halfvec);
-            if Self::vector_index_state(&self.db, &index).await? == Some(true) {
+            if self.index_state(&index).await? == Some(true) {
                 return self
                     .upsert_rebuilding_index(coll, &index, points, merge_membership)
                     .await;
@@ -3527,7 +3673,7 @@ impl PgVectorAdapter {
                 .write_points_concurrently(coll, points, merge_membership)
                 .await;
         }
-        Self::write_points(&self.db, coll, points, merge_membership).await
+        Self::write_points(&self.db, &self.qualified(coll), points, merge_membership).await
     }
 
     /// [`Self::write_points`] for a large batch into an HNSW-indexed
@@ -3557,8 +3703,9 @@ impl PgVectorAdapter {
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
-                    r#"SELECT (SELECT count(*) FROM "{coll}") AS total,
-                              (SELECT count(*) FROM "{coll}" WHERE id = ANY($1::uuid[])) AS present"#
+                    "SELECT (SELECT count(*) FROM {table}) AS total,
+                            (SELECT count(*) FROM {table} WHERE id = ANY($1::uuid[])) AS present",
+                    table = self.qualified(coll),
                 ),
                 [ids.into()],
             ))
@@ -3586,10 +3733,10 @@ impl PgVectorAdapter {
         let rows_after = total.saturating_add(incoming.saturating_sub(present));
         let dimension = points.first().map_or(0, |p| p.vector.len());
         let txn = self.db.begin().await.map_err(storage)?;
-        txn.execute_unprepared(&format!(r#"DROP INDEX "{index}""#))
+        txn.execute_unprepared(&format!("DROP INDEX {}", self.qualified(index)))
             .await
             .map_err(storage)?;
-        Self::write_points(&txn, coll, points, merge_membership).await?;
+        Self::write_points(&txn, &self.qualified(coll), points, merge_membership).await?;
         txn.execute_unprepared(&format!(
             "SET LOCAL maintenance_work_mem = '{}kB'; \
              SET LOCAL max_parallel_maintenance_workers = {}",
@@ -3601,6 +3748,7 @@ impl PgVectorAdapter {
         txn.execute_unprepared(&Self::vector_index_ddl(
             &self.tuning,
             coll,
+            &self.qualified(coll),
             dimension,
             false,
             self.halfvec,
@@ -3631,11 +3779,11 @@ impl PgVectorAdapter {
     /// [`Self::upsert_points`] does that for every caller.
     async fn write_points<C: ConnectionTrait>(
         conn: &C,
-        coll: &str,
+        table: &str,
         points: &[VectorPoint],
         merge_membership: bool,
     ) -> VectorDBResult<()> {
-        for stmt in Self::upsert_statements(coll, points, merge_membership, WRITE_BATCH) {
+        for stmt in Self::upsert_statements(table, points, merge_membership, WRITE_BATCH) {
             conn.execute(stmt)
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
@@ -3664,7 +3812,7 @@ impl PgVectorAdapter {
         use futures_util::StreamExt;
         let per_writer = points.len().div_ceil(HNSW_INSERT_WRITERS);
         let batch = per_writer.clamp(HNSW_INSERT_MIN_BATCH, WRITE_BATCH);
-        let stmts = Self::upsert_statements(coll, points, merge_membership, batch);
+        let stmts = Self::upsert_statements(&self.qualified(coll), points, merge_membership, batch);
         if stmts.len() <= 1 {
             for stmt in stmts {
                 self.db
@@ -3690,7 +3838,7 @@ impl PgVectorAdapter {
     /// be folded to one entry per distinct id — [`Self::upsert_points`] does
     /// that for every caller — so the statements touch disjoint rows.
     fn upsert_statements(
-        coll: &str,
+        table: &str,
         points: &[VectorPoint],
         merge_membership: bool,
         batch: usize,
@@ -3707,7 +3855,7 @@ impl PgVectorAdapter {
         );
         let mut stmts = Vec::with_capacity(points.len().div_ceil(batch.max(1)));
         for chunk in points.chunks(batch.max(1)) {
-            let mut sql = format!(r#"INSERT INTO "{coll}" AS t (id, vector, metadata) VALUES "#);
+            let mut sql = format!("INSERT INTO {table} AS t (id, vector, metadata) VALUES ");
             let mut values: Vec<sea_orm::Value> = Vec::with_capacity(chunk.len() * 3);
             for pt in chunk {
                 let pt = pt.clone();
@@ -3950,13 +4098,14 @@ impl VectorDB for PgVectorAdapter {
         // in a page alone; `STORAGE MAIN` makes the vector the last thing moved
         // out when a row does not. Sent as one simple-query string, so the two
         // statements commit or fail together.
+        let table = self.qualified(&coll);
         let ddl = format!(
-            r#"CREATE TABLE "{coll}" (
+            r#"CREATE TABLE {table} (
                 id UUID PRIMARY KEY,
                 vector vector({dimension}),
                 metadata JSONB NOT NULL DEFAULT '{{}}'
             ) WITH (toast_tuple_target = 8160);
-            ALTER TABLE "{coll}" ALTER COLUMN vector SET STORAGE MAIN"#
+            ALTER TABLE {table} ALTER COLUMN vector SET STORAGE MAIN"#
         );
         self.db
             .execute_unprepared(&ddl)
@@ -3982,6 +4131,7 @@ impl VectorDB for PgVectorAdapter {
             &self.db,
             &self.tuning,
             &coll,
+            &self.qualified(&coll),
             dimension,
             false,
             self.halfvec,
@@ -4003,7 +4153,11 @@ impl VectorDB for PgVectorAdapter {
         // with or without it, only slower, and the backfill adds it later.
         if let Err(e) = self
             .db
-            .execute_unprepared(&Self::set_names_index_ddl(&coll, false))
+            .execute_unprepared(&Self::set_names_index_ddl(
+                &coll,
+                &self.qualified(&coll),
+                false,
+            ))
             .await
         {
             warn!(
@@ -4014,7 +4168,7 @@ impl VectorDB for PgVectorAdapter {
 
         // Register in bookkeeping table.
         let insert = Query::insert()
-            .into_table(VColl::Table)
+            .into_table(self.registry())
             .columns([
                 VColl::CollectionName,
                 VColl::DataType,
@@ -4052,7 +4206,7 @@ impl VectorDB for PgVectorAdapter {
 
         let inner = Query::select()
             .expr(Expr::val(1))
-            .from(VColl::Table)
+            .from(self.registry())
             .and_where(Expr::col(VColl::CollectionName).eq(coll.clone()))
             .to_owned();
 
@@ -4270,7 +4424,7 @@ impl VectorDB for PgVectorAdapter {
         let indexless = self.is_deferred(&coll) || self.is_unindexed(&coll).await;
         let order = Self::candidate_order_expr("$1", dim, top_k, self.halfvec, indexless);
         let candidates = Self::candidate_select_sql(
-            &coll,
+            &self.qualified(&coll),
             "$1::vector",
             &order,
             top_k,
@@ -4374,10 +4528,11 @@ impl VectorDB for PgVectorAdapter {
         let limit = i64::try_from(top_k).unwrap_or(i64::MAX);
         let sql = format!(
             r#"SELECT id, 1 - (vector <=> $1::vector) AS score, metadata
-               FROM "{coll}"
+               FROM {table}
                WHERE cognee_vector_set_names(metadata) {predicate} $2::text[]
                ORDER BY (vector <=> $1::vector) + 0, id
-               LIMIT {limit}"#
+               LIMIT {limit}"#,
+            table = self.qualified(&coll),
         );
         // This is the query `plan_cache_mode = force_custom_plan` exists for —
         // the `$2::text[]` of names a generic plan has to cost blind. On this
@@ -4443,7 +4598,10 @@ impl VectorDB for PgVectorAdapter {
         // `IN (…)` list per round trip.
         let mut results = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(ID_BATCH) {
-            let sql = format!(r#"SELECT id, metadata FROM "{coll}" WHERE id = ANY($1::uuid[])"#);
+            let sql = format!(
+                "SELECT id, metadata FROM {} WHERE id = ANY($1::uuid[])",
+                self.qualified(&coll)
+            );
             let values: Vec<sea_orm::Value> = vec![chunk.to_vec().into()];
             let rows = match self
                 .db
@@ -4509,8 +4667,9 @@ impl VectorDB for PgVectorAdapter {
         // every requested row is scored exactly in fp32.
         let sql = format!(
             r#"SELECT id, 1 - (vector <=> $1::vector) AS score, metadata
-               FROM "{coll}"
-               WHERE id = ANY($2::uuid[])"#
+               FROM {table}
+               WHERE id = ANY($2::uuid[])"#,
+            table = self.qualified(&coll),
         );
         let vec_str = Self::format_vector(query_vector);
         let mut results = Vec::with_capacity(ids.len());
@@ -4590,7 +4749,7 @@ impl VectorDB for PgVectorAdapter {
         // Per query, so one query trapped in a closed corner of the HNSW
         // graph falls back to the exact scan without dragging the others.
         let candidates = Self::candidate_select_sql(
-            &coll,
+            &self.qualified(&coll),
             "q.vec",
             &order,
             top_k,
@@ -4670,11 +4829,16 @@ impl VectorDB for PgVectorAdapter {
         // index or analyse this table at its end.
         self.forget(&coll);
         self.forget_bulk(&coll);
-        // `DROP TABLE IF EXISTS` by bare name would drop `public`'s table when
-        // a pinned schema has none of its own.
-        if self.in_own_schema(data_type, field_name, &coll).await? {
+
+        let result = async {
+            // Unconditional: on a pinned adapter the table is schema-qualified
+            // (see `Self::qualified`), so `IF EXISTS` can only drop this
+            // schema's own table, never `public`'s same-named one. The
+            // existence probe that used to guard the bare-name drop went
+            // through `has_collection`, which re-cached the collection right
+            // before the drop and so left it "known" after it.
             let drop = Table::drop()
-                .table(Alias::new(&coll))
+                .table(self.table_ref(&coll))
                 .if_exists()
                 .to_owned();
 
@@ -4682,19 +4846,28 @@ impl VectorDB for PgVectorAdapter {
                 .execute_unprepared(&drop.to_string(PostgresQueryBuilder))
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+
+            let delete = Query::delete()
+                .from_table(self.registry())
+                .and_where(Expr::col(VColl::CollectionName).eq(&coll))
+                .to_owned();
+
+            self.db
+                .execute(self.build(&delete))
+                .await
+                .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+            Ok(())
         }
+        .await;
 
-        let delete = Query::delete()
-            .from_table(VColl::Table)
-            .and_where(Expr::col(VColl::CollectionName).eq(&coll))
-            .to_owned();
-
-        self.db
-            .execute(self.build(&delete))
-            .await
-            .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
-
-        Ok(())
+        // And evicted again afterwards, on every exit: drop, then evict, as
+        // Python does (topoteretes/cognee@351fc3274
+        // cognee/infrastructure/databases/vector/pgvector/PGVectorAdapter.py:833-845),
+        // so a lookup that raced the statements above cannot leave a cache
+        // entry outliving the table.
+        self.forget(&coll);
+        self.forget_bulk(&coll);
+        result
     }
 
     #[instrument(
@@ -4736,7 +4909,10 @@ impl VectorDB for PgVectorAdapter {
             self.db
                 .execute(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
-                    format!(r#"DELETE FROM "{coll}" WHERE id = ANY($1::uuid[])"#),
+                    format!(
+                        "DELETE FROM {} WHERE id = ANY($1::uuid[])",
+                        self.qualified(&coll)
+                    ),
                     [chunk.to_vec().into()],
                 ))
                 .await
@@ -4762,7 +4938,7 @@ impl VectorDB for PgVectorAdapter {
 
         let query = Query::select()
             .expr_as(Func::count(Expr::col(Asterisk)), Alias::new("count"))
-            .from(Alias::new(&coll))
+            .from(self.table_ref(&coll))
             .to_owned();
 
         let row = self
@@ -4785,7 +4961,7 @@ impl VectorDB for PgVectorAdapter {
     async fn list_collections(&self) -> VectorDBResult<Vec<(String, String)>> {
         let query = Query::select()
             .columns([VColl::DataType, VColl::FieldName])
-            .from(VColl::Table)
+            .from(self.registry())
             .order_by(VColl::CollectionName, Order::Asc)
             .to_owned();
 
