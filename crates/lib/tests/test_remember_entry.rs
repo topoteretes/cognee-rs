@@ -849,3 +849,38 @@ async fn test_entry_with_acl_grants_created_dataset() {
         .expect("bound session passes the write check");
     assert_eq!(second.dataset_id, Some(id));
 }
+
+/// Scenario: with an ACL, a session is bound to a dataset whose grants are
+/// then dropped (the caller lost access), and a later entry names no dataset.
+/// Expected: the binding is checked like an explicit id, so the entry is
+/// refused with `PermissionDenied` and the binding stays as it was.
+#[tokio::test]
+async fn test_entry_on_bound_session_after_losing_write_access() {
+    use cognee_database::AclDb;
+    use cognee_test_utils::MockAclDb;
+
+    let db = binding_db().await;
+    let mock = Arc::new(MockAclDb::new());
+    let acl: Arc<dyn AclDb> = mock.clone();
+    let owner = Uuid::new_v4();
+
+    let id = entry_with_db(
+        &db,
+        Some(Arc::clone(&acl)),
+        "revoked",
+        None,
+        "sess-revoked",
+        owner,
+    )
+    .await
+    .expect("first entry binds")
+    .dataset_id
+    .expect("dataset id");
+    mock.cascade_delete_dataset(id);
+
+    let err = entry_with_db(&db, Some(acl), "main_dataset", None, "sess-revoked", owner)
+        .await
+        .expect_err("bound dataset no longer writable");
+    assert!(matches!(err, ApiError::PermissionDenied(_)), "{err:?}");
+    assert_eq!(bound_dataset(&db, "sess-revoked", owner).await, Some(id));
+}
