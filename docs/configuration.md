@@ -153,7 +153,33 @@ A setting marked `secret` (a registry row or a section key) is masked as
 `config.get()` output when it is set. An unset secret (`null`, or `""` for a
 string-typed one) is shown as itself: its emptiness reveals nothing, and the
 marker would claim it is set (`cognee_config_core::secret_is_set` /
-`mask_secret`).
+`mask_secret`). Every other value in that output is shown with the credentials
+embedded in it masked (`cognee_config_core::redact_json_credentials`, the same
+rule as `Debug` below), so a connection URL such as `relational.url` comes back
+as `postgres://u:***REDACTED***@h/db`. The output is for display only: writing
+a masked value back with `set` stores the marker, which for a URL breaks the
+connection. `ConfigManager::snapshot(None)` returns every value verbatim.
+
+Where a masked credential ends: never at `;`, `,`, `)` or `}` (RFC 3986
+userinfo and libpq values may hold them unencoded), but always at whitespace
+or, in `Debug` output, an unescaped `"` (in `config.get()` / snapshot values a
+`"` is a literal byte of the value, so `postgres://u:p"w@h` is masked whole),
+and also
+
+* for a URL password, at the end of the authority (`/`, `?` or `#`), at the
+  next `'` when an apostrophe opened the URL, and at the scheme of the next
+  URL when several are joined without whitespace, so every password in
+  `postgres://u:a@h,redis://x:y@z` is masked. When the scan stops at
+  whitespace with no `@` before it but an `@` follows before any of those
+  stops, the authority runs on to it, so a password holding a space
+  (`postgres://u:pa ss@h`) is masked too, as Python's `redact_url` does;
+* for a `key=value` that follows `?` or `&` (a query string), at the next
+  `&`. Anywhere else (a libpq keyword DSN) `&` is part of the value, so
+  `password=pa&ss host=x` is masked whole.
+
+A `;`-separated string without whitespace (`?password=x;sslmode=require`,
+`Password=x;Database=d`) is therefore masked through to its end; over-masking
+a display value is the safe direction.
 
 `Debug` output follows the same rule, so `{:?}` of a configuration does not
 print credentials:

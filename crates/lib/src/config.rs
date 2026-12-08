@@ -17,8 +17,8 @@ pub use cognee_config_core::{EnvSource, MapEnv};
 mod keys;
 pub use cognee_config_core::{
     CallSection, ConfigSchema, ConfigSection, ConfigValues, CredentialSafe, KeyDef, KeyError,
-    REDACTED, Redacted, SectionSchema, mask_secret, redact_credentials, secret_is_set,
-    section_from_object,
+    REDACTED, Redacted, SectionSchema, mask_secret, redact_credentials, redact_json_credentials,
+    secret_is_set, section_from_object,
 };
 pub use keys::{KeySpec, builtin_schema, key_spec, keys, schema_with};
 
@@ -1556,13 +1556,23 @@ impl ConfigManager {
     /// with its current or default value. Unknown section entries are kept.
     /// With `mask = Some(marker)`, every non-null section secret (an empty one
     /// too, so its presence leaks nothing) is replaced by `marker` (callers mask `Settings` secrets themselves, e.g. with
-    /// `cognee_bindings_common::redact_config_json`).
+    /// `cognee_bindings_common::redact_config_json`), and every other value,
+    /// `Settings` fields included, is shown with the credentials embedded in it
+    /// masked ([`redact_json_credentials`]): a connection URL's password, a
+    /// password-like `key=value`. `mask = None` returns every value verbatim.
+    ///
+    /// A masked snapshot is for display only: writing one of its values back
+    /// with [`ConfigManager::set`] stores the marker, which for a URL breaks
+    /// the connection.
     pub fn snapshot(&self, mask: Option<&str>) -> serde_json::Value {
         // Lock order: `schema` before `inner` (see `ConfigManager`).
         let schema = self.schema.read().expect("lock poison is unrecoverable"); // lock poison is unrecoverable
         let s = self.read();
         let mut value = serde_json::to_value(&*s)
             .expect("Settings serializes to JSON: all fields are plain data");
+        if mask.is_some() {
+            value = redact_json_credentials(value);
+        }
         if let serde_json::Value::Object(map) = &mut value {
             for (key, v) in schema.snapshot(&s.sections, mask) {
                 map.insert(key, v);
@@ -5229,6 +5239,29 @@ mod tests {
             .decode_utf8()
             .expect("test inputs are UTF-8")
             .into_owned()
+    }
+
+    /// The masked snapshot hides the password of a connection URL (a
+    /// non-secret key); the unmasked one returns it verbatim.
+    #[test]
+    fn masked_snapshot_hides_connection_url_passwords() {
+        let cm = ConfigManager::new(Settings::default());
+        cm.set(
+            "relational.url",
+            serde_json::json!("postgres://u:hunter2@h/db"),
+        )
+        .expect("relational.url takes a string");
+        let masked = cm.snapshot(Some(REDACTED));
+        assert_eq!(
+            masked["relational.url"],
+            serde_json::json!("postgres://u:***REDACTED***@h/db")
+        );
+        assert!(!masked.to_string().contains("hunter2"));
+        let raw = cm.snapshot(None);
+        assert_eq!(
+            raw["relational.url"],
+            serde_json::json!("postgres://u:hunter2@h/db")
+        );
     }
 
     #[test]

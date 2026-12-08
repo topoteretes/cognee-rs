@@ -354,7 +354,13 @@ class CogneeConfig:
         """Return the current configuration as a ``dict``.
 
         Secret fields (``llm_api_key``, ``embedding_api_key``, etc.) are
-        replaced with ``"***REDACTED***"`` before being returned.
+        replaced with ``"***REDACTED***"`` before being returned, and so is
+        the password embedded in any other value (a connection URL such as
+        ``postgres://u:pw@h/db`` comes back as
+        ``postgres://u:***REDACTED***@h/db``).
+
+        The result is for display only: passing a masked value back to
+        :meth:`set` stores the marker, which for a URL breaks the connection.
         """
         ...
 

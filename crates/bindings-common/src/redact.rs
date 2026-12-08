@@ -35,7 +35,10 @@ use cognee::config::REDACTED;
 /// every setting of every known component section (canonical key, current or
 /// default value), with all secrets blanked: section secrets by their
 /// `secret` flag, `Settings` secrets by their registry row's `secret` flag
-/// ([`ConfigManager::secret_keys`]) and by [`SECRET_FIELDS`].
+/// ([`ConfigManager::secret_keys`]) and by [`SECRET_FIELDS`]. Every other
+/// value is shown with the credentials embedded in it masked (a connection
+/// URL's password; see `ConfigManager::snapshot`). Display only: a masked
+/// value written back with `ConfigManager::set` stores the marker.
 ///
 /// [`ConfigManager::secret_keys`]: cognee::config::ConfigManager::secret_keys
 pub fn config_snapshot(config: &cognee::config::ConfigManager) -> serde_json::Value {
@@ -227,6 +230,56 @@ mod tests {
         let mut legacy = json!({ "llm_api_key": "", "db_password": null });
         redact_config_json(&mut legacy);
         assert_eq!(legacy, json!({ "llm_api_key": "", "db_password": null }));
+    }
+
+    /// What every binding's `config.get()` returns hides the passwords of
+    /// connection URLs, which are non-secret keys; a URL without credentials
+    /// (the SQLite default) comes back unchanged.
+    #[test]
+    fn connection_url_passwords_are_redacted() {
+        let cm = cognee::config::ConfigManager::new(cognee::config::Settings::default());
+        let sqlite_default = config_snapshot(&cm)["relational.url"].clone();
+        assert_eq!(sqlite_default, json!("sqlite:./cognee.db?mode=rwc"));
+        for (key, url, shown) in [
+            (
+                "vector.url",
+                "postgres://u:pw2@h/v",
+                "postgres://u:***REDACTED***@h/v",
+            ),
+            (
+                "graph.url",
+                "bolt://neo4j:pw3@h:7687",
+                "bolt://neo4j:***REDACTED***@h:7687",
+            ),
+            (
+                "relational.migration_url",
+                "postgres://u:pw4@h/old",
+                "postgres://u:***REDACTED***@h/old",
+            ),
+            (
+                "llm.endpoint",
+                "https://u:pw5@h/v1",
+                "https://u:***REDACTED***@h/v1",
+            ),
+            (
+                "llm.anthropic.base_url",
+                "https://u:pw6@h/v1",
+                "https://u:***REDACTED***@h/v1",
+            ),
+            (
+                "relational.url",
+                "postgres://u:hunter2@h/db",
+                "postgres://u:***REDACTED***@h/db",
+            ),
+        ] {
+            cm.set(key, json!(url)).expect("URL settings take a string");
+            let value = config_snapshot(&cm);
+            assert_eq!(value[key], json!(shown), "{key}");
+        }
+        let all = config_snapshot(&cm).to_string();
+        for password in ["hunter2", "pw2", "pw3", "pw4", "pw5", "pw6"] {
+            assert!(!all.contains(password), "{password} leaked: {all}");
+        }
     }
 
     cognee_config_core::config_section! {

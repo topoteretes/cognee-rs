@@ -186,7 +186,9 @@ export interface CogneeConfigObject {
   setEmbeddingConfig(values: object): void;
   setVectorDbConfig(values: object): void;
   setGraphDbConfig(values: object): void;
-  // Read-back
+  // Read-back: secrets and the passwords embedded in other values (connection
+  // URLs) come back as "***REDACTED***". Display only: passing a masked value
+  // back to `set` stores the marker, which for a URL breaks the connection.
   get(): Record<string, unknown>;
 }
 
