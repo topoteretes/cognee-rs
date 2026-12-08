@@ -65,6 +65,58 @@ impl<T: TokenCounter + ?Sized> TokenCounter for &T {
     }
 }
 
+/// Cap on the [`TokenCountMode::Span`] overflow re-counts for one emitted
+/// piece (a sentence in `chunk_by_sentence`, a chunk in `chunk_by_paragraph`),
+/// as a multiple of the span being re-counted.
+///
+/// Both chunkers confirm a suspected overflow by re-counting the whole
+/// accumulated span. That is cheap when the counter is roughly additive — the
+/// first re-count refutes or confirms, and a re-baseline raises the exact floor
+/// — but a [`TokenCounter`] whose count of a span stays well below the sum of
+/// its parts makes the false alarm recur on every subsequent piece over an
+/// ever-growing span, which is quadratic in the input length. Examples:
+/// `WordCounter` on whitespace-poor text (`"a.a.a."`, CJK), where every
+/// sentence counts 1 but so does the whole span; or a saturating counter (an
+/// HF tokenizer configured with truncation, any third-party impl) whose count
+/// never exceeds the limit, so a re-count never confirms. Capping the bytes
+/// re-counted for one piece at `RECOUNT_BUDGET_FACTOR` times its span keeps the
+/// work per piece linear in that piece's size; once spent, the suspicion is
+/// taken as real and the piece is cut on the summed-size rule Python uses.
+///
+/// Rust-only hardening: Python has no span re-count at all; it only sums
+/// per-word / per-sentence sizes (topoteretes/cognee@351fc3274
+/// cognee/tasks/chunks/chunk_by_sentence.py:81,
+/// cognee/tasks/chunks/chunk_by_paragraph.py:41). Ordinary prose confirms or
+/// refutes an overflow in a handful of re-counts and never reaches the budget,
+/// so its chunks are unchanged.
+pub(crate) const RECOUNT_BUDGET_FACTOR: usize = 8;
+
+/// Tracks the bytes handed to the counter by [`TokenCountMode::Span`] overflow
+/// re-counts for the piece being accumulated. See [`RECOUNT_BUDGET_FACTOR`].
+#[derive(Debug, Default)]
+pub(crate) struct RecountBudget {
+    scanned: usize,
+}
+
+impl RecountBudget {
+    /// Whether a re-count of a `span_len`-byte span still fits the budget; if
+    /// so, the bytes are charged to it.
+    pub(crate) fn try_spend(&mut self, span_len: usize) -> bool {
+        let next = self.scanned.saturating_add(span_len);
+        if next <= RECOUNT_BUDGET_FACTOR.saturating_mul(span_len) {
+            self.scanned = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts a fresh budget, for the next piece.
+    pub(crate) fn reset(&mut self) {
+        self.scanned = 0;
+    }
+}
+
 /// Simple token counter that splits on whitespace and counts words.
 #[derive(Debug, Clone, Default)]
 pub struct WordCounter;

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::chunk_by_word::{WordType, chunk_by_word};
 use crate::cut_type::CutType;
-use crate::token_counter::{TokenCountMode, TokenCounter};
+use crate::token_counter::{RecountBudget, TokenCountMode, TokenCounter};
 
 /// A sentence-level chunk with metadata. Borrows text from the input.
 #[derive(Debug, Clone)]
@@ -84,6 +84,9 @@ pub fn chunk_by_sentence<'a, C: TokenCounter>(
     // Track the byte range of the current sentence in `data`.
     let mut sentence_start: Option<usize> = None;
     let mut sentence_end: usize = 0;
+    // Overflow re-count budget for the current sentence; reset whenever a
+    // sentence is emitted. See [`crate::token_counter::RECOUNT_BUDGET_FACTOR`].
+    let mut recount_budget = RecountBudget::default();
 
     // Size of the slice about to be emitted, in whichever unit `mode` reports.
     let emitted_size = |start: usize, end: usize, accumulated: usize| match mode {
@@ -120,11 +123,22 @@ pub fn chunk_by_sentence<'a, C: TokenCounter>(
         // against the real span before cutting, and re-baseline the accumulator
         // on a false alarm so the bound does not trip again on every
         // subsequent word.
+        //
+        // The re-counts for one sentence are capped at `RECOUNT_BUDGET_FACTOR`
+        // times its span (Rust-only hardening, see the constant): a counter
+        // whose span count stays below the summed word counts — e.g. one that
+        // saturates at or below `max` — would otherwise re-count the growing
+        // span on every word. Once the budget is spent the suspicion is taken
+        // as real and the sentence is cut on the summed-size rule Python
+        // applies (topoteretes/cognee@351fc3274
+        // cognee/tasks/chunks/chunk_by_sentence.py:81), summed from the last
+        // exact re-baseline.
         let mut overflows = maximum_size.is_some_and(|max| next_size > max);
         if overflows
             && mode == TokenCountMode::Span
             && let Some(start) = sentence_start
             && let Some(max) = maximum_size
+            && recount_budget.try_spend(word_end_byte - start)
         {
             let exact_with_word = counter.count_tokens(&data[start..word_end_byte]);
             if exact_with_word <= max {
@@ -144,6 +158,7 @@ pub fn chunk_by_sentence<'a, C: TokenCounter>(
             sentence_start = Some(word_start_byte);
             sentence_end = word_end_byte;
             sentence_size = word_size;
+            recount_budget.reset();
             continue;
         }
 
@@ -168,6 +183,7 @@ pub fn chunk_by_sentence<'a, C: TokenCounter>(
             });
             sentence_start = None;
             sentence_size = 0;
+            recount_budget.reset();
         } else {
             if sentence_start.is_none() {
                 sentence_start = Some(word_start_byte);
@@ -341,5 +357,55 @@ mod tests {
             !chunks.is_empty(),
             "Chinese text should produce at least one chunk"
         );
+    }
+
+    /// Counter that saturates at `cap` (as an HF tokenizer with truncation
+    /// does), tallying every byte it is handed.
+    struct SaturatingTally {
+        cap: usize,
+        bytes: std::cell::Cell<usize>,
+    }
+
+    impl TokenCounter for SaturatingTally {
+        fn count_tokens(&self, text: &str) -> usize {
+            self.bytes.set(self.bytes.get() + text.len());
+            text.split_whitespace().count().min(self.cap)
+        }
+    }
+
+    // A counter saturating at the limit never confirms a suspected overflow,
+    // so without the re-count budget every word past the limit re-counted the
+    // whole growing sentence span — quadratic (~10000x the input length here).
+    // The budget bounds it and cuts once spent.
+    #[test]
+    fn span_recount_is_linear_with_a_saturating_counter() {
+        let input = "a ".repeat(20_000);
+        let counter = SaturatingTally {
+            cap: 1_000,
+            bytes: std::cell::Cell::new(0),
+        };
+        let chunks = chunk_by_sentence(&input, Some(1_000), &counter, TokenCountMode::Span);
+        let rejoined: String = chunks.iter().map(|c| c.text).collect();
+        assert_eq!(rejoined, input, "sentences must reproduce the input");
+        assert!(chunks.len() > 1, "the budget must cut the run-on sentence");
+        for chunk in &chunks {
+            assert!(chunk.size <= 1_000);
+        }
+        let bytes = counter.bytes.get();
+        assert!(
+            bytes <= 32 * input.len(),
+            "counted {bytes} bytes for a {}-byte input (> 32x)",
+            input.len()
+        );
+    }
+
+    // An additive counter is unaffected: the first re-count confirms, and the
+    // sentence is cut exactly at the limit.
+    #[test]
+    fn span_recount_budget_leaves_additive_cuts_unchanged() {
+        let input = "a ".repeat(2_500);
+        let chunks = chunk_by_sentence(&input, Some(1_000), &WordCounter, TokenCountMode::Span);
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.size).collect();
+        assert_eq!(sizes, vec![1_000, 1_000, 500]);
     }
 }

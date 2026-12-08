@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::chunk_by_sentence::chunk_by_sentence;
 use crate::cut_type::CutType;
-use crate::token_counter::{TokenCountMode, TokenCounter};
+use crate::token_counter::{RecountBudget, TokenCountMode, TokenCounter};
 
 /// A paragraph-level chunk with metadata. Borrows text from the input.
 #[derive(Debug, Clone)]
@@ -69,6 +69,9 @@ pub fn chunk_by_paragraph<'a, C: TokenCounter>(
     // Track the byte range of the current chunk in `data`.
     let mut chunk_start: Option<usize> = None;
     let mut chunk_end: usize = 0;
+    // Overflow re-count budget for the current chunk; reset whenever a chunk
+    // is emitted. See [`crate::token_counter::RECOUNT_BUDGET_FACTOR`].
+    let mut recount_budget = RecountBudget::default();
 
     for sentence in &sentences {
         let sent_start = sentence.text.as_ptr() as usize - data.as_ptr() as usize;
@@ -82,10 +85,20 @@ pub fn chunk_by_paragraph<'a, C: TokenCounter>(
         // (~1 token per sentence, ~9% of the budget on short prose sentences),
         // so under `Span` confirm a suspected overflow against the real span
         // before cutting, and re-baseline the accumulator on a false alarm.
+        //
+        // The re-counts for one chunk are capped at `RECOUNT_BUDGET_FACTOR`
+        // times its span (Rust-only hardening, see the constant). Once the
+        // budget is spent the suspicion is taken as real and the chunk is cut
+        // on the summed-size rule alone — the rule Python applies
+        // (topoteretes/cognee@351fc3274 cognee/tasks/chunks/chunk_by_paragraph.py:41),
+        // though summed from the last exact re-baseline rather than from the
+        // chunk start, so the cut is not byte-identical to `PerWord`. The chunk
+        // still never exceeds `max_chunk_size`.
         let mut overflows = current_chunk_size > 0 && next_size > max_chunk_size;
         if overflows
             && mode == TokenCountMode::Span
             && let Some(start) = chunk_start
+            && recount_budget.try_spend(sent_end - start)
         {
             let exact_with_sentence = counter.count_tokens(&data[start..sent_end]);
             if exact_with_sentence <= max_chunk_size {
@@ -108,6 +121,7 @@ pub fn chunk_by_paragraph<'a, C: TokenCounter>(
             // `current_chunk_size` is not reset here: the accumulator update
             // below is unconditional and keys off `overflows`.
             chunk_start = None;
+            recount_budget.reset();
             chunk_index += 1;
         }
 
@@ -140,6 +154,7 @@ pub fn chunk_by_paragraph<'a, C: TokenCounter>(
             });
             current_chunk_size = 0;
             chunk_start = None;
+            recount_budget.reset();
             chunk_index += 1;
         }
 
@@ -297,6 +312,147 @@ mod tests {
             last.cut_type,
             CutType::SentenceCut,
             "last chunk should be SentenceCut when text doesn't end with punctuation"
+        );
+    }
+
+    /// `WordCounter` wrapper that tallies every byte handed to the counter, so
+    /// the recount work is asserted as a work count rather than wall-clock.
+    struct ByteTally {
+        bytes: std::cell::Cell<usize>,
+    }
+
+    impl TokenCounter for ByteTally {
+        fn count_tokens(&self, text: &str) -> usize {
+            self.bytes.set(self.bytes.get() + text.len());
+            WordCounter.count_tokens(text)
+        }
+    }
+
+    /// Runs `chunk_by_paragraph` under `Span` and checks the result is a
+    /// lossless partition with every chunk within the limit. Returns the bytes
+    /// counted and the number of chunks.
+    fn tally_span_chunking(input: &str, max: usize, batch: bool) -> (usize, usize) {
+        let counter = ByteTally {
+            bytes: std::cell::Cell::new(0),
+        };
+        let chunks = chunk_by_paragraph(input, max, batch, &counter, TokenCountMode::Span);
+        let rejoined: String = chunks.iter().map(|c| c.text).collect();
+        assert_eq!(rejoined, input, "chunks must reproduce the input");
+        for chunk in &chunks {
+            assert!(
+                chunk.chunk_size <= max,
+                "chunk over limit: {}",
+                chunk.chunk_size
+            );
+        }
+        (counter.bytes.get(), chunks.len())
+    }
+
+    // SDK-1997: on whitespace-poor text `WordCounter` counts every sentence as
+    // 1 but also the whole span as 1, so batch mode's Span re-count used to
+    // fire every `max` sentences over an ever-growing span — quadratic work
+    // (~100x the input length here). The per-chunk recount budget bounds it.
+    #[test]
+    fn span_recount_is_linear_on_whitespace_poor_ascii() {
+        let input = "a.".repeat(200_000);
+        let (bytes, _) = tally_span_chunking(&input, 1_000, true);
+        assert!(
+            bytes <= 32 * input.len(),
+            "counted {bytes} bytes for a {}-byte input (> 32x)",
+            input.len()
+        );
+    }
+
+    #[test]
+    fn span_recount_is_linear_on_cjk() {
+        let input = "中文。".repeat(100_000);
+        let (bytes, _) = tally_span_chunking(&input, 1_000, true);
+        assert!(
+            bytes <= 32 * input.len(),
+            "counted {bytes} bytes for a {}-byte input (> 32x)",
+            input.len()
+        );
+    }
+
+    // Non-batch mode only emits at `ParagraphEnd` / `SentenceCut`; plain
+    // `SentenceEnd` sentences keep accumulating, so it hit the same quadratic
+    // re-count on this input before the fix (~100x the input length).
+    #[test]
+    fn span_recount_non_batch_stays_linear() {
+        let input = "a.".repeat(200_000);
+        let (bytes, _) = tally_span_chunking(&input, 1_000, false);
+        assert!(bytes <= 32 * input.len());
+    }
+
+    /// Sub-additive counter shaped like a BPE tokenizer on prose: one token per
+    /// word plus one per counted piece, so summed per-sentence sizes over-state
+    /// the span by ~1 token per sentence and the Span re-count genuinely
+    /// refutes false alarms.
+    struct WordsPlusOne;
+
+    impl TokenCounter for WordsPlusOne {
+        fn count_tokens(&self, text: &str) -> usize {
+            match text.split_whitespace().count() {
+                0 => 0,
+                words => words + 1,
+            }
+        }
+    }
+
+    // Ordinary prose under false alarms is unaffected by the budget. Each
+    // 9-word sentence counts 10 but `k` of them count `9k + 1`, so the summed
+    // rule alone would cut after 100 sentences (reporting 901), while the
+    // re-counts refute the alarms at sentences 101 and 111 and confirm at 112:
+    // every full chunk holds 111 sentences and reports exactly 1000. A budget
+    // tight enough to cut those refutations short (e.g. a factor of 1) cuts at
+    // 110 sentences and fails this.
+    #[test]
+    fn span_recount_budget_keeps_false_alarm_refutations() {
+        let sentence = "The quick brown fox jumps over the lazy dog. ";
+        let input = sentence.repeat(1_000);
+        let chunks = chunk_by_paragraph(&input, 1_000, true, &WordsPlusOne, TokenCountMode::Span);
+        let rejoined: String = chunks.iter().map(|c| c.text).collect();
+        assert_eq!(rejoined, input);
+        let full = &chunks[..chunks.len() - 1];
+        assert!(!full.is_empty());
+        for chunk in full {
+            assert_eq!(chunk.text.len(), 111 * sentence.len());
+            assert_eq!(chunk.chunk_size, 1_000);
+        }
+    }
+
+    /// Counter that saturates at `cap` (as an HF tokenizer with truncation
+    /// does), tallying every byte it is handed.
+    struct SaturatingTally {
+        cap: usize,
+        bytes: std::cell::Cell<usize>,
+    }
+
+    impl TokenCounter for SaturatingTally {
+        fn count_tokens(&self, text: &str) -> usize {
+            self.bytes.set(self.bytes.get() + text.len());
+            text.split_whitespace().count().min(self.cap)
+        }
+    }
+
+    // A counter saturating at the limit never confirms an overflow, so before
+    // the sentence-level budget `chunk_by_sentence` (which runs first, inside
+    // `chunk_by_paragraph`) re-counted the growing span on every word.
+    #[test]
+    fn span_recount_is_linear_with_a_saturating_counter() {
+        let input = "a ".repeat(20_000);
+        let counter = SaturatingTally {
+            cap: 1_000,
+            bytes: std::cell::Cell::new(0),
+        };
+        let chunks = chunk_by_paragraph(&input, 1_000, true, &counter, TokenCountMode::Span);
+        let rejoined: String = chunks.iter().map(|c| c.text).collect();
+        assert_eq!(rejoined, input);
+        let bytes = counter.bytes.get();
+        assert!(
+            bytes <= 32 * input.len(),
+            "counted {bytes} bytes for a {}-byte input (> 32x)",
+            input.len()
         );
     }
 }
