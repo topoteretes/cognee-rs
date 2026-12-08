@@ -24,6 +24,11 @@ thiserror.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 
+# `O_NOFOLLOW` / `geteuid` for the log-dir probe (SDK-2006); std has neither.
+# Already in the lockfile through other crates.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 serial_test.workspace = true

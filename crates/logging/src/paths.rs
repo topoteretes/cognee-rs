@@ -30,7 +30,9 @@ use std::time::SystemTime;
 /// 4. `None` — file logging is silently skipped.
 ///
 /// Each candidate is `mkdir -p`'d and tested with a write probe
-/// (create-and-delete `.cognee_write_probe`). The probe is more
+/// (create-and-delete a uniquely named `.cognee_write_probe.*`). The
+/// shared `/tmp/cognee_logs` fallback must also be owned by the current
+/// user and not world-writable (see [`try_shared_candidate`]). The probe is more
 /// reliable than `unix::PermissionsExt` on Android's
 /// `/data/local/tmp`, which has unusual perm bits.
 ///
@@ -57,21 +59,72 @@ pub fn resolve_logs_dir(cfg: &crate::LoggingConfig) -> Option<PathBuf> {
 
     // 3. /tmp/cognee_logs.
     let tmp_candidate = PathBuf::from("/tmp").join("cognee_logs");
-    if let Some(p) = try_candidate(&tmp_candidate) {
+    if let Some(p) = try_shared_candidate(&tmp_candidate) {
         return Some(p);
     }
 
     None
 }
 
-/// Try a single candidate directory: `mkdir -p` then a write probe.
-/// Returns `Some(dir)` on success, `None` on any failure.
-fn try_candidate(dir: &Path) -> Option<PathBuf> {
+/// [`try_candidate`] for the shared `/tmp/cognee_logs` fallback, which any
+/// local user can create first. On unix the directory must be a real
+/// directory (not a symlink) owned by the effective uid and not
+/// world-writable (group-write is fine: umask 0002 gives 0775); otherwise
+/// it is skipped and, with no other candidate, file logging is skipped
+/// through `init_logging`'s all-candidates-failed warning.
+///
+/// Rust-only hardening (SDK-2006): Python accepts any `/tmp/cognee_logs` it
+/// can write to (topoteretes/cognee@351fc3274
+/// cognee/shared/logging_utils.py:103-132), so results differ only when the
+/// directory belongs to another user or is world-writable. User-chosen
+/// candidates (`COGNEE_LOGS_DIR`, `~/.cognee/logs`) are not mode-checked.
+fn try_shared_candidate(dir: &Path) -> Option<PathBuf> {
     if fs::create_dir_all(dir).is_err() {
         return None;
     }
-    let probe = dir.join(".cognee_write_probe");
-    match fs::File::create(&probe) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(dir).ok()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_dir() || meta.uid() != euid || meta.mode() & 0o002 != 0 {
+            return None;
+        }
+    }
+    try_candidate(dir)
+}
+
+/// Try a single candidate directory: `mkdir -p` then a write probe.
+/// Returns `Some(dir)` on success, `None` on any failure.
+///
+/// The probe gets a unique name and is opened with `create_new`
+/// (`O_EXCL`) plus `O_NOFOLLOW`, so a symlink planted under a fixed name
+/// is never followed or truncated (SDK-2006; Python probes with
+/// `os.access` and writes nothing).
+fn try_candidate(dir: &Path) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let probe = dir.join(format!(
+        ".cognee_write_probe.{}.{nanos}.{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(&probe) {
         Ok(_) => {
             // Best-effort cleanup; ignore errors.
             let _ = fs::remove_file(&probe);
@@ -422,5 +475,74 @@ mod tests {
             .flatten()
             .count();
         assert_eq!(count, 3, "no files removed below threshold");
+    }
+    /// A symlink planted under the old fixed probe name used to be followed
+    /// by `File::create`, truncating its target.
+    #[cfg(unix)]
+    #[test]
+    fn write_probe_never_follows_a_planted_symlink() {
+        let tmp = tempdir().expect("tempdir creates");
+        let logs = tmp.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let planted = logs.join(".cognee_write_probe");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+        let resolved = resolve_logs_dir(&cfg_with_override(Some(logs.clone())));
+
+        assert_eq!(resolved, Some(logs.clone()));
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "keep",
+            "victim truncated"
+        );
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let leftovers = fs::read_dir(&logs).unwrap().flatten().count();
+        assert_eq!(leftovers, 1, "only the planted link remains");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_candidate_requires_own_non_world_writable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().expect("tempdir creates");
+
+        let missing = tmp.path().join("created");
+        assert_eq!(try_shared_candidate(&missing), Some(missing.clone()));
+
+        let group = tmp.path().join("group");
+        fs::create_dir(&group).unwrap();
+        fs::set_permissions(&group, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            try_shared_candidate(&group),
+            Some(group.clone()),
+            "0775 is fine"
+        );
+
+        let world = tmp.path().join("world");
+        fs::create_dir(&world).unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            try_shared_candidate(&world),
+            None,
+            "world-writable is refused"
+        );
+
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            try_shared_candidate(&link),
+            None,
+            "a symlinked dir is refused"
+        );
     }
 }
