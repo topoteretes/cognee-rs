@@ -291,13 +291,17 @@ from the result" behavior to rely on.
 
 ## Session stores
 
-- **`FsSessionStore` on-disk container differs from Python.** The Rust `FsSessionStore`
+- **`FsSessionStore` has no Python counterpart.** The Rust `FsSessionStore`
   (`crates/session/src/fs_store.rs`) stores sessions as plain JSON files at
-  `{base_dir}/{user_id}/{session_id}.json` — one JSON array of `QaEntry` objects per file. The
-  Python `FsSessionStore` uses a `diskcache` SQLite database at `.cognee_fs_cache/sessions_db/`
-  with its own key-hashing layout. The *entry shape* is compatible (matching field names and JSON
-  types); the *container format* is not. A Rust FS session store and a Python FS session store
-  cannot read each other's files. For cross-process or cross-SDK session sharing, use the
+  `{base_dir}/{user_id}/{session_id}.json` — one JSON array of `QaEntry` objects per file
+  (an id that could leave `base_dir` or alias another kind of file, such as `..`, one with a `/`
+  or NUL, or one ending in `.traces`, is stored under a `%`-escaped name; every other id is used
+  verbatim, and on Windows ids with reserved characters or device names are escaped as well).
+  Python has no filesystem cache adapter: its cache backends are Redis, tapes and
+  sqlite/turso/postgres (topoteretes/cognee@351fc3274
+  `cognee/infrastructure/databases/cache/get_cache_engine.py:116-172`). The *entry shape* matches
+  Python's `SessionQAEntry` (field names and JSON types), but the file layout is a Rust-only
+  contract that no Python process reads. For cross-process or cross-SDK session sharing, use the
   `SeaOrm` or `Redis` session store backends instead.
 
 ## Visualization

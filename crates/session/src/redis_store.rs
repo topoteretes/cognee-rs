@@ -132,9 +132,31 @@ fn connection_info(host: &str, port: u16, username: &str, password: &str) -> red
     }
 }
 
-fn session_key(user_id: Option<&str>, session_id: &str) -> String {
+/// The user segment of a key: `user_id`, `None` meaning `default`.
+///
+/// A `:` in it is refused, since the keys are `{prefix}:{user}:{session}` and
+/// user `a:b` with session `c` would share a key with user `a` and session
+/// `b:c`. The session id may hold `:`, as the last segment. The Q&A and
+/// session-context key bytes are Python's (topoteretes/cognee@351fc3274
+/// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:98-111`);
+/// the trace keys are the exception: they are still `cognee:trace:…` here,
+/// where Python writes `agent_traces:…` (same file, lines 103-106). The
+/// check is Rust-only hardening. Python builds its keys with no check, so
+/// this only refuses a non-UUID user id containing `:`, which no binding or
+/// CLI path produces (they pass the owner's UUID).
+fn key_user(user_id: Option<&str>) -> Result<&str, SessionError> {
     let uid = user_id.unwrap_or("default");
-    format!("agent_sessions:{uid}:{session_id}")
+    if uid.contains(':') {
+        return Err(SessionError::InvalidParameter(format!(
+            "user_id must not contain ':' (it separates Redis key segments): {uid:?}"
+        )));
+    }
+    Ok(uid)
+}
+
+fn session_key(user_id: Option<&str>, session_id: &str) -> Result<String, SessionError> {
+    let uid = key_user(user_id)?;
+    Ok(format!("agent_sessions:{uid}:{session_id}"))
 }
 
 fn build_entry(qa_id: &str, question: &str, answer: &str, context: Option<&str>) -> RedisQAEntry {
@@ -187,19 +209,23 @@ fn redis_entry_to_domain(e: &RedisQAEntry, session_id: &str) -> SessionQAEntry {
 /// The graph-knowledge snapshot key of the removed graph-to-session sync.
 /// Only `delete_session` and `prune` still touch it, to clean up keys written
 /// before the removal (Python keeps the same one-release cleanup).
-fn legacy_graph_context_key(user_id: Option<&str>, session_id: &str) -> String {
-    let uid = user_id.unwrap_or("default");
-    format!("graph_knowledge:{uid}:{session_id}")
+fn legacy_graph_context_key(
+    user_id: Option<&str>,
+    session_id: &str,
+) -> Result<String, SessionError> {
+    let uid = key_user(user_id)?;
+    Ok(format!("graph_knowledge:{uid}:{session_id}"))
 }
 
-fn trace_key(user_id: &str, session_id: &str) -> String {
-    format!("cognee:trace:{user_id}:{session_id}")
+fn trace_key(user_id: &str, session_id: &str) -> Result<String, SessionError> {
+    let uid = key_user(Some(user_id))?;
+    Ok(format!("cognee:trace:{uid}:{session_id}"))
 }
 
 /// Python's `RedisAdapter._session_context_key`.
-fn session_context_key(user_id: Option<&str>, session_id: &str) -> String {
-    let uid = user_id.unwrap_or("default");
-    format!("session_context:{uid}:{session_id}")
+fn session_context_key(user_id: Option<&str>, session_id: &str) -> Result<String, SessionError> {
+    let uid = key_user(user_id)?;
+    Ok(format!("session_context:{uid}:{session_id}"))
 }
 
 fn parse_context_row(raw: &str) -> Result<SessionContextRow, SessionError> {
@@ -262,7 +288,7 @@ impl SessionStore for RedisSessionStore {
         let json = serde_json::to_string(&entry)
             .map_err(|e| SessionError::StoreError(format!("json error: {e}")))?;
 
-        let key = session_key(user_id, session_id);
+        let key = session_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         conn.rpush::<_, _, ()>(&key, &json).await.map_err(map_err)?;
         self.apply_session_ttl(&mut conn, &key).await?;
@@ -280,7 +306,7 @@ impl SessionStore for RedisSessionStore {
         if last_n == 0 {
             return Ok(Vec::new());
         }
-        let key = session_key(user_id, session_id);
+        let key = session_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let raw: Vec<String> = conn
             .lrange(&key, -(last_n as isize), -1)
@@ -301,7 +327,7 @@ impl SessionStore for RedisSessionStore {
         session_id: &str,
         user_id: Option<&str>,
     ) -> Result<Vec<SessionQAEntry>, SessionError> {
-        let key = session_key(user_id, session_id);
+        let key = session_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let raw: Vec<String> = conn.lrange(&key, 0, -1).await.map_err(map_err)?;
 
@@ -322,14 +348,14 @@ impl SessionStore for RedisSessionStore {
         // The session-context list goes with the session and counts toward
         // "existed", as in Python's `delete_session`.
         let keys = [
-            session_key(user_id, session_id),
-            session_context_key(user_id, session_id),
+            session_key(user_id, session_id)?,
+            session_context_key(user_id, session_id)?,
         ];
         let mut conn = self.conn.clone();
         let deleted: i64 = conn.del(&keys).await.map_err(map_err)?;
         // A legacy graph-context snapshot goes too, best-effort; it does not
         // count toward "existed".
-        let legacy = legacy_graph_context_key(user_id, session_id);
+        let legacy = legacy_graph_context_key(user_id, session_id)?;
         if let Err(e) = conn.del::<_, ()>(&legacy).await {
             tracing::debug!(error = %e, "deleting the legacy graph-context key failed");
         }
@@ -342,7 +368,7 @@ impl SessionStore for RedisSessionStore {
         user_id: Option<&str>,
         qa_id: &str,
     ) -> Result<bool, SessionError> {
-        let key = session_key(user_id, session_id);
+        let key = session_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
 
         // Load all entries, remove the target, rewrite — same approach as Python.
@@ -417,7 +443,7 @@ impl SessionStore for RedisSessionStore {
         qa_id: &str,
         updates: SessionQAUpdate,
     ) -> Result<bool, SessionError> {
-        let key = session_key(user_id, session_id);
+        let key = session_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
 
         // Load all entries, find and update the target, rewrite the list.
@@ -467,7 +493,7 @@ impl SessionStore for RedisSessionStore {
             .map_err(|e| SessionError::StoreError(format!("json error: {e}")))?;
 
         // Python uses RPUSH (NOT LPUSH) so LRANGE 0 -1 returns oldest-first.
-        let key = trace_key(user_id, session_id);
+        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         conn.rpush::<_, _, ()>(&key, &json).await.map_err(map_err)?;
         self.apply_session_ttl(&mut conn, &key).await?;
@@ -480,7 +506,7 @@ impl SessionStore for RedisSessionStore {
         user_id: &str,
         session_id: &str,
     ) -> Result<Vec<SessionTraceStep>, SessionError> {
-        let key = trace_key(user_id, session_id);
+        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let raw: Vec<String> = conn.lrange(&key, 0, -1).await.map_err(map_err)?;
 
@@ -497,7 +523,7 @@ impl SessionStore for RedisSessionStore {
         user_id: &str,
         session_id: &str,
     ) -> Result<usize, SessionError> {
-        let key = trace_key(user_id, session_id);
+        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         conn.llen(&key).await.map_err(map_err)
     }
@@ -511,7 +537,7 @@ impl SessionStore for RedisSessionStore {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let key = trace_key(user_id, session_id);
+        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let start = -isize::try_from(n).unwrap_or(isize::MAX);
         let raw: Vec<String> = conn.lrange(&key, start, -1).await.map_err(map_err)?;
@@ -531,7 +557,7 @@ impl SessionStore for RedisSessionStore {
     ) -> Result<(), SessionError> {
         let json = serde_json::to_string(&entry)
             .map_err(|e| SessionError::StoreError(format!("json error: {e}")))?;
-        let key = session_context_key(user_id, session_id);
+        let key = session_context_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         conn.rpush::<_, _, ()>(&key, &json).await.map_err(map_err)?;
         self.apply_session_ttl(&mut conn, &key).await
@@ -542,7 +568,7 @@ impl SessionStore for RedisSessionStore {
         session_id: &str,
         user_id: Option<&str>,
     ) -> Result<Vec<SessionContextRow>, SessionError> {
-        let key = session_context_key(user_id, session_id);
+        let key = session_context_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let raw: Vec<String> = conn.lrange(&key, 0, -1).await.map_err(map_err)?;
         raw.iter().map(|s| parse_context_row(s)).collect()
@@ -555,7 +581,7 @@ impl SessionStore for RedisSessionStore {
         entry_id: &str,
         merge: SessionContextRow,
     ) -> Result<bool, SessionError> {
-        let key = session_context_key(user_id, session_id);
+        let key = session_context_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
         let raw: Vec<String> = conn.lrange(&key, 0, -1).await.map_err(map_err)?;
         for (index, s) in raw.iter().enumerate() {
@@ -587,6 +613,41 @@ impl SessionStore for RedisSessionStore {
 )]
 mod tests {
     use super::{RedisQAEntry, connection_info, redis_entry_to_domain};
+
+    /// A `:` in the user id would let user `a:b` + session `c` share a key
+    /// with user `a` + session `b:c`, so every key builder refuses it; an
+    /// ordinary user keeps Python's key bytes, and the session id may hold
+    /// `:` (SDK-1999).
+    #[test]
+    fn key_builders_refuse_a_colon_in_the_user_id() {
+        use super::{legacy_graph_context_key, session_context_key, session_key, trace_key};
+        use crate::error::SessionError;
+
+        let invalid =
+            |r: Result<String, SessionError>| matches!(r, Err(SessionError::InvalidParameter(_)));
+        assert!(invalid(session_key(Some("a:b"), "c")));
+        assert!(invalid(session_context_key(Some("a:b"), "c")));
+        assert!(invalid(legacy_graph_context_key(Some("a:b"), "c")));
+        assert!(invalid(trace_key("a:b", "c")));
+
+        let user = "0b0c3d7e-8f1a-4b2c-9d3e-4f5a6b7c8d9e";
+        assert_eq!(
+            session_key(Some(user), "b:c").unwrap(),
+            format!("agent_sessions:{user}:b:c")
+        );
+        assert_eq!(
+            session_context_key(Some(user), "s").unwrap(),
+            format!("session_context:{user}:s")
+        );
+        assert_eq!(
+            legacy_graph_context_key(None, "s").unwrap(),
+            "graph_knowledge:default:s"
+        );
+        assert_eq!(
+            trace_key(user, "s").unwrap(),
+            format!("cognee:trace:{user}:s")
+        );
+    }
 
     fn entry_with(metadata: serde_json::Value) -> RedisQAEntry {
         serde_json::from_value(serde_json::json!({
@@ -715,7 +776,10 @@ mod tests {
             .get_multiplexed_async_connection()
             .await
             .unwrap();
-        for key in [session_key(Some(user), &session), trace_key(user, &session)] {
+        for key in [
+            session_key(Some(user), &session).unwrap(),
+            trace_key(user, &session).unwrap(),
+        ] {
             let ttl: i64 = conn.ttl(&key).await.unwrap();
             assert!((1..=120).contains(&ttl), "{key}: ttl {ttl}");
             let _: () = conn.del(&key).await.unwrap();
@@ -727,7 +791,7 @@ mod tests {
             .create_qa_entry(&session, Some(user), "q", "a", None)
             .await
             .unwrap();
-        let key = session_key(Some(user), &session);
+        let key = session_key(Some(user), &session).unwrap();
         let ttl: i64 = conn.ttl(&key).await.unwrap();
         assert_eq!(ttl, -1);
         let _: () = conn.del(&key).await.unwrap();
@@ -811,7 +875,10 @@ mod tests {
             .get_multiplexed_async_connection()
             .await
             .unwrap();
-        let ttl: i64 = conn.ttl(session_context_key(user, &session)).await.unwrap();
+        let ttl: i64 = conn
+            .ttl(session_context_key(user, &session).unwrap())
+            .await
+            .unwrap();
         assert!((1..=120).contains(&ttl), "ttl {ttl}");
 
         assert!(store.delete_session(&session, user).await.unwrap());

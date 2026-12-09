@@ -1,15 +1,19 @@
-//! Filesystem-backed session store — compatible with Python's `FSCacheAdapter`.
+//! Filesystem-backed session store.
 //!
-//! Each session is stored as a JSON file containing an array of Q&A entries.
-//! The file path mirrors the Python key format:
-//! `{base_dir}/{user_id}/{session_id}.json`
+//! Each session is stored as a JSON file containing an array of Q&A entries,
+//! at `{base_dir}/{user_id}/{session_id}.json`; its trace steps and
+//! session-context rows sit beside it as `{session_id}.traces.json` and
+//! `{session_id}.context.json`. The JSON entry format matches Python's
+//! `SessionQAEntry`, so entries are cross-SDK compatible.
 //!
-//! Python uses `diskcache` which stores values in a SQLite database under
-//! `.cognee_fs_cache/sessions_db/`. Our implementation uses plain JSON files
-//! for simplicity while keeping the same logical key structure
-//! (`agent_sessions:{user_id}:{session_id}`) and identical JSON entry format
-//! so data written by one SDK can be read by the other at the API level.
+//! Python has no filesystem cache adapter (topoteretes/cognee@351fc3274
+//! `cognee/infrastructure/databases/cache/get_cache_engine.py:116-172` offers
+//! redis, tapes and sqlite/turso/postgres only), so the file layout is a
+//! Rust-only contract. Ids go into file names through [`path_component`],
+//! which keeps an ordinary id unchanged and escapes one that could leave the
+//! store root or name another session's file.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -64,11 +68,13 @@ impl FsSessionStore {
     }
 
     /// Expire a session's files (Q&A entries, trace steps, session-context
-    /// rows)
-    /// this many seconds after their last write, as Python's `FSCacheAdapter`
-    /// does with `session_ttl_seconds` (its `diskcache` expiry, refreshed on
-    /// every write). An expired file is deleted when it is next read. `0`
-    /// never expires them, the behaviour of a store built without this call.
+    /// rows) this many seconds after their last write, mirroring the
+    /// `session_ttl_seconds` Python's Redis adapter re-applies to a session
+    /// key on every write (topoteretes/cognee@351fc3274
+    /// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:198-201`;
+    /// Python has no filesystem adapter). An expired file is deleted when it
+    /// is next read. `0` never expires them, the behaviour of a store built
+    /// without this call.
     #[must_use]
     pub fn with_session_ttl_seconds(mut self, seconds: u64) -> Self {
         self.session_ttl = (seconds > 0).then(|| std::time::Duration::from_secs(seconds));
@@ -103,9 +109,124 @@ impl FsSessionStore {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// Windows device names, which name a device instead of a file in any
+/// directory and with any extension, matched case-insensitively. Win32
+/// also treats `COM0`/`LPT0`, the console names `CONIN$`/`CONOUT$` and the
+/// superscript digits `COM¹`-`COM³` / `LPT¹`-`LPT³` as devices.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows path check (and tests) only")
+)]
+const WINDOWS_DEVICE_NAMES: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3",
+    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Whether `id`'s stem (up to the first `.`, trailing spaces ignored) is a
+/// Windows device name, case-insensitively (`con`, `aux.x`, `COM1 .txt`).
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows path check (and tests) only")
+)]
+fn is_windows_device_name(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or(id).trim_end();
+    WINDOWS_DEVICE_NAMES
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+}
+
+/// Suffixes and prefix the per-session file names add to a session id; an id
+/// carrying one would name another session's file of another kind (session
+/// `s.traces`'s Q&A file would be session `s`'s trace file).
+const RESERVED_ID_SUFFIXES: [&str; 2] = [".traces", ".context"];
+const RESERVED_ID_PREFIX: &str = "_graph_context_";
+
+/// Whether `id` can be used verbatim as one path component.
+///
+/// Only what containment and injectivity need is refused everywhere: "",
+/// `.`, `..`, a leading `%` (the escape marker), `/`, NUL, and the reserved
+/// kind suffixes/prefix (case-insensitively, for case-insensitive
+/// filesystems such as macOS's default). Every other id was already a valid
+/// file name on Unix and keeps the name it was stored under before this
+/// check existed (`chat:42`, `2026-12-08T10:00`, `con`, `a\b`). Windows,
+/// where those characters and names are invalid or alias other files,
+/// additionally escapes them.
+fn is_safe_component(id: &str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.starts_with('%') {
+        return false;
+    }
+    if id.contains(['/', '\0']) {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    if RESERVED_ID_SUFFIXES.iter().any(|s| lower.ends_with(s))
+        || lower.starts_with(RESERVED_ID_PREFIX)
+    {
+        return false;
+    }
+    is_safe_on_platform(id)
+}
+
+/// Windows-only restrictions: the reserved characters and the rest of the
+/// control range, a trailing dot or space (stripped, so `a.` aliases `a`),
+/// and device-name stems (`con`, `aux.x`).
+#[cfg(windows)]
+fn is_safe_on_platform(id: &str) -> bool {
+    if id.chars().any(|c| {
+        matches!(c, '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_ascii_control()
+    }) {
+        return false;
+    }
+    if id.ends_with('.') || id.ends_with(' ') {
+        return false;
+    }
+    !is_windows_device_name(id)
+}
+
+#[cfg(not(windows))]
+fn is_safe_on_platform(_id: &str) -> bool {
+    true
+}
+
+/// Map a user or session id to the path component it is stored under.
+///
+/// A safe id (see [`is_safe_component`]) maps to itself, so the files of
+/// existing sessions keep their names. Any other id (empty, `.`, `..`,
+/// absolute or containing a separator or NUL, one that would alias another
+/// kind's file name, and on Windows one with a reserved character or device
+/// name) becomes `%` followed by its bytes, every
+/// byte outside `[A-Za-z0-9-]` written as `%XX`. A safe id never starts with
+/// `%` and the encoding is reversible, so no two ids share a component, and
+/// an encoded component has no `.`, so it cannot carry a reserved suffix.
+///
+/// Rust-only hardening: Python has no filesystem store (see the module doc),
+/// and its stores accept any non-empty id (topoteretes/cognee@351fc3274
+/// `cognee/infrastructure/session/session_manager.py:56-79`), as this one
+/// still does.
+fn path_component(id: &str) -> Cow<'_, str> {
+    if is_safe_component(id) {
+        return Cow::Borrowed(id);
+    }
+    let mut out = String::with_capacity(1 + id.len() * 3);
+    out.push('%');
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The directory holding a user's session files; `None` is `default`.
+fn user_dir(base: &Path, user_id: Option<&str>) -> PathBuf {
+    base.join(path_component(user_id.unwrap_or("default")).as_ref())
+}
+
 fn session_file(base: &Path, user_id: Option<&str>, session_id: &str) -> PathBuf {
-    let uid = user_id.unwrap_or("default");
-    base.join(uid).join(format!("{session_id}.json"))
+    user_dir(base, user_id).join(format!("{}.json", path_component(session_id)))
 }
 
 async fn load_entries(path: &Path) -> Result<Vec<FsQAEntry>, SessionError> {
@@ -183,18 +304,18 @@ fn fs_entry_to_domain(e: &FsQAEntry, session_id: &str) -> SessionQAEntry {
 /// Only `delete_session` still touches it, to clean up files written before
 /// the removal (Python keeps the same one-release cleanup).
 fn legacy_graph_context_file(base: &Path, user_id: Option<&str>, session_id: &str) -> PathBuf {
-    let uid = user_id.unwrap_or("default");
-    base.join(uid)
-        .join(format!("_graph_context_{session_id}.json"))
+    user_dir(base, user_id).join(format!(
+        "{RESERVED_ID_PREFIX}{}.json",
+        path_component(session_id)
+    ))
 }
 
 fn trace_session_file(base: &Path, user_id: &str, session_id: &str) -> PathBuf {
-    base.join(user_id).join(format!("{session_id}.traces.json"))
+    user_dir(base, Some(user_id)).join(format!("{}.traces.json", path_component(session_id)))
 }
 
 fn context_session_file(base: &Path, user_id: Option<&str>, session_id: &str) -> PathBuf {
-    let uid = user_id.unwrap_or("default");
-    base.join(uid).join(format!("{session_id}.context.json"))
+    user_dir(base, user_id).join(format!("{}.context.json", path_component(session_id)))
 }
 
 /// Load a JSON array file (trace steps, session-context rows); a missing or
@@ -331,9 +452,10 @@ impl SessionStore for FsSessionStore {
         let path = session_file(&self.base_dir, user_id, session_id);
         let existed = remove_if_exists(&path).await?;
 
-        // Also remove a legacy graph-context snapshot (best-effort).
+        // Also remove a legacy graph-context snapshot; a missing one is the
+        // usual case. It does not count toward "existed".
         let gc_path = legacy_graph_context_file(&self.base_dir, user_id, session_id);
-        let _ = fs::remove_file(&gc_path).await; // ignore NotFound
+        remove_if_exists(&gc_path).await?;
 
         // And its session-context rows, which count toward "existed" as in
         // Python's `delete_session`.
@@ -488,6 +610,42 @@ impl SessionStore for FsSessionStore {
 )]
 mod tests {
     use super::*;
+
+    /// Every Windows device name is recognised, whatever the case or
+    /// extension: `COM0`/`LPT0`, `CONIN$`/`CONOUT$` and the superscript-digit
+    /// `COM¹`-`COM³` / `LPT¹`-`LPT³` were missed and stored verbatim.
+    #[test]
+    fn windows_device_names_cover_every_reserved_stem() {
+        for name in [
+            "con",
+            "PRN",
+            "aux.txt",
+            "nul",
+            "COM0",
+            "com1",
+            "COM9",
+            "lpt0",
+            "LPT9.log",
+            "CONIN$",
+            "conout$.x",
+            "COM¹",
+            "com²",
+            "COM³.txt",
+            "LPT¹",
+            "lpt²",
+            "LPT³ .txt",
+        ] {
+            assert!(is_windows_device_name(name), "{name:?} is a device name");
+        }
+        for name in [
+            "console", "com10", "lpt", "conin", "COM´", "chat:42", "a.con",
+        ] {
+            assert!(
+                !is_windows_device_name(name),
+                "{name:?} is not a device name"
+            );
+        }
+    }
 
     /// A Python-shaped `memify_metadata` (lists, ints) decodes with every key
     /// intact; it used to be dropped whole because only bools were accepted.
@@ -968,5 +1126,180 @@ mod tests {
             .expect("delete should succeed");
         assert!(deleted);
         assert!(!legacy.exists(), "the legacy snapshot is removed");
+    }
+
+    /// Test-only inverse of [`path_component`].
+    fn decode_component(component: &str) -> String {
+        let Some(encoded) = component.strip_prefix('%') else {
+            return component.to_string();
+        };
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    const ADVERSARIAL_IDS: &[&str] = &[
+        "",
+        ".",
+        "..",
+        "../escape",
+        "../../escape",
+        "/etc/passwd",
+        "a/b",
+        "a\\b",
+        "C:\\x",
+        "nul\0byte",
+        "%",
+        "%41",
+        "A",
+        "con",
+        "CON.txt",
+        "Lpt9",
+        "com1 ",
+        "trailing.",
+        "trailing ",
+        "s.traces",
+        "s.TRACES",
+        "s.context",
+        "_graph_context_s",
+        "_GRAPH_CONTEXT_s",
+        "a:b",
+        "q?*<>|\"",
+        "line\nbreak",
+        "ünïcödé/../x",
+        "s",
+        "default_session",
+        "my.session",
+        "0b0c3d7e-8f1a-4b2c-9d3e-4f5a6b7c8d9e",
+    ];
+
+    /// Ordinary ids map to themselves, so existing files keep their names.
+    #[test]
+    fn safe_ids_keep_their_file_names() {
+        for id in [
+            "s",
+            "default",
+            "default_session",
+            "default_session_0b0c3d7e-8f1a-4b2c-9d3e-4f5a6b7c8d9e",
+            "my.session",
+            "ünïcödé",
+            "console",
+            "a%b",
+        ] {
+            assert_eq!(path_component(id), id, "{id:?} must stay verbatim");
+        }
+        let base = Path::new("/root");
+        assert_eq!(
+            session_file(base, Some("u"), "s"),
+            Path::new("/root/u/s.json")
+        );
+        assert_eq!(
+            trace_session_file(base, "u", "s"),
+            Path::new("/root/u/s.traces.json")
+        );
+        assert_eq!(
+            context_session_file(base, None, "s"),
+            Path::new("/root/default/s.context.json")
+        );
+        assert_eq!(
+            legacy_graph_context_file(base, None, "s"),
+            Path::new("/root/default/_graph_context_s.json")
+        );
+    }
+
+    /// Ids that were valid Unix file names before the containment check
+    /// (a `:`, other Windows-reserved characters, device-name stems, a
+    /// trailing dot or space, a backslash, control characters other than
+    /// NUL) keep the file names they were stored under, so existing FS
+    /// sessions stay readable after an upgrade.
+    #[cfg(unix)]
+    #[test]
+    fn unix_valid_ids_keep_their_pre_containment_file_names() {
+        for id in [
+            "chat:42",
+            "2026-12-08T10:00",
+            "q?*<>|\"",
+            "con",
+            "aux.x",
+            "CON.txt",
+            "trailing.",
+            "trailing ",
+            "a\\b",
+            "line\nbreak",
+        ] {
+            assert_eq!(path_component(id), id, "{id:?} must stay verbatim on unix");
+        }
+        let base = Path::new("/root");
+        assert_eq!(
+            session_file(base, Some("u"), "chat:42"),
+            Path::new("/root/u/chat:42.json")
+        );
+        assert_eq!(
+            trace_session_file(base, "u", "2026-12-08T10:00"),
+            Path::new("/root/u/2026-12-08T10:00.traces.json")
+        );
+        assert_eq!(
+            context_session_file(base, Some("chat:42"), "2026-12-08T10:00"),
+            Path::new("/root/chat:42/2026-12-08T10:00.context.json")
+        );
+    }
+
+    /// Every adversarial id becomes one plain file-name component that
+    /// decodes back to it, and no two ids share a component.
+    #[test]
+    fn path_component_is_contained_and_injective() {
+        let mut seen = std::collections::HashSet::new();
+        for id in ADVERSARIAL_IDS {
+            let c = path_component(id);
+            assert_eq!(decode_component(&c), *id, "{id:?} must round-trip");
+            assert!(seen.insert(c.to_string()), "{id:?} collides as {c:?}");
+            let mut parts = Path::new(c.as_ref()).components();
+            assert!(
+                matches!(parts.next(), Some(std::path::Component::Normal(_)))
+                    && parts.next().is_none(),
+                "{id:?} must be one normal component, got {c:?}"
+            );
+            if *c != **id {
+                assert!(c.starts_with('%') && !c.contains('.'), "{id:?} -> {c:?}");
+            }
+        }
+    }
+
+    /// No two kinds of file name the same file, even on a case-insensitive
+    /// filesystem. (Two ids differing only in case still share a file there,
+    /// as they always have.)
+    #[test]
+    fn file_names_do_not_alias_across_kinds() {
+        let base = Path::new("/root");
+        let mut seen = std::collections::HashMap::new();
+        for id in ADVERSARIAL_IDS {
+            for (kind, path) in [
+                ("qa", session_file(base, Some("u"), id)),
+                ("traces", trace_session_file(base, "u", id)),
+                ("context", context_session_file(base, Some("u"), id)),
+                ("legacy", legacy_graph_context_file(base, Some("u"), id)),
+            ] {
+                let key = path.to_string_lossy().to_lowercase();
+                if let Some(prev) = seen.insert(key, (kind, *id))
+                    && prev.0 != kind
+                {
+                    panic!(
+                        "{kind} file of {id:?} aliases the {} file of {:?}",
+                        prev.0, prev.1
+                    );
+                }
+            }
+        }
     }
 }
