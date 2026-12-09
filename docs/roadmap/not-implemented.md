@@ -66,19 +66,19 @@ from the docs is correct). The four memory-API CLI verbs (`remember` / `recall` 
   extraction; Rust uses its own structured-output path in [`cognee-llm`](../../crates/llm/).
 - **Entity disambiguation / canonicalization** — Python documents entity disambiguation,
   post-extraction canonicalization, and entity-description consolidation (guides/POCs). Not ported.
-- **Hybrid external-metadata producer/backfill** — the query-time consumer is ported: normal and
-  DLT passage hits remove raw metadata by default and can expose only caller-allowlisted keys.
-  Document chunks now carry their document's metadata (`DocumentChunk.external_metadata`, as
-  Python's do), and so does their `DocumentChunk_text` payload (SDK-1828). SDK-1057 still owns
-  the `DltRow_text` payload, whose shape is otherwise Python's. Datasets cognified before then
-  require re-cognification; SDK-1045 provides no migration or backfill.
+- **Hybrid external-metadata backfill** — the query-time consumer and the producer are ported:
+  normal and DLT passage hits remove raw metadata by default and can expose only
+  caller-allowlisted keys, and every chunk, DLT rows included, carries its document's metadata
+  (`DocumentChunk.external_metadata`, as Python's do), as do its `DocumentChunk_text` and
+  `DltRow_text` payloads (SDK-1828). Datasets cognified before then require re-cognification;
+  SDK-1045 provides no migration or backfill.
 - **DLT source ingestion and some DLT graph detail** — cognify produces Python's `DltRow` nodes
   (`DltRow_text`), `SchemaTable` / `SchemaRelationship` nodes (`*_name`, `*_description`) and
   `DltColumn` cell-value nodes (`DltColumn_properties`) from documents whose `external_metadata`
   says `source: "dlt"`. Not ported: running dlt itself (`ingest_dlt_source`, connectors, the
   manifest-based `DltSourceDocument` with one data item per source), `Timestamp` edges from
-  temporal cells (`dlt_temporal`), and the per-source table scoping Python records on `SchemaTable`; `document_name`, `source_chunk_id` and `external_metadata` on the `DltRow_text` payload
-  (the last is SDK-1057); the `SchemaTable` primary key (its row count and Python's
+  temporal cells (`dlt_temporal`), and the per-source table scoping Python records on `SchemaTable`;
+  the `SchemaTable` primary key (its row count and Python's
   description wording are written, counting the rows of the batch cognified); `DltRow`,
   `DltColumn`, `SchemaTable` and `SchemaRelationship` colors and stages in the visualization
   (Python colors `DltRow` `#0DFF00`; Rust renders these nodes with the default color and stage).

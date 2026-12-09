@@ -60,10 +60,7 @@ INDEX_SCHEMA_DEFAULTS = {
 
 # Known value gaps, not shape gaps: the key is present on both sides, but Rust
 # has no value yet. Each entry names the ticket that closes it.
-KNOWN_TYPE_GAPS = {
-    # Rust chunks do not carry their document's external_metadata (SDK-1057).
-    ("DocumentChunk_text", "external_metadata"),
-}
+KNOWN_TYPE_GAPS: set[tuple[str, str]] = set()
 
 def lancedb_payloads(workspace: Path) -> dict[str, list[dict]]:
     """Stored payloads per collection (see ``helpers.vector_rows``)."""

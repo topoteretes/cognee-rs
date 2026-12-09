@@ -214,7 +214,8 @@ Notes:
   (NodeSet entries stay content). Cognify no longer writes `metadata.chunk_id`,
   `metadata.original_node_id` or a typed entity's `is_a` (SDK-1828); they stay
   in that list for entities stored before then. `metadata.identity_fields`
-  (always `["name"]`, written since SDK-1828) is left out too, so an entity
+  (always `["name"]`, written since SDK-1828) and `topological_rank` (left at
+  `0` on extracted entities since SDK-1828) are left out too, so an entity
   stored before then still matches a new copy. So an entity keeps the first
   non-empty description it was written with across cognify runs, into one dataset or
   several on a shared graph (an empty one is still replaced by a real one, and,
