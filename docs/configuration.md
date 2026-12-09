@@ -1570,15 +1570,12 @@ Python.
 removed from returned passage objects and completion context. When true, only
 non-null keys named by `external_metadata_keys` are returned and rendered as
 `key: value` lines above a passage. Missing, malformed, and non-object values
-produce `external_metadata: null` and do not fail search. Normal chunk payloads
-(`DocumentChunk_text`) carry the chunk's copy of its document's metadata
-(SDK-1828); SDK-1057 owns copying it to DLT vector payloads
-(the `DltRow_text` payload carries Python's `IndexSchema` keys apart from
-`document_name`, `source_chunk_id` and `external_metadata`, plus Rust-only
-`name`, `cut_type` and `chunk_size`; a missing `external_metadata` reads as
-`null`, so the projection needs no change once the producer lands).
-Existing datasets need re-cognification after that producer lands; there is no
-backfill or migration in SDK-1045.
+produce `external_metadata: null` and do not fail search. Every chunk, DLT
+rows included, carries its document's metadata, and so do both its
+`DocumentChunk_text` and `DltRow_text` payloads (SDK-1828;
+`DocumentChunk::inherit_document_refs`, and one `index_schema_payload` row
+shape for both collections). Datasets cognified before then need
+re-cognification; there is no backfill or migration in SDK-1045.
 
 **DLT rows.** Cognify indexes a DLT row (a document whose `external_metadata`
 has `source: "dlt"`) into `DltRow_text`, never `DocumentChunk_text`, as Python

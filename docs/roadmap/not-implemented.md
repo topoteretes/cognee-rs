@@ -66,12 +66,12 @@ from the docs is correct). The four memory-API CLI verbs (`remember` / `recall` 
   extraction; Rust uses its own structured-output path in [`cognee-llm`](../../crates/llm/).
 - **Entity disambiguation / canonicalization** — Python documents entity disambiguation,
   post-extraction canonicalization, and entity-description consolidation (guides/POCs). Not ported.
-- **Hybrid external-metadata producer/backfill** — the query-time consumer is ported: normal and
-  DLT passage hits remove raw metadata by default and can expose only caller-allowlisted keys.
-  Document chunks now carry their document's metadata (`DocumentChunk.external_metadata`, as
-  Python's do), and so does their `DocumentChunk_text` payload (SDK-1828). SDK-1057 still owns
-  the `DltRow_text` payload, whose shape is otherwise Python's. Datasets cognified before then
-  require re-cognification; SDK-1045 provides no migration or backfill.
+- **Hybrid external-metadata backfill** — the query-time consumer and the producer are ported:
+  normal and DLT passage hits remove raw metadata by default and can expose only
+  caller-allowlisted keys, and every chunk, DLT rows included, carries its document's metadata
+  (`DocumentChunk.external_metadata`, as Python's do), as do its `DocumentChunk_text` and
+  `DltRow_text` payloads (SDK-1828). Datasets cognified before then require re-cognification;
+  SDK-1045 provides no migration or backfill.
 - **DLT source ingestion and some DLT graph detail** — cognify produces Python's `DltRow` nodes
   (`DltRow_text`), `SchemaTable` / `SchemaRelationship` nodes (`*_name`, `*_description`) and
   `DltColumn` cell-value nodes (`DltColumn_properties`) from documents whose `external_metadata`
