@@ -779,8 +779,13 @@ class Cognee:
         Both ``snake_case`` and ``camelCase`` top-level keys are accepted
         (e.g. both ``data_id`` and ``dataId`` work).
 
+        *opts* may carry ``tenant`` (UUID string), the tenant the call acts
+        in: dataset references resolve, and ``all`` deletes, only within it
+        (omitted: the tenant-less datasets only).
+
         Returns a dict with keys ``target`` (string) and ``deleteResult`` (dict).
-        Raises :exc:`CogneeValidationError` for an unknown ``kind`` value.
+        Raises :exc:`CogneeValidationError` for an unknown ``kind`` value or a
+        malformed ``tenant``.
         """
         ...
 

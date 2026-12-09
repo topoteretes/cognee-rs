@@ -145,6 +145,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the current user and not world-writable. Rust-only: Python follows
   symlinks in all of these places.
 
+- **`update` without an ACL store admits only the caller's own dataset, and
+  the bindings' `forget` honours `opts.tenant` (SDK-2010).** With
+  `acl_db: None`, `cognee::api::update::update` now requires the dataset to
+  exist, be owned by `owner_id` and be in `tenant_id` (strict: `None` admits
+  only a tenant-less dataset); an unknown, foreign or other-tenant dataset is
+  `ApiError::PermissionDenied` before anything is touched, as Python's
+  unconditional `get_authorized_dataset(user, dataset_id, "write")` check.
+  Before, no ACL store meant no check, so a binding's caller-chosen
+  `datasetId` could re-add and re-cognify in another owner's or tenant's
+  dataset. A dataset shared with the caller now needs an ACL store holding
+  its `write` grant; improve's session-summary replace re-checks through the
+  store the run authorized its dataset with (`OwnedImproveParams::acl_db`,
+  else `AddPipeline::acl_db`). An unknown dataset id is now
+  `PermissionDenied` instead of the delete service's not-found error, and a
+  missing relational database (`db: None`) is `ApiError::InvalidArgument`
+  instead of `ApiError::Cognify`. The
+  shared binding `forget` (Python, TS, Java, C) acts in `opts.tenant` like
+  every other op instead of always tenant-less, so a by-name target or `all`
+  in a tenant no longer deletes the owner's tenant-less datasets, and a
+  malformed tenant is a validation error.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

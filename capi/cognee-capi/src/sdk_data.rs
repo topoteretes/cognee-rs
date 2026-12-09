@@ -28,7 +28,7 @@ use crate::sdk_ops::parse_c_str_or_fire;
 ///   `{"kind":"item","dataId":"<uuid>","dataset":{"name":"…"}|{"id":"<uuid>"}}`
 ///   `{"kind":"dataset","dataset":{"name":"…"}|{"id":"<uuid>"}}`
 ///   `{"kind":"all"}`
-/// `opts_json` may be `NULL` or a JSON object (reserved for future `"tenant"` support).
+/// `opts_json` may be `NULL` or a JSON object with optional `"tenant"` (UUID string).
 ///
 /// On success `result_json` is: `{"target":"…","deleteResult":{…}}`
 ///

@@ -125,26 +125,35 @@ pub fn marshal_dataset_ref(value: Option<&serde_json::Value>) -> Result<DatasetR
 /// `target_json` is a discriminated union on `"kind"` (camelCase keys).
 /// `opts` may be `serde_json::Value::Null` when no options were provided.
 ///
+/// Optional `opts` fields (camelCase):
+/// - `"tenant"`: tenant UUID string the call acts in, as for every other op.
+///   Dataset references resolve, and `all` deletes, only within that tenant
+///   (strict: no tenant means the tenant-less datasets only).
+///
 /// Returns `{"target":"…","deleteResult":{…}}`.
 pub async fn forget(
     state: &HandleState,
     target_json: serde_json::Value,
-    _opts: &serde_json::Value,
+    opts: &serde_json::Value,
 ) -> Result<serde_json::Value, SdkError> {
-    // _opts is reserved for future tenant support — same decision as capi/neon.
+    // Python's `forget` acts in the calling user's tenant (topoteretes/cognee@351fc3274
+    // cognee/api/v1/forget/forget.py:36-61); a binding names that tenant in
+    // `opts.tenant`, as add/cognify/update/search do. Parsed before anything
+    // runs, so a malformed tenant is refused rather than ignored.
+    let tenant_id = opts_tenant(opts)?;
+    let target = marshal_forget_target(&target_json)?;
+
     let svc = state.services().await?;
     let owner_id = state.owner_id().await?;
 
-    let target = marshal_forget_target(&target_json)?;
-
     let db_ref: &dyn IngestDb = svc.database.as_ref();
 
-    // The handle user is tenant-less (`None`): dataset references resolve
-    // among tenant-less datasets only (strict, Python D4).
+    // Dataset references resolve among the owner's datasets in `tenant_id`
+    // only (strict, Python D4).
     let result = cognee_forget(
         target,
         owner_id,
-        state.tenant_id(),
+        tenant_id,
         svc.delete_service.as_ref(),
         Some(db_ref),
     )
@@ -238,7 +247,9 @@ pub async fn update(
         node_set,
         preferred_loaders,
         incremental_loading,
-        None, // acl_db: callers that want ACL enforcement should use the HTTP handler
+        // No ACL backend: `update` then admits only the caller's own dataset
+        // in `tenant_id`, so a foreign `datasetId` is `PermissionDenied`.
+        None,
         svc.delete_service.as_ref(),
         svc.add_pipeline.as_ref(),
         svc.llm.clone(),

@@ -30,7 +30,9 @@ use cognee_vector::VectorDB;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::{ImproveConfig, ImproveParams, ImproveResult, improve, validate_feedback_alpha};
+use super::{
+    ImproveConfig, ImproveParams, ImproveResult, improve_with_acl, validate_feedback_alpha,
+};
 use crate::api::dataset_access::WriteAccess;
 use crate::api::error::ApiError;
 
@@ -73,7 +75,8 @@ pub struct OwnedImproveParams {
     /// granted through. `None` uses the add pipeline's
     /// ([`AddPipeline::acl_db`]); with neither, ownership stands in for the
     /// grant: a dataset id must name one of the owner's datasets in
-    /// `tenant_id`.
+    /// `tenant_id`. The session summary's in-place update re-checks `write`
+    /// through the same resolved store.
     pub acl_db: Option<Arc<dyn AclDb>>,
     pub cognify_config: CognifyConfig,
 }
@@ -185,7 +188,10 @@ where
     );
 
     crate::background_tasks::spawn_background_task(async move {
-        let outcome = improve(params.as_params(true)).await;
+        // The store the dataset was just authorized through also gates the
+        // session summary's in-place update.
+        let acl = params.acl();
+        let outcome = improve_with_acl(params.as_params(true), acl).await;
         match &outcome {
             Ok(result) => info!(
                 dataset = %params.dataset_name,

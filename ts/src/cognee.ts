@@ -626,6 +626,10 @@ export class Cognee {
    * - `{ kind: "item", dataId, dataset }` — remove a single data item
    * - `{ kind: "dataset", dataset }` — remove an entire dataset
    * - `{ kind: "all" }` — remove everything
+   *
+   * `opts.tenant` (UUID string) is the tenant the call acts in: dataset
+   * references resolve, and `all` deletes, only within it (omitted: the
+   * tenant-less datasets only).
    */
   async forget(
     target: CogneeForgetTarget,
