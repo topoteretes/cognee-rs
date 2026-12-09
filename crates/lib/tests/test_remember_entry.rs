@@ -1013,3 +1013,173 @@ async fn test_entry_on_ended_unbound_session_cannot_bind() {
         "the ended session stays unbound"
     );
 }
+
+/// Scenario: the plain session write of `remember(data, session_id=…)`
+/// resolves its dataset with the public `resolve_session_dataset` and binds
+/// with `bind_session_dataset` (SDK-2031), as the multipart HTTP route does.
+/// Expected: resolving alone binds nothing; an unbound session named by
+/// dataset gets it (created) and is bound once `bind_session_dataset` runs;
+/// afterwards the default name follows the binding (`was_bound`), and
+/// another name or id is `InvalidArgument` with Python's `ValueError` text.
+#[tokio::test]
+async fn test_public_session_dataset_resolve_then_bind() {
+    use cognee::api::{bind_session_dataset, resolve_session_dataset};
+
+    let db = binding_db().await;
+    let owner = Uuid::new_v4();
+    let locks = cognee_core::DatasetLocks::default();
+
+    let target = resolve_session_dataset(
+        db.as_ref(),
+        None,
+        &locks,
+        "sess-public",
+        owner,
+        None,
+        "plain",
+        None,
+    )
+    .await
+    .expect("resolve an unbound session by name");
+    assert!(!target.was_bound);
+    assert_eq!(target.dataset.name, "plain");
+    assert!(
+        db.get_session_row("sess-public", owner, &[], false, 1800)
+            .await
+            .expect("read session row")
+            .is_none(),
+        "resolving does not bind"
+    );
+
+    bind_session_dataset(
+        db.as_ref(),
+        "sess-public",
+        owner,
+        target.dataset.id,
+        target.was_bound,
+    )
+    .await
+    .expect("bind");
+    assert_eq!(
+        bound_dataset(&db, "sess-public", owner).await,
+        Some(target.dataset.id)
+    );
+
+    let again = resolve_session_dataset(
+        db.as_ref(),
+        None,
+        &locks,
+        "sess-public",
+        owner,
+        None,
+        cognee::config::DEFAULT_DATASET_NAME,
+        None,
+    )
+    .await
+    .expect("the default name follows the binding");
+    assert!(again.was_bound);
+    assert_eq!(again.dataset.id, target.dataset.id);
+
+    let err = resolve_session_dataset(
+        db.as_ref(),
+        None,
+        &locks,
+        "sess-public",
+        owner,
+        None,
+        "other",
+        None,
+    )
+    .await
+    .expect_err("another name is refused");
+    match err {
+        ApiError::InvalidArgument(msg) => assert_eq!(
+            msg,
+            "Session 'sess-public' is bound to dataset 'plain', not 'other'"
+        ),
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+
+    let foreign = Uuid::new_v4();
+    let err = resolve_session_dataset(
+        db.as_ref(),
+        None,
+        &locks,
+        "sess-public",
+        owner,
+        None,
+        "plain",
+        Some(foreign),
+    )
+    .await
+    .expect_err("another id is refused");
+    match err {
+        ApiError::InvalidArgument(msg) => assert_eq!(
+            msg,
+            format!(
+                "Session 'sess-public' is bound to dataset {}, not {foreign}",
+                target.dataset.id
+            )
+        ),
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+/// Scenario: an unbound session is addressed by a new dataset name with a dot
+/// or a space, through the public resolver and through `remember_entry`.
+/// Expected: Python's `check_dataset_name` `ValueError` text as
+/// `InvalidArgument`, no dataset is created and the session stays unbound.
+#[tokio::test]
+async fn test_dataset_name_with_dot_or_space_is_refused_before_create() {
+    use cognee::api::resolve_session_dataset;
+
+    let db = binding_db().await;
+    let owner = Uuid::new_v4();
+    let locks = cognee_core::DatasetLocks::default();
+
+    for name in ["has.dot", "has space"] {
+        let err = resolve_session_dataset(
+            db.as_ref(),
+            None,
+            &locks,
+            "sess-bad-name",
+            owner,
+            None,
+            name,
+            None,
+        )
+        .await
+        .expect_err("a dotted or spaced name is refused");
+        match err {
+            ApiError::InvalidArgument(msg) => {
+                assert_eq!(msg, "Dataset name cannot contain spaces or dots.")
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        let err = entry_with_db(&db, None, name, None, "sess-bad-entry", owner)
+            .await
+            .expect_err("remember_entry refuses it too");
+        assert!(matches!(err, ApiError::InvalidArgument(_)), "{err:?}");
+
+        assert!(
+            cognee_database::IngestDb::get_dataset_by_name_in_tenant(
+                db.as_ref(),
+                name,
+                owner,
+                None
+            )
+            .await
+            .expect("dataset lookup")
+            .is_none(),
+            "nothing is created for {name:?}"
+        );
+    }
+    assert!(
+        db.get_session_row("sess-bad-entry", owner, &[], false, 1800)
+            .await
+            .expect("read session row")
+            .is_none_or(|row| row.record.dataset_id.is_none()),
+        "the session stays unbound"
+    );
+}
