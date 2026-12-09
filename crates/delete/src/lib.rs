@@ -10820,9 +10820,8 @@ mod tests {
 
     /// Two edges whose texts differ only by case share one `EdgeType` point.
     /// Deleting the dataset of one keeps the point while the other's edge is
-    /// still in the graph (its row's raw text is not the deleted one, so the
-    /// ledger alone would have freed it, SDK-2001), and the second delete
-    /// frees it.
+    /// still in the graph (and while its row is in the ledger, which matches
+    /// on point ids too, SDK-2001), and the second delete frees it.
     #[tokio::test]
     async fn a_point_shared_by_texts_differing_only_by_case_stays_while_one_survives() {
         for backend in BACKENDS {

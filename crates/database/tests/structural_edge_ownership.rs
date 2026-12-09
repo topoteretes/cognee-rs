@@ -20,6 +20,9 @@
 //! * SDK-709: `get_edge_retrieval_texts_claimed` answers which candidate texts
 //!   any live row (in one dataset, or in any) still claims, for the hard
 //!   delete's degree-one sweep.
+//! * SDK-2001: all three claim lookups match a row whose text maps to a
+//!   candidate's `EdgeType` point (case, spacing, apostrophes), not only one
+//!   whose text equals it.
 //!
 //! Every case runs on in-memory SQLite and, when `TEST_POSTGRES_URL` is set,
 //! on a throwaway Postgres database, because the queries are correlated
@@ -38,7 +41,7 @@ use cognee_database::ops::graph_storage::{
 use cognee_database::{
     ClaimantScope, DatabaseConnection, GraphEdge, GraphNode, connect, initialize,
 };
-use cognee_models::Dataset;
+use cognee_models::{Dataset, EdgeType};
 use sea_orm::ConnectionTrait;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -677,6 +680,113 @@ async fn any_live_row_claims_its_text(db: &DatabaseConnection) {
     );
 }
 
+/// SDK-2001: a surviving row claims a candidate when its retrieval text maps
+/// to the candidate's `EdgeType` point, not only when it equals the
+/// candidate: the point id hashes the text lowercased, with spaces as `_` and
+/// apostrophes removed. Holds for the data delete, the dataset delete and the
+/// degree-one sweep, and in a batch past the first.
+async fn normalised_variants_claim_one_point(db: &DatabaseConnection) {
+    let f = Fixture::new(db).await;
+    let (s, t) = (Uuid::new_v4(), Uuid::new_v4());
+    f.claim(f.other_dataset, f.b, s).await;
+    let survivors = [
+        ("rel", Some("Alice uses SQLite.")),
+        ("works at", None),
+        ("rel", Some("  BOB'S UNCLE ")),
+        ("rel", Some("Über \u{212A}elvin")),
+        ("rel", Some("100% Sure")),
+    ];
+    for (relationship_name, edge_text) in survivors {
+        f.edge(f.other_dataset, f.b, s, t, relationship_name, edge_text)
+            .await;
+    }
+    // Rows of the deleted item and dataset claim nothing.
+    f.edge(f.dataset, f.a, s, t, "rel", Some("only in a")).await;
+
+    let mut candidates: Vec<String> = [
+        "alice uses sqlite.",
+        "ALICE USES SQLITE.",
+        "works_at",
+        "Works At",
+        "bobs uncle",
+        "über kelvin",
+        "100% sure",
+        // Near misses: the escaped `%`, a `-` for the `_`, another text.
+        "100x sure",
+        "works-at",
+        "only in a",
+        "never written",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    // Keys are batched in point-id order, 250 to a query. With 300 fillers,
+    // the filler whose point id sorts last is past the first batch, whatever
+    // the hashes: claim it with an upper-case variant.
+    candidates.extend((0..300).map(|i| format!("filler {i:04}")));
+    let last = candidates
+        .iter()
+        .max_by_key(|text| EdgeType::point_id_for(Some(text), ""))
+        .expect("candidates")
+        .clone();
+    assert!(last.starts_with("filler "), "{last:?}");
+    f.edge(
+        f.other_dataset,
+        f.b,
+        s,
+        t,
+        "rel",
+        Some(&last.to_uppercase()),
+    )
+    .await;
+
+    let mut expected: Vec<String> = [
+        "100% sure",
+        "ALICE USES SQLITE.",
+        "Works At",
+        "alice uses sqlite.",
+        "bobs uncle",
+        "works_at",
+        "über kelvin",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain([last])
+    .collect();
+    expected.sort();
+
+    let data = get_edge_retrieval_texts_claimed_outside_data(
+        db,
+        f.a,
+        f.dataset,
+        ClaimantScope::AnyDataset,
+        &candidates,
+    )
+    .await
+    .expect("claimed texts");
+    assert_eq!(data, expected, "data delete");
+    let datasets = get_edge_retrieval_texts_claimed_outside_datasets(db, &[f.dataset], &candidates)
+        .await
+        .expect("claimed texts");
+    assert_eq!(datasets, expected, "dataset delete");
+    let sweep = get_edge_retrieval_texts_claimed(db, None, &candidates)
+        .await
+        .expect("claimed texts");
+    expected.push("only in a".into());
+    expected.sort();
+    assert_eq!(sweep, expected, "degree-one sweep: every live row survives");
+
+    // Deleting the claimants' dataset leaves the variants unclaimed.
+    let none = get_edge_retrieval_texts_claimed_outside_datasets(
+        db,
+        &[f.dataset, f.other_dataset],
+        &candidates,
+    )
+    .await
+    .expect("claimed texts");
+    assert!(none.is_empty(), "{none:?}");
+}
+
 async fn run_all(db: &DatabaseConnection) {
     either_endpoint_attributes_the_row(db).await;
     clear_ledger(db).await;
@@ -699,6 +809,8 @@ async fn run_all(db: &DatabaseConnection) {
     structural_ownership_follows_the_claimant_scope(db).await;
     clear_ledger(db).await;
     any_live_row_claims_its_text(db).await;
+    clear_ledger(db).await;
+    normalised_variants_claim_one_point(db).await;
 }
 
 #[tokio::test]
