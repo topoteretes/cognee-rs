@@ -109,30 +109,16 @@ mod inner {
             },
         };
         let path = dir.join(".anon_id");
-        match std::fs::read_to_string(&path) {
-            Ok(s) => s.trim().to_string(),
-            Err(_) => {
-                let new_id = Uuid::new_v4().to_string();
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    tracing::debug!(
-                        target: "cognee.telemetry",
-                        error = %e,
-                        path = %dir.display(),
-                        "could not create dir for .anon_id"
-                    );
-                    return "unknown-anonymous-id".to_string();
-                }
-                if let Err(e) = std::fs::write(&path, &new_id) {
-                    tracing::debug!(
-                        target: "cognee.telemetry",
-                        error = %e,
-                        path = %path.display(),
-                        "could not write .anon_id"
-                    );
-                    return "unknown-anonymous-id".to_string();
-                }
-                new_id
-            }
+        match read_or_create_id_file(&path, is_valid_anon_id, || Uuid::new_v4().to_string()) {
+            IdFile::Found(id) | IdFile::Created(id) => id,
+            // Rust-only hardening (SDK-2006): the file exists but is not a
+            // regular, non-symlink file holding a UUID. Use a fresh id for
+            // this process (cached in `ANON_ID`) and leave the file alone,
+            // instead of writing through it as before. Python returns
+            // "unknown-anonymous-id" when the read fails
+            // (topoteretes/cognee@351fc3274 cognee/shared/utils.py:64-88).
+            IdFile::Rejected(id) => id,
+            IdFile::CreateFailed => "unknown-anonymous-id".to_string(),
         }
     }
 
@@ -178,33 +164,190 @@ mod inner {
             }
         };
         let path = dir.join(".persistent_id");
-        if let Ok(s) = std::fs::read_to_string(&path) {
-            return s.trim().to_string();
+        // Seed from the anonymous id, as Python does
+        // (topoteretes/cognee@351fc3274 cognee/shared/utils.py:109-112). The
+        // anonymous id is either the validated `.anon_id` UUID, a fresh UUID,
+        // or the configured `TRACKING_ID`, so nothing read through a planted
+        // `.anon_id` can be persisted here.
+        let seed = || {
+            let id = get_anonymous_id();
+            if id == "unknown-anonymous-id" {
+                Uuid::new_v4().to_string()
+            } else {
+                id
+            }
+        };
+        match read_or_create_id_file(&path, is_valid_persistent_id, seed) {
+            IdFile::Found(id) | IdFile::Created(id) => id,
+            // Rust-only hardening (SDK-2006): unacceptable file, left alone.
+            IdFile::Rejected(id) => id,
+            // Python falls back to the anonymous id when the write fails
+            // (topoteretes/cognee@351fc3274 cognee/shared/utils.py:117-119).
+            IdFile::CreateFailed => get_anonymous_id(),
         }
-        // Seed from anonymous id if available.
-        let mut new_id = get_anonymous_id();
-        if new_id == "unknown-anonymous-id" {
-            new_id = Uuid::new_v4().to_string();
+    }
+
+    /// Outcome of [`read_or_create_id_file`].
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum IdFile {
+        /// An existing regular file held an acceptable id.
+        Found(String),
+        /// The file did not exist and was created holding this fresh id.
+        Created(String),
+        /// The path exists but is a symlink, not a regular file, unreadable,
+        /// too long or holds an unacceptable value. It was left untouched;
+        /// the fresh id is for this process only.
+        Rejected(String),
+        /// The file did not exist and could not be created.
+        CreateFailed,
+    }
+
+    /// Longest `.persistent_id` value accepted (see [`is_valid_persistent_id`]).
+    const MAX_PERSISTENT_ID_BYTES: usize = 256;
+
+    /// Longest id file we read: [`MAX_PERSISTENT_ID_BYTES`] plus slack for
+    /// surrounding whitespace (a trailing newline from a hand-edited file).
+    const MAX_ID_FILE_BYTES: u64 = 512;
+
+    /// `.anon_id` is only ever written by cognee with a uuid4.
+    fn is_valid_anon_id(id: &str) -> bool {
+        Uuid::parse_str(id).is_ok()
+    }
+
+    /// `.persistent_id` is seeded from `get_anonymous_id()`, which returns
+    /// `TRACKING_ID` verbatim when set, in both SDKs
+    /// (topoteretes/cognee@351fc3274 cognee/shared/utils.py:73-75,109-114),
+    /// so the file may legitimately hold any operator-chosen string — spaces
+    /// (`acme corp`) and non-ASCII included. Accept what that writer
+    /// produces: the (already UTF-8-checked, trimmed) value must be
+    /// non-empty, at most [`MAX_PERSISTENT_ID_BYTES`] bytes and free of
+    /// control characters. Anything narrower would reject the file this very
+    /// code wrote and flip the persistent id on the next run. The symlink /
+    /// regular-file / size checks in [`read_or_create_id_file`] still apply.
+    pub(crate) fn is_valid_persistent_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= MAX_PERSISTENT_ID_BYTES && !id.chars().any(char::is_control)
+    }
+
+    /// Read an id file without following symlinks, or create it if absent.
+    ///
+    /// Rust-only hardening (SDK-2006): Python reads and writes these files
+    /// through symlinks (`is_file()` / `read_text()` / `write_text()`), so a
+    /// planted `.anon_id` symlink could be truncated or exfiltrated as the
+    /// id. Here the existing file must be a regular file (the final component
+    /// is opened with `O_NOFOLLOW` on unix), at most [`MAX_ID_FILE_BYTES`],
+    /// and its trimmed content must pass `valid`. A new file is written to a
+    /// uniquely named sibling opened with `create_new` (`O_EXCL`) plus
+    /// `O_NOFOLLOW`, then renamed into place, so nothing is ever written
+    /// through a symlink. A fresh id that `valid` would reject on the next
+    /// read (e.g. a `TRACKING_ID` seed over the length cap) is not persisted
+    /// and is returned as [`IdFile::Rejected`]: it comes from configuration,
+    /// so it is the same on the next run without a file, whereas writing it
+    /// would make that run reject the file. Results differ from Python only
+    /// in those cases.
+    pub(crate) fn read_or_create_id_file(
+        path: &Path,
+        valid: fn(&str) -> bool,
+        fresh: impl FnOnce() -> String,
+    ) -> IdFile {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => match read_id_no_follow(path, valid) {
+                Some(id) => IdFile::Found(id),
+                None => reject(path, fresh),
+            },
+            Ok(_) => reject(path, fresh),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let id = fresh();
+                if !valid(id.trim()) {
+                    tracing::debug!(
+                        target: "cognee.telemetry",
+                        path = %path.display(),
+                        "not persisting an id the file reader would reject"
+                    );
+                    return IdFile::Rejected(id);
+                }
+                match create_id_file(path, &id) {
+                    Ok(()) => IdFile::Created(id),
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "cognee.telemetry",
+                            error = %e,
+                            path = %path.display(),
+                            "could not write id file"
+                        );
+                        IdFile::CreateFailed
+                    }
+                }
+            }
+            Err(_) => reject(path, fresh),
         }
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::debug!(
-                target: "cognee.telemetry",
-                error = %e,
-                path = %dir.display(),
-                "could not create ~/.cognee for persistent id"
-            );
-            return get_anonymous_id();
+    }
+
+    fn reject(path: &Path, fresh: impl FnOnce() -> String) -> IdFile {
+        tracing::debug!(
+            target: "cognee.telemetry",
+            path = %path.display(),
+            "ignoring id file that is not a regular file holding a valid id"
+        );
+        IdFile::Rejected(fresh())
+    }
+
+    fn read_id_no_follow(path: &Path, valid: fn(&str) -> bool) -> Option<String> {
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_NONBLOCK: a FIFO swapped in after the lstat must not hang.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        if let Err(e) = std::fs::write(&path, &new_id) {
-            tracing::debug!(
-                target: "cognee.telemetry",
-                error = %e,
-                path = %path.display(),
-                "could not write persistent id"
-            );
-            return get_anonymous_id();
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.file_type().is_file() {
+            return None;
         }
-        new_id
+        let mut buf = Vec::new();
+        file.take(MAX_ID_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_ID_FILE_BYTES {
+            return None;
+        }
+        let id = std::str::from_utf8(&buf).ok()?.trim();
+        valid(id).then(|| id.to_string())
+    }
+
+    fn create_id_file(path: &Path, id: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "id file has no parent")
+        })?;
+        std::fs::create_dir_all(dir)?;
+        let file_name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "id file has no name")
+        })?;
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let tmp = dir.join(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let result = options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(id.as_bytes()))
+            // `rename` replaces the directory entry itself, never a symlink's target.
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Computed tracking ids, keyed by `(key, salt)`. PBKDF2 at 100k
@@ -645,5 +788,260 @@ mod ids_tests {
         super::inner::reset_caches_for_test();
         let id = get_anonymous_id();
         assert_ne!(id, ""); // empty tracking id is treated as unset
+    }
+
+    // --- SDK-2006: planted id-file symlinks ------------------------------
+
+    /// Runs the anonymous-id lookup from inside `root` (which holds a
+    /// `Cargo.toml`, so it is the project root) and restores the cwd.
+    #[cfg(unix)]
+    fn anon_id_from(root: &std::path::Path) -> String {
+        struct Cwd(std::path::PathBuf);
+        impl Drop for Cwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        let _cwd = Cwd(std::env::current_dir().unwrap());
+        std::env::set_current_dir(root).unwrap();
+        configure(TelemetryConfig {
+            tracking_id: None,
+            ..current_config()
+        });
+        super::inner::reset_caches_for_test();
+        get_anonymous_id()
+    }
+
+    /// A `.anon_id` symlink to a file that is not valid UTF-8 used to make
+    /// the read fail and the fresh id get written *through* the link,
+    /// truncating the target. Invalid UTF-8 (not a 0200 file) so the read
+    /// fails even when the suite runs as root.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn anon_id_symlink_target_is_never_overwritten() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        let victim = dir.path().join("victim.db");
+        let content = b"\xff\xfe\x00 precious binary".to_vec();
+        std::fs::write(&victim, &content).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(".anon_id")).unwrap();
+
+        let id = anon_id_from(dir.path());
+
+        assert_eq!(std::fs::read(&victim).unwrap(), content, "victim untouched");
+        assert!(
+            uuid::Uuid::parse_str(&id).is_ok(),
+            "fresh in-memory id: {id}"
+        );
+        assert!(
+            std::fs::symlink_metadata(dir.path().join(".anon_id"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link is left alone"
+        );
+    }
+
+    /// A `.anon_id` symlink to a readable text file must not turn that
+    /// file's content into the reported anonymous id.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn anon_id_symlink_target_content_is_not_reported() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "TOPSECRET").unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join(".anon_id")).unwrap();
+
+        let id = anon_id_from(dir.path());
+
+        assert_ne!(id, "TOPSECRET");
+        assert!(
+            uuid::Uuid::parse_str(&id).is_ok(),
+            "fresh in-memory id: {id}"
+        );
+    }
+
+    /// A dangling `.anon_id` symlink must not create its target.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn anon_id_dangling_symlink_creates_nothing() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("created-by-cognee");
+        std::os::unix::fs::symlink(&target, dir.path().join(".anon_id")).unwrap();
+
+        let id = anon_id_from(dir.path());
+
+        assert!(!target.exists(), "symlink target was created");
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+    }
+
+    /// A regular `.anon_id` holding a UUID is reused; a missing one is created.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn anon_id_regular_file_is_created_then_reused() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        let first = anon_id_from(dir.path());
+        let on_disk = std::fs::read_to_string(dir.path().join(".anon_id")).unwrap();
+        assert_eq!(on_disk, first);
+        assert_eq!(anon_id_from(dir.path()), first, "reused after cache reset");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
+    /// Same for `~/.cognee/.persistent_id`: a planted symlink to a binary
+    /// file is neither overwritten with the seeded id nor reported.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn persistent_id_symlink_target_is_never_overwritten() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        // SAFETY: `#[serial]` ordering.
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        // A tracking id keeps the seed away from this crate's own `.anon_id`.
+        configure(TelemetryConfig {
+            tracking_id: Some("fixed-anon-12345".into()),
+            ..current_config()
+        });
+        let cognee = dir.path().join(".cognee");
+        std::fs::create_dir_all(&cognee).unwrap();
+        let victim = dir.path().join("victim.db");
+        let content = b"\xff\xfe\x00 precious binary".to_vec();
+        std::fs::write(&victim, &content).unwrap();
+        std::os::unix::fs::symlink(&victim, cognee.join(".persistent_id")).unwrap();
+        super::inner::reset_caches_for_test();
+
+        let id = get_persistent_id();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), content, "victim untouched");
+        assert_eq!(id, "fixed-anon-12345", "falls back to the seed in memory");
+    }
+
+    /// A non-UUID `.persistent_id` seeded from `TRACKING_ID` (by either SDK)
+    /// is kept, for parity with Python.
+    #[test]
+    #[serial]
+    fn persistent_id_keeps_tracking_id_seeded_value() {
+        let _g = Guard::snapshot();
+        let dir = TempDir::new().unwrap();
+        // SAFETY: `#[serial]` ordering.
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        let cognee = dir.path().join(".cognee");
+        std::fs::create_dir_all(&cognee).unwrap();
+        std::fs::write(cognee.join(".persistent_id"), "my-team_id.42\n").unwrap();
+        super::inner::reset_caches_for_test();
+
+        assert_eq!(get_persistent_id(), "my-team_id.42");
+    }
+
+    /// The ids this code writes into `.persistent_id` from `TRACKING_ID`
+    /// (spaces, non-ASCII, longer than 64 bytes) must read back unchanged on
+    /// the next run, rather than being rejected and replaced each run.
+    #[test]
+    #[serial]
+    fn persistent_id_round_trips_operator_chosen_tracking_ids() {
+        let _g = Guard::snapshot();
+        let long = "team-".repeat(40); // 200 bytes
+        for tracking_id in ["acme corp", "équipe-données 東京", long.as_str()] {
+            let dir = TempDir::new().unwrap();
+            // SAFETY: `#[serial]` ordering.
+            unsafe { std::env::set_var("HOME", dir.path()) };
+            configure(TelemetryConfig {
+                tracking_id: Some(tracking_id.into()),
+                ..current_config()
+            });
+            super::inner::reset_caches_for_test();
+            assert_eq!(get_persistent_id(), tracking_id, "first run (seeded)");
+            let path = dir.path().join(".cognee").join(".persistent_id");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), tracking_id);
+
+            // Next run with a different anonymous id: the file must win.
+            configure(TelemetryConfig {
+                tracking_id: Some("other-run".into()),
+                ..current_config()
+            });
+            super::inner::reset_caches_for_test();
+            assert_eq!(get_persistent_id(), tracking_id, "second run (from file)");
+        }
+    }
+
+    /// Values the widened `.persistent_id` rule still refuses are left on
+    /// disk untouched; a seed the reader would refuse is never written.
+    #[test]
+    fn persistent_id_rule_rejects_control_chars_and_oversize() {
+        use super::inner::{IdFile, read_or_create_id_file};
+        let dir = TempDir::new().unwrap();
+        let valid = super::inner::is_valid_persistent_id;
+        let fresh = || "fresh".to_string();
+
+        let ctl = dir.path().join("ctl");
+        std::fs::write(&ctl, "bad\u{1b}[31mid").unwrap();
+        assert_eq!(
+            read_or_create_id_file(&ctl, valid, fresh),
+            IdFile::Rejected("fresh".into())
+        );
+
+        let long = dir.path().join("long");
+        std::fs::write(&long, "x".repeat(257)).unwrap();
+        assert_eq!(
+            read_or_create_id_file(&long, valid, fresh),
+            IdFile::Rejected("fresh".into())
+        );
+
+        let unwritten = dir.path().join("unwritten");
+        let oversized = "y".repeat(300);
+        assert_eq!(
+            read_or_create_id_file(&unwritten, valid, || oversized.clone()),
+            IdFile::Rejected(oversized.clone())
+        );
+        assert!(!unwritten.exists(), "unreadable seed must not be persisted");
+    }
+
+    #[test]
+    fn id_file_rejects_bad_content_and_leaves_it() {
+        use super::inner::{IdFile, read_or_create_id_file};
+        let dir = TempDir::new().unwrap();
+        let uuid_ok = |s: &str| uuid::Uuid::parse_str(s).is_ok();
+        let fresh = || "fresh".to_string();
+
+        let not_uuid = dir.path().join("not_uuid");
+        std::fs::write(&not_uuid, "hello").unwrap();
+        assert_eq!(
+            read_or_create_id_file(&not_uuid, uuid_ok, fresh),
+            IdFile::Rejected("fresh".into())
+        );
+        assert_eq!(std::fs::read_to_string(&not_uuid).unwrap(), "hello");
+
+        let huge = dir.path().join("huge");
+        let big = format!("{}\n{}", uuid::Uuid::new_v4(), "x".repeat(10_000));
+        std::fs::write(&huge, &big).unwrap();
+        assert_eq!(
+            read_or_create_id_file(&huge, |_| true, fresh),
+            IdFile::Rejected("fresh".into())
+        );
+        assert_eq!(std::fs::read_to_string(&huge).unwrap(), big);
+
+        let missing = dir.path().join("sub").join("missing");
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            read_or_create_id_file(&missing, uuid_ok, || id.clone()),
+            IdFile::Created(id.clone())
+        );
+        assert_eq!(
+            read_or_create_id_file(&missing, uuid_ok, fresh),
+            IdFile::Found(id)
+        );
     }
 }

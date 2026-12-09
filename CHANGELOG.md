@@ -127,6 +127,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_incident_edges`, on every delete that frees `EdgeType` points.
   `DatasetRoutedGraphDB` forwards both.
 
+- **Telemetry id files, COGX export and the log-directory probe never follow
+  a planted symlink (SDK-2006).** `<project_root>/.anon_id` and
+  `~/.cognee/.persistent_id` are read only from a regular, non-symlink file
+  of at most 512 bytes and written via a fresh temp file renamed into place;
+  `.anon_id` must hold a UUID, `.persistent_id` a non-empty value of at most
+  256 bytes without control characters (any `TRACKING_ID` seed, spaces and
+  non-ASCII included). Anything else is left untouched and a per-process id
+  is used, so telemetry reports a different id than before for such files.
+  `CogxArchiveWriter::write` / `write_raw_node` / `finish` now fail with
+  `MigrationError::Io` when one of the archive's files reappears (e.g. as a
+  symlink) after `CogxArchiveWriter::new` cleared it, instead of truncating
+  and writing through it, and `pack_archive` (`archive` feature) fails when
+  an archive input is a symlink or not a regular file, or when the output
+  path is a symlink, instead of packing the link target. The shared
+  `/tmp/cognee_logs` fallback is used only when it is a real directory owned
+  by the current user and not world-writable. Rust-only: Python follows
+  symlinks in all of these places.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as

@@ -32,6 +32,7 @@ telemetry = [
     "dep:once_cell",
     "dep:dirs",
     "dep:chrono",
+    "dep:libc",
 ]
 
 [dependencies]
@@ -56,6 +57,11 @@ hex          = { workspace = true, optional = true }
 once_cell    = { workspace = true, optional = true }
 dirs         = { workspace = true, optional = true }
 chrono       = { workspace = true, optional = true }
+
+# `O_NOFOLLOW` for the id files (SDK-2006); std has no constant for it.
+# Already in the lockfile through other crates.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane

@@ -431,7 +431,7 @@ impl CogxArchiveWriter {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let path = directory.join(file_name);
-                let file = File::create(&path).map_err(|error| MigrationError::io(path, error))?;
+                let file = create_owned_file(&path)?;
                 entry.insert(BufWriter::new(file))
             }
         };
@@ -457,9 +457,29 @@ impl CogxArchiveWriter {
         };
         let path = self.directory.join(MANIFEST_FILE);
         let body = serde_json::to_string_pretty(&manifest)?;
-        fs::write(&path, body).map_err(|error| MigrationError::io(path, error))?;
+        let mut file = create_owned_file(&path)?;
+        file.write_all(body.as_bytes())
+            .map_err(|error| MigrationError::io(path, error))?;
         Ok(manifest)
     }
+}
+
+/// Create one of the archive's owned files, refusing anything already at
+/// `path` (SDK-2006).
+///
+/// [`CogxArchiveWriter::new`] unlinks every owned name up front, so a file
+/// found here was planted between construction and this write — typically a
+/// symlink pointing at a victim file. `create_new` (`O_CREAT | O_EXCL`) fails
+/// on any existing entry, dangling symlinks included, and never follows the
+/// link, so the target is neither truncated nor written through. Each owned
+/// file is opened exactly once per writer, so exclusive creation never trips
+/// over the writer's own output.
+fn create_owned_file(path: &Path) -> MigrationResult<File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| MigrationError::io(path, error))
 }
 
 #[cfg(test)]
@@ -567,6 +587,35 @@ mod tests {
         );
         assert!(entities.contains("bob"));
         assert_eq!(manifest.counts.get("entity"), Some(&1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_refuses_to_write_through_a_symlink_planted_after_new() {
+        // SDK-2006: names are unlinked in `new()`, but a symlink planted
+        // before the first write / `finish` must not be followed — the old
+        // `File::create` / `fs::write` truncated and overwrote its target.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        let victim_records = dir.path().join("victim_records");
+        let victim_manifest = dir.path().join("victim_manifest");
+        fs::write(&victim_records, "keep me").unwrap();
+        fs::write(&victim_manifest, "keep me too").unwrap();
+
+        let mut writer = CogxArchiveWriter::new(&path).unwrap();
+        std::os::unix::fs::symlink(&victim_records, path.join(ENTITIES_FILE)).unwrap();
+        std::os::unix::fs::symlink(&victim_manifest, path.join(MANIFEST_FILE)).unwrap();
+
+        let error = writer
+            .write(&CogxRecord::Entity(sample_entity("alice")))
+            .expect_err("a planted record-file symlink must be refused");
+        assert!(error.to_string().contains(ENTITIES_FILE), "{error}");
+        writer
+            .finish()
+            .expect_err("a planted manifest symlink must be refused");
+
+        assert_eq!(fs::read_to_string(&victim_records).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(&victim_manifest).unwrap(), "keep me too");
     }
 
     #[test]
