@@ -1180,10 +1180,10 @@ const UNICODE_WHITE_SPACE: &str = "\u{9}\u{A}\u{B}\u{C}\u{D}\u{20}\u{85}\u{A0}\u
     \u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\
     \u{2028}\u{2029}\u{202F}\u{205F}\u{3000}";
 
-/// Distinct candidate point keys per query of [`candidate_texts_claimed_where`].
-/// Each is bound once, plus a fixed handful of fold parameters, so 250 keeps a
-/// statement far under SQLite's `SQLITE_MAX_VARIABLE_NUMBER` on any build and
-/// Postgres' 65 535.
+/// Exact point keys per query of [`candidate_texts_claimed_where`]. Each is
+/// bound twice (one `IN` list per column), plus a fixed handful of fold
+/// parameters, so 250 keeps a statement near 520 parameters, under SQLite's
+/// `SQLITE_MAX_VARIABLE_NUMBER` on any build and far under Postgres' 65 535.
 const CANDIDATE_TEXT_BATCH: usize = 250;
 
 /// Non-ASCII characters whose Rust lowercase contains an ASCII character,
@@ -1202,6 +1202,12 @@ const SQL_PRE_FOLDS: [(&str, &str); 2] = [
 /// The `LIKE … ESCAPE` character of the claim prefilter's patterns. Not a
 /// backslash: Postgres' and SQLite's string rules for it differ.
 const LIKE_ESCAPE: char = '!';
+
+/// The most point keys [`candidate_texts_claimed_where`] matches with `LIKE`
+/// patterns. Each costs one comparison per surviving row, where an exact key
+/// costs none beyond the row's one `IN` lookup; past this many, one read of
+/// every surviving row is cheaper.
+const MAX_LIKE_KEYS: usize = 32;
 
 /// The longest pattern the claim prefilter binds, in bytes. SQLite refuses a
 /// `LIKE` pattern over `SQLITE_MAX_LIKE_PATTERN_LENGTH` (50 000 by default);
@@ -1346,12 +1352,23 @@ pub async fn get_edge_retrieval_texts_claimed(
 ///
 /// Only rows that could map to a candidate's point are read. The point id
 /// hashes the trimmed text after [`normalize_identifier`] (lowercase, spaces
-/// to `_`, apostrophes removed), so the SQL folds the trimmed
-/// `relationship_name` and `edge_text` the same way and matches them against
-/// one `LIKE` pattern per candidate key ([`claim_like_pattern`]): a superset of
-/// the rows that map to it, which the Rust comparison then narrows. A backend
-/// with no JSON extraction, or a candidate too long for a `LIKE` pattern,
-/// reads every surviving row instead, which gives the same answer.
+/// to `_`, apostrophes removed), so the SQL folds each row's trimmed
+/// `relationship_name` and `edge_text` the same way ([`claim_fold_sql`]) and
+/// selects a superset of the rows that map to a candidate's point, which the
+/// Rust comparison then narrows:
+///
+/// - A point key made only of characters the SQL folds exactly
+///   ([`is_claim_literal`]: ASCII, or uncased, which covers English and CJK
+///   text) is matched with `fold(x) IN (keys)`, one hashed lookup per row per
+///   batch of [`CANDIDATE_TEXT_BATCH`] keys, as the exact-text filter before
+///   it was.
+/// - A key holding a non-ASCII cased letter (`ü`, `σ`, `ж`) is matched with a
+///   `LIKE` pattern ([`claim_like_pattern`]), which costs one comparison per
+///   row per such key, so at most [`MAX_LIKE_KEYS`] of them are asked that way.
+///
+/// With more such keys than that, a candidate too long for a `LIKE` pattern,
+/// or a backend with no JSON extraction, it reads every surviving row once
+/// instead, which gives the same answer.
 async fn candidate_texts_claimed_where(
     db: &DatabaseConnection,
     surviving: impl Fn() -> Condition,
@@ -1387,17 +1404,28 @@ async fn candidate_texts_claimed_where(
         }
     };
 
+    let mut exact: Vec<&str> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for (key, _) in by_point.values() {
+        if key.chars().all(is_claim_literal) {
+            exact.push(key);
+        } else {
+            patterns.push(claim_like_pattern(key));
+        }
+    }
     let backend = db.get_database_backend();
-    let patterns: Vec<String> = by_point
-        .values()
-        .map(|(key, _)| claim_like_pattern(key))
-        .collect();
-    let edge_text = edge_text_sql(backend)
-        .filter(|_| patterns.iter().all(|p| p.len() <= MAX_LIKE_PATTERN_BYTES));
+    let edge_text = edge_text_sql(backend).filter(|_| {
+        patterns.len() <= MAX_LIKE_KEYS
+            && patterns.iter().all(|p| p.len() <= MAX_LIKE_PATTERN_BYTES)
+    });
     match edge_text {
         Some(edge_text) => {
-            for batch in patterns.chunks(CANDIDATE_TEXT_BATCH) {
-                let may_claim = claim_prefilter(backend, edge_text, batch);
+            for batch in exact.chunks(CANDIDATE_TEXT_BATCH) {
+                let may_claim = claim_key_prefilter(backend, edge_text, batch);
+                weigh(retrieval_texts_where(db, surviving().add(may_claim)).await?);
+            }
+            if !patterns.is_empty() {
+                let may_claim = claim_pattern_prefilter(backend, edge_text, &patterns);
                 weigh(retrieval_texts_where(db, surviving().add(may_claim)).await?);
             }
         }
@@ -1412,13 +1440,13 @@ async fn candidate_texts_claimed_where(
     Ok(claimed.into_iter().map(str::to_string).collect())
 }
 
-/// Whether `c` may stand for itself in a [`claim_like_pattern`]: an ASCII
-/// character (the SQL fold lowers ASCII exactly as Rust does), or one with no
+/// Whether the claim prefilter's SQL fold ([`claim_fold_sql`]) produces `c`
+/// from exactly the stored characters Rust's lowercase does: an ASCII
+/// character (the fold lowers ASCII exactly as Rust does), or one with no
 /// case mapping either way, which no other character lowercases to (the test
 /// `only_uncased_chars_are_literal_in_claim_patterns` checks every character).
 /// Any other character of a point key may come from several stored
-/// characters (`ü` from `ü` or `Ü`), which the SQL cannot fold portably, so
-/// the pattern matches it with `_`.
+/// characters (`ü` from `ü` or `Ü`), which the SQL cannot fold portably.
 fn is_claim_literal(c: char) -> bool {
     fn only(mut mapped: impl Iterator<Item = char>, c: char) -> bool {
         mapped.next() == Some(c) && mapped.next().is_none()
@@ -1427,55 +1455,115 @@ fn is_claim_literal(c: char) -> bool {
 }
 
 /// The `LIKE` pattern (escape [`LIKE_ESCAPE`]) a row's folded text matches
-/// whenever its point key is `key`: `%`, `_` and the escape are escaped, and a
-/// character [`is_claim_literal`] refuses becomes the one-character `_`.
+/// whenever its point key is `key`: `%`, `_` and the escape are escaped, and
+/// each run of characters [`is_claim_literal`] refuses becomes one `%`. `%`
+/// rather than the one-character `_`, so the pattern stays a superset where a
+/// stored character folds to a different length or `_` counts bytes (a
+/// Postgres database in `SQL_ASCII`).
 fn claim_like_pattern(key: &str) -> String {
     let mut pattern = String::with_capacity(key.len());
+    let mut after_wildcard = false;
     for c in key.chars() {
         match c {
             '%' | '_' | LIKE_ESCAPE => {
                 pattern.push(LIKE_ESCAPE);
                 pattern.push(c);
+                after_wildcard = false;
             }
-            c if is_claim_literal(c) => pattern.push(c),
-            _ => pattern.push('_'),
+            c if is_claim_literal(c) => {
+                pattern.push(c);
+                after_wildcard = false;
+            }
+            _ if after_wildcard => {}
+            _ => {
+                pattern.push('%');
+                after_wildcard = true;
+            }
         }
     }
     pattern
 }
 
+/// Bound values for a custom SQL fragment, numbered in the order they appear
+/// in the SQL text: `?` on SQLite, `$n` on Postgres.
+struct ClaimBinds {
+    postgres: bool,
+    values: Vec<String>,
+}
+
+impl ClaimBinds {
+    fn new(backend: DbBackend) -> Self {
+        Self {
+            postgres: backend == DbBackend::Postgres,
+            values: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, value: &str) -> String {
+        self.values.push(value.to_string());
+        if self.postgres {
+            format!("${}", self.values.len())
+        } else {
+            "?".to_string()
+        }
+    }
+
+    fn into_expr(self, sql: String) -> SimpleExpr {
+        Expr::cust_with_values(sql, self.values)
+    }
+}
+
 /// The SQL fold of `column`: the mirror of
-/// `normalize_identifier(retrieval_text(column))` that [`claim_prefilter`]
-/// matches patterns against. Trim [`UNICODE_WHITE_SPACE`], apply
-/// [`SQL_PRE_FOLDS`], lower ASCII (`lower` on SQLite, which lowers nothing
-/// else; `translate` on Postgres, whose `lower` follows the database locale),
-/// then spaces to `_` and apostrophes removed. Values go through `bind`.
-fn claim_fold_sql(postgres: bool, column: &str, bind: &mut impl FnMut(&str) -> String) -> String {
-    let trim = if postgres { "btrim" } else { "trim" };
-    let mut sql = format!("{trim}({column}, {})", bind(UNICODE_WHITE_SPACE));
+/// `normalize_identifier(retrieval_text(column))` the claim prefilters match
+/// keys against. Trim [`UNICODE_WHITE_SPACE`], apply [`SQL_PRE_FOLDS`], lower
+/// ASCII (`lower` on SQLite, which lowers nothing else; `translate` on
+/// Postgres, whose `lower` follows the database locale), then spaces to `_`
+/// and apostrophes removed.
+fn claim_fold_sql(binds: &mut ClaimBinds, column: &str) -> String {
+    let trim = if binds.postgres { "btrim" } else { "trim" };
+    let mut sql = format!("{trim}({column}, {})", binds.bind(UNICODE_WHITE_SPACE));
     for (from, to) in SQL_PRE_FOLDS {
-        let from = bind(from);
-        let to = bind(to);
+        let from = binds.bind(from);
+        let to = binds.bind(to);
         sql = format!("replace({sql}, {from}, {to})");
     }
-    sql = if postgres {
-        let upper = bind("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-        let lower = bind("abcdefghijklmnopqrstuvwxyz");
+    sql = if binds.postgres {
+        let upper = binds.bind("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        let lower = binds.bind("abcdefghijklmnopqrstuvwxyz");
         format!("translate({sql}, {upper}, {lower})")
     } else {
         format!("lower({sql})")
     };
-    let space = bind(" ");
-    let underscore = bind("_");
+    let space = binds.bind(" ");
+    let underscore = binds.bind("_");
     sql = format!("replace({sql}, {space}, {underscore})");
-    let apostrophe = bind("'");
-    let nothing = bind("");
+    let apostrophe = binds.bind("'");
+    let nothing = binds.bind("");
     format!("replace({sql}, {apostrophe}, {nothing})")
 }
 
 /// SQL that is true for every edge row whose `relationship_name` or
-/// `edge_text` (the backend's `edge_text_sql`) folds ([`claim_fold_sql`]) to a
-/// match of one of `patterns`:
+/// `edge_text` (the backend's `edge_text_sql`) folds ([`claim_fold_sql`]) to
+/// one of `keys`, each made only of [`is_claim_literal`] characters:
+/// `fold(relationship_name) IN (…) OR fold(edge_text) IN (…)`.
+fn claim_key_prefilter(backend: DbBackend, edge_text: &str, keys: &[&str]) -> SimpleExpr {
+    let mut binds = ClaimBinds::new(backend);
+    let in_list = |column: &str, binds: &mut ClaimBinds| {
+        let folded = claim_fold_sql(binds, column);
+        let keys = keys
+            .iter()
+            .map(|key| binds.bind(key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{folded} IN ({keys})")
+    };
+    let relationship = in_list("relationship_name", &mut binds);
+    let edge_text = in_list(&format!("({edge_text})"), &mut binds);
+    binds.into_expr(format!("({relationship} OR {edge_text})"))
+}
+
+/// SQL that is true for every edge row whose `relationship_name` or
+/// `edge_text` folds ([`claim_fold_sql`]) to a match of one of `patterns`:
 ///
 /// ```sql
 /// EXISTS (SELECT 1 FROM (VALUES (?), …) AS claim_patterns
@@ -1483,38 +1571,25 @@ fn claim_fold_sql(postgres: bool, column: &str, bind: &mut impl FnMut(&str) -> S
 ///            OR fold(edge_text)         LIKE claim_patterns.column1 ESCAPE ?)
 /// ```
 ///
-/// One `VALUES` list keeps the expression depth flat in the batch size, where
-/// an `OR` per pattern would nest toward SQLite's `SQLITE_MAX_EXPR_DEPTH`.
-/// Every value is bound, in textual order: `?` on SQLite, `$n` on Postgres
-/// (both name a `VALUES` list's column `column1`).
-fn claim_prefilter(backend: DbBackend, edge_text: &str, patterns: &[String]) -> SimpleExpr {
-    let postgres = backend == DbBackend::Postgres;
-    let mut values: Vec<String> = Vec::new();
-    let mut bind = |value: &str| {
-        values.push(value.to_string());
-        if postgres {
-            format!("${}", values.len())
-        } else {
-            "?".to_string()
-        }
-    };
-
+/// One `VALUES` list keeps the expression depth flat in the number of
+/// patterns (both backends name its column `column1`).
+fn claim_pattern_prefilter(backend: DbBackend, edge_text: &str, patterns: &[String]) -> SimpleExpr {
+    let mut binds = ClaimBinds::new(backend);
     let rows = patterns
         .iter()
-        .map(|pattern| format!("({})", bind(pattern)))
+        .map(|pattern| format!("({})", binds.bind(pattern)))
         .collect::<Vec<_>>()
         .join(", ");
     let escape = LIKE_ESCAPE.to_string();
-    let relationship = claim_fold_sql(postgres, "relationship_name", &mut bind);
-    let relationship_escape = bind(&escape);
-    let edge_text = claim_fold_sql(postgres, &format!("({edge_text})"), &mut bind);
-    let edge_text_escape = bind(&escape);
-    let sql = format!(
+    let relationship = claim_fold_sql(&mut binds, "relationship_name");
+    let relationship_escape = binds.bind(&escape);
+    let edge_text = claim_fold_sql(&mut binds, &format!("({edge_text})"));
+    let edge_text_escape = binds.bind(&escape);
+    binds.into_expr(format!(
         "EXISTS (SELECT 1 FROM (VALUES {rows}) AS claim_patterns \
          WHERE {relationship} LIKE claim_patterns.column1 ESCAPE {relationship_escape} \
          OR {edge_text} LIKE claim_patterns.column1 ESCAPE {edge_text_escape})"
-    );
-    Expr::cust_with_values(sql, values)
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2372,32 +2447,59 @@ mod tests {
             .replace('\'', "")
     }
 
-    /// `value LIKE pattern ESCAPE '!'` for the patterns `claim_like_pattern`
-    /// builds, which hold no `%`.
+    /// `value LIKE pattern ESCAPE '!'`.
     fn like(value: &str, pattern: &str) -> bool {
+        #[derive(Clone, Copy)]
+        enum Token {
+            Lit(char),
+            One,
+            Any,
+        }
         let mut tokens = Vec::new();
         let mut chars = pattern.chars();
         while let Some(c) = chars.next() {
-            match c {
-                LIKE_ESCAPE => tokens.push(Some(chars.next().expect("escape is followed"))),
-                '_' => tokens.push(None),
-                '%' => panic!("claim patterns hold no unescaped %"),
-                c => tokens.push(Some(c)),
-            }
+            tokens.push(match c {
+                LIKE_ESCAPE => Token::Lit(chars.next().expect("escape is followed")),
+                '_' => Token::One,
+                '%' => Token::Any,
+                c => Token::Lit(c),
+            });
         }
         let value: Vec<char> = value.chars().collect();
-        value.len() == tokens.len()
-            && value
-                .iter()
-                .zip(&tokens)
-                .all(|(v, t)| t.is_none_or(|t| t == *v))
+        // matches[i][j]: tokens[i..] match value[j..].
+        let mut matches = vec![vec![false; value.len() + 1]; tokens.len() + 1];
+        matches[tokens.len()][value.len()] = true;
+        for i in (0..tokens.len()).rev() {
+            for j in (0..=value.len()).rev() {
+                matches[i][j] = match tokens[i] {
+                    Token::Any => matches[i + 1][j] || (j < value.len() && matches[i][j + 1]),
+                    Token::One => j < value.len() && matches[i + 1][j + 1],
+                    Token::Lit(c) => j < value.len() && value[j] == c && matches[i + 1][j + 1],
+                };
+            }
+        }
+        matches[0][0]
     }
 
     /// Whether the claim prefilter selects a row with `row_text` when a
-    /// candidate is `candidate`.
+    /// candidate is `candidate`: on the `IN` path for a key made of literal
+    /// characters, on the `LIKE` path otherwise.
     fn prefilter_selects(row_text: &str, candidate: &str) -> bool {
         let key = normalize_identifier(&EdgeType::retrieval_text(Some(candidate), ""));
-        like(&sqlite_fold(row_text), &claim_like_pattern(&key))
+        if key.chars().all(is_claim_literal) {
+            sqlite_fold(row_text) == key
+        } else {
+            like(&sqlite_fold(row_text), &claim_like_pattern(&key))
+        }
+    }
+
+    #[test]
+    fn claim_patterns_collapse_wildcard_runs() {
+        assert_eq!(claim_like_pattern("über_straße"), "%ber!_stra%e");
+        assert_eq!(claim_like_pattern("жук"), "%");
+        assert_eq!(claim_like_pattern("100%_sure!"), "100!%!_sure!!");
+        assert!(like("Über_x", "%ber!_x"));
+        assert!(!like("Über_y", "%ber!_x"));
     }
 
     /// Every non-ASCII character whose lowercase holds an ASCII one, or is

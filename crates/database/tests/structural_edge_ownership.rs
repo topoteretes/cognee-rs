@@ -41,7 +41,7 @@ use cognee_database::ops::graph_storage::{
 use cognee_database::{
     ClaimantScope, DatabaseConnection, GraphEdge, GraphNode, connect, initialize,
 };
-use cognee_models::Dataset;
+use cognee_models::{Dataset, EdgeType};
 use sea_orm::ConnectionTrait;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -720,16 +720,23 @@ async fn normalised_variants_claim_one_point(db: &DatabaseConnection) {
     .into_iter()
     .map(str::to_string)
     .collect();
-    // Push one claimed text into the second batch of keys.
+    // Keys are batched in point-id order, 250 to a query. With 300 fillers,
+    // the filler whose point id sorts last is past the first batch, whatever
+    // the hashes: claim it with an upper-case variant.
     candidates.extend((0..300).map(|i| format!("filler {i:04}")));
-    candidates.push("ZZZ alice uses sqlite. ".into());
+    let last = candidates
+        .iter()
+        .max_by_key(|text| EdgeType::point_id_for(Some(text), ""))
+        .expect("candidates")
+        .clone();
+    assert!(last.starts_with("filler "), "{last:?}");
     f.edge(
         f.other_dataset,
         f.b,
         s,
         t,
         "rel",
-        Some("zzz Alice uses SQLite."),
+        Some(&last.to_uppercase()),
     )
     .await;
 
@@ -737,7 +744,6 @@ async fn normalised_variants_claim_one_point(db: &DatabaseConnection) {
         "100% sure",
         "ALICE USES SQLITE.",
         "Works At",
-        "ZZZ alice uses sqlite. ",
         "alice uses sqlite.",
         "bobs uncle",
         "works_at",
@@ -745,6 +751,7 @@ async fn normalised_variants_claim_one_point(db: &DatabaseConnection) {
     ]
     .into_iter()
     .map(str::to_string)
+    .chain([last])
     .collect();
     expected.sort();
 
