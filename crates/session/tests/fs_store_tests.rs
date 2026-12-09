@@ -283,6 +283,49 @@ async fn test_fs_save_and_read_trace_step() {
     assert_eq!(read[0].session_feedback, "feedback text");
 }
 
+/// `delete_session` erases the session's trace steps and its
+/// `{s}.traces.json`, and a session holding only trace steps still existed,
+/// as Python's Redis `delete_session` counts the trace list (SDK-2002).
+#[tokio::test]
+async fn delete_session_erases_trace_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = setup_store(dir.path());
+    store
+        .save_trace_step("u", "s1", make_step("t1", "fn"))
+        .await
+        .unwrap();
+    store
+        .save_trace_step("u", "s2", make_step("t2", "fn"))
+        .await
+        .unwrap();
+    let trace_file = dir.path().join("u").join("s1.traces.json");
+    assert!(trace_file.exists());
+
+    assert!(
+        store.delete_session("s1", Some("u")).await.unwrap(),
+        "a session holding only trace steps existed"
+    );
+    assert!(store.read_trace_steps("u", "s1").await.unwrap().is_empty());
+    assert!(!trace_file.exists(), "the trace file must be removed");
+    // Another session's traces stay.
+    assert_eq!(store.read_trace_steps("u", "s2").await.unwrap().len(), 1);
+    assert!(!store.delete_session("s1", Some("u")).await.unwrap());
+
+    // `None` is the `default` user, whose traces are saved under "default".
+    store
+        .save_trace_step("default", "s3", make_step("t3", "fn"))
+        .await
+        .unwrap();
+    assert!(store.delete_session("s3", None).await.unwrap());
+    assert!(
+        store
+            .read_trace_steps("default", "s3")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn test_fs_trace_steps_oldest_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -750,6 +793,7 @@ async fn traversing_ids_stay_under_the_store_root() {
         tmp.path().join("_graph_context_x.json"),
         tmp.path().join("x.json"),
         tmp.path().join("x.context.json"),
+        tmp.path().join("x.traces.json"),
     ];
     for s in &sentinels {
         std::fs::write(s, "[]").unwrap();

@@ -112,6 +112,27 @@ impl RedisSessionStore {
         let seconds = i64::try_from(self.session_ttl_seconds).unwrap_or(i64::MAX);
         conn.expire::<_, ()>(key, seconds).await.map_err(map_err)
     }
+
+    /// The raw trace steps from list index `start` to the end: Python's
+    /// `get_agent_trace_session` LRANGE (`RedisAdapter.py:661-681`), with a
+    /// not-yet-migrated legacy `cognee:trace:` list read in front of the
+    /// `agent_traces:` one ([`READ_TRACE_RANGE`]).
+    async fn trace_range(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        start: isize,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut conn = self.conn.clone();
+        redis::Script::new(READ_TRACE_RANGE)
+            .key(trace_key(user_id, session_id)?)
+            .key(legacy_trace_key(user_id, session_id)?)
+            .arg(start)
+            .arg(-1)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(map_err)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -136,11 +157,10 @@ fn connection_info(host: &str, port: u16, username: &str, password: &str) -> red
 ///
 /// A `:` in it is refused, since the keys are `{prefix}:{user}:{session}` and
 /// user `a:b` with session `c` would share a key with user `a` and session
-/// `b:c`. The session id may hold `:`, as the last segment. The Q&A and
-/// session-context key bytes are Python's (topoteretes/cognee@351fc3274
-/// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:98-111`);
-/// the trace keys are the exception: they are still `cognee:trace:…` here,
-/// where Python writes `agent_traces:…` (same file, lines 103-106). The
+/// `b:c`. The session id may hold `:`, as the last segment. The Q&A,
+/// session-context and trace key bytes are Python's
+/// (topoteretes/cognee@351fc3274
+/// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:98-111`). The
 /// check is Rust-only hardening. Python builds its keys with no check, so
 /// this only refuses a non-UUID user id containing `:`, which no binding or
 /// CLI path produces (they pass the owner's UUID).
@@ -217,10 +237,100 @@ fn legacy_graph_context_key(
     Ok(format!("graph_knowledge:{uid}:{session_id}"))
 }
 
+/// Python's `RedisAdapter._agent_trace_key` (topoteretes/cognee@351fc3274
+/// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:103-106`),
+/// so both SDKs read, count and erase the same trace list.
 fn trace_key(user_id: &str, session_id: &str) -> Result<String, SessionError> {
+    let uid = key_user(Some(user_id))?;
+    Ok(format!("agent_traces:{uid}:{session_id}"))
+}
+
+/// The trace key Rust wrote before it adopted Python's [`trace_key`]. The
+/// next `save_trace_step` moves its list into the new key
+/// ([`SAVE_TRACE_STEP`]); until then reads and counts treat its steps as
+/// the front of the trace list ([`READ_TRACE_RANGE`]), and
+/// `delete_session` erases it. Rust-only: Python never wrote it.
+fn legacy_trace_key(user_id: &str, session_id: &str) -> Result<String, SessionError> {
     let uid = key_user(Some(user_id))?;
     Ok(format!("cognee:trace:{uid}:{session_id}"))
 }
+
+/// `save_trace_step` in one atomic step: move a legacy `cognee:trace:` list
+/// (`KEYS[2]`) into `agent_traces:` (`KEYS[1]`), then RPUSH the step
+/// (`ARGV[1]`) and arm the session TTL (`ARGV[2]`, `0` = none).
+///
+/// The move is a RENAME (which keeps the legacy key's TTL) when the new key
+/// is absent. When both exist (a Python process wrote the new key), the
+/// legacy steps are older, so they go in front, and the legacy key is
+/// removed. The RPUSH + EXPIRE is Python's `append_agent_trace_step`
+/// (`RedisAdapter.py:620-659`); the migration is Rust-only and changes no
+/// list Python would read.
+const SAVE_TRACE_STEP: &str = r"
+local new_key, legacy_key = KEYS[1], KEYS[2]
+if redis.call('EXISTS', legacy_key) == 1 then
+  if redis.call('EXISTS', new_key) == 0 then
+    redis.call('RENAME', legacy_key, new_key)
+  else
+    local old = redis.call('LRANGE', legacy_key, 0, -1)
+    for i = #old, 1, -1 do
+      redis.call('LPUSH', new_key, old[i])
+    end
+    redis.call('DEL', legacy_key)
+  end
+end
+redis.call('RPUSH', new_key, ARGV[1])
+local ttl = tonumber(ARGV[2])
+if ttl > 0 then
+  redis.call('EXPIRE', new_key, ttl)
+end
+return 1
+";
+
+/// `LRANGE KEYS[1] ARGV[1] ARGV[2]` over the legacy `cognee:trace:` list
+/// (`KEYS[2]`) followed by the `agent_traces:` list (`KEYS[1]`), read as one
+/// list in one atomic step, with LRANGE's index rules (negative counts from
+/// the end, out-of-range clamped). That is the order [`SAVE_TRACE_STEP`]
+/// merges them in, so positions do not shift when the next write migrates
+/// the legacy steps. Both keys exist when Python appended to
+/// `agent_traces:` after a pre-upgrade Rust wrote `cognee:trace:`; with
+/// only one of them the result is a plain LRANGE of it.
+const READ_TRACE_RANGE: &str = r"
+local new_key, legacy_key = KEYS[1], KEYS[2]
+local start, stop = tonumber(ARGV[1]), tonumber(ARGV[2])
+local legacy_len = redis.call('LLEN', legacy_key)
+if legacy_len == 0 then
+  return redis.call('LRANGE', new_key, start, stop)
+end
+local new_len = redis.call('LLEN', new_key)
+if new_len == 0 then
+  return redis.call('LRANGE', legacy_key, start, stop)
+end
+local total = legacy_len + new_len
+if start < 0 then start = total + start end
+if stop < 0 then stop = total + stop end
+if start < 0 then start = 0 end
+if stop >= total then stop = total - 1 end
+local out = {}
+if start > stop then
+  return out
+end
+if start < legacy_len then
+  local part = redis.call('LRANGE', legacy_key, start, math.min(stop, legacy_len - 1))
+  for i = 1, #part do out[#out + 1] = part[i] end
+end
+if stop >= legacy_len then
+  local part = redis.call('LRANGE', new_key, math.max(start - legacy_len, 0), stop - legacy_len)
+  for i = 1, #part do out[#out + 1] = part[i] end
+end
+return out
+";
+
+/// The length of the list [`READ_TRACE_RANGE`] reads: `LLEN` of the
+/// `agent_traces:` key (`KEYS[1]`) plus that of the legacy `cognee:trace:`
+/// key (`KEYS[2]`), in one atomic read (a missing key counts 0).
+const COUNT_TRACE_STEPS: &str = r"
+return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2])
+";
 
 /// Python's `RedisAdapter._session_context_key`.
 fn session_context_key(user_id: Option<&str>, session_id: &str) -> Result<String, SessionError> {
@@ -345,10 +455,16 @@ impl SessionStore for RedisSessionStore {
         session_id: &str,
         user_id: Option<&str>,
     ) -> Result<bool, SessionError> {
-        // The session-context list goes with the session and counts toward
-        // "existed", as in Python's `delete_session`.
+        // The trace and session-context lists go with the session and count
+        // toward "existed", as in Python's `delete_session`
+        // (topoteretes/cognee@351fc3274
+        // `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:488-509`).
+        // A not-yet-migrated legacy `cognee:trace:` list goes too.
+        let uid = key_user(user_id)?;
         let keys = [
             session_key(user_id, session_id)?,
+            trace_key(uid, session_id)?,
+            legacy_trace_key(uid, session_id)?,
             session_context_key(user_id, session_id)?,
         ];
         let mut conn = self.conn.clone();
@@ -403,37 +519,22 @@ impl SessionStore for RedisSessionStore {
         Ok(true)
     }
 
+    /// Python's `prune`: FLUSHDB (topoteretes/cognee@351fc3274
+    /// `cognee/infrastructure/databases/cache/redis/RedisAdapter.py:771-776`,
+    /// "prune means deleting the whole cache"). It empties the whole Redis
+    /// database the store is connected to: cognee's session, trace and
+    /// context keys and every other key in it alike, exactly as Python does.
+    /// A store built from `session.redis.*` (like Python's `RedisAdapter`)
+    /// is always on database 0, as there is no database-index setting; only
+    /// [`Self::new`] with a `redis://host/N` URL or [`Self::from_connection`]
+    /// selects another one. Do not share that database with data that must
+    /// survive a prune.
     async fn prune(&self) -> Result<(), SessionError> {
         let mut conn = self.conn.clone();
-        let pattern = "agent_sessions:*";
-
-        // Use KEYS to find all session keys, then DEL them.
-        // KEYS is acceptable here because prune() is an infrequent administrative
-        // operation, and session keys are typically few in number.
-        let keys: Vec<String> = redis::cmd("KEYS")
-            .arg(pattern)
-            .query_async(&mut conn)
+        redis::cmd("FLUSHDB")
+            .query_async::<()>(&mut conn)
             .await
-            .map_err(map_err)?;
-
-        if !keys.is_empty() {
-            conn.del::<_, ()>(&keys).await.map_err(map_err)?;
-        }
-
-        // Also delete the session_context:* keys and any legacy
-        // graph_knowledge:* snapshot of the removed graph-to-session sync.
-        for pattern in ["graph_knowledge:*", "session_context:*"] {
-            let keys: Vec<String> = redis::cmd("KEYS")
-                .arg(pattern)
-                .query_async(&mut conn)
-                .await
-                .map_err(map_err)?;
-            if !keys.is_empty() {
-                conn.del::<_, ()>(&keys).await.map_err(map_err)?;
-            }
-        }
-
-        Ok(())
+            .map_err(map_err)
     }
 
     async fn update_qa_entry(
@@ -493,10 +594,15 @@ impl SessionStore for RedisSessionStore {
             .map_err(|e| SessionError::StoreError(format!("json error: {e}")))?;
 
         // Python uses RPUSH (NOT LPUSH) so LRANGE 0 -1 returns oldest-first.
-        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
-        conn.rpush::<_, _, ()>(&key, &json).await.map_err(map_err)?;
-        self.apply_session_ttl(&mut conn, &key).await?;
+        redis::Script::new(SAVE_TRACE_STEP)
+            .key(trace_key(user_id, session_id)?)
+            .key(legacy_trace_key(user_id, session_id)?)
+            .arg(&json)
+            .arg(i64::try_from(self.session_ttl_seconds).unwrap_or(i64::MAX))
+            .invoke_async::<()>(&mut conn)
+            .await
+            .map_err(map_err)?;
 
         Ok(trace_id)
     }
@@ -506,9 +612,7 @@ impl SessionStore for RedisSessionStore {
         user_id: &str,
         session_id: &str,
     ) -> Result<Vec<SessionTraceStep>, SessionError> {
-        let key = trace_key(user_id, session_id)?;
-        let mut conn = self.conn.clone();
-        let raw: Vec<String> = conn.lrange(&key, 0, -1).await.map_err(map_err)?;
+        let raw = self.trace_range(user_id, session_id, 0).await?;
 
         raw.iter()
             .map(|s| {
@@ -523,9 +627,13 @@ impl SessionStore for RedisSessionStore {
         user_id: &str,
         session_id: &str,
     ) -> Result<usize, SessionError> {
-        let key = trace_key(user_id, session_id)?;
         let mut conn = self.conn.clone();
-        conn.llen(&key).await.map_err(map_err)
+        redis::Script::new(COUNT_TRACE_STEPS)
+            .key(trace_key(user_id, session_id)?)
+            .key(legacy_trace_key(user_id, session_id)?)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(map_err)
     }
 
     async fn read_last_trace_steps(
@@ -537,10 +645,8 @@ impl SessionStore for RedisSessionStore {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let key = trace_key(user_id, session_id)?;
-        let mut conn = self.conn.clone();
         let start = -isize::try_from(n).unwrap_or(isize::MAX);
-        let raw: Vec<String> = conn.lrange(&key, start, -1).await.map_err(map_err)?;
+        let raw = self.trace_range(user_id, session_id, start).await?;
         raw.iter()
             .map(|s| {
                 serde_json::from_str::<SessionTraceStep>(s)
@@ -620,7 +726,9 @@ mod tests {
     /// `:` (SDK-1999).
     #[test]
     fn key_builders_refuse_a_colon_in_the_user_id() {
-        use super::{legacy_graph_context_key, session_context_key, session_key, trace_key};
+        use super::{
+            legacy_graph_context_key, legacy_trace_key, session_context_key, session_key, trace_key,
+        };
         use crate::error::SessionError;
 
         let invalid =
@@ -645,6 +753,11 @@ mod tests {
         );
         assert_eq!(
             trace_key(user, "s").unwrap(),
+            format!("agent_traces:{user}:s")
+        );
+        assert!(invalid(legacy_trace_key("a:b", "c")));
+        assert_eq!(
+            legacy_trace_key(user, "s").unwrap(),
             format!("cognee:trace:{user}:s")
         );
     }
@@ -1067,5 +1180,353 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The `REDIS_TEST_URL` server, or `None` (the caller prints the skip
+    /// line the CI guard matches).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests drive configuration through the process env"
+    )]
+    fn redis_test_url() -> Option<String> {
+        std::env::var("REDIS_TEST_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+    }
+
+    fn step(trace_id: &str) -> crate::types::SessionTraceStep {
+        crate::types::SessionTraceStep {
+            trace_id: trace_id.to_string(),
+            origin_function: "fn".to_string(),
+            status: "success".to_string(),
+            memory_query: String::new(),
+            memory_context: String::new(),
+            method_params: serde_json::json!({}),
+            method_return_value: None,
+            error_message: String::new(),
+            session_feedback: String::new(),
+        }
+    }
+
+    /// A trace step as Python's `append_agent_trace_step` writes it.
+    fn python_step_json(trace_id: &str) -> String {
+        serde_json::json!({
+            "trace_id": trace_id,
+            "origin_function": "py_fn",
+            "status": "success",
+            "memory_query": "",
+            "memory_context": "",
+            "method_params": {},
+            "method_return_value": null,
+            "error_message": "",
+            "session_feedback": "",
+            "time": "2026-01-01T00:00:00+00:00",
+        })
+        .to_string()
+    }
+
+    async fn raw_conn(url: &str) -> redis::aio::MultiplexedConnection {
+        redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
+    }
+
+    /// SDK-2002: `delete_session` erases the trace list under Python's
+    /// `agent_traces:` key and a legacy `cognee:trace:` one, and a session
+    /// holding only traces existed (Python's `delete_session` counts the
+    /// trace key). Needs `REDIS_TEST_URL`; skipped when unset.
+    #[tokio::test]
+    async fn redis_delete_session_erases_trace_keys() {
+        use redis::AsyncCommands;
+
+        use super::{RedisSessionStore, legacy_trace_key, trace_key};
+        use crate::session_store::SessionStore;
+
+        let Some(url) = redis_test_url() else {
+            eprintln!("REDIS_TEST_URL not set — skipping redis_delete_session_erases_trace_keys");
+            return;
+        };
+        let store = RedisSessionStore::new(&url).await.unwrap();
+        let mut conn = raw_conn(&url).await;
+        let user = "erase-user";
+
+        let session = format!("erase-{}", uuid::Uuid::new_v4());
+        store
+            .save_trace_step(user, &session, step("t1"))
+            .await
+            .unwrap();
+        assert!(store.delete_session(&session, Some(user)).await.unwrap());
+        let new_key = trace_key(user, &session).unwrap();
+        assert!(!conn.exists::<_, bool>(&new_key).await.unwrap());
+        assert!(
+            store
+                .read_trace_steps(user, &session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.delete_session(&session, Some(user)).await.unwrap());
+
+        // A not-yet-migrated legacy list goes too, and counts.
+        let legacy = format!("erase-legacy-{}", uuid::Uuid::new_v4());
+        let legacy_key = legacy_trace_key(user, &legacy).unwrap();
+        let _: () = conn
+            .rpush(&legacy_key, python_step_json("old"))
+            .await
+            .unwrap();
+        assert!(store.delete_session(&legacy, Some(user)).await.unwrap());
+        assert!(!conn.exists::<_, bool>(&legacy_key).await.unwrap());
+
+        // `None` is the `default` user.
+        let anon = format!("erase-anon-{}", uuid::Uuid::new_v4());
+        store
+            .save_trace_step("default", &anon, step("t2"))
+            .await
+            .unwrap();
+        assert!(store.delete_session(&anon, None).await.unwrap());
+        assert!(
+            !conn
+                .exists::<_, bool>(trace_key("default", &anon).unwrap())
+                .await
+                .unwrap()
+        );
+    }
+
+    /// SDK-2002: traces live under Python's `agent_traces:{user}:{session}`,
+    /// so a step Python wrote is read back. A legacy `cognee:trace:` list is
+    /// read while the new key is missing, and the next write moves it into
+    /// the new key (older steps first, TTL armed). Needs `REDIS_TEST_URL`;
+    /// skipped when unset.
+    #[tokio::test]
+    async fn redis_traces_use_the_python_key_and_migrate_legacy_lists() {
+        use redis::AsyncCommands;
+
+        use super::{RedisSessionStore, legacy_trace_key, trace_key};
+        use crate::session_store::SessionStore;
+
+        let Some(url) = redis_test_url() else {
+            eprintln!(
+                "REDIS_TEST_URL not set — skipping redis_traces_use_the_python_key_and_migrate_legacy_lists"
+            );
+            return;
+        };
+        let store = RedisSessionStore::new(&url)
+            .await
+            .unwrap()
+            .with_session_ttl_seconds(120);
+        let mut conn = raw_conn(&url).await;
+        let user = "mig-user";
+        let ids = |steps: Vec<crate::types::SessionTraceStep>| -> Vec<String> {
+            steps.into_iter().map(|t| t.trace_id).collect()
+        };
+
+        // A write lands on the Python key only.
+        let s = format!("mig-{}", uuid::Uuid::new_v4());
+        store.save_trace_step(user, &s, step("t1")).await.unwrap();
+        assert!(
+            conn.exists::<_, bool>(format!("agent_traces:{user}:{s}"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !conn
+                .exists::<_, bool>(format!("cognee:trace:{user}:{s}"))
+                .await
+                .unwrap()
+        );
+
+        // A step Python wrote is read back.
+        let _: () = conn
+            .rpush(trace_key(user, &s).unwrap(), python_step_json("py"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(store.read_trace_steps(user, &s).await.unwrap()),
+            ["t1", "py"]
+        );
+
+        // A legacy list is read while the new key is missing …
+        let l = format!("mig-legacy-{}", uuid::Uuid::new_v4());
+        let (new_key, legacy_key) = (
+            trace_key(user, &l).unwrap(),
+            legacy_trace_key(user, &l).unwrap(),
+        );
+        let _: () = conn
+            .rpush(&legacy_key, python_step_json("old"))
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(store.read_trace_steps(user, &l).await.unwrap()),
+            ["old"]
+        );
+        assert_eq!(store.count_trace_steps(user, &l).await.unwrap(), 1);
+        assert_eq!(
+            ids(store.read_last_trace_steps(user, &l, 5).await.unwrap()),
+            ["old"]
+        );
+        // … and the next write moves it into the new key.
+        store.save_trace_step(user, &l, step("new")).await.unwrap();
+        assert!(!conn.exists::<_, bool>(&legacy_key).await.unwrap());
+        assert_eq!(
+            ids(store.read_trace_steps(user, &l).await.unwrap()),
+            ["old", "new"]
+        );
+        assert_eq!(store.count_trace_steps(user, &l).await.unwrap(), 2);
+        let ttl: i64 = conn.ttl(&new_key).await.unwrap();
+        assert!((1..=120).contains(&ttl), "ttl {ttl}");
+
+        // Both keys present: the legacy (older) steps go in front.
+        let b = format!("mig-both-{}", uuid::Uuid::new_v4());
+        let (new_key, legacy_key) = (
+            trace_key(user, &b).unwrap(),
+            legacy_trace_key(user, &b).unwrap(),
+        );
+        for id in ["old1", "old2"] {
+            let _: () = conn.rpush(&legacy_key, python_step_json(id)).await.unwrap();
+        }
+        let _: () = conn.rpush(&new_key, python_step_json("py")).await.unwrap();
+        store.save_trace_step(user, &b, step("new")).await.unwrap();
+        assert!(!conn.exists::<_, bool>(&legacy_key).await.unwrap());
+        assert_eq!(
+            ids(store.read_trace_steps(user, &b).await.unwrap()),
+            ["old1", "old2", "py", "new"]
+        );
+
+        for session in [&s, &l, &b] {
+            assert!(store.delete_session(session, Some(user)).await.unwrap());
+        }
+    }
+
+    /// SDK-2002: while both trace keys exist (Python appended to
+    /// `agent_traces:` after a pre-upgrade Rust wrote `cognee:trace:`), reads
+    /// and counts see the legacy steps followed by the new ones, the order
+    /// the next write merges them in, so no position shifts across that
+    /// write. Needs `REDIS_TEST_URL`; skipped when unset.
+    #[tokio::test]
+    async fn redis_trace_reads_join_legacy_and_python_lists_before_migration() {
+        use redis::AsyncCommands;
+
+        use super::{RedisSessionStore, legacy_trace_key, trace_key};
+        use crate::session_store::SessionStore;
+
+        let Some(url) = redis_test_url() else {
+            eprintln!(
+                "REDIS_TEST_URL not set — skipping redis_trace_reads_join_legacy_and_python_lists_before_migration"
+            );
+            return;
+        };
+        let store = RedisSessionStore::new(&url).await.unwrap();
+        let mut conn = raw_conn(&url).await;
+        let user = "join-user";
+        let ids = |steps: Vec<crate::types::SessionTraceStep>| -> Vec<String> {
+            steps.into_iter().map(|t| t.trace_id).collect()
+        };
+
+        let s = format!("join-{}", uuid::Uuid::new_v4());
+        let (new_key, legacy_key) = (
+            trace_key(user, &s).unwrap(),
+            legacy_trace_key(user, &s).unwrap(),
+        );
+        for id in ["old1", "old2"] {
+            let _: () = conn.rpush(&legacy_key, python_step_json(id)).await.unwrap();
+        }
+        for id in ["py1", "py2"] {
+            let _: () = conn.rpush(&new_key, python_step_json(id)).await.unwrap();
+        }
+
+        assert_eq!(store.count_trace_steps(user, &s).await.unwrap(), 4);
+        assert_eq!(
+            ids(store.read_trace_steps(user, &s).await.unwrap()),
+            ["old1", "old2", "py1", "py2"]
+        );
+        // Tail reads that end in the new list, straddle both, and overrun.
+        assert_eq!(
+            ids(store.read_last_trace_steps(user, &s, 1).await.unwrap()),
+            ["py2"]
+        );
+        assert_eq!(
+            ids(store.read_last_trace_steps(user, &s, 3).await.unwrap()),
+            ["old2", "py1", "py2"]
+        );
+        assert_eq!(
+            ids(store.read_last_trace_steps(user, &s, 9).await.unwrap()),
+            ["old1", "old2", "py1", "py2"]
+        );
+        // The reads leave the legacy key in place.
+        assert!(conn.exists::<_, bool>(&legacy_key).await.unwrap());
+
+        // The next write migrates; the earlier positions hold.
+        store.save_trace_step(user, &s, step("new")).await.unwrap();
+        assert!(!conn.exists::<_, bool>(&legacy_key).await.unwrap());
+        assert_eq!(store.count_trace_steps(user, &s).await.unwrap(), 5);
+        assert_eq!(
+            ids(store.read_trace_steps(user, &s).await.unwrap()),
+            ["old1", "old2", "py1", "py2", "new"]
+        );
+
+        // A Python-only session is a plain read.
+        let p = format!("join-py-{}", uuid::Uuid::new_v4());
+        let _: () = conn
+            .rpush(trace_key(user, &p).unwrap(), python_step_json("only"))
+            .await
+            .unwrap();
+        assert_eq!(store.count_trace_steps(user, &p).await.unwrap(), 1);
+        assert_eq!(
+            ids(store.read_last_trace_steps(user, &p, 2).await.unwrap()),
+            ["only"]
+        );
+
+        for session in [&s, &p] {
+            assert!(store.delete_session(session, Some(user)).await.unwrap());
+        }
+    }
+
+    /// SDK-2002: `prune` is Python's FLUSHDB, so trace lists under either
+    /// prefix (and every other key in the database) are gone. Runs on a
+    /// database index of its own so it cannot wipe keys the other Redis
+    /// tests are using. Needs `REDIS_TEST_URL`; skipped when unset.
+    #[tokio::test]
+    async fn redis_prune_flushes_traces_with_the_database() {
+        use redis::AsyncCommands;
+
+        use super::RedisSessionStore;
+        use crate::session_store::SessionStore;
+
+        let Some(url) = redis_test_url() else {
+            eprintln!(
+                "REDIS_TEST_URL not set — skipping redis_prune_flushes_traces_with_the_database"
+            );
+            return;
+        };
+        let mut info = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_connection_info()
+            .clone();
+        info.redis.db = if info.redis.db == 15 { 14 } else { 15 };
+        let mut conn = redis::Client::open(info)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let store = RedisSessionStore::from_connection(conn.clone());
+
+        store.save_trace_step("u", "s", step("t")).await.unwrap();
+        let _: () = conn
+            .rpush("cognee:trace:u2:s2", python_step_json("old"))
+            .await
+            .unwrap();
+        let _: () = conn
+            .rpush("agent_traces:u3:s3", python_step_json("py"))
+            .await
+            .unwrap();
+        store.prune().await.unwrap();
+        let left: Vec<String> = redis::cmd("KEYS")
+            .arg("*")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "keys left after prune: {left:?}");
     }
 }

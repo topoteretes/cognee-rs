@@ -180,6 +180,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   device-name stem such as `con` or `COM1`). Their old files are not
   migrated; rename them to the encoded name by hand if they matter.
 
+- **Deleting a session erases its agent trace steps, Redis traces move to
+  Python's `agent_traces:` key, and Redis `prune` is `FLUSHDB` (SDK-2002).**
+  `SessionStore::delete_session` now removes the session's trace steps too
+  (the FS store's `{session}.traces.json`, the Redis trace list) and reports
+  `true` for a session that held only traces, as Python's `delete_session`
+  counts the trace key. `RedisSessionStore` writes, reads, counts and erases
+  traces under Python's `agent_traces:{user}:{session}` instead of
+  `cognee:trace:{user}:{session}`, so both SDKs share one list. An existing
+  `cognee:trace:` list is migrated on the session's next `save_trace_step`
+  (renamed, or its older steps put in front of a list Python already
+  started); until then reads and counts treat it as the front of the trace
+  list, and `delete_session` erases it too. Redis `prune` now runs `FLUSHDB`,
+  as Python's does, instead of deleting only cognee's `agent_sessions:*`,
+  `session_context:*` and `graph_knowledge:*` keys: it empties the whole
+  Redis database the store is connected to — database 0 when built from
+  `session.redis.*` — including keys that are not cognee's, so do not share
+  that database with data that must survive a prune.
+
 - **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
   `DynamicGraph` gains a `typed_edges` field (a struct literal adds
   `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as
