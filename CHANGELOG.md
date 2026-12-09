@@ -1001,6 +1001,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`cognee::api::resolve_session_dataset` and `bind_session_dataset`
+  (SDK-2031).** The dataset resolution and session binding `remember_entry`
+  runs (Python's `_resolve_entry_dataset` / `_bind_session_dataset`) are now
+  public, with a `SessionDataset { dataset, was_bound }` result, so a host
+  that stores a plain session write itself (the closed HTTP server's
+  multipart `/remember` with a `session_id`) resolves and binds the session's
+  dataset by the same rules: a bound session targets its binding, `write` is
+  required (`ApiError::PermissionDenied`, also for an unknown id), and a
+  disagreeing `dataset_id` or non-default `dataset_name` is
+  `ApiError::InvalidArgument` with Python's `ValueError` text. An unbound
+  session addressed by a dataset name with a dot or a space is now
+  `ApiError::InvalidArgument("Dataset name cannot contain spaces or dots.")`
+  (Python's `check_dataset_name`), refused before the dataset is created; this
+  applies to `remember_entry` too, which used to create such a dataset.
+
 - **`GraphDBTrait::find_edge_type_points_in_use` (SDK-709).** The Rust port of
   Python's `GraphDBInterface.find_edge_texts_in_use`: given retrieval texts, it
   returns the `EdgeType_relationship_name` point ids among them that a stored

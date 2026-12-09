@@ -1480,6 +1480,12 @@ async fn resolve_entry_dataset(
     }
 
     let Some(target_dataset_id) = dataset_id.or(bound_dataset_id) else {
+        // Python's `resolve_authorized_user_datasets` refuses such a name with
+        // `check_dataset_name`'s `ValueError` (`resolve_authorized_user_datasets.py:51-52`,
+        // `check_dataset_name.py` @8c75d39bc). Python checks after it has
+        // found or created the dataset, so it leaves a new one behind; this
+        // refuses before the create.
+        check_dataset_name(dataset_name)?;
         return Ok((access.by_name_or_create(dataset_name).await?, false));
     };
 
@@ -1504,14 +1510,86 @@ async fn resolve_entry_dataset(
     Ok((dataset, bound_dataset_id.is_some()))
 }
 
+/// The dataset a session write targets, as [`resolve_session_dataset`]
+/// resolves it.
+#[derive(Debug, Clone)]
+pub struct SessionDataset {
+    /// The writable dataset the write targets.
+    pub dataset: cognee_models::Dataset,
+    /// The session was already bound, always to [`Self::dataset`]. Pass it to
+    /// [`bind_session_dataset`].
+    pub was_bound: bool,
+}
+
+/// The writable dataset a session write in `session_id` targets: Python's
+/// `_resolve_entry_dataset` (`remember.py:539-584` @8c75d39bc), which both the
+/// typed-entry path ([`remember_entry`]) and the plain session write of
+/// `remember(data, session_id=…)` (`remember.py:2268-2282`) call.
+///
+/// A bound session targets its binding, an unbound one `dataset_id` or else
+/// `dataset_name` (created for the caller, and with an ACL granted to it,
+/// when missing; a name with a dot or a space is [`ApiError::InvalidArgument`]
+/// `"Dataset name cannot contain spaces or dots."`, before anything is
+/// created). The caller must hold `write` on the dataset
+/// ([`ApiError::PermissionDenied`], also for an unknown id). On a bound
+/// session a `dataset_id` that disagrees with the binding is
+/// [`ApiError::InvalidArgument`], and so is a `dataset_name` other than the
+/// binding's when no `dataset_id` is given, except the
+/// [`DEFAULT_DATASET_NAME`](crate::config::DEFAULT_DATASET_NAME). The
+/// messages are Python's `ValueError` texts.
+///
+/// With `acl_db` the grant is checked through the ACL; without one,
+/// ownership in `tenant_id` stands in for it. Nothing is bound here: bind with
+/// [`bind_session_dataset`] once the write is going to happen.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the stores, the caller's identity and the request's dataset reference, each a separate value"
+)]
+pub async fn resolve_session_dataset(
+    db: &dyn RelationalDb,
+    acl_db: Option<&dyn AclDb>,
+    dataset_locks: &DatasetLocks,
+    session_id: &str,
+    owner_id: Uuid,
+    tenant_id: Option<Uuid>,
+    dataset_name: &str,
+    dataset_id: Option<Uuid>,
+) -> Result<SessionDataset, ApiError> {
+    let access = WriteAccess {
+        db,
+        acl: acl_db,
+        locks: dataset_locks,
+        owner_id,
+        tenant_id,
+        internal: ApiError::Ingestion,
+    };
+    let (dataset, was_bound) =
+        resolve_entry_dataset(&access, session_id, dataset_name, dataset_id).await?;
+    Ok(SessionDataset { dataset, was_bound })
+}
+
+/// Python's `check_dataset_name` (`cognee/modules/data/methods/check_dataset_name.py`
+/// @8c75d39bc): a dataset addressed by name may contain neither a dot nor a
+/// space. Its `ValueError` text, as [`ApiError::InvalidArgument`].
+fn check_dataset_name(dataset_name: &str) -> Result<(), ApiError> {
+    if dataset_name.contains('.') || dataset_name.contains(' ') {
+        return Err(ApiError::InvalidArgument(
+            "Dataset name cannot contain spaces or dots.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bind `session_id` to `dataset_id` (or keep its binding) before a session
 /// write: Python's `_bind_session_dataset` (`remember.py:587-607`).
 ///
 /// The upsert bumps the session's activity, binds an unbound session and
 /// keeps an existing binding. A session that was unbound is re-read: a
 /// concurrent writer may have bound it to another dataset first, and this
-/// entry would then land in a dataset the session never reads.
-async fn bind_session_dataset(
+/// entry would then land in a dataset the session never reads; that is
+/// [`ApiError::InvalidArgument`] (Python's `ValueError`). A failed upsert is
+/// [`ApiError::Ingestion`].
+pub async fn bind_session_dataset(
     db: &dyn RelationalDb,
     session_id: &str,
     owner_id: Uuid,
