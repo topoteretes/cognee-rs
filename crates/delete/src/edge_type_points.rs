@@ -9,22 +9,18 @@
 //! 2. no edge left in the graph maps to that point id
 //!    ([`GraphDBTrait::find_edge_type_points_in_use`]).
 //!
-//! The graph check compares **point ids**, so a surviving edge whose text is
-//! "Alice uses SQLite." keeps the point of a removed "alice uses sqlite."
-//! (SDK-2001). The ledger check is only partly on ids:
+//! Both checks compare **point ids**, so a surviving row or edge whose text
+//! is "Alice uses SQLite." keeps the point of a removed "alice uses sqlite."
+//! (SDK-2001):
 //!
 //! - The run sweep reads every text claimed outside the run and compares
 //!   point ids ([`unclaimed_points`]).
-//! - The data and dataset deletes and the Hard node sweep ask the ledger for
-//!   the candidate texts themselves: its SQL selects rows whose trimmed
-//!   `relationship_name` or `edge_text` *equals* a candidate, so every claim
-//!   it returns is a candidate verbatim, and hashing both sides afterwards
-//!   only restates that exact match. A surviving row with a case or spacing
-//!   variant of a candidate does not keep the point there; only check 2 does,
-//!   and only while that row's edge is still in the graph. With no graph
-//!   database (`graph_db = None`) check 2 is skipped and the SDK-2001
-//!   behaviour remains on this path. Normalising that SQL prefilter is
-//!   SDK-2001's own fix and is left to it.
+//! - The data and dataset deletes and the Hard node sweep ask the ledger
+//!   which candidate texts survivors claim. Its SQL folds each row's text as
+//!   the point id does and returns every candidate whose point a surviving
+//!   row's text maps to (`graph_storage::candidate_texts_claimed_where`), so
+//!   the ledger check holds on its own: with no graph database
+//!   (`graph_db = None`), and once the claimant's edge has left the graph.
 //!
 //! The edges a delete removes are the ones its ledger rows name and, when it
 //! deletes graph nodes, every edge incident to them: those cascade with the
@@ -90,9 +86,9 @@ pub(crate) async fn incident_edge_texts(
 
 /// The `EdgeType` point ids of `candidates` that no text in `claimed` maps
 /// to. Compared on point ids, so a claim on any text that normalises to a
-/// candidate's point keeps it. That matters only when `claimed` is not already
-/// a subset of `candidates` (the run sweep's claims); the other callers' ledger
-/// lookups match the candidate texts exactly (see the module doc).
+/// candidate's point keeps it: the run sweep's claims are every text claimed
+/// outside the run, and the other callers' are the candidates whose point a
+/// survivor claims (see the module doc).
 pub(crate) fn unclaimed_points<S: AsRef<str>>(
     candidates: &[String],
     claimed: impl IntoIterator<Item = S>,
