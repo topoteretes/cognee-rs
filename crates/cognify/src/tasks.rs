@@ -6810,7 +6810,9 @@ async fn index_data_points_windowed_except(
         .collect();
 
     // Display names of the chunks' documents, as Python's chunkers stamp
-    // `DocumentChunk.document_name` (`name or basename(raw_data_location)`).
+    // `DocumentChunk.document_name` (`name or basename(raw_data_location)`):
+    // the fallback for a chunk built without one (every producer sets it via
+    // `DocumentChunk::inherit_document_refs`), whose document is in this batch.
     let document_names: HashMap<Uuid, &str> = documents
         .iter()
         .map(|doc| (doc.base.id, doc.display_name()))
@@ -6851,11 +6853,16 @@ async fn index_data_points_windowed_except(
                 .map(|(chunk, vector)| {
                     // Python's `IndexSchema` row. The text is moved into the
                     // payload as the one copy we have to make (SDK-507).
-                    // `external_metadata` is the chunk's copy of its
-                    // document's, as Python's `getattr` reads it.
+                    // `document_name` and `external_metadata` are the
+                    // chunk's own copies of its document's, as Python's
+                    // `getattr` reads them, so a chunk indexed without its
+                    // document in `documents` keeps its name.
                     let refs = IndexRefs {
                         document_id: Some(chunk.document_id),
-                        document_name: document_names.get(&chunk.document_id).copied(),
+                        document_name: chunk
+                            .document_name
+                            .as_deref()
+                            .or_else(|| document_names.get(&chunk.document_id).copied()),
                         chunk_index: Some(chunk.chunk_index),
                         external_metadata: chunk.external_metadata.as_deref(),
                         ..IndexRefs::default()
@@ -11039,6 +11046,7 @@ mod tests {
             json!({"source": "dlt", "table_name": "orders", "primary_key_value": 42});
         let mut row_document =
             test_document_with_metadata(Uuid::new_v4(), Some(row_metadata.to_string()));
+        row_document.base.data_type = "DltRowDocument".to_string();
         row_document.document_type = "dlt_row".to_string();
         row_document.name = "orders.txt".to_string();
         let mut row = DocumentChunk::dlt_row(
@@ -11110,6 +11118,59 @@ mod tests {
         }
         assert_eq!(stats.get("DltRow", "text"), 1);
         assert_eq!(stats.get("DocumentChunk", "text"), 1);
+        assert_eq!(stats.get("DltRowDocument", "name"), 1);
+        assert_eq!(stats.get("TextDocument", "name"), 0);
+    }
+
+    /// A chunk indexed without its document in `documents` (a later persist
+    /// group drops a document an earlier one wrote) keeps the `document_name`
+    /// it inherited, rather than storing `null`.
+    #[tokio::test]
+    async fn index_data_points_takes_document_name_from_the_chunk() {
+        use cognee_embedding::MockEmbeddingEngine;
+        use cognee_vector::MockVectorDB;
+
+        let engine: Arc<dyn EmbeddingEngine> = Arc::new(MockEmbeddingEngine::new(8));
+        let vector = Arc::new(MockVectorDB::new());
+        let mut row_document =
+            test_document_with_metadata(Uuid::new_v4(), Some(json!({"source": "dlt"}).to_string()));
+        row_document.base.data_type = "DltRowDocument".to_string();
+        row_document.document_type = "dlt_row".to_string();
+        row_document.name = "orders.txt".to_string();
+        let mut row = DocumentChunk::dlt_row(
+            Uuid::new_v4(),
+            "orders:42".to_string(),
+            "Table: orders\nRow Data:\n  id: 42".to_string(),
+            5,
+            0,
+            row_document.base.id,
+        );
+        DocumentChunk::inherit_document_refs(std::slice::from_mut(&mut row), &row_document);
+        let mut plain = test_chunk(Uuid::new_v4(), Uuid::new_v4(), "plain document chunk");
+        plain.document_name = Some("notes.txt".to_string());
+
+        index_data_points(
+            &[plain.clone(), row.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            Uuid::new_v4(),
+            engine,
+            vector.clone(),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let row_payload = vector
+            .get_payload("DltRow", "text", row.base.id)
+            .expect("row payload");
+        assert_eq!(row_payload["document_name"], "orders.txt");
+        let plain_payload = vector
+            .get_payload("DocumentChunk", "text", plain.base.id)
+            .expect("chunk payload");
+        assert_eq!(plain_payload["document_name"], "notes.txt");
     }
 
     /// Delegates to [`cognee_vector::MockVectorDB`] and logs every bulk-scope
