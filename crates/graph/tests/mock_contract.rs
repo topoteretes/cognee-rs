@@ -37,5 +37,8 @@ mock_test!(test_edge_feedback_weights_by_key);
 // The mock's in-memory `find_edge_type_points_in_use` override against the
 // trait default it stands in for.
 mock_test!(test_find_edge_type_points_in_use_matches_default);
+// The mock's in-memory `get_degree_one_nodes` override against the trait
+// default it stands in for (SDK-2018).
+mock_test!(test_get_degree_one_nodes_matches_default);
 // The mock's batched `get_incident_edges` override.
 mock_test!(test_get_incident_edges);

@@ -540,7 +540,10 @@ removes a node another ledger row names and runs its degree sweep only for
 data its ledger does not know, so what the sweep still removes is a node no
 row names. The edge of each removed node goes with it, and its `EdgeType`
 point too under the same rule, counted in `deleted_orphan_edge_types`. A soft
-delete runs no sweep.
+delete runs no sweep. The sweep makes one `get_degree_one_nodes` read per
+type. Ladybug and pgGraph answer it from the edges of that type's nodes, so
+it no longer loads the whole graph (SDK-2018). A backend with no override
+still does, once per type.
 
 Which entry points run hard:
 

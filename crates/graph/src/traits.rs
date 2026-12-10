@@ -563,29 +563,15 @@ pub trait GraphDBTrait: Send + Sync {
     /// Used by hard-delete mode to locate orphaned Entity/EntityType nodes that
     /// are no longer meaningfully connected after a soft deletion.
     ///
-    /// Default implementation fetches the full graph and computes degree in
-    /// memory (O(N+E)).  Backends may override with an efficient Cypher/SQL query.
+    /// A self-loop counts twice, so a node whose only edge is a self-loop is
+    /// not returned.
+    ///
+    /// The default ([`crate::default_degree_one_nodes`]) reads the whole graph
+    /// through [`Self::get_graph_data`] and computes degrees in memory
+    /// (O(N+E)). Ladybug and pgGraph override it with a query that reads only
+    /// the nodes of `node_type` and their edges (SDK-2018).
     async fn get_degree_one_nodes(&self, node_type: &str) -> GraphDBResult<Vec<crate::GraphNode>> {
-        let (nodes, edges) = self.get_graph_data().await?;
-
-        // Build a degree map from edges (count both endpoints)
-        let mut degree: HashMap<String, usize> = HashMap::new();
-        for (src, tgt, _, _) in &edges {
-            *degree.entry(src.clone()).or_default() += 1;
-            *degree.entry(tgt.clone()).or_default() += 1;
-        }
-
-        Ok(nodes
-            .into_iter()
-            .filter(|(id, props)| {
-                let type_matches = props
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t == node_type);
-                let deg = degree.get(id).copied().unwrap_or(0);
-                type_matches && deg == 1
-            })
-            .collect())
+        crate::degree_one::default_degree_one_nodes(self, node_type).await
     }
 
     /// Which of the `EdgeType_relationship_name` points of `edge_texts` some
