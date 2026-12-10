@@ -261,6 +261,16 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
         self.engine().await?.get_incident_edges(node_ids).await
     }
 
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        self.engine()
+            .await?
+            .get_incident_edge_retrieval_texts(node_ids)
+            .await
+    }
+
     async fn update_node_property(
         &self,
         node_id: &str,
@@ -617,6 +627,20 @@ mod tests {
         assert!(calls.iter().any(|c| c == "find_edge_type_points_in_use"));
         assert!(!calls.iter().any(|c| c == "get_graph_data"), "{calls:?}");
         assert!(graph.find_edge_type_points_in_use(&asked).await.is_err());
+
+        let ids = vec!["x".to_string()];
+        assert_eq!(
+            dataset_scope::with_dataset(a, graph.get_incident_edge_retrieval_texts(&ids))
+                .await
+                .unwrap(),
+            vec!["works_at".to_string()]
+        );
+        assert!(
+            dataset_scope::with_dataset(b, graph.get_incident_edge_retrieval_texts(&ids))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Outside every dataset scope the engine cannot be resolved; the probe

@@ -2771,6 +2771,56 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(edges)
     }
 
+    /// The matches of [`Self::get_incident_edges`], returning only the two
+    /// columns a retrieval text depends on and folding them into a set per
+    /// chunk, so no edge is held beyond its row. The text sits inside the
+    /// JSON `properties` string, so each blob is still parsed, as the edge
+    /// readers parse it. An edge both matches find adds its text once.
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        const BATCH_SIZE: usize = 500;
+        let ids: Vec<&str> = node_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut texts = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let list = Self::cypher_id_list(chunk.iter().copied());
+            for endpoint in ["a", "b"] {
+                let query = format!(
+                    "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {endpoint}.id IN [{list}] \
+                     RETURN r.relationship_name, r.properties"
+                );
+                for row in self.execute_query(&query)? {
+                    if row.len() < 2 {
+                        continue;
+                    }
+                    let properties = row[1]
+                        .as_str()
+                        .map(|raw| {
+                            serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                                &sanitize_json_control_chars(raw),
+                            )
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let text = crate::stored_edge_retrieval_text(
+                        row[0].as_str().unwrap_or(""),
+                        &properties,
+                    );
+                    if !text.is_empty() {
+                        texts.insert(text);
+                    }
+                }
+            }
+        }
+        Ok(texts.into_iter().collect())
+    }
+
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>> {
         let query = format!(
             "MATCH (n:Node)-[r:EDGE]-(m:Node) WHERE n.id = '{}' RETURN DISTINCT m.id AS id, m.name AS name, m.type AS type, m.properties AS properties",

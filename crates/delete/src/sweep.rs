@@ -440,10 +440,15 @@ impl RunSweeper {
         )
         .await;
         outcome.warnings.extend(unused.warnings);
-        let edge_type_ids = unused.ids;
 
-        let (vector_points, vector_warnings) =
-            delete_vector_artifacts(Some(&self.vector_db), &nodes, &edges, &edge_type_ids).await?;
+        let (vector_points, vector_warnings) = delete_vector_artifacts(
+            Some(&self.vector_db),
+            &nodes,
+            &edges,
+            &unused.ids,
+            unused.known_to_exist,
+        )
+        .await?;
         outcome.vector_points_deleted = vector_points;
         outcome.warnings.extend(vector_warnings);
 

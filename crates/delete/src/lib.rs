@@ -1949,14 +1949,14 @@ impl DeleteService {
             )
             .await;
             warnings.extend(unused.warnings);
-            let edge_type_ids = unused.ids;
 
             // --- Vector cleanup ---
             let (vp, vw) = delete_vector_artifacts(
                 self.vector_db.as_ref(),
                 &unique_nodes,
                 &leaving,
-                &edge_type_ids,
+                &unused.ids,
+                unused.known_to_exist,
             )
             .await?;
             vector_point_count += vp;
@@ -2094,12 +2094,16 @@ impl DeleteService {
         )
         .await;
         warnings.extend(unused.warnings);
-        let edge_type_ids = unused.ids;
 
         // --- Vector cleanup ---
-        let (vp, vw) =
-            delete_vector_artifacts(self.vector_db.as_ref(), &nodes, &leaving, &edge_type_ids)
-                .await?;
+        let (vp, vw) = delete_vector_artifacts(
+            self.vector_db.as_ref(),
+            &nodes,
+            &leaving,
+            &unused.ids,
+            unused.known_to_exist,
+        )
+        .await?;
         vector_point_count += vp;
         warnings.extend(vw);
 
@@ -3668,12 +3672,16 @@ async fn existing_vector_ids(
 /// `EdgeType_relationship_name` points are passed in separately as
 /// `edge_type_ids`, because their id is *many*-to-one over edges: deciding
 /// which of them a caller may delete needs an exclusivity check over the
-/// retrieval text, which is the caller's to make.
+/// retrieval text, which is the caller's to make. `edge_type_ids_exist`
+/// says the caller already found every one of them stored (see
+/// `UnusedPoints::known_to_exist`), so they are deleted without probing the
+/// store again; otherwise only the ones a probe finds are.
 pub(crate) async fn delete_vector_artifacts(
     vector_db: Option<&Arc<dyn VectorDB>>,
     nodes: &[GraphNode],
     edges: &[GraphEdge],
     edge_type_ids: &[Uuid],
+    edge_type_ids_exist: bool,
 ) -> Result<(usize, Vec<String>), DeleteError> {
     let mut warnings = Vec::new();
     let mut total_deleted = 0usize;
@@ -3695,16 +3703,23 @@ pub(crate) async fn delete_vector_artifacts(
 
         // Edges contribute to EdgeType_relationship_name and, for legacy
         // stores, Triplet_text.
-        // Only the points that exist are deleted and counted, once each.
+        // Only the points that exist are deleted and counted, once each. The
+        // caller already probed them when `edge_type_ids_exist` is set
+        // (`points_no_edge_uses` answered), so they are not probed twice
+        // (SDK-2041).
         let edge_type_candidates: BTreeSet<Uuid> = edge_type_ids.iter().copied().collect();
-        let existing_edge_type_ids = existing_vector_ids(
-            vector_db,
-            EDGE_TYPE_DATA_TYPE,
-            EDGE_TYPE_FIELD,
-            edge_type_candidates,
-        )
-        .await
-        .map_err(DeleteError::VectorCleanup)?;
+        let existing_edge_type_ids: Vec<Uuid> = if edge_type_ids_exist {
+            edge_type_candidates.into_iter().collect()
+        } else {
+            existing_vector_ids(
+                vector_db,
+                EDGE_TYPE_DATA_TYPE,
+                EDGE_TYPE_FIELD,
+                edge_type_candidates,
+            )
+            .await
+            .map_err(DeleteError::VectorCleanup)?
+        };
         if !existing_edge_type_ids.is_empty() {
             by_collection
                 .entry((EDGE_TYPE_DATA_TYPE.to_string(), EDGE_TYPE_FIELD.to_string()))
@@ -6513,6 +6528,7 @@ mod tests {
                 &[],
                 std::slice::from_ref(&edge),
                 &[edge_type_id],
+                false,
             )
             .await
             .expect("a Triplet_text failure must not fail the delete");
@@ -11127,20 +11143,45 @@ mod tests {
         }
     }
 
-    /// A store whose `EdgeType` existence probe (`retrieve` on
-    /// `EdgeType_relationship_name`) fails; everything else, other
-    /// collections' probes included, is the wrapped mock's.
-    pub(crate) struct UnprobeableEdgeTypes(pub(crate) Arc<MockVectorDB>);
+    /// A store whose `EdgeType` existence probes (`retrieve` on
+    /// `EdgeType_relationship_name`) are counted and, with `fail`, fail;
+    /// everything else, other collections' probes included, is the wrapped
+    /// mock's.
+    pub(crate) struct EdgeTypeProbes {
+        pub(crate) inner: Arc<MockVectorDB>,
+        pub(crate) fail: bool,
+        pub(crate) probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EdgeTypeProbes {
+        /// Every `EdgeType` probe fails.
+        pub(crate) fn failing(inner: Arc<MockVectorDB>) -> Self {
+            Self {
+                inner,
+                fail: true,
+                probes: Default::default(),
+            }
+        }
+
+        /// Every `EdgeType` probe is counted and answered.
+        pub(crate) fn counting(inner: Arc<MockVectorDB>) -> Self {
+            Self {
+                inner,
+                fail: false,
+                probes: Default::default(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
-    impl VectorDB for UnprobeableEdgeTypes {
+    impl VectorDB for EdgeTypeProbes {
         async fn create_collection(
             &self,
             data_type: &str,
             field_name: &str,
             dimension: usize,
         ) -> cognee_vector::VectorDBResult<()> {
-            self.0
+            self.inner
                 .create_collection(data_type, field_name, dimension)
                 .await
         }
@@ -11149,7 +11190,7 @@ mod tests {
             data_type: &str,
             field_name: &str,
         ) -> cognee_vector::VectorDBResult<bool> {
-            self.0.has_collection(data_type, field_name).await
+            self.inner.has_collection(data_type, field_name).await
         }
         async fn index_points(
             &self,
@@ -11157,7 +11198,7 @@ mod tests {
             field_name: &str,
             points: &[cognee_vector::VectorPoint],
         ) -> cognee_vector::VectorDBResult<()> {
-            self.0.index_points(data_type, field_name, points).await
+            self.inner.index_points(data_type, field_name, points).await
         }
         async fn search_similar(
             &self,
@@ -11166,7 +11207,7 @@ mod tests {
             query: &[f32],
             limit: usize,
         ) -> cognee_vector::VectorDBResult<Vec<cognee_vector::SearchResult>> {
-            self.0
+            self.inner
                 .search_similar(data_type, field_name, query, limit)
                 .await
         }
@@ -11175,7 +11216,7 @@ mod tests {
             data_type: &str,
             field_name: &str,
         ) -> cognee_vector::VectorDBResult<()> {
-            self.0.delete_collection(data_type, field_name).await
+            self.inner.delete_collection(data_type, field_name).await
         }
         async fn delete_points(
             &self,
@@ -11183,7 +11224,9 @@ mod tests {
             field_name: &str,
             point_ids: &[Uuid],
         ) -> cognee_vector::VectorDBResult<()> {
-            self.0.delete_points(data_type, field_name, point_ids).await
+            self.inner
+                .delete_points(data_type, field_name, point_ids)
+                .await
         }
         async fn retrieve(
             &self,
@@ -11192,19 +11235,80 @@ mod tests {
             ids: &[Uuid],
         ) -> cognee_vector::VectorDBResult<Vec<cognee_vector::SearchResult>> {
             if data_type == EDGE_TYPE_DATA_TYPE && field_name == EDGE_TYPE_FIELD {
-                return Err(cognee_vector::VectorDBError::StorageError(
-                    "injected retrieve failure".to_string(),
-                ));
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail {
+                    return Err(cognee_vector::VectorDBError::StorageError(
+                        "injected retrieve failure".to_string(),
+                    ));
+                }
             }
-            self.0.retrieve(data_type, field_name, ids).await
+            self.inner.retrieve(data_type, field_name, ids).await
         }
         async fn collection_size(
             &self,
             data_type: &str,
             field_name: &str,
         ) -> cognee_vector::VectorDBResult<usize> {
-            self.0.collection_size(data_type, field_name).await
+            self.inner.collection_size(data_type, field_name).await
         }
+    }
+
+    /// A Soft dataset delete that frees a stored `EdgeType` point asks the
+    /// vector store once whether it exists (SDK-2041): `points_no_edge_uses`
+    /// probes it, and the vector cleanup deletes it on that answer instead of
+    /// probing again. The point is deleted and counted all the same.
+    #[tokio::test]
+    async fn a_freed_edge_type_point_is_probed_once() {
+        let vector = Arc::new(MockVectorDB::new());
+        let probes = Arc::new(EdgeTypeProbes::counting(vector.clone()));
+        let s = CascadeStore::with_vector(Backend::Mock, Some(probes.clone() as Arc<dyn VectorDB>))
+            .await;
+        let owner = Uuid::new_v4();
+        let (dataset_id, data_id) = seed_dataset_with_data(&s.db, &s.storage, owner, "x_ds").await;
+        let (alice, sqlite) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_provenance_nodes(
+            &s.db,
+            dataset_id,
+            data_id,
+            owner,
+            &[alice, sqlite],
+            "Entity",
+            serde_json::json!([]),
+        )
+        .await;
+        let mut row = tenant_row(None, owner, dataset_id, data_id, (alice, "uses", sqlite));
+        row.attributes = Some(serde_json::json!({ "edge_text": "Alice uses SQLite." }));
+        ops::graph_storage::upsert_edges(&s.db, &[row])
+            .await
+            .unwrap();
+        add_graph_node(&*s.graph, alice, "Entity").await;
+        add_graph_node(&*s.graph, sqlite, "Entity").await;
+        s.graph
+            .add_edge(
+                &alice.to_string(),
+                &sqlite.to_string(),
+                "uses",
+                edge_text("Alice uses SQLite."),
+            )
+            .await
+            .unwrap();
+        // The store the service uses, not `s.vector`.
+        let point = seed_edge_type_points(&vector, &["Alice uses SQLite."]).await[0];
+
+        let result = s
+            .svc
+            .execute(&dataset_request(owner, "x_ds", DeleteMode::Soft))
+            .await
+            .unwrap();
+
+        assert!(!edge_type_point_exists(&vector, point).await);
+        assert_eq!(result.deleted_vector_points, 1, "{result:?}");
+        assert_eq!(
+            probes.probes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one EdgeType existence probe per delete"
+        );
     }
 
     /// When the `EdgeType` existence probe fails, the Hard sweep still
@@ -11217,7 +11321,7 @@ mod tests {
             let vector = Arc::new(MockVectorDB::new());
             let s = CascadeStore::with_vector(
                 Backend::Mock,
-                Some(Arc::new(UnprobeableEdgeTypes(vector.clone())) as Arc<dyn VectorDB>),
+                Some(Arc::new(EdgeTypeProbes::failing(vector.clone())) as Arc<dyn VectorDB>),
             )
             .await;
             let (owner, _, tea, _) = seed_hard_sweep_case(&s, SweepKeeper::Nothing).await;
