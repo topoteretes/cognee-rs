@@ -14,6 +14,26 @@ pub fn generate_dataset_id(dataset_name: &str, user_id: Uuid, tenant_id: Option<
     Uuid::new_v5(&NAMESPACE_OID, input.as_bytes())
 }
 
+/// A dataset name refused by [`check_dataset_name`]: it contains a dot or a
+/// space. Its `Display` is Python's `ValueError` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Dataset name cannot contain spaces or dots.")]
+pub struct InvalidDatasetName;
+
+/// Python's `check_dataset_name`
+/// (`cognee/modules/data/methods/check_dataset_name.py` @8c75d39bc): a dataset
+/// addressed by name may contain neither a dot nor a space.
+///
+/// The one implementation of the rule; every entry point that creates a
+/// dataset from a caller-supplied name maps [`InvalidDatasetName`] to its own
+/// error (or status) before anything is written.
+pub fn check_dataset_name(dataset_name: &str) -> Result<(), InvalidDatasetName> {
+    if dataset_name.contains('.') || dataset_name.contains(' ') {
+        return Err(InvalidDatasetName);
+    }
+    Ok(())
+}
+
 /// A deterministic data id for `identifier`, scoped to its owner, tenant and
 /// (when given) dataset. Python's `get_unique_data_id` (modern derivation):
 ///   `uuid5(NAMESPACE_OID, f"{dataset_id}:{identifier}{user_id}{tenant_id}")`,
@@ -48,6 +68,20 @@ pub fn generate_unique_data_id(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_dataset_name_refuses_a_dot_or_a_space_with_pythons_text() {
+        for bad in ["my.dataset", "my dataset", ".", " ", "a b.c"] {
+            let err = check_dataset_name(bad).expect_err(bad);
+            assert_eq!(
+                err.to_string(),
+                "Dataset name cannot contain spaces or dots."
+            );
+        }
+        for good in ["my_dataset", "main_dataset", "a-b", "", "dataset\tname"] {
+            assert_eq!(check_dataset_name(good), Ok(()), "{good}");
+        }
+    }
 
     #[test]
     fn test_generate_dataset_id_deterministic() {

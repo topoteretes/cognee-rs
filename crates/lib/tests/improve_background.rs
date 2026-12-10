@@ -210,6 +210,38 @@ async fn background_improve_resolves_first_returns_running_and_drains() {
         .expect("a new name is created and granted");
     let id = running.dataset_id.expect("resolved id");
     assert!(acl.has_permission(owner, id, "write").await.unwrap());
+
+    // An agent caller's add pipeline carries its parent user
+    // (`AddPipeline::with_parent_user`): a name created for the run is
+    // granted to the parent too (SDK-1883), an existing one is not.
+    let parent = Uuid::new_v4();
+    let ingest_db: Arc<dyn IngestDb> = h.db.clone();
+    let agent_pipeline = Arc::new(
+        AddPipeline::new(Arc::clone(&h.storage), ingest_db)
+            .with_thread_pool(Arc::new(
+                cognee::core::RayonThreadPool::with_default_threads().unwrap(),
+            ))
+            .with_graph_db(Arc::new(MockGraphDB::new()) as Arc<dyn cognee_graph::GraphDBTrait>)
+            .with_vector_db(Arc::new(MockVectorDB::new()) as Arc<dyn cognee_vector::VectorDB>)
+            .with_database(h.db.clone())
+            .with_acl_db(acl.clone() as Arc<dyn AclDb>)
+            .with_parent_user(Some(parent)),
+    );
+    let mut agent = params(&h, owner, "agent_new", None);
+    agent.add_pipeline = Some(Arc::clone(&agent_pipeline));
+    let running = improve_in_background_then(agent, |_| async {})
+        .await
+        .expect("a new name is created and granted to the parent too");
+    let agent_id = running.dataset_id.expect("resolved id");
+    assert!(acl.has_permission(owner, agent_id, "write").await.unwrap());
+    assert!(acl.has_permission(parent, agent_id, "write").await.unwrap());
+    let mut existing = params(&h, owner, "acl_new", None);
+    existing.add_pipeline = Some(agent_pipeline);
+    improve_in_background_then(existing, |_| async {})
+        .await
+        .expect("an existing name resolves");
+    assert!(!acl.has_permission(parent, id, "read").await.unwrap());
+
     assert!(cognee::wait_for_background_tasks(Some(std::time::Duration::from_secs(60))).await);
     assert_eq!(cognee::pending_background_tasks(), 0);
 }

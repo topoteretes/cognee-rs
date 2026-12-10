@@ -69,6 +69,8 @@ pub struct OwnedImproveParams {
     pub db: Option<Arc<dyn RelationalDb>>,
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub session_manager: Option<Arc<SessionManager>>,
+    /// Also supplies the parent user a created dataset is granted to
+    /// ([`AddPipeline::with_parent_user`]).
     pub add_pipeline: Option<Arc<AddPipeline>>,
     pub dataset_locks: Option<Arc<DatasetLocks>>,
     /// The ACL store the dataset is authorized (`write`) and a created one
@@ -130,6 +132,16 @@ impl OwnedImproveParams {
                     .and_then(|pipeline| pipeline.dataset_locks().cloned())
             })
             .unwrap_or_else(DatasetLocks::global)
+    }
+
+    /// The agent caller's parent user, granted on a dataset the run creates:
+    /// the add pipeline's ([`AddPipeline::with_parent_user`]), so the dataset
+    /// resolved here and the ones the stages' `add` calls create are granted
+    /// alike.
+    fn parent_user(&self) -> Option<Uuid> {
+        self.add_pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.parent_user())
     }
 }
 
@@ -223,6 +235,7 @@ async fn resolve_dataset(params: &OwnedImproveParams) -> Result<Dataset, ApiErro
         locks: &locks,
         owner_id: params.owner_id,
         tenant_id: params.tenant_id,
+        parent_user_id: params.parent_user(),
         internal: ApiError::Improve,
     };
     match params.dataset_id {

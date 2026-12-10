@@ -1250,6 +1250,46 @@ pub async fn remember_entry(
     db: Option<Arc<dyn RelationalDb>>,
     acl_db: Option<Arc<dyn AclDb>>,
     dataset_locks: Option<Arc<DatasetLocks>>,
+    session_store: Option<Arc<dyn SessionStore>>,
+    session_manager: Option<Arc<SessionManager>>,
+    llm: Option<Arc<dyn Llm>>,
+) -> Result<RememberResult, ApiError> {
+    remember_entry_with_parent(
+        entry,
+        dataset_name,
+        dataset_id,
+        session_id,
+        owner_id,
+        tenant_id,
+        None,
+        db,
+        acl_db,
+        dataset_locks,
+        session_store,
+        session_manager,
+        llm,
+    )
+    .await
+}
+
+/// [`remember_entry`] for an agent/service caller: a dataset the entry
+/// creates by name is granted (with an `acl_db`) to `parent_user_id` too,
+/// beside the owner, as Python's `create_authorized_dataset` grants
+/// `user.parent_user_id`. An existing dataset is left untouched, and a parent
+/// equal to the owner grants nothing more. OSS has no user store, so the id
+/// is granted as given: pass an already-resolved parent.
+#[allow(clippy::too_many_arguments)]
+pub async fn remember_entry_with_parent(
+    entry: MemoryEntry,
+    dataset_name: &str,
+    dataset_id: Option<Uuid>,
+    session_id: &str,
+    owner_id: Uuid,
+    tenant_id: Option<Uuid>,
+    parent_user_id: Option<Uuid>,
+    db: Option<Arc<dyn RelationalDb>>,
+    acl_db: Option<Arc<dyn AclDb>>,
+    dataset_locks: Option<Arc<DatasetLocks>>,
     _session_store: Option<Arc<dyn SessionStore>>,
     session_manager: Option<Arc<SessionManager>>,
     llm: Option<Arc<dyn Llm>>,
@@ -1289,6 +1329,7 @@ pub async fn remember_entry(
                 locks: &locks,
                 owner_id,
                 tenant_id,
+                parent_user_id,
                 internal: ApiError::Ingestion,
             };
             let (dataset, was_bound) =
@@ -1485,7 +1526,8 @@ async fn resolve_entry_dataset(
         // `check_dataset_name.py` @8c75d39bc). Python checks after it has
         // found or created the dataset, so it leaves a new one behind; this
         // refuses before the create.
-        check_dataset_name(dataset_name)?;
+        cognee_ingestion::check_dataset_name(dataset_name)
+            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
         return Ok((access.by_name_or_create(dataset_name).await?, false));
     };
 
@@ -1539,8 +1581,12 @@ pub struct SessionDataset {
 /// messages are Python's `ValueError` texts.
 ///
 /// With `acl_db` the grant is checked through the ACL; without one,
-/// ownership in `tenant_id` stands in for it. Nothing is bound here: bind with
-/// [`bind_session_dataset`] once the write is going to happen.
+/// ownership in `tenant_id` stands in for it. A dataset created here is
+/// granted (with `acl_db`) to `parent_user_id` too, the human owner of an
+/// agent/service caller, as Python's `create_authorized_dataset` does; pass an
+/// already-resolved parent (OSS has no user store), or `None`. Nothing is
+/// bound here: bind with [`bind_session_dataset`] once the write is going to
+/// happen.
 #[allow(
     clippy::too_many_arguments,
     reason = "the stores, the caller's identity and the request's dataset reference, each a separate value"
@@ -1552,6 +1598,7 @@ pub async fn resolve_session_dataset(
     session_id: &str,
     owner_id: Uuid,
     tenant_id: Option<Uuid>,
+    parent_user_id: Option<Uuid>,
     dataset_name: &str,
     dataset_id: Option<Uuid>,
 ) -> Result<SessionDataset, ApiError> {
@@ -1561,23 +1608,12 @@ pub async fn resolve_session_dataset(
         locks: dataset_locks,
         owner_id,
         tenant_id,
+        parent_user_id,
         internal: ApiError::Ingestion,
     };
     let (dataset, was_bound) =
         resolve_entry_dataset(&access, session_id, dataset_name, dataset_id).await?;
     Ok(SessionDataset { dataset, was_bound })
-}
-
-/// Python's `check_dataset_name` (`cognee/modules/data/methods/check_dataset_name.py`
-/// @8c75d39bc): a dataset addressed by name may contain neither a dot nor a
-/// space. Its `ValueError` text, as [`ApiError::InvalidArgument`].
-fn check_dataset_name(dataset_name: &str) -> Result<(), ApiError> {
-    if dataset_name.contains('.') || dataset_name.contains(' ') {
-        return Err(ApiError::InvalidArgument(
-            "Dataset name cannot contain spaces or dots.".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Bind `session_id` to `dataset_id` (or keep its binding) before a session

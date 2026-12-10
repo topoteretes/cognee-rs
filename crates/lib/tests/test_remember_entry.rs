@@ -1036,6 +1036,7 @@ async fn test_public_session_dataset_resolve_then_bind() {
         "sess-public",
         owner,
         None,
+        None,
         "plain",
         None,
     )
@@ -1072,6 +1073,7 @@ async fn test_public_session_dataset_resolve_then_bind() {
         "sess-public",
         owner,
         None,
+        None,
         cognee::config::DEFAULT_DATASET_NAME,
         None,
     )
@@ -1086,6 +1088,7 @@ async fn test_public_session_dataset_resolve_then_bind() {
         &locks,
         "sess-public",
         owner,
+        None,
         None,
         "other",
         None,
@@ -1107,6 +1110,7 @@ async fn test_public_session_dataset_resolve_then_bind() {
         &locks,
         "sess-public",
         owner,
+        None,
         None,
         "plain",
         Some(foreign),
@@ -1145,6 +1149,7 @@ async fn test_dataset_name_with_dot_or_space_is_refused_before_create() {
             "sess-bad-name",
             owner,
             None,
+            None,
             name,
             None,
         )
@@ -1182,4 +1187,128 @@ async fn test_dataset_name_with_dot_or_space_is_refused_before_create() {
             .is_none_or(|row| row.record.dataset_id.is_none()),
         "the session stays unbound"
     );
+}
+
+/// Scenario: an agent caller (parent set) writes a typed entry, and a plain
+/// session write resolves its dataset, each into a dataset name not used yet,
+/// with an ACL (SDK-1883).
+/// Expected: each created dataset is granted to the owner and to the parent,
+/// as Python's `create_authorized_dataset` grants `user.parent_user_id`.
+#[tokio::test]
+async fn test_created_session_dataset_is_granted_to_the_parent_user() {
+    use cognee::api::{remember_entry_with_parent, resolve_session_dataset};
+    use cognee_database::AclDb;
+    use cognee_test_utils::MockAclDb;
+
+    let db = binding_db().await;
+    let mock = Arc::new(MockAclDb::new());
+    let acl: Arc<dyn AclDb> = mock.clone();
+    let (owner, parent) = (Uuid::new_v4(), Uuid::new_v4());
+
+    let (store, sm) = make_sm();
+    let result = remember_entry_with_parent(
+        qa_entry(),
+        "agent-entry-ds",
+        None,
+        "sess-agent-entry",
+        owner,
+        None,
+        Some(parent),
+        Some(Arc::clone(&db)),
+        Some(Arc::clone(&acl)),
+        None,
+        Some(store as Arc<dyn SessionStore>),
+        Some(sm),
+        None,
+    )
+    .await
+    .expect("the entry creates and grants");
+    let id = result.dataset_id.expect("dataset id");
+    for perm in ["read", "write", "delete", "share"] {
+        assert!(mock.has_grant(owner, id, perm), "owner {perm}");
+        assert!(mock.has_grant(parent, id, perm), "parent {perm}");
+    }
+
+    let locks = cognee_core::DatasetLocks::default();
+    let target = resolve_session_dataset(
+        db.as_ref(),
+        Some(acl.as_ref()),
+        &locks,
+        "sess-agent-plain",
+        owner,
+        None,
+        Some(parent),
+        "agent-plain-ds",
+        None,
+    )
+    .await
+    .expect("the plain session write creates and grants");
+    assert!(mock.has_grant(owner, target.dataset.id, "write"));
+    assert!(mock.has_grant(parent, target.dataset.id, "share"));
+}
+
+/// Scenario: the parent is set, but the dataset already exists (and is the
+/// owner's), or the parent is the owner itself.
+/// Expected: an existing dataset's ACL is untouched — the parent gets
+/// nothing — and a parent equal to the owner adds no grant.
+#[tokio::test]
+async fn test_parent_user_is_not_granted_on_an_existing_dataset_or_as_the_owner() {
+    use cognee::api::resolve_session_dataset;
+    use cognee_database::AclDb;
+    use cognee_test_utils::MockAclDb;
+
+    let db = binding_db().await;
+    let mock = Arc::new(MockAclDb::new());
+    let acl: Arc<dyn AclDb> = mock.clone();
+    let (owner, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let locks = cognee_core::DatasetLocks::default();
+
+    // Created without a parent...
+    let first = resolve_session_dataset(
+        db.as_ref(),
+        Some(acl.as_ref()),
+        &locks,
+        "sess-existing-1",
+        owner,
+        None,
+        None,
+        "existing-ds",
+        None,
+    )
+    .await
+    .expect("create");
+    // ... then resolved again by an agent session: the dataset exists.
+    let again = resolve_session_dataset(
+        db.as_ref(),
+        Some(acl.as_ref()),
+        &locks,
+        "sess-existing-2",
+        owner,
+        None,
+        Some(parent),
+        "existing-ds",
+        None,
+    )
+    .await
+    .expect("resolve the existing dataset");
+    assert_eq!(again.dataset.id, first.dataset.id);
+    assert!(!mock.has_grant(parent, first.dataset.id, "read"));
+
+    // A parent equal to the owner: the owner's four grants only.
+    let before = mock.grant_count();
+    let own = resolve_session_dataset(
+        db.as_ref(),
+        Some(acl.as_ref()),
+        &locks,
+        "sess-self",
+        owner,
+        None,
+        Some(owner),
+        "self-ds",
+        None,
+    )
+    .await
+    .expect("create");
+    assert!(mock.has_grant(owner, own.dataset.id, "write"));
+    assert_eq!(mock.grant_count(), before + 4);
 }

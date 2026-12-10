@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IndexedFieldsStats::edge_type_count()` always returns 0. New:
   `cognee_cognify::drop_edge_text_vectors` and `EDGE_TEXT_COLLECTION`.
 
+- **`resolve_session_dataset` takes the caller's parent user (SDK-1883).**
+  `cognee::api::resolve_session_dataset` takes `parent_user_id:
+  Option<Uuid>` after `tenant_id`. A dataset it creates by name is granted
+  (with an `acl_db`) to that parent too — the human owner of an agent/service
+  caller, as Python's `create_authorized_dataset` grants
+  `user.parent_user_id`. Pass `None` to keep the previous behaviour. OSS has
+  no user store, so the id is granted as given: pass an already-resolved
+  parent.
+
 - **`remember_entry` binds the session to the entry's dataset (SDK-1884).**
   `cognee::api::remember_entry` takes three more arguments: `dataset_id:
   Option<Uuid>` (after `dataset_name`), and `acl_db` / `dataset_locks` (after
@@ -1013,6 +1022,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Parent-user grant on auto-created datasets (SDK-1883).** Python grants an
+  agent/service caller's `parent_user_id` the same four permissions as the
+  owner on every dataset it auto-creates (`load_or_create_datasets` →
+  `create_authorized_dataset`). The OSS create paths now can too:
+  `AddPipeline::with_parent_user(Option<Uuid>)` (read back with
+  `AddPipeline::parent_user`) grants the parent on a dataset `add` creates by
+  name, under the same dataset guard as the owner's grant;
+  `cognee::api::remember_entry_with_parent` is `remember_entry` with the
+  parent; and a background `improve` grants the add pipeline's parent on a
+  dataset it creates. Only a newly created dataset is granted (never an
+  existing one, never the by-id path), only with an ACL, and a parent equal to
+  the owner adds nothing. A failed parent grant fails the call, as a failed
+  owner grant does. The existing `persist_data*` entry points and
+  `remember_entry` are unchanged (no parent).
+- **`cognee_ingestion::check_dataset_name` (SDK-1883).** Python's dataset-name
+  rule (no `.` and no space) is public, with an `InvalidDatasetName` error
+  whose `Display` is Python's `ValueError` text ("Dataset name cannot contain
+  spaces or dots."), and re-exported as `cognee::ingestion::check_dataset_name`,
+  so a host validates names with the same rule `resolve_session_dataset`
+  uses. `MockAclDb::failing_grants_to(principal)` fails every grant to one
+  principal.
 - **`cognee::api::resolve_session_dataset` and `bind_session_dataset`
   (SDK-2031).** The dataset resolution and session binding `remember_entry`
   runs (Python's `_resolve_entry_dataset` / `_bind_session_dataset`) are now
