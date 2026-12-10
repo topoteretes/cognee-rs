@@ -26,7 +26,6 @@ use cognee_cognify::{ChunkAttachment, CognifyConfig};
 use cognee_graph::{EdgeData, GraphDBTrait, NodeData};
 use cognee_llm::types::{GenerationOptions, GenerationResponse, Message};
 use cognee_llm::{Llm, LlmError, LlmResult, MessageRole};
-use cognee_models::EdgeType;
 use cognee_vector::VectorDB;
 use rollback_harness::{Harness, canned_graph_response, extraction_config};
 use serde_json::{Value, json};
@@ -245,8 +244,8 @@ async fn run(config: &CognifyConfig, text: &str, llm: Arc<SchemaKeyedLlm>) -> (H
     (harness, data_id)
 }
 
-/// The custom nodes, their field edges, their `{Model}_{field}` points, the
-/// field edge's `EdgeType` point and its ledger rows — the part both
+/// The custom nodes, their field edges, their `{Model}_{field}` points (and
+/// no `EdgeType` point: edges are not embedded) and the ledger rows — the part both
 /// attachment modes share for the `Company` schema.
 async fn assert_company_graph(harness: &Harness, data_id: Uuid) {
     let stored = Stored::of(harness).await;
@@ -284,14 +283,10 @@ async fn assert_company_graph(harness: &Harness, data_id: Uuid) {
     assert!(vectors.get_payload("Person", "name", alice).is_some());
     assert!(vectors.get_payload("Person", "name", bob).is_some());
     assert!(
-        vectors
-            .get_payload(
-                "EdgeType",
-                "relationship_name",
-                EdgeType::deterministic_id("Acme employees Alice.")
-            )
-            .is_some(),
-        "the field edge is indexed on its stamped text"
+        !vectors
+            .all_points()
+            .contains_key("EdgeType_relationship_name"),
+        "edges are not embedded (SDK-2041)"
     );
 
     let owned: BTreeSet<Uuid> = harness

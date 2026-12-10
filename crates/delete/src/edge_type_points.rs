@@ -46,6 +46,40 @@ use uuid::Uuid;
 
 use crate::{EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, existing_vector_ids};
 
+/// Whether the vector store still holds the `EdgeType_relationship_name`
+/// collection, so a delete has `EdgeType` points to free at all (SDK-2041).
+///
+/// Edges are no longer embedded (Python SDK-1613, `remove_edge_text_vectors`),
+/// and cognify drops a dataset's legacy collection. Without it there is
+/// nothing to free, and a delete skips the whole cleanup: the incident-edge
+/// read, the ledger's claim query and the graph's in-use lookup, as Python's
+/// `_cleanup_orphaned_edge_types` returns before asking the graph. Without a
+/// vector store there is nothing to free either.
+///
+/// A failed check is a warning, never a failed delete (Python `5a9599d27`):
+/// the points are kept, which a later delete or the repair recovers.
+pub(crate) async fn edge_type_points_stored(
+    vector_db: Option<&Arc<dyn VectorDB>>,
+) -> (bool, Option<String>) {
+    let Some(vector_db) = vector_db else {
+        return (false, None);
+    };
+    match vector_db
+        .has_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD)
+        .await
+    {
+        Ok(stored) => (stored, None),
+        Err(error) => {
+            let message = format!(
+                "Failed to check for the {EDGE_TYPE_DATA_TYPE}_{EDGE_TYPE_FIELD} collection: \
+                 {error}; its points were kept"
+            );
+            warn!("{message}");
+            (false, Some(message))
+        }
+    }
+}
+
 /// The distinct non-blank `EdgeType` retrieval texts of the stored edges
 /// incident to `node_ids`: the edges a delete of those nodes takes with it.
 /// Read before the delete, while the edges are still there.

@@ -625,11 +625,12 @@ mod tests {
             }),
             Some(2),
             Some(5),
-            // Use the default penalty (6.5) — unmatched edge types get this distance.
+            // An edge's own distance is the mean of its endpoints' (edges
+            // have no vectors; "query" shares no word with either relation).
             // Every distance is scaled by 2 - importance_weight = 1.5 (the
             // default weight, as in Python):
-            // 1.5 * (Alice 0.05 + Bob 0.20 + KNOWS unmatched 6.5) = 10.125
-            // 1.5 * (Bob 0.20 + Charlie 0.60 + WORKS_WITH unmatched 6.5) = 10.95
+            // 1.5 * (Alice 0.05 + Bob 0.20 + KNOWS 0.125) = 0.5625
+            // 1.5 * (Bob 0.20 + Charlie 0.60 + WORKS_WITH 0.40) = 1.8
             // Sort ascending: KNOWS first, WORKS_WITH second.
             None,
             None,
@@ -649,8 +650,8 @@ mod tests {
         assert_eq!(context[0].payload["target_name"], "Bob");
         assert_eq!(context[1].payload["relationship"], "WORKS_WITH");
         // Verify distance-based scores (lower = better), each scaled by 1.5:
-        // KNOWS: 1.5 * (0.05 + 0.20 + 6.5) = 10.125;
-        // WORKS_WITH: 1.5 * (0.20 + 0.60 + 6.5) = 10.95
+        // KNOWS: 1.5 * (0.05 + 0.20 + 0.125) = 0.5625;
+        // WORKS_WITH: 1.5 * (0.20 + 0.60 + 0.40) = 1.8
         let score_knows = context[0].score.unwrap();
         let score_works_with = context[1].score.unwrap();
         assert!(
@@ -658,12 +659,12 @@ mod tests {
             "KNOWS distance ({score_knows}) should be less than WORKS_WITH distance ({score_works_with})"
         );
         assert!(
-            (score_knows - 10.125).abs() < 1e-4,
-            "KNOWS expected score 10.125, got {score_knows}"
+            (score_knows - 0.5625).abs() < 1e-4,
+            "KNOWS expected score 0.5625, got {score_knows}"
         );
         assert!(
-            (score_works_with - 10.95).abs() < 1e-4,
-            "WORKS_WITH expected score 10.95, got {score_works_with}"
+            (score_works_with - 1.8).abs() < 1e-4,
+            "WORKS_WITH expected score 1.8, got {score_works_with}"
         );
     }
 

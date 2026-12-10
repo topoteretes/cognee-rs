@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Edges are no longer embedded; the edge re-index is removed (SDK-2041,
+  Python SDK-1613).** Cognify, `add_data_points` and the code graph's
+  `index_vectors` write no `EdgeType_relationship_name` points, and search no
+  longer reads that collection (see Changed). Removed:
+  `cognee_cognify::{reindex_edge_types, EdgeReindexOptions,
+  EdgeReindexReport}` with the `edge_reindex` module, the `cognee-cli
+  edge-reindex` command, and `cognee_models::EdgeType::fold_texts`.
+  `cognee_code_graph::index_code_graph_vectors` lost its `edges` parameter.
+  `CognifyResult::edge_types` stays, always empty, and
+  `IndexedFieldsStats::edge_type_count()` always returns 0. New:
+  `cognee_cognify::drop_edge_text_vectors` and `EDGE_TEXT_COLLECTION`.
+
 - **`remember_entry` binds the session to the entry's dataset (SDK-1884).**
   `cognee::api::remember_entry` takes three more arguments: `dataset_id:
   Option<Uuid>` (after `dataset_name`), and `acl_db` / `dataset_locks` (after
@@ -1478,6 +1490,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remember's automatic improve — and report `{finished, pending}`.
 
 ### Changed
+
+- **Search ranks edges by the vectors of their endpoints; the edge-text
+  collection is dropped (SDK-2041, port of Python SDK-1613, `d414f56c0`,
+  `remove_edge_text_vectors`).** Edge texts are no longer embedded, so an
+  edge's distance comes from its endpoints (`edge_distance`, Python's
+  `edge_distance.py`): a `contains` edge from a `DocumentChunk` or `DltRow`
+  takes the chunk's distance, any other edge the mean of its matched
+  endpoints' distances, and either is lowered by up to half
+  (`RELATION_TEXT_WEIGHT = 0.5`) by the IDF-weighted share of the query's
+  words its retrieval text carries. An edge with no matched endpoint keeps
+  the triplet distance penalty.
+  - **Graph completion** searches Python's five default node collections
+    (`Entity_name`, `TextSummary_text`, `EntityType_name`,
+    `DocumentChunk_text`, `DltRow_text`), no longer `EdgeType_relationship_name`
+    or `Triplet_text`. Scores change: an edge with a matched endpoint no
+    longer takes the penalty, and edges whose text shares the query's words
+    rank higher.
+  - **Hybrid** search ranks the matched entities' neighbourhood edges by
+    their endpoints (`score_by_ids` on the neighbours' type collections), and
+    its related facts are those neighbourhood edges, nearest first: a query
+    with no entity hit gets no facts, as in Python. Python's hub bounding
+    (entities with more than 1,000 relations) is not ported yet.
+  - **Every cognify and code-graph run** drops a dataset's legacy
+    `EdgeType_relationship_name` collection, inside the dataset's scope and
+    lock, as Python's migration does at its first cognify; a failed drop is a
+    warning. Cognify makes no edge embedding calls, and the largest collection
+    of a dataset goes away.
+  - **Deletes** check for the collection first and, without it, skip the
+    `EdgeType` cleanup entirely (no incident-edge read, ledger claim query or
+    graph lookup), as Python's `_cleanup_orphaned_edge_types` returns early;
+    a failed check is a warning and keeps the points. A store that still
+    holds the collection is cleaned as before.
 
 - **A delete reads only the retrieval texts of the edges that go with its
   nodes (SDK-2041).** New `GraphDBTrait::get_incident_edge_retrieval_texts`

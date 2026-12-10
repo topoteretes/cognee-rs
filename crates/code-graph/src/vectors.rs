@@ -5,11 +5,10 @@
 //! `index_vectors=True`, `cognee/tasks/code_graph/extract_code_graph.py`):
 //! after the graph write, each written node's index fields are embedded into
 //! its `{type}_{field}` collection (`index_data_points`; every code node
-//! indexes `name`, a `NodeSet` indexes nothing), and the retrieval texts of
-//! the structural edges the write added are embedded into
-//! `EdgeType_relationship_name` (`index_graph_edges`). The typed relations
-//! (`calls`, `imports`, ...) are written straight through the graph engine
-//! in Python, so they are not indexed, here either.
+//! indexes `name`, a `NodeSet` indexes nothing). Edges are not embedded:
+//! Python stopped writing `EdgeType_relationship_name` in SDK-1613 (its
+//! `index_graph_edges` is a deprecated no-op), and so did Rust in SDK-2041;
+//! search ranks an edge by the vectors of the nodes it joins.
 //!
 //! The default load is graph-only and never reaches this module: no
 //! embedding call, no vector collection.
@@ -24,10 +23,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use cognee_embedding::EmbeddingEngine;
-use cognee_graph::EdgeData;
-use cognee_models::{EdgeType, HasDataPoint, IndexRefs, index_schema_payload};
+use cognee_models::{HasDataPoint, IndexRefs, index_schema_payload};
 use cognee_vector::{BulkLoadGuard, VectorDB, VectorPoint};
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::{CodeGraphError, CodeGraphResult};
@@ -36,7 +33,7 @@ use crate::models::{CODE_INDEX_FIELDS, CodeNode, CodeNodeType};
 /// Where an `index_vectors` load embeds and writes its vectors.
 #[derive(Clone)]
 pub struct CodeGraphVectors {
-    /// Embeds the index fields and the edge retrieval texts.
+    /// Embeds the index fields.
     pub embedding_engine: Arc<dyn EmbeddingEngine>,
     /// Receives the vectors.
     pub vector_db: Arc<dyn VectorDB>,
@@ -56,18 +53,15 @@ impl std::fmt::Debug for CodeGraphVectors {
 /// What one index pass wrote: points per `(type, field)` collection.
 pub type IndexedCollections = BTreeMap<(String, String), usize>;
 
-/// Index the nodes a code graph write stored and the structural edges it
-/// wrote. Python's `index_data_points(nodes)` then
-/// `index_graph_edges(edges)` inside `add_data_points`, run after the graph
-/// write, so a node's vector never exists without its graph row.
+/// Index the nodes a code graph write stored. Python's
+/// `index_data_points(nodes)` inside `add_data_points`, run after the graph
+/// write, so a node's vector never exists without its graph row. The edges
+/// get no vectors (SDK-2041, Python SDK-1613).
 ///
 /// Nodes are grouped by class into `{class}_name`; a node id given twice
 /// keeps its first occurrence, as Python's storage walk
 /// (`get_graph_from_model`, then `deduplicate_nodes_and_edges`) hands
-/// `index_data_points` each node once, first occurrence first. Edge
-/// texts are the edges' non-blank `edge_text`, else their relationship name
-/// ([`EdgeType::retrieval_text`]); blank ones are dropped, and texts that
-/// share an [`EdgeType`] id are written once, with their counts summed.
+/// `index_data_points` each node once, first occurrence first.
 ///
 /// # Errors
 ///
@@ -76,7 +70,6 @@ pub type IndexedCollections = BTreeMap<(String, String), usize>;
 pub async fn index_code_graph_vectors(
     vectors: &CodeGraphVectors,
     nodes: &[&CodeNode],
-    edges: &[EdgeData],
 ) -> CodeGraphResult<IndexedCollections> {
     let vector_db = vectors.vector_db.as_ref();
     // A store that rejects the bulk-load hint is written without it, and the
@@ -88,7 +81,7 @@ pub async fn index_code_graph_vectors(
             None
         }
     };
-    let indexed = index_in_scope(vectors, nodes, edges).await;
+    let indexed = index_in_scope(vectors, nodes).await;
     if let Some(bulk) = bulk
         && let Err(error) = bulk.finish().await
     {
@@ -107,7 +100,6 @@ struct Entry<'a> {
 async fn index_in_scope(
     vectors: &CodeGraphVectors,
     nodes: &[&CodeNode],
-    edges: &[EdgeData],
 ) -> CodeGraphResult<IndexedCollections> {
     let mut stats = IndexedCollections::new();
 
@@ -137,39 +129,7 @@ async fn index_in_scope(
         }
     }
 
-    // Edges: one EdgeType per distinct retrieval text (Python's
-    // `create_edge_type_datapoints`), folded by id.
-    let edge_types = edge_types(edges, vectors.dataset_id);
-    if !edge_types.is_empty() {
-        let points: Vec<Entry<'_>> = edge_types
-            .iter()
-            .map(|edge_type| Entry {
-                id: edge_type.base.id,
-                text: edge_type.relationship_name.clone(),
-                source: &edge_type.base,
-            })
-            .collect();
-        let points: Vec<&Entry<'_>> = points.iter().collect();
-        write_collection(vectors, "EdgeType", "relationship_name", &points).await?;
-        stats.insert(
-            ("EdgeType".to_string(), "relationship_name".to_string()),
-            points.len(),
-        );
-    }
     Ok(stats)
-}
-
-/// The [`EdgeType`] rows of `edges`: one per distinct non-blank retrieval
-/// text, counted, folded by id (two texts normalising to one id sum their
-/// counts), in text order.
-fn edge_types(edges: &[EdgeData], dataset_id: Option<Uuid>) -> Vec<EdgeType> {
-    let texts = edges.iter().map(|(_, _, relationship, properties)| {
-        EdgeType::retrieval_text(
-            properties.get("edge_text").and_then(Value::as_str),
-            relationship,
-        )
-    });
-    EdgeType::fold_texts(texts, dataset_id)
 }
 
 /// Embed `points` and write them to the `data_type`/`field` collection,
@@ -234,45 +194,4 @@ async fn write_collection(
         points.len()
     );
     Ok(())
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "test code — panics are acceptable failures"
-)]
-mod tests {
-    use std::borrow::Cow;
-    use std::collections::HashMap;
-
-    use super::*;
-
-    fn edge(relationship: &str, edge_text: Option<&str>) -> EdgeData {
-        let mut properties = HashMap::new();
-        if let Some(text) = edge_text {
-            properties.insert(Cow::Borrowed("edge_text"), Value::from(text));
-        }
-        ("a".into(), "b".into(), relationship.into(), properties)
-    }
-
-    #[test]
-    fn edge_types_count_texts_and_fall_back_to_the_relationship() {
-        let edges = vec![
-            edge("part_of", Some("foo part of shop.")),
-            edge("part_of", Some("foo part of shop.")),
-            edge("part_of", Some("  ")),
-            edge("  ", None),
-        ];
-        let types = edge_types(&edges, None);
-        let found: Vec<(&str, i32)> = types
-            .iter()
-            .map(|edge_type| (edge_type.relationship_name.as_str(), edge_type.count()))
-            .collect();
-        assert_eq!(found, vec![("foo part of shop.", 2), ("part_of", 1)]);
-        assert_eq!(
-            types[0].base.id,
-            EdgeType::deterministic_id("foo part of shop.")
-        );
-    }
 }

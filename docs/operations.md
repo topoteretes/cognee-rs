@@ -59,7 +59,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   and `node_set` is ignored, as in Python.
   `index_vectors = true` (CLI `--index-vectors`, bindings `indexVectors`)
   also embeds the code nodes the call writes (each node's `name` into
-  `{type}_name`, its structural edges' texts into `EdgeType_relationship_name`)
+  `{type}_name`; edges are not embedded since SDK-2041, as in Python)
   for the semantic and completion retrievers; it needs an embedding provider,
   and applies to the call's own repositories only: the dataset's other
   repositories, rebuilt with them, stay graph-only. Before any repository
@@ -71,7 +71,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   not. The LLM is never probed, unlike Python. Only the nodes a run rewrites are embedded, and an
   unchanged repository is skipped, so turning `index_vectors` on after a
   graph-only load, or retrying after a failed embed, leaves the unchanged
-  nodes without vectors (`edge-reindex` repairs edge vectors only): forget
+  nodes without vectors: forget
   the repository and remember it again with `index_vectors = true` to embed
   all of it.
   `session_id`, `branch`, an unknown content type, and `index_vectors` or

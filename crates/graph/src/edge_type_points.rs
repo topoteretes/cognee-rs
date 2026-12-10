@@ -39,7 +39,7 @@ pub fn edge_type_point_ids(edge_texts: &[String]) -> HashSet<Uuid> {
 /// Empty when both are blank (such an edge has no point).
 ///
 /// The edge's `edge_text` counts only when it is a JSON string, the reading
-/// cognify's own writer and `edge_reindex` use; any other value falls back to
+/// cognify's writer of the legacy points used; any other value falls back to
 /// the relationship name.
 pub fn stored_edge_retrieval_text(
     relationship_name: &str,

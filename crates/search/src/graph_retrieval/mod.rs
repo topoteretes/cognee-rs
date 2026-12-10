@@ -1,4 +1,5 @@
 mod brute_force_triplet_search;
+pub(crate) mod edge_distance;
 mod triplet_ranking;
 
 pub use brute_force_triplet_search::{

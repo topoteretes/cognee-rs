@@ -412,8 +412,8 @@ row's value (`Person` `"ann"` finds the `Ann` node). A row whose endpoint is
 missing, or is a node of another class, is skipped with a warning. Each
 resolved row is one edge from source to target, written with the owner's
 fields, so it gets the same default properties (`relationship_type`,
-`edge_object_id`, `feedback_weight` …), `edge_text`, `EdgeType` point and
-ledger row as any other custom edge. As in Python, a transparent owner never
+`edge_object_id`, `feedback_weight` …), `edge_text` and ledger row as any
+other custom edge (no edge is embedded since SDK-2041). As in Python, a transparent owner never
 stores its typed edges, as it never stores itself.
 
 The checks are Python's, made when the schema is compiled: the keyword must
@@ -574,7 +574,8 @@ item before the graph and vector stores see them, as the default path records
 its entities. A node that two data items produce keeps both owners and is
 removed only with the last of them. Data, dataset and `forget` deletes and the
 sweep after a failed run remove the item's custom nodes, their
-`{Model}_{field}` points and the `EdgeType` points of their field edges. The
+`{Model}_{field}` points and, in a store an earlier release wrote, the legacy
+`EdgeType` points of their field edges. The
 store-wide wipe (`DeleteScope::All`) drops the custom collections too, also on
 a vector backend that cannot list its collections.
 

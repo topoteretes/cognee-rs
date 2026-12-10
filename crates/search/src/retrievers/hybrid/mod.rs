@@ -29,12 +29,12 @@ use crate::utils::results;
 pub(crate) use candidates::{FactCandidates, HybridCandidates, HybridView};
 pub(crate) use chunks::{
     DLT_ROW_TYPE, HybridChunksResult, chunk_collections, has_dlt_rows,
-    retrieve_hybrid_chunks_personalized, search_collection, search_collections,
+    retrieve_hybrid_chunks_personalized, search_collections,
 };
 pub(crate) use context::extract_used_ids;
-pub(crate) use entities::{build_entities, format_entities};
+pub(crate) use entities::{EdgeRankingQuery, build_entities, format_entities};
 pub(crate) use external_metadata::project_external_metadata;
-pub(crate) use facts::{edge_rank_by_id, format_facts};
+pub(crate) use facts::format_facts;
 pub(crate) use results::{payload_matches_node_filter, result_id};
 
 use std::collections::HashMap;
@@ -152,8 +152,6 @@ const ENTITY_COLLECTIONS_WITH_DLT: &[(&str, &str)] = &[
     ("SchemaTable", "name"),
     ("SchemaRelationship", "name"),
 ];
-const EDGE_TYPE_DATA_TYPE: &str = "EdgeType";
-const EDGE_TYPE_FIELD: &str = "relationship_name";
 
 fn entity_collections(include_dlt_rows: bool) -> &'static [(&'static str, &'static str)] {
     if include_dlt_rows {
@@ -460,6 +458,7 @@ impl HybridRetriever {
                 personal_influence,
             ),
             self.retrieve_entities_and_facts(
+                query,
                 &query_vector,
                 lanes.entities_top_k,
                 lanes.facts_top_k,
@@ -499,20 +498,24 @@ impl HybridRetriever {
     }
 
     /// Entity/facts lane: the Rust equivalent of Python's
-    /// `_retrieve_entities_and_facts` (`hybrid_retriever.py:157-201`). Runs the
-    /// `Entity_name` search (node filter applied) and the
-    /// `EdgeType_relationship_name` search (node filter NOT applied)
-    /// concurrently and builds ranked entity edge bullets scoped to the
-    /// requested node set. Returns the entities and the [`FactCandidates`]; the
-    /// facts themselves are selected by [`HybridCandidates::finalize`] once the
+    /// `_retrieve_entities_and_facts` (`hybrid_retriever.py`). Runs the
+    /// `Entity_name` search (node filter applied) and builds the entities'
+    /// edge bullets from their graph neighbourhood, scoped to the requested
+    /// node set. Returns the entities and the [`FactCandidates`]: the edges
+    /// read around the matched entities, ranked by the vectors already stored
+    /// for their endpoints and by the query's words in their own text
+    /// ([`build_entities`]). No `EdgeType_relationship_name` collection is
+    /// searched: edges have no vectors of their own (SDK-1613). The facts
+    /// themselves are selected by [`HybridCandidates::finalize`] once the
     /// caller knows which entities it shows.
     ///
     /// An `Entity_name` search failure is not fatal: Python's `search_entities`
-    /// logs it and continues without entities (`entities.py:17-40`), which in
-    /// turn hands the entity lane's edge budget to the facts lane.
+    /// logs it and continues without entities (`entities.py:17-40`), and so
+    /// without facts.
     #[allow(clippy::too_many_arguments)]
     async fn retrieve_entities_and_facts(
         &self,
+        query: &str,
         query_vector: &[f32],
         entities_top_k: usize,
         facts_top_k: usize,
@@ -521,10 +524,7 @@ impl HybridRetriever {
         node_name_filter_operator: &str,
         include_dlt_rows: bool,
     ) -> Result<(Vec<EntityResult>, FactCandidates), SearchError> {
-        let max_ranked_bullets = entities_top_k.saturating_mul(max_edges_per_entity);
-        let edge_limit = max_ranked_bullets.saturating_add(facts_top_k);
-
-        let entity_future = search_collections(
+        let entity_hits = search_collections(
             &self.vector_db,
             entity_collections(include_dlt_rows),
             None,
@@ -532,46 +532,28 @@ impl HybridRetriever {
             entities_top_k,
             node_name,
             node_name_filter_operator,
-        );
-        // Python passes `apply_node_filter=False` for the edge lane
-        // (`hybrid_retriever.py:173-182`); the Rust equivalent is `node_name=None`.
-        let edge_future = search_collection(
-            &self.vector_db,
-            EDGE_TYPE_DATA_TYPE,
-            EDGE_TYPE_FIELD,
-            query_vector,
-            edge_limit,
-            None,
-            DEFAULT_NODE_NAME_FILTER_OPERATOR,
-        );
-
-        let (entity_result, edge_result) = tokio::join!(entity_future, edge_future);
-        let entity_hits = entity_result.unwrap_or_else(|error| {
+        )
+        .await
+        .unwrap_or_else(|error| {
             warn!(%error, "Entity_name search failed; continuing without entities");
             Vec::new()
         });
-        let edge_hits = edge_result?;
 
-        let (entities, reachable_ids) = build_entities(
+        let (entities, facts) = build_entities(
             self.graph_db.as_ref(),
             &entity_hits,
             max_edges_per_entity,
-            &edge_rank_by_id(&edge_hits),
             node_name,
             node_name_filter_operator,
+            &EdgeRankingQuery {
+                vector_db: self.vector_db.as_ref(),
+                query,
+                query_vector,
+            },
         )
         .await;
 
-        Ok((
-            entities,
-            FactCandidates {
-                edge_hits,
-                reachable_edge_type_ids: reachable_ids,
-                node_scoped: node_name.is_some_and(|names| !names.is_empty()),
-                facts_top_k,
-                entity_edge_budget: max_ranked_bullets,
-            },
-        ))
+        Ok((entities, FactCandidates { facts, facts_top_k }))
     }
 
     /// Truth-subspace alignment context for the chunk lane (Python
@@ -1048,9 +1030,10 @@ fn tag_chunk_item(mut item: SearchItem, chunk_summaries: &HashMap<String, String
 /// chunk's: the datasets the result came from. (It once fed a post-search
 /// dataset filter; per-dataset storage replaced that.)
 ///
-/// `membership` is what the item's own vector row records (`Entity_name` for
-/// an entity, `EdgeType` for a fact; see
-/// [`dataset_membership`](results::dataset_membership)). It used to be the
+/// `membership` is what the item's own vector row records for an entity
+/// (`Entity_name`, see [`dataset_membership`](results::dataset_membership)),
+/// and for a fact, which has no vector row, the membership of the entities
+/// its edge was read for ([`build_entities`]). It used to be the
 /// request's whole scope instead, which admitted every entity and fact under
 /// any scope, so a scoped search could answer from datasets outside it — with
 /// access control, datasets the caller may not read. An item whose row carries
@@ -1292,7 +1275,7 @@ impl SearchRetriever for HybridRetriever {
             )
             .await?;
         Ok(candidates
-            .finalize(lanes.chunks_top_k, lanes.entities_top_k, None)
+            .finalize(lanes.chunks_top_k, lanes.entities_top_k)
             .into_context())
     }
 
@@ -1408,7 +1391,7 @@ mod retriever_tests {
     use cognee_embedding::engine::EmbeddingEngine;
     use cognee_graph::{GraphDBTrait, MockGraphDB};
     use cognee_llm::{GenerationOptions, GenerationResponse, Llm, LlmResult, Message, TokenUsage};
-    use cognee_models::{EdgeType, GlobalContextSummary};
+    use cognee_models::GlobalContextSummary;
     use cognee_vector::{MockVectorDB, VectorDB, VectorPoint};
     use serde_json::{Value, json};
     use uuid::Uuid;
@@ -1425,6 +1408,7 @@ mod retriever_tests {
     const CHUNK_TEXT: &str = "the rust ownership model chunk";
     const ENTITY_NAME: &str = "Alice";
     const BULLET_TEXT: &str = "Alice works at Acme.";
+    const SECOND_BULLET_TEXT: &str = "Alice founded Initech.";
     const FACT_TEXT: &str = "Acme acquired Initech.";
 
     #[test]
@@ -1516,9 +1500,11 @@ mod retriever_tests {
         props
     }
 
-    /// Build vector + graph DBs holding one chunk, one entity (Alice with a
-    /// works_at edge to Acme), and two EdgeType rows (one that becomes an entity
-    /// bullet, one that survives as a standalone fact).
+    /// Build vector + graph DBs holding one chunk and one entity, Alice, whose
+    /// neighbourhood holds a works_at edge to Acme (an entity bullet), a
+    /// founded edge to Initech (another bullet), and an acquired edge between
+    /// those two neighbours, which no entity lists and so survives as a
+    /// standalone fact. No `EdgeType` collection: edges have no vectors.
     async fn populated_dbs() -> (Arc<dyn VectorDB>, Arc<dyn GraphDBTrait>, Uuid) {
         let db = MockVectorDB::new();
 
@@ -1554,28 +1540,8 @@ mod retriever_tests {
         .await
         .unwrap();
 
-        // EdgeType_relationship_name lane: two rows.
-        db.create_collection("EdgeType", "relationship_name", 2)
-            .await
-            .unwrap();
-        let bullet_edge_id = EdgeType::deterministic_id(BULLET_TEXT);
-        let fact_edge_id = EdgeType::deterministic_id(FACT_TEXT);
-        db.index_points(
-            "EdgeType",
-            "relationship_name",
-            &[
-                VectorPoint::new(bullet_edge_id, vec![1.0, 0.0])
-                    .with_metadata("id", json!(bullet_edge_id.to_string()))
-                    .with_metadata("text", json!(BULLET_TEXT)),
-                VectorPoint::new(fact_edge_id, vec![1.0, 0.0])
-                    .with_metadata("id", json!(fact_edge_id.to_string()))
-                    .with_metadata("text", json!(FACT_TEXT)),
-            ],
-        )
-        .await
-        .unwrap();
-
-        // Graph: Alice --works_at--> Acme, with the bullet edge_text.
+        // Graph: Alice --works_at--> Acme, with the bullet edge_text; Alice
+        // --founded--> Initech; Acme --acquired--> Initech, the fact.
         let graph = MockGraphDB::new();
         graph
             .add_node_raw(json!({ "id": alice_id.to_string(), "name": ENTITY_NAME }))
@@ -1586,11 +1552,33 @@ mod retriever_tests {
             .await
             .unwrap();
         graph
+            .add_node_raw(json!({ "id": "initech-id", "name": "Initech" }))
+            .await
+            .unwrap();
+        graph
             .add_edge(
                 &alice_id.to_string(),
                 "acme-id",
                 "works_at",
                 Some(edge_props(BULLET_TEXT).await),
+            )
+            .await
+            .unwrap();
+        graph
+            .add_edge(
+                &alice_id.to_string(),
+                "initech-id",
+                "founded",
+                Some(edge_props(SECOND_BULLET_TEXT).await),
+            )
+            .await
+            .unwrap();
+        graph
+            .add_edge(
+                "acme-id",
+                "initech-id",
+                "acquired",
+                Some(edge_props(FACT_TEXT).await),
             )
             .await
             .unwrap();
@@ -1940,21 +1928,19 @@ mod retriever_tests {
         assert!(!messages[1].content.contains("created_at"));
     }
 
-    /// Entity and fact items carry their **own** dataset membership, read
-    /// from their vector rows — not the request's scope. They used to be
-    /// stamped with the whole scope, which admitted every entity and fact under
-    /// any scope: with access control, a search scoped to the caller's
-    /// readable datasets answered from datasets outside it.
+    /// Entity and fact items carry their **own** dataset membership — not the
+    /// request's scope. They used to be stamped with the whole scope, which
+    /// admitted every entity and fact under any scope: with access control, a
+    /// search scoped to the caller's readable datasets answered from datasets
+    /// outside it.
     ///
-    /// Setup: the entity's `Entity_name` row belongs to dataset A, the fact's
-    /// `EdgeType` row to dataset B. Expected: each item is stamped with its own
-    /// dataset whatever the scope, so a scope of {A} keeps the entity and drops
-    /// the fact, {A, B} keeps both, and an unrelated scope keeps neither.
+    /// Setup: the entity's `Entity_name` row belongs to dataset A. A fact has
+    /// no vector row of its own (edges are not embedded): it is read from the
+    /// entity's neighbourhood, so it carries the entity's dataset.
     #[tokio::test]
     async fn entity_and_fact_items_carry_their_own_dataset_membership() {
         let (vector_db, graph_db, alice) = populated_dbs().await;
         let dataset_a = Uuid::new_v4();
-        let dataset_b = Uuid::new_v4();
         vector_db
             .index_points(
                 "Entity",
@@ -1963,18 +1949,6 @@ mod retriever_tests {
                     .with_metadata("id", json!(alice.to_string()))
                     .with_metadata("name", json!(ENTITY_NAME))
                     .with_metadata("dataset_id", json!(dataset_a.to_string()))],
-            )
-            .await
-            .unwrap();
-        let fact_edge_id = EdgeType::deterministic_id(FACT_TEXT);
-        vector_db
-            .index_points(
-                "EdgeType",
-                "relationship_name",
-                &[VectorPoint::new(fact_edge_id, vec![1.0, 0.0])
-                    .with_metadata("id", json!(fact_edge_id.to_string()))
-                    .with_metadata("text", json!(FACT_TEXT))
-                    .with_metadata("dataset_id", json!(dataset_b.to_string()))],
             )
             .await
             .unwrap();
@@ -1993,7 +1967,7 @@ mod retriever_tests {
                     assert_eq!(item.payload["dataset_ids"], json!([dataset_a.to_string()]))
                 }
                 Some("fact") => {
-                    assert_eq!(item.payload["dataset_ids"], json!([dataset_b.to_string()]))
+                    assert_eq!(item.payload["dataset_ids"], json!([dataset_a.to_string()]))
                 }
                 _ => {}
             }
@@ -2890,7 +2864,7 @@ mod retriever_tests {
         // section joined to the next by exactly one blank line.
         let expected = format!(
             "## Relevant passages\n{CHUNK_TEXT}\n\n\
-             {ENTITIES_SECTION_HEADER}\n### {ENTITY_NAME}\n- {BULLET_TEXT}\n\n\
+             {ENTITIES_SECTION_HEADER}\n### {ENTITY_NAME}\n- {BULLET_TEXT}\n- {SECOND_BULLET_TEXT}\n\n\
              {FACTS_SECTION_HEADER}\n- {FACT_TEXT}"
         );
         assert!(

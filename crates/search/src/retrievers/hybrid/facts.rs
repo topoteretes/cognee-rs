@@ -1,15 +1,18 @@
-//! Fact selection + edge-type ranking helpers for the hybrid retriever.
+//! Fact selection for the hybrid retriever.
 //!
-//! Port of `cognee/modules/retrieval/hybrid/facts.py`. Turns already-fetched
-//! `EdgeType_relationship_name` vector hits into the "Related facts" list the
-//! hybrid retriever renders, and recomputes the `EdgeType` vector-row id for a
-//! graph connection edge so the entity lane ([`super::entities`]) can rank its
-//! bullets against the query-ranked edge hits.
+//! Port of `cognee/modules/retrieval/hybrid/facts.py`. Turns the fact
+//! candidates the entity lane read from the graph — the edges around the
+//! matched entities, nearest to the query first
+//! ([`super::entities::build_entities`]) — into the "Related facts" list the
+//! hybrid retriever renders, minus what the entity blocks already show.
+//! Edges have no vectors of their own (SDK-1613): no `EdgeType` collection is
+//! searched. An edge's `EdgeType` id survives only as the key bullets and
+//! facts are deduped on ([`connection_edge_type_id`]).
 //!
-//! Every function here is pure; the graph/vector I/O lives in the retriever
-//! wiring (P1-09) and the entity lane's `build_entities`.
+//! Every function here is pure; the graph/vector I/O lives in the entity
+//! lane's `build_entities`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::Value;
 
@@ -58,22 +61,23 @@ pub(crate) struct EdgeLite {
 pub(crate) struct FactResult {
     pub id: String,
     pub text: String,
-    /// The datasets the fact's own `EdgeType` vector row belongs to
-    /// ([`super::results::dataset_membership`]). Rust-only, for the dataset
-    /// scope filter.
+    /// The datasets of the entities the fact's edge was read for
+    /// ([`super::results::dataset_membership`] of its candidate item).
+    /// Rust-only, stamped on the context item.
     pub dataset_ids: Vec<String>,
 }
 
-/// Recompute the `EdgeType` vector-row id for a graph connection edge.
+/// The id of a graph edge's retrieval text, the key bullets and facts dedupe
+/// on.
 ///
-/// Port of `connection_edge_type_id` (`facts.py:13-25`). Must mirror
-/// `index_graph_edges._get_edge_text`: prefer a nonblank `edge_text`
-/// (top-level first, then nested in `properties`), falling back to the
-/// `relationship_name`. This function owns only that JSON-shape extraction; the
-/// hashing rule that has to match cognify's writer lives once in
-/// [`crate::utils::edge_type_point_id`], which the graph-retrieval lane calls
-/// with its own typed edge triple. Returns `None` when the retrieval text is
-/// empty (the caller drops such edges from ranking).
+/// Port of `connection_edge_type_id` (`facts.py`). The text is the nonblank
+/// `edge_text` (top-level first, then nested in `properties`), falling back
+/// to the `relationship_name`; the id is `EdgeType::deterministic_id` of it
+/// ([`crate::utils::edge_type_point_id`]). No vector row carries this id any
+/// more: two edges with the same retrieval text say the same thing, so they
+/// share it and a fact already shown as a bullet is not repeated. Returns
+/// `None` when the retrieval text is empty (such an edge is no fact
+/// candidate).
 pub(crate) fn connection_edge_type_id(edge: &EdgeLite) -> Option<String> {
     let nested_edge_text = edge
         .properties
@@ -100,53 +104,19 @@ pub(crate) fn connection_edge_type_id(edge: &EdgeLite) -> Option<String> {
     edge_type_point_id(text.as_deref(), &relationship_name)
 }
 
-/// Map each edge hit's id to its rank (position), first occurrence winning.
-///
-/// Port of `edge_rank_by_id` (`facts.py:28-34`). Blank ids are skipped; a
-/// duplicate id keeps the rank of its first appearance.
-pub(crate) fn edge_rank_by_id(edge_hits: &[SearchItem]) -> HashMap<String, usize> {
-    let mut ranks = HashMap::new();
-    for (rank, hit) in edge_hits.iter().enumerate() {
-        if let Some(hit_id) = result_id(hit) {
-            ranks.entry(hit_id).or_insert(rank);
-        }
-    }
-    ranks
-}
-
-/// How many facts to select.
-///
-/// Port of `resolve_facts_top_k` (`facts.py:37-51`). When the entity lane came
-/// back empty and the search is unscoped, the facts lane spends the entity
-/// lane's edge budget (`entities_top_k * max_edges_per_entity`) instead of
-/// `facts_top_k`. Node-scoped searches stay at `facts_top_k` so unscoped
-/// `EdgeType` hits cannot leak in when there are no scoped entities to pin
-/// them to.
-pub(crate) fn resolve_facts_top_k(
-    entities: &[EntityResult],
-    node_scoped: bool,
-    facts_top_k: usize,
-    entity_edge_budget: usize,
-) -> usize {
-    if !entities.is_empty() || node_scoped {
-        return facts_top_k;
-    }
-    entity_edge_budget
-}
-
-/// Select the facts for a hybrid context, excluding what the entity bullets
+/// Select the facts for a hybrid context, excluding what the entity blocks
 /// already say.
 ///
-/// Port of `select_facts_for_entities` (`facts.py:54-75`). `EdgeType` rows
-/// carry no node-set membership, so a node-scoped search keeps only the hits
-/// whose id is in `reachable_edge_type_ids` — facts actually expressed by an
-/// edge on a scoped entity — before [`select_facts`] runs.
+/// Port of `select_facts_from_candidates` (`facts.py`). `candidates` are the
+/// neighbourhood edges [`super::entities::build_entities`] read, nearest
+/// first; they come from the scoped connections, so a node-scoped search
+/// needs no reachability check here. Excluded are the dedupe ids of the
+/// entities' bullets and, Rust-only, of the connections an entity block
+/// expresses without a bullet ([`EntityResult::covered_edge_type_ids`]).
 pub(crate) fn select_facts_for_entities(
-    edge_hits: &[SearchItem],
+    candidates: &[SearchItem],
     entities: &[EntityResult],
-    reachable_edge_type_ids: &HashSet<String>,
     facts_top_k: usize,
-    node_scoped: bool,
 ) -> Vec<FactResult> {
     if facts_top_k == 0 {
         return Vec::new();
@@ -161,18 +131,10 @@ pub(crate) fn select_facts_for_entities(
                 .chain(entity.covered_edge_type_ids.iter().cloned())
         })
         .collect();
-    if node_scoped {
-        let candidates: Vec<SearchItem> = edge_hits
-            .iter()
-            .filter(|hit| result_id(hit).is_some_and(|id| reachable_edge_type_ids.contains(&id)))
-            .cloned()
-            .collect();
-        return select_facts(&candidates, &bullet_ids, facts_top_k);
-    }
-    select_facts(edge_hits, &bullet_ids, facts_top_k)
+    select_facts(candidates, &bullet_ids, facts_top_k)
 }
 
-/// Select up to `facts_top_k` facts from the edge hits in hit order.
+/// Select up to `facts_top_k` facts from the candidates in their order.
 ///
 /// Port of `select_facts` (`facts.py:78-95`). `used_ids` starts as a clone of
 /// `exclude_ids` (typically the ids already shown as entity bullets). The
@@ -197,10 +159,8 @@ pub(crate) fn select_facts(
         let hit_id = result_id(hit);
         let hit_payload = payload(hit);
 
-        // first_display_value(text, relationship_name). Every EdgeType row
-        // Rust writes since SDK-1039 carries `text`, as Python's `IndexSchema`
-        // does; the `relationship_name` fallback stays for rows written before
-        // then, which have no `text` (D6: no payload migration).
+        // first_display_value(text, relationship_name), as Python reads it.
+        // The neighbourhood candidates always carry `text`.
         let mut candidates: Vec<&Value> = Vec::new();
         if let Some(value) = hit_payload.get("text") {
             candidates.push(value);
@@ -252,7 +212,7 @@ fn fact_display_text(text: &str) -> String {
 /// The header of the fact section.
 ///
 /// It used to read `"## Related facts"` — a claim these bullets cannot
-/// support. They are `EdgeType_relationship_name` vector hits, i.e. the same
+/// support. They are graph edges, i.e. the same
 /// extraction pass's relation head that [`super::entities::ENTITIES_SECTION_HEADER`]
 /// describes, and calling them facts is exactly what a small model then does
 /// with them.
@@ -297,7 +257,7 @@ mod tests {
 
     use super::*;
 
-    /// `str(EdgeType.id_for(text))` — the stored `EdgeType` vector-row id.
+    /// `str(EdgeType.id_for(text))` — the dedupe id of an edge with that text.
     fn edge_id(text: &str) -> String {
         EdgeType::deterministic_id(text).to_string()
     }
@@ -334,45 +294,14 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_unscoped_entity_lane_hands_its_edge_budget_to_facts() {
-        // Python `resolve_facts_top_k` (facts.py:37-51).
-        let entity = entity_with_bullet("x");
-        assert_eq!(resolve_facts_top_k(&[], false, 5, 100), 100);
-        assert_eq!(resolve_facts_top_k(&[], true, 5, 100), 5);
-        assert_eq!(
-            resolve_facts_top_k(std::slice::from_ref(&entity), false, 5, 100),
-            5
-        );
-    }
-
-    #[test]
-    fn a_scoped_search_keeps_only_facts_its_entities_reach() {
-        let reachable = "Alice founded Acme in Paris.";
-        let unreachable = "Bob sold Initech to Umbrella.";
-        let hits = vec![hit(unreachable), hit(reachable)];
-        let reachable_ids: HashSet<String> = [edge_id(reachable)].into_iter().collect();
-
-        let scoped = select_facts_for_entities(&hits, &[], &reachable_ids, 5, true);
-        assert_eq!(
-            scoped
-                .iter()
-                .map(|fact| fact.text.as_str())
-                .collect::<Vec<_>>(),
-            [reachable]
-        );
-
-        // Unscoped, reachability does not matter.
-        let unscoped = select_facts_for_entities(&hits, &[], &reachable_ids, 5, false);
-        assert_eq!(unscoped.len(), 2);
-    }
-
-    #[test]
     fn a_fact_already_shown_as_an_entity_bullet_is_not_repeated() {
         let text = "Alice founded Acme in Paris.";
         let entity = entity_with_bullet(&edge_id(text));
-        let facts = select_facts_for_entities(&[hit(text)], &[entity], &HashSet::new(), 5, false);
+        let facts = select_facts_for_entities(&[hit(text)], &[entity], 5);
         assert!(facts.is_empty());
-        assert!(select_facts_for_entities(&[hit(text)], &[], &HashSet::new(), 0, false).is_empty());
+        assert!(select_facts_for_entities(&[hit(text)], &[], 0).is_empty());
+        // Not shown as a bullet, it is a fact.
+        assert_eq!(select_facts_for_entities(&[hit(text)], &[], 5).len(), 1);
     }
 
     #[test]
@@ -380,7 +309,7 @@ mod tests {
         let text = "Document chunk mentions Alice: A curious girl.";
         let mut entity = entity_with_bullet("unrelated");
         entity.covered_edge_type_ids = vec![edge_id(text)];
-        let facts = select_facts_for_entities(&[hit(text)], &[entity], &HashSet::new(), 5, false);
+        let facts = select_facts_for_entities(&[hit(text)], &[entity], 5);
         assert!(facts.is_empty(), "{facts:?}");
     }
 
@@ -451,20 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_rank_by_id_keeps_first_occurrence_of_duplicate_ids() {
-        let hits = vec![
-            hit("Alice works at Acme."),
-            hit("Bob founded Initech."),
-            hit("Alice works at Acme."),
-        ];
-        let ranks = edge_rank_by_id(&hits);
-        let mut expected = HashMap::new();
-        expected.insert(edge_id("Alice works at Acme."), 0);
-        expected.insert(edge_id("Bob founded Initech."), 1);
-        assert_eq!(ranks, expected);
-    }
-
-    #[test]
     fn select_facts_respects_hit_order_and_top_k() {
         let hits = vec![
             hit("Alice works at Acme."),
@@ -500,29 +415,6 @@ mod tests {
     fn select_facts_falls_back_to_relationship_name_payload() {
         let mut item = hit("ignored");
         item.payload = json!({ "relationship_name": "Alice works at Acme." });
-        let facts = select_facts(&[item], &HashSet::new(), 5);
-        let texts: Vec<&str> = facts.iter().map(|f| f.text.as_str()).collect();
-        assert_eq!(texts, ["Alice works at Acme."]);
-    }
-
-    /// SDK-1039: the row cognify now writes for an EdgeType is Python's
-    /// `IndexSchema` row — the retrieval text under `text`, no
-    /// `relationship_name` — and the fact renders from it.
-    #[test]
-    fn select_facts_renders_an_index_schema_edge_type_row() {
-        let edge_type = EdgeType::new_deterministic("Alice works at Acme.", None);
-        let payload = cognee_models::index_schema_payload(
-            &edge_type.base,
-            edge_type.relationship_name.clone(),
-            &cognee_models::IndexRefs::default(),
-            Some(uuid::Uuid::new_v4()),
-        );
-        assert!(!payload.contains_key("relationship_name"));
-        let item = SearchItem {
-            id: Some(edge_type.base.id),
-            score: None,
-            payload: serde_json::to_value(payload).unwrap(),
-        };
         let facts = select_facts(&[item], &HashSet::new(), 5);
         let texts: Vec<&str> = facts.iter().map(|f| f.text.as_str()).collect();
         assert_eq!(texts, ["Alice works at Acme."]);
