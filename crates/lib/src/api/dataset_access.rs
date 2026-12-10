@@ -30,6 +30,12 @@ pub(crate) struct WriteAccess<'a> {
     pub locks: &'a DatasetLocks,
     pub owner_id: Uuid,
     pub tenant_id: Option<Uuid>,
+    /// The human owner of an agent/service caller, granted beside the owner
+    /// on a dataset [`Self::by_name_or_create`] creates (Python's
+    /// `create_authorized_dataset`). Only with an ACL, and nothing more when
+    /// it is the owner. OSS has no user store, so it is granted as given: the
+    /// caller passes an already-resolved parent.
+    pub parent_user_id: Option<Uuid>,
     /// Wraps a failure of the stores (lookup, permission check, create,
     /// grant) in the calling facade's error variant.
     pub internal: fn(String) -> ApiError,
@@ -81,7 +87,8 @@ impl WriteAccess<'_> {
 
     /// The owner's dataset called `name` in its tenant, which it must be
     /// allowed to write, or a new one created for it (and, with an ACL,
-    /// granted to it) as `add` would.
+    /// granted to it and to [`Self::parent_user_id`]) as `add` would. An
+    /// existing dataset's ACL is left untouched.
     pub(crate) async fn by_name_or_create(&self, name: &str) -> Result<Dataset, ApiError> {
         let (owner_id, tenant_id) = (self.owner_id, self.tenant_id);
         let find = || async {
@@ -118,6 +125,20 @@ impl WriteAccess<'_> {
             )
             .await
             .map_err(|e| self.failed(&format!("failed to grant dataset '{name}'"), e))?;
+            if let Some(parent) = self.parent_user_id
+                && parent != owner_id
+            {
+                cognee_database::ops::acl::grant_all_permissions_on_dataset_via_trait(
+                    acl, parent, dataset.id,
+                )
+                .await
+                .map_err(|e| {
+                    self.failed(
+                        &format!("failed to grant dataset '{name}' to the parent user"),
+                        e,
+                    )
+                })?;
+            }
         }
         info!(dataset_id = %dataset.id, dataset_name = name, "dataset created for a write");
         Ok(dataset)
