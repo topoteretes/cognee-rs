@@ -1502,6 +1502,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `find_edge_type_points_in_use` itself is unchanged, checked by the shared
   contract cases against the trait default.
 
+- **A delete reads only the retrieval texts of the edges that go with its
+  nodes (SDK-2041).** New `GraphDBTrait::get_incident_edge_retrieval_texts`
+  returns the distinct `EdgeType` retrieval texts of the edges
+  `get_incident_edges` would return; the deletes call it instead of loading
+  every incident edge with all its properties, which a dataset delete held in
+  memory at once. pgGraph answers it with `SELECT DISTINCT relationship_name,
+  edge_text`; Ladybug folds the texts per chunk of ids. The default folds
+  `get_incident_edges`, so a delegating wrapper should forward the new method
+  too (`DatasetRoutedGraphDB` does).
+
 - **Deletes free the `EdgeType` points of cascaded edges (SDK-709, SDK-1879,
   behaviour change).** A graph node a delete removes takes its incident edges
   with it, and no ledger row names some of them: an ontology or legacy edge

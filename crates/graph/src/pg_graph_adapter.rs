@@ -1994,6 +1994,55 @@ impl GraphDBTrait for PgGraphAdapter {
         Ok(out)
     }
 
+    /// The incident edges' distinct `(relationship_name, edge_text)` pairs,
+    /// through the same endpoint probes as [`Self::get_incident_edges`], in
+    /// place of every edge's whole `properties`. Rust turns each pair into a
+    /// retrieval text as [`crate::stored_edge_retrieval_text`] does (an
+    /// `edge_text` that is not a JSON string reads as NULL here, as it is
+    /// ignored there).
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        let ids: Vec<String> = node_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut texts = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(ID_BATCH) {
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT DISTINCT relationship_name AS rel, \
+                            CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                                 THEN properties->>'edge_text' END AS txt \
+                     FROM graph_edge \
+                     WHERE source_id = ANY($1::text[]) OR target_id = ANY($1::text[])",
+                    [chunk.to_vec().into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let relationship_name: String = row
+                    .try_get("", "rel")
+                    .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+                let edge_text: Option<String> = row
+                    .try_get("", "txt")
+                    .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+                let text = cognee_models::EdgeType::retrieval_text(
+                    edge_text.as_deref(),
+                    &relationship_name,
+                );
+                if !text.is_empty() {
+                    texts.insert(text);
+                }
+            }
+        }
+        Ok(texts.into_iter().collect())
+    }
+
     // -- graph query operations ----------------------------------------------
     //
     // The methods below use raw SQL because they involve recursive CTEs,

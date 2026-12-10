@@ -495,6 +495,32 @@ pub trait GraphDBTrait: Send + Sync {
         Ok(out)
     }
 
+    /// The distinct non-blank `EdgeType` retrieval texts
+    /// ([`crate::stored_edge_retrieval_text`]) of the edges
+    /// [`Self::get_incident_edges`] returns for `node_ids`, sorted: all a
+    /// delete needs from those edges to weigh their points (SDK-2041).
+    ///
+    /// The default folds [`Self::get_incident_edges`]. pgGraph overrides it
+    /// with a query that returns each distinct `(relationship_name,
+    /// edge_text)` pair instead of every edge's properties, and Ladybug folds
+    /// the texts per chunk of ids instead of holding every edge, so a dataset
+    /// delete no longer keeps all its edges' properties in memory.
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        let texts: std::collections::BTreeSet<String> = self
+            .get_incident_edges(node_ids)
+            .await?
+            .iter()
+            .map(|(_, _, relationship_name, properties)| {
+                crate::stored_edge_retrieval_text(relationship_name, properties)
+            })
+            .filter(|text| !text.is_empty())
+            .collect();
+        Ok(texts.into_iter().collect())
+    }
+
     /// Get all neighboring nodes (directly connected).
     ///
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>>;

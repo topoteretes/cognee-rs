@@ -2991,6 +2991,60 @@ pub async fn test_get_incident_edges(db: &dyn GraphDBTrait) {
             .unwrap()
             .is_empty()
     );
+
+    // `get_incident_edge_retrieval_texts` (SDK-2041): the distinct non-blank
+    // retrieval texts of the same edges, sorted, as a fold of
+    // `get_incident_edges` gives them. More edges on two new nodes cover a
+    // non-string and a blank `edge_text`, a padded one, an edge with no
+    // point, and one text two edges share.
+    db.add_nodes_raw(vec![view_node("ig", "Entity"), view_node("ih", "Entity")])
+        .await
+        .unwrap();
+    db.add_edges(&[
+        (
+            "ig".into(),
+            "ih".into(),
+            "mentions".into(),
+            HashMap::from([(Cow::Borrowed("edge_text"), json!(7))]),
+        ),
+        ("ih".into(), "ig".into(), "blank".into(), text("   ")),
+        (
+            "ig".into(),
+            "ia".into(),
+            "padded".into(),
+            text("  A knows B.  "),
+        ),
+        ("ih".into(), "ih".into(), " ".into(), HashMap::new()),
+    ])
+    .await
+    .unwrap();
+    for asked in [
+        strings(&["ia", "ib", "ia", "ghost"]),
+        strings(&["ig", "ih"]),
+        strings(&["ie"]),
+        strings(&["ghost"]),
+        Vec::new(),
+    ] {
+        let folded: BTreeSet<String> = db
+            .get_incident_edges(&asked)
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, _, r, p)| cognee_graph::stored_edge_retrieval_text(r, p))
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(
+            db.get_incident_edge_retrieval_texts(&asked).await.unwrap(),
+            folded.into_iter().collect::<Vec<_>>(),
+            "{asked:?}"
+        );
+    }
+    assert_eq!(
+        db.get_incident_edge_retrieval_texts(&strings(&["ig", "ih"]))
+            .await
+            .unwrap(),
+        strings(&["A knows B.", "blank", "mentions"])
+    );
     db.delete_graph().await.unwrap();
 }
 

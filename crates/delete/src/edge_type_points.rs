@@ -27,7 +27,9 @@
 //! node whether or not a row names them (an ontology or legacy edge that
 //! outlived its rows, the one edge of a degree-one node the Hard sweep
 //! removes; SDK-1879). [`incident_edge_texts`] reads the second kind before
-//! the nodes go, in one batched [`GraphDBTrait::get_incident_edges`] call.
+//! the nodes go, in one batched
+//! [`GraphDBTrait::get_incident_edge_retrieval_texts`] call, which returns
+//! only the edges' distinct texts (SDK-2041).
 //!
 //! Python's provenance delete weighs only the edges its removed source ref
 //! names (`_cleanup_orphaned_edge_types`), so an edge that cascades with an
@@ -61,17 +63,8 @@ pub(crate) async fn incident_edge_texts(
     if node_ids.is_empty() {
         return (Vec::new(), None);
     }
-    match graph_db.get_incident_edges(node_ids).await {
-        Ok(edges) => {
-            let texts: BTreeSet<String> = edges
-                .iter()
-                .map(|(_, _, relationship_name, properties)| {
-                    cognee_graph::stored_edge_retrieval_text(relationship_name, properties)
-                })
-                .filter(|text| !text.is_empty())
-                .collect();
-            (texts.into_iter().collect(), None)
-        }
+    match graph_db.get_incident_edge_retrieval_texts(node_ids).await {
+        Ok(texts) => (texts, None),
         Err(error) => {
             let message = format!(
                 "Failed to read the graph edges of {} deleted nodes: {error}; the EdgeType \
