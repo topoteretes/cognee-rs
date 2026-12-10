@@ -957,27 +957,7 @@ pub struct LadybugAdapter {
     /// `write_lock` → `read_gate` deadlock-free even though a writer holding
     /// `write_lock` may go on to take the gate shared inside `execute_query`.
     read_gate: Arc<RwLock<()>>,
-    /// Set once this adapter has made sure the `EDGE` table has its
-    /// [`EDGE_TYPE_POINT_COLUMN`] (SDK-2041), so the `ALTER` runs once per
-    /// adapter, not once per write.
-    edge_type_point_column: std::sync::atomic::AtomicBool,
 }
-
-/// The `EDGE` column holding each edge's `EdgeType` point id (SDK-2041).
-///
-/// The value is [`crate::stored_edge_type_point`] of the edge as stored, as a
-/// hyphenated lowercase UUID, or `''` when the edge has no point (both its
-/// `edge_text` and its relationship name are blank). `NULL` means "not known":
-/// an edge written before the column existed. Every write that sets
-/// `r.properties` sets it from the blob it writes
-/// ([`LadybugAdapter::blob_edge_type_point`]), and
-/// [`GraphDBTrait::find_edge_type_points_in_use`] fills in the `NULL` ones it
-/// meets, so it filters this one column instead of parsing every edge's JSON.
-///
-/// Only this adapter keeps the column in step. That holds because a store is
-/// written by one adapter (the [`StoreClaim`]), and Python cannot write a Rust
-/// store: its `EDGE` table carries `source_*` columns this schema lacks.
-const EDGE_TYPE_POINT_COLUMN: &str = "edge_type_point";
 
 /// The lbug `Database` together with this process's claim on its file.
 ///
@@ -1103,7 +1083,6 @@ impl LadybugAdapter {
             db: std::sync::RwLock::new(Some(Arc::new(OpenDatabase { db, claim }))),
             write_lock: Arc::new(Mutex::new(())),
             read_gate: Arc::new(RwLock::new(())),
-            edge_type_point_column: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1928,46 +1907,6 @@ SET n.name = '{name}',
         }
     }
 
-    /// The [`EDGE_TYPE_POINT_COLUMN`] value of an edge whose stored
-    /// `properties` string is `blob`: its blob parsed exactly as the edge
-    /// readers parse it (control characters sanitized, an unparsable blob read
-    /// as empty), then [`crate::stored_edge_type_point`]. `''` for an edge
-    /// with no point. Computing it from the stored string, rather than from
-    /// the map a caller passed in, is what makes the column agree with a read
-    /// of the edge.
-    fn blob_edge_type_point(relationship_name: &str, blob: &str) -> String {
-        let properties = serde_json::from_str::<HashMap<Cow<'static, str>, Value>>(
-            &sanitize_json_control_chars(blob),
-        )
-        .unwrap_or_default();
-        crate::stored_edge_type_point(relationship_name, &properties)
-            .map(|point| point.to_string())
-            .unwrap_or_default()
-    }
-
-    /// Add [`EDGE_TYPE_POINT_COLUMN`] to a store created before it existed,
-    /// once per adapter. `ADD IF NOT EXISTS` is a no-op on a store that has
-    /// it; on one that does not, existing edges read `NULL` until
-    /// [`GraphDBTrait::find_edge_type_points_in_use`] fills them in. Called by
-    /// [`GraphDBTrait::initialize`] and, because a caller may write to a store
-    /// it opened without initializing, by every edge write and the lookup.
-    fn ensure_edge_type_point_column(&self, conn: &Connection) -> GraphDBResult<()> {
-        use std::sync::atomic::Ordering;
-        if self.edge_type_point_column.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        conn.query(&format!(
-            "ALTER TABLE EDGE ADD IF NOT EXISTS {EDGE_TYPE_POINT_COLUMN} STRING"
-        ))
-        .map_err(|e| {
-            GraphDBError::InitializationError(format!(
-                "Failed to add the {EDGE_TYPE_POINT_COLUMN} column to EDGE: {e}"
-            ))
-        })?;
-        self.edge_type_point_column.store(true, Ordering::Release);
-        Ok(())
-    }
-
     fn upsert_edge_with_conn(
         &self,
         conn: &Connection,
@@ -1977,8 +1916,6 @@ SET n.name = '{name}',
         properties_json: &str,
         updated_at: DateTime<Utc>,
     ) -> GraphDBResult<()> {
-        self.ensure_edge_type_point_column(conn)?;
-        let point = Self::blob_edge_type_point(relationship_name, properties_json);
         let source_id = Self::escape_cypher_string(source_id);
         let target_id = Self::escape_cypher_string(target_id);
         let relationship_name = Self::escape_cypher_string(relationship_name);
@@ -2012,8 +1949,7 @@ SET n.name = '{name}',
                 r#"MATCH (a:Node)-[r:EDGE]->(b:Node)
 WHERE a.id = '{source_id}' AND b.id = '{target_id}' AND r.relationship_name = '{relationship_name}'
 SET r.updated_at = timestamp('{timestamp_str}'),
-    r.properties = '{properties_json}',
-    r.{EDGE_TYPE_POINT_COLUMN} = '{point}'"#
+    r.properties = '{properties_json}'"#
             )
         } else {
             format!(
@@ -2022,8 +1958,7 @@ CREATE (a)-[:EDGE {{
     relationship_name: '{relationship_name}',
     created_at: timestamp('{timestamp_str}'),
     updated_at: timestamp('{timestamp_str}'),
-    properties: '{properties_json}',
-    {EDGE_TYPE_POINT_COLUMN}: '{point}'
+    properties: '{properties_json}'
 }}]->(b)"#
             )
         };
@@ -2099,16 +2034,13 @@ impl GraphDBTrait for LadybugAdapter {
                 relationship_name STRING,
                 created_at TIMESTAMP,
                 updated_at TIMESTAMP,
-                properties STRING,
-                edge_type_point STRING
+                properties STRING
             )
         "#;
 
         conn.query(create_edge_table).map_err(|e| {
             GraphDBError::InitializationError(format!("Failed to create EDGE table: {e}"))
         })?;
-        // A store whose EDGE table predates the column gains it here.
-        self.ensure_edge_type_point_column(&conn)?;
 
         Ok(())
     }
@@ -2661,8 +2593,6 @@ impl GraphDBTrait for LadybugAdapter {
             GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
         })?;
 
-        self.ensure_edge_type_point_column(&conn)?;
-
         // One `UNWIND … MATCH … MERGE` query per batch (mirrors the Python
         // Ladybug adapter), replacing the per-edge exists-check + CREATE/SET.
         const BATCH_SIZE: usize = 500;
@@ -2700,12 +2630,11 @@ impl GraphDBTrait for LadybugAdapter {
                     self.serialize_edge_properties(Some(edge.3.clone()))?,
                 )?;
                 items.push(format!(
-                    "{{from_id:'{}', to_id:'{}', relationship_name:'{}', properties:'{}', point:'{}', created_at:'{now}', updated_at:'{now}'}}",
+                    "{{from_id:'{}', to_id:'{}', relationship_name:'{}', properties:'{}', created_at:'{now}', updated_at:'{now}'}}",
                     Self::escape_cypher_string(&edge.0),
                     Self::escape_cypher_string(&edge.1),
                     Self::escape_cypher_string(&edge.2),
                     Self::escape_cypher_string(&props_json),
-                    Self::blob_edge_type_point(&edge.2, &props_json),
                 ));
             }
             let query = format!(
@@ -2713,10 +2642,8 @@ impl GraphDBTrait for LadybugAdapter {
                  MATCH (a:Node), (b:Node) WHERE a.id = edge.from_id AND b.id = edge.to_id \
                  MERGE (a)-[r:EDGE {{relationship_name: edge.relationship_name}}]->(b) \
                  ON CREATE SET r.created_at = timestamp(edge.created_at), \
-                     r.updated_at = timestamp(edge.updated_at), r.properties = edge.properties, \
-                     r.{EDGE_TYPE_POINT_COLUMN} = edge.point \
-                 ON MATCH SET r.updated_at = timestamp(edge.updated_at), r.properties = edge.properties, \
-                     r.{EDGE_TYPE_POINT_COLUMN} = edge.point",
+                     r.updated_at = timestamp(edge.updated_at), r.properties = edge.properties \
+                 ON MATCH SET r.updated_at = timestamp(edge.updated_at), r.properties = edge.properties",
                 items.join(", ")
             );
             conn.query(&query).map_err(|e| {
@@ -2760,119 +2687,39 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(edges)
     }
 
-    /// Filters the stored [`EDGE_TYPE_POINT_COLUMN`] (SDK-2041) instead of
-    /// reading and parsing every edge's `properties` JSON: one string column
-    /// compared against the asked point ids, no node read. 100k edges: 280 ms
-    /// for the JSON read this replaces, 3-4 ms for this (debug build).
-    ///
-    /// Edges whose column is `NULL` (written before the column existed) are
-    /// read in full and their point computed in Rust from the stored blob, as
-    /// the writers compute it ([`LadybugAdapter::blob_edge_type_point`]), so
-    /// the answer is the default's whatever the column holds. Their column is
-    /// then filled in, so a store pays that read once. The read and the fill
-    /// run under the write lock, so no write lands between them; a fill that
-    /// fails is logged and the answer stands, since it was computed without
-    /// it.
+    /// Reads only the two edge columns a point depends on
+    /// (`relationship_name`, `properties`), never a node, instead of the
+    /// default's full [`GraphDBTrait::get_graph_data`]. The `properties` JSON
+    /// is parsed as `get_graph_data` parses it, and Rust decides each edge's
+    /// point with [`crate::stored_edge_type_point`], so the answer is the
+    /// default's. Cypher does no narrowing: the retrieval text lives inside the
+    /// JSON-encoded `properties` string, and matching it there would let the
+    /// engine's string semantics, not the point id, decide.
     async fn find_edge_type_points_in_use(
         &self,
         edge_texts: &[String],
     ) -> GraphDBResult<HashSet<uuid::Uuid>> {
-        /// Edges per fill statement.
-        const FILL_BATCH: usize = 2000;
-
         let wanted = crate::edge_type_point_ids(edge_texts);
         if wanted.is_empty() {
             return Ok(HashSet::new());
         }
-        let _write_guard = self.write_lock.lock().await;
-        let db = self.db()?;
-        let conn = Connection::new(&db).map_err(|e| {
-            GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
-        })?;
-        self.ensure_edge_type_point_column(&conn)?;
-
-        let mut in_use = HashSet::new();
-        let unknown = self.execute_query(&format!(
-            "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE r.{EDGE_TYPE_POINT_COLUMN} IS NULL \
-             RETURN a.id, b.id, r.relationship_name, r.properties"
-        ))?;
-        // The point of each unknown edge, by key. A fill matches an edge by
-        // its key, so a key two unknown edges share with different points is
-        // left unfilled (and recomputed next time) rather than given one of
-        // them.
-        let mut fills: HashMap<crate::EdgeKey, Option<String>> = HashMap::new();
-        for row in &unknown {
-            if row.len() < Self::EDGE_QUERY_COLUMN_COUNT {
-                continue;
-            }
-            let relationship_name = row[2].as_str().unwrap_or("");
-            let point =
-                Self::blob_edge_type_point(relationship_name, row[3].as_str().unwrap_or(""));
-            if let Ok(id) = point.parse::<uuid::Uuid>()
-                && wanted.contains(&id)
-            {
-                in_use.insert(id);
-            }
-            let key = (
-                row[0].as_str().unwrap_or("").to_string(),
-                row[1].as_str().unwrap_or("").to_string(),
-                relationship_name.to_string(),
-            );
-            fills
-                .entry(key)
-                .and_modify(|known| {
-                    if known.as_deref() != Some(point.as_str()) {
-                        *known = None;
-                    }
-                })
-                .or_insert_with(|| Some(point.clone()));
-        }
-        let items: Vec<String> = fills
-            .into_iter()
-            .filter_map(|((source, target, relationship), point)| {
-                point.map(|point| {
-                    format!(
-                        "{{s:'{}', t:'{}', r:'{}', p:'{point}'}}",
-                        Self::escape_cypher_string(&source),
-                        Self::escape_cypher_string(&target),
-                        Self::escape_cypher_string(&relationship),
+        let rows = self.execute_query(
+            "MATCH (:Node)-[r:EDGE]->(:Node) RETURN r.relationship_name, r.properties",
+        )?;
+        let points = rows.iter().filter(|row| row.len() >= 2).map(|row| {
+            let relationship_name = row[0].as_str().unwrap_or("");
+            let properties = row[1]
+                .as_str()
+                .and_then(|raw| {
+                    serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                        &sanitize_json_control_chars(raw),
                     )
+                    .ok()
                 })
-            })
-            .collect();
-        for chunk in items.chunks(FILL_BATCH) {
-            let fill = format!(
-                "UNWIND [{}] AS e \
-                 MATCH (a:Node {{id: e.s}})-[r:EDGE {{relationship_name: e.r}}]->(b:Node {{id: e.t}}) \
-                 WHERE r.{EDGE_TYPE_POINT_COLUMN} IS NULL \
-                 SET r.{EDGE_TYPE_POINT_COLUMN} = e.p",
-                chunk.join(", ")
-            );
-            if let Err(error) = conn.query(&fill) {
-                tracing::warn!(
-                    "Failed to store the EdgeType points of {} edges written before the \
-                     {EDGE_TYPE_POINT_COLUMN} column: {error}; they are read again next time",
-                    items.len()
-                );
-                break;
-            }
-        }
-
-        let asked = wanted
-            .iter()
-            .map(|point| format!("'{point}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let rows = self.execute_query(&format!(
-            "MATCH (:Node)-[r:EDGE]->(:Node) WHERE r.{EDGE_TYPE_POINT_COLUMN} IN [{asked}] \
-             RETURN DISTINCT r.{EDGE_TYPE_POINT_COLUMN}"
-        ))?;
-        in_use.extend(
-            rows.iter()
-                .filter_map(|row| row.first().and_then(Value::as_str))
-                .filter_map(|point| point.parse::<uuid::Uuid>().ok()),
-        );
-        Ok(in_use)
+                .unwrap_or_default();
+            crate::stored_edge_type_point(relationship_name, &properties)
+        });
+        Ok(crate::edge_type_points::points_in_use(&wanted, points))
     }
 
     /// Two directed matches per 500 ids (the `delete_nodes` batch), one with
@@ -4044,11 +3891,8 @@ impl GraphDBTrait for LadybugAdapter {
         let conn = Connection::new(&db).map_err(|e| {
             GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
         })?;
-        self.ensure_edge_type_point_column(&conn)?;
-        // An `edge_text` update moves the edge to another point.
-        let point = Self::blob_edge_type_point(relationship_name, &props_json);
         let set_query = format!(
-            "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE a.id = '{src_esc}' AND b.id = '{tgt_esc}' AND r.relationship_name = '{rel_esc}' SET r.properties = '{}', r.updated_at = timestamp('{ts}'), r.{EDGE_TYPE_POINT_COLUMN} = '{point}'",
+            "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE a.id = '{src_esc}' AND b.id = '{tgt_esc}' AND r.relationship_name = '{rel_esc}' SET r.properties = '{}', r.updated_at = timestamp('{ts}')",
             props_json.replace('\\', "\\\\").replace('\'', "\\'")
         );
         conn.query(&set_query)
@@ -6557,126 +6401,6 @@ mod tests {
                 cognee_models::EdgeType::deterministic_id("a knows b."),
                 cognee_models::EdgeType::deterministic_id("works_at"),
             ])
-        );
-    }
-
-    /// A store written before the `edge_type_point` column existed (SDK-2041):
-    /// the lookup adds the column, computes the point of every edge whose
-    /// column is `NULL` from its blob, and stores it, except for a key two
-    /// edges share with different points, which it leaves `NULL` and
-    /// recomputes. The answer is the full-graph default's throughout.
-    #[tokio::test]
-    #[serial]
-    async fn edge_type_points_fill_a_store_without_the_column() {
-        use cognee_models::EdgeType;
-
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("legacy.db");
-        let adapter = LadybugAdapter::new(db_path.to_str().unwrap())
-            .await
-            .unwrap();
-        // The schema before SDK-2041; no `initialize`, as a caller that opens
-        // an existing store may not call it.
-        adapter
-            .execute_query(
-                "CREATE NODE TABLE Node(id STRING PRIMARY KEY, name STRING, type STRING, \
-                 created_at TIMESTAMP, updated_at TIMESTAMP, properties STRING)",
-            )
-            .unwrap();
-        adapter
-            .execute_query(
-                "CREATE REL TABLE EDGE(FROM Node TO Node, relationship_name STRING, \
-                 created_at TIMESTAMP, updated_at TIMESTAMP, properties STRING)",
-            )
-            .unwrap();
-        for id in ["a", "b", "c"] {
-            adapter
-                .execute_query(&format!(
-                    "CREATE (:Node {{id: '{id}', name: '{id}', type: 'T', properties: '{{}}'}})"
-                ))
-                .unwrap();
-        }
-        for (from, to, name, blob) in [
-            ("a", "b", "knows", r#"{"edge_text": "A knows B."}"#),
-            ("b", "c", "works at", "{}"),
-            ("c", "a", "broken", "not json {"),
-            // Two edges with one key and different texts.
-            ("a", "c", "twin", r#"{"edge_text": "Twin one."}"#),
-            ("a", "c", "twin", r#"{"edge_text": "Twin two."}"#),
-        ] {
-            adapter
-                .execute_query(&format!(
-                    "MATCH (a:Node {{id: '{from}'}}), (b:Node {{id: '{to}'}}) \
-                     CREATE (a)-[:EDGE {{relationship_name: '{name}', properties: '{blob}'}}]->(b)"
-                ))
-                .unwrap();
-        }
-
-        let asked: Vec<String> = [
-            "a knows b.",
-            "WORKS_AT",
-            "broken",
-            "twin one.",
-            "Twin Two.",
-            "twin",
-            "ghost",
-        ]
-        .iter()
-        .map(|text| text.to_string())
-        .collect();
-        let expected = HashSet::from([
-            EdgeType::deterministic_id("a knows b."),
-            EdgeType::deterministic_id("works_at"),
-            EdgeType::deterministic_id("broken"),
-            EdgeType::deterministic_id("twin one."),
-            EdgeType::deterministic_id("twin two."),
-        ]);
-        for _ in 0..2 {
-            let got = adapter.find_edge_type_points_in_use(&asked).await.unwrap();
-            assert_eq!(got, expected);
-            assert_eq!(
-                got,
-                crate::default_edge_type_points_in_use(&adapter, &asked)
-                    .await
-                    .unwrap()
-            );
-        }
-
-        let unknown = adapter
-            .execute_query(&format!(
-                "MATCH ()-[r:EDGE]->() WHERE r.{EDGE_TYPE_POINT_COLUMN} IS NULL \
-                 RETURN r.relationship_name"
-            ))
-            .unwrap();
-        assert_eq!(
-            unknown,
-            vec![vec![json!("twin")], vec![json!("twin")]],
-            "every edge but the two that share a key has its point stored"
-        );
-        let stored = adapter
-            .execute_query(&format!(
-                "MATCH ()-[r:EDGE]->() WHERE r.relationship_name = 'works at' \
-                 RETURN r.{EDGE_TYPE_POINT_COLUMN}"
-            ))
-            .unwrap();
-        assert_eq!(
-            stored,
-            vec![vec![json!(
-                EdgeType::deterministic_id("works_at").to_string()
-            )]]
-        );
-
-        // A write to the old store sets the column too.
-        adapter
-            .update_edge_property("a", "b", "knows", "edge_text", json!("Moved."))
-            .await
-            .unwrap();
-        assert_eq!(
-            adapter
-                .find_edge_type_points_in_use(&["moved.".to_string(), "a knows b.".to_string()])
-                .await
-                .unwrap(),
-            HashSet::from([EdgeType::deterministic_id("moved.")])
         );
     }
 }

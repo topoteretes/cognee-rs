@@ -622,11 +622,8 @@ pub trait GraphDBTrait: Send + Sync {
     ///
     /// The default ([`crate::default_edge_type_points_in_use`]) reads the
     /// whole graph through [`Self::get_graph_data`], nodes included. Ladybug
-    /// and pgGraph store each edge's point in an `edge_type_point` column and
-    /// compare the asked ids against it (pgGraph through an index), computing
-    /// in Rust only the points of edges whose column is not set yet (SDK-2041).
-    /// A delete runs this on nearly every document, so a backend should not
-    /// keep the default.
+    /// overrides it with a read of the two edge columns only (no node payload),
+    /// and pgGraph with a query that returns only the edges that can match.
     async fn find_edge_type_points_in_use(
         &self,
         edge_texts: &[String],

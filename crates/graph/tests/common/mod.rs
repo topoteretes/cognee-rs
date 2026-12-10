@@ -2804,10 +2804,10 @@ pub async fn test_find_edge_type_points_in_use_matches_default(db: &dyn GraphDBT
 }
 
 /// `find_edge_type_points_in_use` follows every change to an edge's point
-/// (SDK-2041): a backend that stores each edge's point must move it when an
-/// upsert or `update_edge_property` changes the `edge_text`, keep it through
-/// an unrelated property update, and drop it with the edge. After each step
-/// the answer must equal the full-graph default's.
+/// (SDK-2041): an upsert or `update_edge_property` that changes the
+/// `edge_text` moves the edge to the new point, an unrelated property update
+/// keeps it, and the edge's point goes with the edge. After each step the
+/// answer must equal the full-graph default's.
 pub async fn test_find_edge_type_points_follows_edge_changes(db: &dyn GraphDBTrait) {
     use cognee_models::EdgeType;
     use std::collections::HashSet;
