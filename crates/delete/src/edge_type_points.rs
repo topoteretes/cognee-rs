@@ -256,7 +256,7 @@ mod tests {
         graph.add_edge("a", "b", "Is A", None).await.unwrap();
         let graph: Arc<dyn GraphDBTrait> = Arc::new(graph);
         let vector =
-            crate::tests::UnprobeableEdgeTypes(Arc::new(cognee_vector::MockVectorDB::new()));
+            crate::tests::EdgeTypeProbes::failing(Arc::new(cognee_vector::MockVectorDB::new()));
         vector
             .create_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, 3)
             .await

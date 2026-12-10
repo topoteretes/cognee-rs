@@ -1510,7 +1510,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memory at once. pgGraph answers it with `SELECT DISTINCT relationship_name,
   edge_text`; Ladybug folds the texts per chunk of ids. The default folds
   `get_incident_edges`, so a delegating wrapper should forward the new method
-  too (`DatasetRoutedGraphDB` does).
+  too (`DatasetRoutedGraphDB` does). The data, dataset and run-sweep deletes
+  also ask the vector store once, not twice, whether the `EdgeType` points
+  they free exist: the vector cleanup takes the answer the in-use check
+  already got.
 
 - **Deletes free the `EdgeType` points of cascaded edges (SDK-709, SDK-1879,
   behaviour change).** A graph node a delete removes takes its incident edges
