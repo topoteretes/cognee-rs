@@ -129,6 +129,51 @@ mod tests {
         }
     }
 
+    /// A minimal well-formed xlsx round-trips through calamine: inline and
+    /// shared strings, numbers and booleans, rows joined as the loader does.
+    #[test]
+    fn minimal_workbook_is_extracted() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let workbook_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+        let shared = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Alice</t></si></sst>"#;
+        let sheet = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1" t="inlineStr"><is><t>age</t></is></c></row>
+<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><v>42</v></c><c r="C2" t="b"><v>1</v></c></row>
+</sheetData></worksheet>"#;
+        let bytes = super::super::test_zip::zip_of(&[
+            ("[Content_Types].xml", content_types.as_slice()),
+            ("_rels/.rels", root_rels.as_slice()),
+            ("xl/workbook.xml", workbook.as_slice()),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_slice()),
+            ("xl/sharedStrings.xml", shared.as_slice()),
+            ("xl/worksheets/sheet1.xml", sheet.as_slice()),
+        ]);
+        let text = extract(&bytes, DEFAULT_MAX_EXTRACTED_BYTES).unwrap();
+        // Row 1 is padded to the range width (column C), hence the trailing comma.
+        assert_eq!(text, "name, age,\n\nAlice, 42, true");
+    }
+
     /// Bytes that are not a ZIP (an `.xls` is CFB/OLE) are left to calamine.
     #[test]
     fn non_zip_bytes_pass_the_declared_size_check() {
