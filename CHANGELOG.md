@@ -1511,7 +1511,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     their endpoints (`score_by_ids` on the neighbours' type collections), and
     its related facts are those neighbourhood edges, nearest first: a query
     with no entity hit gets no facts, as in Python. Python's hub bounding
-    (entities with more than 1,000 relations) is not ported yet.
+    (entities with more than 1,000 relations) is not ported yet. A vector
+    store that does not implement `VectorDB::score_by_ids` (LanceDB,
+    pgvector and the brute-force store do; an external adapter may not)
+    leaves the neighbours unscored, so an entity's edges then share its
+    distance and are ordered by their text match alone, as Python does for
+    such a store.
+  - **Deletes under per-dataset storage** count no `EdgeType` point for an
+    edge: the dataset's store is dropped whole and holds none.
   - **Every cognify and code-graph run** drops a dataset's legacy
     `EdgeType_relationship_name` collection, inside the dataset's scope and
     lock, as Python's migration does at its first cognify; a failed drop is a

@@ -1454,8 +1454,12 @@ mod penalty_default_tests {
                 node("d", "Entity"),
             ],
             vec![
-                edge("a", "b", "rel", Some("Oslo office")),
-                edge("c", "d", "rel", Some("Oslo office")),
+                // Ranked: carries "oslo" but not "office".
+                edge("a", "b", "rel", Some("Oslo")),
+                // Not ranked (no seed endpoint), also carries "oslo": counted
+                // in the corpus it would make "oslo" commoner and so lower
+                // the ranked edge's match.
+                edge("c", "d", "rel", Some("Oslo")),
             ],
         );
         let query_hits = hits(&[("a", 0.4), ("b", 0.4)]);
@@ -1468,13 +1472,25 @@ mod penalty_default_tests {
             &GraphRetrievalConfig::default(),
         );
         assert_eq!(ranked.len(), 1);
-        // One ranked edge carrying every word: a full match halves its 0.4. At
-        // the default importance (0.5) every element counts 1.5 times.
-        let expected = 0.4 * 1.5 * 2.0 + 0.2 * 1.5;
+        // BM25 IDF of a word carried by `f` of `n` texts.
+        let idf = |n: f32, f: f32| (1.0 + (n - f + 0.5) / (f + 0.5)).ln();
+        // The share of the query's word weight the ranked edge carries, with
+        // the corpus of the ranked edge alone, and with both edges.
+        let ranked_only = idf(1.0, 1.0) / (idf(1.0, 1.0) + idf(1.0, 0.0));
+        let every_edge = idf(2.0, 2.0) / (idf(2.0, 2.0) + idf(2.0, 0.0));
+        let score = |share: f32| {
+            // At the default importance (0.5) every element counts 1.5 times.
+            0.4 * 1.5 * 2.0 + 0.4 * (1.0 - 0.5 * share) * 1.5
+        };
         assert!(
-            (ranked[0].score - expected).abs() < 1e-5,
-            "{}",
-            ranked[0].score
+            (score(ranked_only) - score(every_edge)).abs() > 1e-3,
+            "precondition: the two corpora give different scores"
+        );
+        assert!(
+            (ranked[0].score - score(ranked_only)).abs() < 1e-5,
+            "{} (every loaded edge would give {})",
+            ranked[0].score,
+            score(every_edge)
         );
     }
 }

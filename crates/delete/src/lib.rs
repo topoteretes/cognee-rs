@@ -1868,7 +1868,7 @@ impl DeleteService {
             // The dataset's own vector store is gone and was never reachable
             // from here, so no legacy `Triplet_text` point is counted; the
             // preview counts the same way.
-            let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
+            let (gn, vp) = ledger_artifact_counts(&nodes);
             graph_node_count += gn;
             graph_edge_total += graph_edge_count(&edges);
             vector_point_count += vp;
@@ -2589,7 +2589,7 @@ impl DeleteService {
                 // `cleanup_dataset`).
                 let nodes = self.dataset_node_rows(dataset.id).await?;
                 prov_nodes += nodes.len();
-                let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
+                let (gn, vp) = ledger_artifact_counts(&nodes);
                 graph_nodes += gn;
                 graph_edges += graph_edge_count(&edges);
                 vector_points += vp;
@@ -2630,10 +2630,18 @@ impl DeleteService {
                 ),
                 &unique_nodes,
             );
-            let (edge_type_ids, _) = self
-                .edge_type_ids_unclaimed_outside(&dataset_ids, &leaving, &[])
-                .await?;
-            let edge_type_ids: Vec<Uuid> = edge_type_ids.into_iter().collect();
+            // No ledger claim query without the legacy collection (SDK-2041).
+            let (edge_types_stored, _) =
+                edge_type_points::edge_type_points_stored(self.vector_db.as_ref()).await;
+            let edge_type_ids: Vec<Uuid> = if edge_types_stored {
+                self.edge_type_ids_unclaimed_outside(&dataset_ids, &leaving, &[])
+                    .await?
+                    .0
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if self.graph_db.is_some() {
                 graph_edges += self
                     .count_dataset_graph_edges(&targets.datasets_to_delete)
@@ -3565,16 +3573,12 @@ fn triplet_edges(
 /// The graph nodes and vector points the ledger rows of a dataset under
 /// per-dataset storage account for: what its delete reports, previewed or
 /// executed. Its own databases are dropped whole and cannot be probed from
-/// here, so every distinct `EdgeType` id of a text-bearing edge counts and no
-/// legacy `Triplet_text` point does.
-fn ledger_artifact_counts(nodes: &[GraphNode], edges: &[GraphEdge]) -> (usize, usize) {
-    let (graph_nodes, node_points) = ledger_node_counts(nodes);
-    let edge_type_points = edges
-        .iter()
-        .filter_map(edge_type_vector_id)
-        .collect::<BTreeSet<Uuid>>()
-        .len();
-    (graph_nodes, node_points + edge_type_points)
+/// here, so only the ledger's node points count: edges are no longer embedded
+/// (SDK-2041), so no `EdgeType` point of an edge counts, and no legacy
+/// `Triplet_text` point does (a store written before then may hold some; they
+/// go with the store, uncounted).
+fn ledger_artifact_counts(nodes: &[GraphNode]) -> (usize, usize) {
+    ledger_node_counts(nodes)
 }
 
 /// The graph nodes (unique slugs) and the node vector points (one per
@@ -3832,32 +3836,6 @@ fn parse_indexed_fields(value: &serde_json::Value) -> Vec<String> {
             vec![]
         }
     }
-}
-
-/// The `EdgeType` vector point id cognify actually wrote for this edge.
-///
-/// Cognify keyed the legacy `EdgeType` points (no longer written, SDK-2041) on
-/// the edge's *retrieval text* — the nonblank `edge_text` attribute, falling
-/// back to the nonblank relationship name
-/// ([`cognee_models::EdgeType::retrieval_text`]). The ledger row's
-/// `relationship_name` column holds that text only for `"contains"` edges, so
-/// recomputing the id from the column alone misses every edge whose extraction
-/// produced a description: the delete issues a point id that was never written
-/// and the real point survives forever.
-///
-/// Mirrors Python's `_get_deleted_edge_retrieval_text`
-/// (`delete_from_graph_and_vector.py:18-20`). `None` when the text is empty,
-/// which is Python's `if edge_text:` guard at `:96` — cognify writes no
-/// `EdgeType` for such an edge either.
-///
-/// Note the id is many-to-one over edges: every edge sharing a retrieval text
-/// (every `is_a`, say) resolves to one point. Whoever deletes it is
-/// responsible for establishing that no surviving edge still needs it —
-/// per-edge exclusivity does not establish that, because it is computed over
-/// the edge's slug.
-pub(crate) fn edge_type_vector_id(edge: &GraphEdge) -> Option<Uuid> {
-    let text = edge_retrieval_text(edge);
-    (!text.is_empty()).then(|| EdgeType::deterministic_id(&text))
 }
 
 /// The `EdgeType` retrieval texts the graph edges of `rows` carry, for the
@@ -6236,11 +6214,12 @@ mod tests {
         }
     }
 
-    /// Per-dataset storage: each dataset's store is dropped whole, unprobed,
-    /// so each counts its distinct `EdgeType` ids: three edges sharing a text
-    /// are one point per dataset, and two datasets are two stores (2 == 2).
+    /// Per-dataset storage: each dataset's store is dropped whole, unprobed.
+    /// Edges are no longer embedded (SDK-2041), so their rows count no
+    /// `EdgeType` point, in the preview or the run: it used to count one per
+    /// distinct text and dataset (2 here) for points cognify no longer writes.
     #[tokio::test]
-    async fn per_dataset_storage_counts_distinct_edge_type_ids_per_dataset() {
+    async fn per_dataset_storage_counts_no_edge_type_points() {
         let (svc, storage, db, _graph_db, _vector_db) = make_service_with_graph_vector().await;
         let svc = svc.with_dataset_storage(Arc::new(DroppingStorage));
         let owner = Uuid::new_v4();
@@ -6263,7 +6242,7 @@ mod tests {
                 preview.vector_points_to_delete,
                 result.deleted_vector_points
             ),
-            (2, 2)
+            (0, 0)
         );
     }
 
