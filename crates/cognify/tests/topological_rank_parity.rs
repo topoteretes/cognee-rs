@@ -92,10 +92,6 @@ const PY_ENTITY_RANK: i32 = 0;
 /// `add_data_points` — Python `task_sequence` slot 4 (not 5: the fused
 /// graph+summarize task occupies only one slot).
 const PY_ADD_DATA_POINTS_RANK: i32 = 4;
-/// Python's `create_edge_type_datapoints` (`index_graph_edges.py:50`) builds
-/// `EdgeType` objects that never reach a provenance stamper, so they keep the
-/// `DataPoint` default — the `0` sentinel.
-const PY_EDGE_TYPE_RANK: i32 = 0;
 
 /// The exported constants must equal the Python-observed values above.
 ///
@@ -129,7 +125,7 @@ fn rank_constants_match_python_task_sequence() {
 const FIXTURE_TEXT: &str = "Alice works at Acme in Berlin.";
 
 /// A canned knowledge graph with two entities and one relationship, so the run
-/// produces `Entity`, `EntityType` and `EdgeType` DataPoints to assert on.
+/// produces `Entity` and `EntityType` DataPoints to assert on.
 fn canned_graph_response() -> String {
     json!({
         "nodes": [
@@ -305,20 +301,8 @@ async fn assert_cognify_ranks(config: &CognifyConfig, summary_rank: i32) {
         );
     }
 
-    // ── EdgeTypes (never stamped by Python) ───────────────────────────────
-    assert!(
-        !result.edge_types.is_empty(),
-        "the canned edge must yield one EdgeType"
-    );
-    for edge_type in &result.edge_types {
-        assert_eq!(
-            edge_type.base.topological_rank,
-            Some(PY_EDGE_TYPE_RANK),
-            "EdgeType '{}' is never handed to a provenance stamper in Python \
-             (index_graph_edges.py:50), so its rank stays at the 0 sentinel",
-            edge_type.relationship_name
-        );
-    }
+    // ── EdgeTypes: none, edges are not embedded (SDK-2041) ──────────────
+    assert!(result.edge_types.is_empty());
 
     // ── What the graph stores: ranks and the content hash (SDK-1828) ──────
     // Python stamps the data item's `content_hash` on the document and copies

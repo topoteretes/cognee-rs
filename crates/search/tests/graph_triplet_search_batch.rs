@@ -259,6 +259,9 @@ fn assert_ranking(edges: &[RankedGraphEdge], expected: &[(&str, f32)]) {
 /// N queries give N lists from one full-graph load. Every node has its real
 /// distance to every query (no `wide_search_top_k` cut), and every loaded edge
 /// is ranked — `e_f` touches no hit and still comes back, at the penalty.
+///
+/// An edge's own distance is the mean of its matched endpoints' (the hub has
+/// none): `to_a` takes A's 0 for `"x"`, `to_b` B's 1. Edges have no vectors.
 #[tokio::test]
 async fn one_graph_load_ranks_every_edge_per_query() {
     let (vector_db, graph) = fixture(true).await;
@@ -273,8 +276,10 @@ async fn one_graph_load_ranks_every_edge_per_query() {
     .unwrap();
 
     assert_eq!(ranked.len(), 2);
-    let exact = 2.0 * SCALED_PENALTY;
-    let one_off = 2.0 * SCALED_PENALTY + 1.5;
+    // hub penalty + endpoint 0 + edge 0
+    let exact = SCALED_PENALTY;
+    // hub penalty + endpoint 1 + edge 1, each scaled by 1.5
+    let one_off = SCALED_PENALTY + 3.0;
     let far = 3.0 * SCALED_PENALTY;
     assert_ranking(
         &ranked[0],
@@ -391,11 +396,11 @@ async fn no_vector_results_yields_empty_lists() {
     );
 }
 
-/// The batch embeds its queries in one `embed_queries` call, and never reads
-/// `Triplet_text`: its ids are never graph nodes, so an unlimited read of it
-/// could not change any ranking.
+/// The batch embeds its queries in one `embed_queries` call, and reads
+/// neither `Triplet_text` nor `EdgeType_relationship_name`, even when the
+/// store still holds them: edges have no vectors of their own (SDK-1613).
 #[tokio::test]
-async fn embeds_once_and_skips_the_triplet_collection() {
+async fn embeds_once_and_never_reads_an_edge_collection() {
     let (vector_db, graph) = faulty(Fault::None).await;
     let ranked = brute_force_triplet_search_batch(
         &["x", "y"],
@@ -415,7 +420,7 @@ async fn embeds_once_and_skips_the_triplet_collection() {
         "{searched:?}"
     );
     assert!(
-        searched.contains(&"EdgeType_relationship_name".to_string()),
+        !searched.contains(&"EdgeType_relationship_name".to_string()),
         "{searched:?}"
     );
     assert!(
@@ -468,4 +473,49 @@ async fn a_collection_dropped_mid_search_counts_as_empty() {
             .all(|edge| (edge.score - 3.0 * SCALED_PENALTY).abs() < 1e-4),
         "{ranked:?}"
     );
+}
+
+/// Each query's edges are scored with its own words (Python's
+/// `map_node_distances_to_graph_edges(queries)`): two edges equally near by
+/// their endpoints rank by the relation text that carries the query's word.
+#[tokio::test]
+async fn each_query_ranks_edges_by_its_own_words() {
+    const C: Uuid = Uuid::from_u128(0x0C);
+    const D: Uuid = Uuid::from_u128(0x0D);
+    let (vector_db, _) = fixture(false).await;
+    let graph = MockGraphDB::new();
+    for (id, name) in [(A, "A"), (C, "C"), (D, "D")] {
+        graph
+            .add_node_raw(json!({ "id": id.to_string(), "name": name }))
+            .await
+            .unwrap();
+    }
+    for (target, rel, text) in [(C, "founded", "A founded C"), (D, "married", "A married D")] {
+        let properties = std::collections::HashMap::from([(
+            std::borrow::Cow::Borrowed("edge_text"),
+            json!(text),
+        )]);
+        graph
+            .add_edge(&A.to_string(), &target.to_string(), rel, Some(properties))
+            .await
+            .unwrap();
+    }
+
+    let ranked = brute_force_triplet_search_batch(
+        &["founded", "married"],
+        &vector_db,
+        &KeyedEmbedding,
+        &graph,
+        &config(),
+    )
+    .await
+    .unwrap();
+    let order = |edges: &[RankedGraphEdge]| {
+        edges
+            .iter()
+            .map(|edge| edge.relationship_name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&ranked[0]), ["founded", "married"]);
+    assert_eq!(order(&ranked[1]), ["married", "founded"]);
 }

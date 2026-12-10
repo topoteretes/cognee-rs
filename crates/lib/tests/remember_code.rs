@@ -1654,7 +1654,7 @@ async fn the_default_makes_no_embedding_call() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn index_vectors_embeds_the_code_nodes_and_their_edges() {
+async fn index_vectors_embeds_the_code_nodes_but_not_their_edges() {
     let root = TempDir::new().unwrap();
     let shop = project(root.path(), "shop", "snapshot:basic");
     let stack = Stack::new().await;
@@ -1675,7 +1675,9 @@ async fn index_vectors_embeds_the_code_nodes_and_their_edges() {
         .into_iter()
         .collect();
     assert!(collections.contains(&("CodeRepository".into(), "name".into())));
-    assert!(collections.contains(&("EdgeType".into(), "relationship_name".into())));
+    // Edges are not embedded (SDK-2041, Python SDK-1613), as Python's
+    // `assert_no_edge_text_vectors` checks after a run.
+    assert!(!collections.contains(&("EdgeType".into(), "relationship_name".into())));
     assert!(!collections.iter().any(|(class, _)| class == "NodeSet"));
 
     // Every code node written has its `name` vector, under its own class.
@@ -1700,19 +1702,40 @@ async fn index_vectors_embeds_the_code_nodes_and_their_edges() {
     assert!(indexed > 1);
     assert!(engine.call_count() > 0);
 
-    // The structural `part_of` edges' retrieval texts are edge types.
+    // The structural `part_of` edges are in the graph, unembedded.
     let (_, edges) = stack.graph_db.get_graph_data().await.unwrap();
-    let part_of = edges
-        .iter()
-        .find(|(_, _, relationship, _)| relationship == "part_of")
-        .expect("a part_of edge");
-    let text = part_of.3["edge_text"].as_str().unwrap();
-    let edge_type_id = cognee_models::EdgeType::deterministic_id(text);
-    let payload = stack
+    assert!(
+        edges
+            .iter()
+            .any(|(_, _, relationship, _)| relationship == "part_of")
+    );
+}
+
+/// A store an earlier release left the edge-text collection in loses it on the
+/// next code-graph run, as Python's `remove_edge_text_vectors` migration drops
+/// it; a graph-only run is enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_drops_the_legacy_edge_text_collection() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let stack = Stack::new().await;
+    stack
         .vector_db
-        .get_payload("EdgeType", "relationship_name", edge_type_id)
-        .expect("the part_of edge text is indexed");
-    assert_eq!(payload["text"], json!(text));
+        .create_collection("EdgeType", "relationship_name", 8)
+        .await
+        .unwrap();
+    let result = stack
+        .remember(stack.params(vec![path_input(&shop)], true))
+        .await
+        .unwrap();
+    assert_eq!(result.status, RememberStatus::Completed);
+    assert!(
+        !stack
+            .vector_db
+            .has_collection("EdgeType", "relationship_name")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

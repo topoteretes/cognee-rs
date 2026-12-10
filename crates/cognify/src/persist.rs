@@ -42,10 +42,7 @@
 //!   so without the retained vector there is nothing to reuse;
 //! - a **WebPage** two documents of one URL share is rewritten with the later
 //!   document's copy, so the last document in input order wins, as it did
-//!   when the run was saved as one group;
-//! - an **EdgeType** point whose id a later group reaches with a
-//!   lexicographically smaller spelling is rewritten with it, so the
-//!   surviving spelling is the run's smallest, as in one group.
+//!   when the run was saved as one group.
 //!
 //! The rest is first-write-wins, as before: EntityTypes, Timestamps, edges and
 //! custom nodes come to every group as the run's first copy already, and
@@ -70,8 +67,10 @@
 //!    foreign keys to `graph_node`, so the write fails. A DLT group indexes
 //!    its schema nodes' vectors before its edges, as the DLT step did before
 //!    O4a.
-//! 4. **Vector points**: chunks, entities, entity types, summaries, edge
-//!    types, documents, then custom nodes.
+//! 4. **Vector points**: chunks, entities, entity types, summaries,
+//!    documents, then custom nodes. Edges get none: they are not embedded
+//!    since SDK-2041 (Python SDK-1613); search ranks an edge by the vectors
+//!    of the nodes it joins.
 //! 5. **Edge evidence**, only after the graph and vector writes succeeded.
 //!
 //! # Across groups
@@ -82,14 +81,6 @@
 //! earlier one. Per-document groups do by construction: an entity, type or
 //! Timestamp is in every group whose document produced it, and a node already
 //! written by an earlier group is skipped (or rewritten), not missing.
-//!
-//! # EdgeType counts
-//!
-//! `number_of_edges` counts every edge the run wrote once, whichever group
-//! wrote it: an edge key an earlier group already counted is not counted
-//! again. The run's `EdgeType`s are built from those counts when the state is
-//! turned into its outputs ([`PersistState::into_outputs`]), so they match a
-//! run saved as one group.
 //!
 //! # The first group costs no copy
 //!
@@ -107,7 +98,7 @@ use std::sync::Arc;
 use cognee_database::{GraphEdge, GraphNode, RelationalDb};
 use cognee_embedding::engine::EmbeddingEngine;
 use cognee_graph::{EdgeData, GraphDBTrait};
-use cognee_models::{Document, DocumentChunk, EdgeType, Embedding, EntityType};
+use cognee_models::{Document, DocumentChunk, Embedding, EntityType};
 use cognee_vector::VectorDB;
 use std::borrow::Cow;
 use tracing::info;
@@ -186,8 +177,6 @@ pub(crate) struct PersistContext<'a> {
     pub(crate) ledger: LedgerIdentity,
     /// Who and which run the edge evidence names; `None` records none.
     pub(crate) evidence: Option<LedgerIdentity>,
-    /// The caller's user, unresolved: the label pre-stamped on `EdgeType`s.
-    pub(crate) user_id: Option<Uuid>,
     /// Read for the custom-graph walk (`chunks_per_batch`,
     /// `chunk_attachment`) and `retain_embeddings`.
     pub(crate) config: &'a CognifyConfig,
@@ -195,11 +184,6 @@ pub(crate) struct PersistContext<'a> {
     /// group: where the ownership fallbacks look an entity's `chunk_id` stamp
     /// up, so a group gets the rows one group would. `None` for one group.
     pub(crate) run_chunk_documents: Option<&'a HashMap<Uuid, Uuid>>,
-    /// Whether the group's edges get `EdgeType` points. `false` only for the
-    /// early chunk indexing write ([`crate::early_indexing`]), which, like
-    /// Python's `index_chunks_for_search` (`add_data_points(...,
-    /// index_edges=False)`), leaves them to the cognify run's own write.
-    pub(crate) index_edge_types: bool,
 }
 
 /// The vector-point classes [`Written::vectors`] tracks. A point's identity is
@@ -210,17 +194,9 @@ const CHUNK_POINT: &str = "chunk";
 const ENTITY_POINT: &str = "entity";
 const ENTITY_TYPE_POINT: &str = "entity_type";
 const SUMMARY_POINT: &str = "summary";
-const EDGE_TYPE_POINT: &str = "edge_type";
 const DOCUMENT_POINT: &str = "document";
 const DYNAMIC_POINT: &str = "dynamic";
 const DLT_POINT: &str = "dlt";
-
-/// The edge classes counted towards `number_of_edges`, each on its own: one
-/// group counts an `is_a` that is both an ontology and a structural edge once
-/// per class, as the pre-O4a stages did.
-const SEMANTIC_EDGES: usize = 0;
-const STRUCTURAL_EDGES: usize = 1;
-const DYNAMIC_EDGES: usize = 2;
 
 /// What has been written, by identity.
 #[derive(Debug, Default)]
@@ -319,8 +295,6 @@ struct Versions {
     entity_rows: HashMap<Uuid, Vec<Uuid>>,
     /// Raw (WebPage / WebSite) nodes, by id: their JSON's fingerprint.
     raw_nodes: HashMap<String, u64>,
-    /// The spelling each `EdgeType` point was embedded with.
-    edge_type_names: HashMap<Uuid, String>,
 }
 
 /// What the groups of one run have written so far, and the run-level outputs
@@ -335,12 +309,6 @@ pub(crate) struct PersistState {
     written: Written,
     /// `Some` for [`Self::per_document`]: rewrite what a later group changes.
     versions: Option<Versions>,
-    /// Edge keys counted towards `number_of_edges`, per edge class.
-    counted_edges: [HashSet<Uuid>; 3],
-    /// Every counted edge's retrieval text, with how often it was counted.
-    edge_texts: BTreeMap<String, usize>,
-    /// The dataset and user label the run's `EdgeType`s are built with.
-    edge_type_owner: Option<(Uuid, Option<String>)>,
     embeddings: Vec<Embedding>,
     embedding_count: usize,
     indexed_fields: IndexedFieldsStats,
@@ -348,8 +316,6 @@ pub(crate) struct PersistState {
 
 /// The run-level outputs of a [`PersistState`], for the `CognifyResult`.
 pub(crate) struct PersistOutputs {
-    /// One `EdgeType` per point id, counting every edge the run wrote once.
-    pub(crate) edge_types: Vec<EdgeType>,
     /// The vectors kept when `retain_embeddings` is on.
     pub(crate) embeddings: Vec<Embedding>,
     /// One per chunk, entity and summary, plus one per custom-node field.
@@ -384,50 +350,12 @@ impl PersistState {
     }
 
     pub(crate) fn into_outputs(self) -> PersistOutputs {
-        let edge_types = match self.edge_type_owner {
-            Some((dataset_id, user_label)) => run_edge_types(
-                self.edge_texts
-                    .into_iter()
-                    .flat_map(|(text, count)| std::iter::repeat_n(text, count)),
-                dataset_id,
-                user_label.as_deref(),
-            ),
-            None => Vec::new(),
-        };
         PersistOutputs {
-            edge_types,
             embeddings: self.embeddings,
             embedding_count: self.embedding_count,
             indexed_fields: self.indexed_fields,
         }
     }
-}
-
-/// One `EdgeType` per derived point id over `texts`, pre-stamped as the run's
-/// `EdgeType`s are.
-fn run_edge_types(
-    texts: impl Iterator<Item = String>,
-    dataset_id: Uuid,
-    user_label: Option<&str>,
-) -> Vec<EdgeType> {
-    let mut edge_types = crate::tasks::build_edge_types(texts, dataset_id);
-    // Pre-stamp the `source_*` provenance keys before they are indexed. The
-    // LLM-derived edge-type names trace back to the entity-extraction task, so
-    // the pipeline / task literals match. `task_rank: None`: Python's
-    // `create_edge_type_datapoints` (`index_graph_edges.py:50`) builds these
-    // objects locally and never returns them from `add_data_points`, so no
-    // stamper ever assigns them a rank; the vector payload carries none either
-    // way (`cognee_models::index_schema_payload`).
-    let mut local_visited: HashSet<Uuid> = HashSet::new();
-    for edge_type in &mut edge_types {
-        crate::graph_integration::expansion::pre_stamp_extraction(
-            edge_type,
-            user_label,
-            None,
-            &mut local_visited,
-        );
-    }
-    edge_types
 }
 
 /// What earlier groups wrote, and what the current one has written so far.
@@ -562,9 +490,6 @@ pub(crate) async fn persist_group(
     let PersistState {
         written: run_written,
         versions,
-        counted_edges,
-        edge_texts,
-        edge_type_owner,
         embeddings: run_embeddings,
         embedding_count: run_embedding_count,
         indexed_fields: run_indexed_fields,
@@ -621,7 +546,7 @@ pub(crate) async fn persist_group(
     }
 
     // Before the ledger rows are built, so they carry the same `edge_text`
-    // the graph edges and their `EdgeType` points are keyed on.
+    // the graph edges are keyed on.
     crate::tasks::stamp_structural_edge_text(
         &mut structural_edges,
         &mut dynamic_edges,
@@ -896,93 +821,16 @@ pub(crate) async fn persist_group(
     }
 
     // ── 4. Vector points ────────────────────────────────────────────────────
-    // `number_of_edges`: every edge of the group whose key no earlier group
-    // counted, in its class.
-    let semantic_texts: Vec<(Uuid, String)> = group
-        .edges
-        .iter()
-        .map(|edge| {
-            let key = edge_key_of(
-                &edge.source_entity_id.to_string(),
-                &edge.target_entity_id.to_string(),
-                &edge.relationship_name,
-            );
-            (key, crate::tasks::edge_retrieval_text(edge))
-        })
-        .collect();
-    let class_texts = |edges: &[EdgeData]| -> Vec<(Uuid, String)> {
-        edges
-            .iter()
-            .map(|edge| {
-                (
-                    edge_key(edge),
-                    EdgeType::retrieval_text(
-                        edge.3.get("edge_text").and_then(serde_json::Value::as_str),
-                        &edge.2,
-                    ),
-                )
-            })
-            .collect()
-    };
-    let classes = [
-        (SEMANTIC_EDGES, semantic_texts),
-        (STRUCTURAL_EDGES, class_texts(&structural_edges)),
-        (DYNAMIC_EDGES, class_texts(&dynamic_edges)),
-    ];
-    let group_texts: Vec<String> = classes
-        .iter()
-        .flat_map(|(_, texts)| texts.iter().map(|(_, text)| text.clone()))
-        .collect();
-    let user_label = context.user_id.as_ref().map(|id| id.to_string());
-    edge_type_owner.get_or_insert_with(|| (context.ledger.dataset_id, user_label.clone()));
-    let mut edge_types = run_edge_types(
-        group_texts.into_iter(),
-        context.ledger.dataset_id,
-        user_label.as_deref(),
-    );
-    if !context.index_edge_types {
-        edge_types.clear();
-    }
-    edge_types.retain(|edge_type| match versions.as_ref() {
-        // Per document: a point is written when it is new, or when this group
-        // reaches it with a smaller spelling than the one embedded, which is
-        // the spelling one group would have kept.
-        Some(versions) => versions
-            .edge_type_names
-            .get(&edge_type.base.id)
-            .is_none_or(|name| edge_type.relationship_name < *name),
-        None => tracker.new_point(EDGE_TYPE_POINT, edge_type.base.id),
-    });
-
     let outputs = write_vectors(
         group,
         context,
         &mut tracker,
         versions.as_mut(),
         &plan,
-        &edge_types,
         &dynamic_nodes,
         &entity_types,
     )
     .await?;
-    for (class, texts) in classes {
-        let counted = &mut counted_edges[class];
-        let mut keys = Vec::with_capacity(texts.len());
-        for (key, text) in texts {
-            if !counted.contains(&key) {
-                *edge_texts.entry(text).or_insert(0) += 1;
-                keys.push(key);
-            }
-        }
-        counted.extend(keys);
-    }
-    if let Some(versions) = versions.as_mut() {
-        for edge_type in &edge_types {
-            versions
-                .edge_type_names
-                .insert(edge_type.base.id, edge_type.relationship_name.clone());
-        }
-    }
 
     // ── 5. Edge evidence ────────────────────────────────────────────────────
     // Only after the graph and vector writes succeeded (Python captures at the
@@ -1433,7 +1281,6 @@ async fn write_vectors(
     tracker: &mut Tracker<'_>,
     versions: Option<&mut Versions>,
     plan: &EntityPlan,
-    edge_types: &[EdgeType],
     dynamic_nodes: &BTreeMap<Uuid, &DynamicDataPoint>,
     entity_types: &[&EntityType],
 ) -> Result<GroupOutputs, CognifyError> {
@@ -1507,7 +1354,6 @@ async fn write_vectors(
         || !entities.is_empty()
         || !summaries.is_empty()
         || !documents.is_empty()
-        || !edge_types.is_empty()
         || !new_types.is_empty();
     // A group with nothing to index (a DLT group) opens no index pass, and so
     // no bulk-load scope of its own.
@@ -1524,7 +1370,6 @@ async fn write_vectors(
             &entities,
             &summaries,
             &documents,
-            edge_types,
             dataset_id,
             Arc::clone(context.embedding_engine),
             Arc::clone(context.vector_db),
@@ -1579,7 +1424,6 @@ async fn write_vectors(
             crate::tasks::index_data_points_except(
                 &[],
                 &rewritten,
-                &[],
                 &[],
                 &[],
                 dataset_id,
@@ -1638,7 +1482,6 @@ async fn write_vectors(
     vectors.extend(entities.iter().map(|e| (ENTITY_POINT, e.entity.base.id)));
     vectors.extend(new_types.into_iter().map(|id| (ENTITY_TYPE_POINT, id)));
     vectors.extend(summaries.iter().map(|s| (SUMMARY_POINT, s.base.id)));
-    vectors.extend(edge_types.iter().map(|e| (EDGE_TYPE_POINT, e.base.id)));
     vectors.extend(documents.iter().map(|d| (DOCUMENT_POINT, d.base.id)));
     vectors.extend(dynamic.iter().map(|n| (DYNAMIC_POINT, n.base.id)));
 
@@ -2137,10 +1980,8 @@ pub(crate) mod tests {
                 db: &self.db,
                 ledger,
                 evidence: Some(ledger),
-                user_id: data.user_id,
                 config,
                 run_chunk_documents: None,
-                index_edge_types: true,
             };
             let mut state = PersistState::default();
             for group in groups {
@@ -2384,11 +2225,6 @@ pub(crate) mod tests {
             split_outputs.indexed_fields.field_counts,
             one_outputs.indexed_fields.field_counts
         );
-        let edge_type_ids = |outputs: &PersistOutputs| -> BTreeSet<Uuid> {
-            outputs.edge_types.iter().map(|e| e.base.id).collect()
-        };
-        assert_eq!(edge_type_ids(&split_outputs), edge_type_ids(&one_outputs));
-        assert_eq!(split_outputs.edge_types.len(), one_outputs.edge_types.len());
     }
 
     /// An entity (or ontology class) that owns a new relationship edge in the
@@ -2524,60 +2360,49 @@ pub(crate) mod tests {
         assert_split_matches_one_group(&config).await;
     }
 
-    /// Two spellings of one `EdgeType` id in two groups of a per-document
-    /// run: the point ends up with the smaller spelling whichever group comes
-    /// first, as one group keeps it, and `number_of_edges` counts both edges.
+    /// No edge gets a vector point (SDK-2041, Python SDK-1613): a
+    /// per-document run whose groups write edges leaves no
+    /// `EdgeType_relationship_name` collection behind.
     #[tokio::test]
-    async fn the_smaller_edge_type_spelling_wins_across_groups() {
-        for order in [["works at", "Works At"], ["Works At", "works at"]] {
-            let stores = Stores::new().await;
-            let ledger = LedgerIdentity::new(None, Some(USER), DATASET, Some(Uuid::from_u128(7)));
-            let graph_db: Arc<dyn GraphDBTrait> = stores.graph.clone();
-            let vector_db: Arc<dyn VectorDB> = stores.vector.clone();
-            let engine: Arc<dyn EmbeddingEngine> = stores.engine.clone();
-            let config = CognifyConfig::default();
-            let context = PersistContext {
-                graph_db: &graph_db,
-                vector_db: &vector_db,
-                embedding_engine: &engine,
-                db: &stores.db,
-                ledger,
-                evidence: None,
-                user_id: Some(USER),
-                config: &config,
-                run_chunk_documents: None,
-                index_edge_types: true,
+    async fn persisting_edges_writes_no_edge_type_points() {
+        let stores = Stores::new().await;
+        let ledger = LedgerIdentity::new(None, Some(USER), DATASET, Some(Uuid::from_u128(7)));
+        let graph_db: Arc<dyn GraphDBTrait> = stores.graph.clone();
+        let vector_db: Arc<dyn VectorDB> = stores.vector.clone();
+        let engine: Arc<dyn EmbeddingEngine> = stores.engine.clone();
+        let config = CognifyConfig::default();
+        let context = PersistContext {
+            graph_db: &graph_db,
+            vector_db: &vector_db,
+            embedding_engine: &engine,
+            db: &stores.db,
+            ledger,
+            evidence: None,
+            config: &config,
+            run_chunk_documents: None,
+        };
+        let mut state = PersistState::per_document();
+        for (index, text) in ["works at", "Works At"].iter().enumerate() {
+            let edge = GraphEdgePair::with_properties(
+                Uuid::from_u128(100 + index as u128),
+                Uuid::from_u128(200 + index as u128),
+                "works_at",
+                HashMap::from([("edge_text".to_string(), text.to_string())]),
+            );
+            let edges = [edge];
+            let group = PersistGroup {
+                edges: &edges,
+                ..PersistGroup::empty()
             };
-            let mut state = PersistState::per_document();
-            for (index, text) in order.iter().enumerate() {
-                let edge = GraphEdgePair::with_properties(
-                    Uuid::from_u128(100 + index as u128),
-                    Uuid::from_u128(200 + index as u128),
-                    "works_at",
-                    HashMap::from([("edge_text".to_string(), text.to_string())]),
-                );
-                let edges = [edge];
-                let group = PersistGroup {
-                    edges: &edges,
-                    ..PersistGroup::empty()
-                };
-                persist_group(group, &mut state, &context).await.unwrap();
-            }
-            let id = EdgeType::deterministic_id("works at");
-            let point = stores.vector.all_points()["EdgeType_relationship_name"]
-                .iter()
-                .find(|point| point.id == id)
-                .cloned()
-                .expect("the edge type's point");
-            assert_eq!(point.metadata["text"], json!("Works At"), "order {order:?}");
-            let outputs = state.into_outputs();
-            let edge_type = outputs
-                .edge_types
-                .iter()
-                .find(|edge_type| edge_type.base.id == id)
-                .expect("the edge type");
-            assert_eq!(edge_type.relationship_name, "Works At");
-            assert_eq!(edge_type.number_of_edges, 2);
+            persist_group(group, &mut state, &context).await.unwrap();
         }
+        assert_eq!(stores.graph.edge_count(), 2, "both edges reach the graph");
+        assert!(
+            !stores
+                .vector
+                .all_points()
+                .contains_key("EdgeType_relationship_name"),
+            "edges are not embedded"
+        );
     }
 }

@@ -33,7 +33,6 @@ use cognee_llm::{
     GenerationOptions, GenerationResponse, Llm, LlmResult, Message, TokenUsage,
     build_openai_compatible_adapter,
 };
-use cognee_models::EdgeType;
 use cognee_search::types::{SearchOutput, SearchType};
 use cognee_search::{
     HybridRetriever, SearchOrchestrator, SearchParams, SearchTypeRegistry,
@@ -148,9 +147,12 @@ async fn edge_props(edge_text: &str) -> HashMap<Cow<'static, str>, Value> {
     props
 }
 
-/// Seed vector + graph DBs with one chunk, one entity (Alice --works_at-->
-/// Acme), and two EdgeType rows (one surfaced as an entity bullet, one that
-/// survives as a standalone fact). Returns the seeded ids for assertions.
+/// Seed vector + graph DBs with one chunk and one entity, Alice, whose
+/// neighbourhood holds Alice --works_at--> Acme (an entity bullet), Alice
+/// --founded--> Initech (another), and Acme --acquired--> Initech between two
+/// of her neighbours, which no entity lists and so survives as a standalone
+/// fact. No `EdgeType` collection: edges have no vectors (SDK-1613). Returns
+/// the seeded ids for assertions.
 async fn seed_dbs() -> (Arc<dyn VectorDB>, Arc<dyn GraphDBTrait>, Uuid, Uuid) {
     let db = MockVectorDB::new();
 
@@ -180,26 +182,6 @@ async fn seed_dbs() -> (Arc<dyn VectorDB>, Arc<dyn GraphDBTrait>, Uuid, Uuid) {
     .await
     .unwrap();
 
-    db.create_collection("EdgeType", "relationship_name", 2)
-        .await
-        .unwrap();
-    let bullet_edge_id = EdgeType::deterministic_id(BULLET_TEXT);
-    let fact_edge_id = EdgeType::deterministic_id(FACT_TEXT);
-    db.index_points(
-        "EdgeType",
-        "relationship_name",
-        &[
-            VectorPoint::new(bullet_edge_id, vec![1.0, 0.0])
-                .with_metadata("id", json!(bullet_edge_id.to_string()))
-                .with_metadata("text", json!(BULLET_TEXT)),
-            VectorPoint::new(fact_edge_id, vec![1.0, 0.0])
-                .with_metadata("id", json!(fact_edge_id.to_string()))
-                .with_metadata("text", json!(FACT_TEXT)),
-        ],
-    )
-    .await
-    .unwrap();
-
     let graph = MockGraphDB::new();
     graph
         .add_node_raw(json!({ "id": alice_id.to_string(), "name": ENTITY_NAME }))
@@ -210,11 +192,33 @@ async fn seed_dbs() -> (Arc<dyn VectorDB>, Arc<dyn GraphDBTrait>, Uuid, Uuid) {
         .await
         .unwrap();
     graph
+        .add_node_raw(json!({ "id": "initech-id", "name": "Initech" }))
+        .await
+        .unwrap();
+    graph
         .add_edge(
             &alice_id.to_string(),
             "acme-id",
             "works_at",
             Some(edge_props(BULLET_TEXT).await),
+        )
+        .await
+        .unwrap();
+    graph
+        .add_edge(
+            &alice_id.to_string(),
+            "initech-id",
+            "founded",
+            Some(edge_props("Alice founded Initech.").await),
+        )
+        .await
+        .unwrap();
+    graph
+        .add_edge(
+            "acme-id",
+            "initech-id",
+            "acquired",
+            Some(edge_props(FACT_TEXT).await),
         )
         .await
         .unwrap();
@@ -436,12 +440,22 @@ async fn hybrid_orchestrator_completion_populates_used_graph_element_ids() {
         "node_ids should include the entity edge endpoint; got {:?}",
         ids.node_ids
     );
-    // The rendered works_at edge, by its object id: the seeded edge stores
-    // none, so it is the id its triple generates (as Python's stamp writes).
+    // The rendered entity edges, by object id: the seeded edges store none,
+    // so each is the id its triple generates (as Python's stamp writes). The
+    // fact between Alice's neighbours is no entity edge and is not recorded.
+    let founded_object_id = cognee_utils::id_generation::generate_edge_object_id(
+        &alice_id.to_string(),
+        "initech-id",
+        "founded",
+    )
+    .to_string();
+    let mut edge_ids = ids.edge_ids.clone();
+    edge_ids.sort();
+    let mut expected = vec![works_at_object_id(alice_id), founded_object_id];
+    expected.sort();
     assert_eq!(
-        ids.edge_ids,
-        vec![works_at_object_id(alice_id)],
-        "hybrid path records the rendered entity edge's edge_object_id"
+        edge_ids, expected,
+        "hybrid path records the rendered entity edges' edge_object_ids"
     );
 }
 
@@ -530,11 +544,21 @@ async fn hybrid_session_completion_persists_used_graph_element_ids_mock() {
         "node_ids should include the entity edge endpoint; got {:?}",
         ids.node_ids
     );
-    // The rendered works_at edge, by its object id: the seeded edge stores
-    // none, so it is the id its triple generates (as Python's stamp writes).
+    // The rendered entity edges, by object id: the seeded edges store none,
+    // so each is the id its triple generates (as Python's stamp writes). The
+    // fact between Alice's neighbours is no entity edge and is not recorded.
+    let founded_object_id = cognee_utils::id_generation::generate_edge_object_id(
+        &alice_id.to_string(),
+        "initech-id",
+        "founded",
+    )
+    .to_string();
+    let mut edge_ids = ids.edge_ids.clone();
+    edge_ids.sort();
+    let mut expected = vec![works_at_object_id(alice_id), founded_object_id];
+    expected.sort();
     assert_eq!(
-        ids.edge_ids,
-        vec![works_at_object_id(alice_id)],
-        "hybrid path records the rendered entity edge's edge_object_id"
+        edge_ids, expected,
+        "hybrid path records the rendered entity edges' edge_object_ids"
     );
 }

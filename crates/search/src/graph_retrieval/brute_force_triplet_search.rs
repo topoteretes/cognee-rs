@@ -11,10 +11,12 @@ use serde_json::Value;
 use tracing::debug;
 use uuid::Uuid;
 
+use cognee_models::EdgeType;
+
+use crate::graph_retrieval::edge_distance::{edge_distance, relation_text_matches};
 use crate::graph_retrieval::triplet_ranking::element_weight;
 use crate::graph_retrieval::{DEFAULT_ELEMENT_WEIGHT, TripletElement, rank_edge_score};
 use crate::types::SearchError;
-use crate::utils::edge_type_point_id;
 
 const DEFAULT_WIDE_SEARCH_TOP_K: usize = 100;
 
@@ -48,29 +50,16 @@ const NEIGHBORHOOD_DEPTH: usize = 1;
 /// default importance of 0.5 (see [`rank_edge_score`]).
 pub const DEFAULT_TRIPLET_DISTANCE_PENALTY: f32 = 6.5;
 
-/// Collections searched to find candidate graph nodes and edge-type distances.
+/// Node collections searched to find candidate graph nodes and their distances.
 /// Each entry is (data_type, field_name).
 ///
-/// Mirrors Python's dynamic enumeration of all DataPoint subclass index collections
-/// (graph_completion_retriever.py:88-99). Python reflects over every DataPoint
-/// subclass at query time and includes a `Triplet_text` collection when the store holds one (an older
-/// version wrote it; cognify and memify no longer do, SDK-1115).
-/// Rust uses a static list that covers the same set; the per-collection
-/// `has_collection` guard below ensures collections absent from the store are skipped.
-///
-/// `Triplet_text` stays listed so a store that still holds the collection is read
-/// the way Python reads it.
-///
-/// Note on Triplet point IDs: Triplet vector points are identified by
-/// `generate_node_id(start_id + relationship_name + end_id)`, which is NOT the same
-/// as any graph node ID. Python's `map_vector_distances_to_graph_nodes` silently skips
-/// hits whose IDs don't match a known graph node (CogneeGraph.py:428-429). Rust does
-/// the same: the candidate_node_ids set collects point IDs from all collections, and
-/// only IDs that match an actual graph node endpoint end up contributing to edge scores.
-/// Triplet hits that don't match a graph node ID are therefore harmless — they add the
-/// point ID to candidate_node_ids but never match any graph edge endpoint, so no
-/// spurious edges are surfaced.
-const SEARCH_COLLECTIONS: [(&str, &str); 7] = [
+/// Python's default collections in `brute_force_triplet_search`. Only node
+/// collections: edges have no vectors of their own (SDK-1613), so neither
+/// `EdgeType_relationship_name` nor the legacy `Triplet_text` is read, even
+/// when an older store still holds them. An edge is ranked from its endpoints'
+/// distances instead ([`edge_distance`]). The per-collection `has_collection`
+/// guard below skips a collection absent from the store.
+const SEARCH_COLLECTIONS: [(&str, &str); 5] = [
     ("Entity", "name"),
     ("TextSummary", "text"),
     ("EntityType", "name"),
@@ -78,8 +67,6 @@ const SEARCH_COLLECTIONS: [(&str, &str); 7] = [
     // DLT rows live in their own collection: chunk search is documents-only,
     // but graph completion covers row text too (Python parity).
     (cognee_models::DLT_ROW_TYPE, "text"),
-    ("EdgeType", "relationship_name"),
-    ("Triplet", "text"),
 ];
 
 #[derive(Debug, Clone)]
@@ -163,9 +150,11 @@ pub struct RankedGraphEdge {
     pub target_id: String,
     pub relationship_name: String,
     /// Total triplet distance (lower = better match): the sum of the source
-    /// node's, target node's and edge's cosine distances, each scaled by
+    /// node's, target node's and edge's distances, each scaled by
     /// `2 - importance_weight` and blended with its `feedback_weight` (see
-    /// [`rank_edge_score`]).
+    /// [`rank_edge_score`]). The edge has no vector of its own: its distance
+    /// comes from its endpoints' and its text's share of the query's words
+    /// (`edge_distance`).
     pub score: f32,
     pub source_name: String,
     pub target_name: String,
@@ -271,10 +260,8 @@ pub async fn brute_force_triplet_search(
     // iterates `vector_search.node_distances`).
     let mut node_collections: Vec<(&str, &str)> = Vec::new();
     for (data_type, field_name, results) in searched {
-        if !is_edge_type_collection(data_type, field_name) {
-            node_collections.push((data_type, field_name));
-        }
-        hits.absorb(data_type, field_name, results, &mut node_dataset_ids);
+        node_collections.push((data_type, field_name));
+        hits.absorb(results, &mut node_dataset_ids);
     }
 
     // The vector-search hits, before any expansion adds distances.
@@ -370,7 +357,7 @@ pub async fn brute_force_triplet_search(
     // ranks every edge of its fragment — otherwise edges past the first hop
     // could never surface.
     let seed_filter = (!load.ranks_every_loaded_edge()).then_some(&candidate_node_ids);
-    let ranked_edges = graph.rank(&hits, seed_filter, &node_dataset_ids, config);
+    let ranked_edges = graph.rank(query, &hits, seed_filter, &node_dataset_ids, config);
     tracing::Span::current().record("cognee.result.count", ranked_edges.len() as u64);
     Ok(ranked_edges)
 }
@@ -396,12 +383,10 @@ pub async fn brute_force_triplet_search(
 ///   it bounds a seed's neighbourhood, and batch mode loads the whole graph
 ///   (Python has no such cap);
 /// * a collection that disappears while the batch runs counts as empty, as
-///   Python's `_search_batch_collection` treats `CollectionNotFoundError`.
-///
-/// One deliberate saving over Python: `Triplet_text` is not searched. Its point
-/// ids are never graph node ids, so its rows cannot change any ranking, and an
-/// unlimited read of it — about one row per edge when the legacy collection exists — per
-/// query would be pure I/O.
+///   Python's `_search_batch_collection` treats `CollectionNotFoundError`;
+/// * each query's edges are scored with its own words
+///   (`relation_text_matches`), as Python's
+///   `map_node_distances_to_graph_edges(queries)` scores each query.
 ///
 /// That makes it far more expensive than a single search on a large store.
 /// Callers with one query should use [`brute_force_triplet_search`], as
@@ -451,11 +436,7 @@ pub async fn brute_force_triplet_search_batch(
         )));
     }
 
-    let collections: Vec<(&'static str, &'static str)> = SEARCH_COLLECTIONS
-        .into_iter()
-        .filter(|(data_type, _)| *data_type != "Triplet")
-        .collect();
-    let searched = search_collections(vector_db, &collections, |data_type, field_name| {
+    let searched = search_collections(vector_db, &SEARCH_COLLECTIONS, |data_type, field_name| {
         let query_vectors = &query_vectors;
         async move {
             let results = async {
@@ -492,13 +473,13 @@ pub async fn brute_force_triplet_search_batch(
 
     let mut hits: Vec<QueryHits> = (0..queries.len()).map(|_| QueryHits::default()).collect();
     let mut node_dataset_ids = HashMap::<String, String>::new();
-    for (data_type, field_name, per_query) in searched {
+    for (_, _, per_query) in searched {
         for (query_hits, results) in hits.iter_mut().zip(per_query) {
-            query_hits.absorb(data_type, field_name, results, &mut node_dataset_ids);
+            query_hits.absorb(results, &mut node_dataset_ids);
         }
     }
 
-    // Python's `has_results`: any node or edge hit for any query.
+    // Python's `has_results`: any node hit for any query.
     if hits.iter().all(QueryHits::is_empty) {
         debug!("no vector results for any query in the batch — returning empty");
         tracing::Span::current().record("cognee.result.count", 0u64);
@@ -518,9 +499,10 @@ pub async fn brute_force_triplet_search_batch(
     };
     let graph = ProjectedGraph::new(graph_nodes, graph_edges);
 
-    let ranked: Vec<Vec<RankedGraphEdge>> = hits
+    let ranked: Vec<Vec<RankedGraphEdge>> = queries
         .iter()
-        .map(|query_hits| graph.rank(query_hits, None, &node_dataset_ids, config))
+        .zip(&hits)
+        .map(|(query, query_hits)| graph.rank(query, query_hits, None, &node_dataset_ids, config))
         .collect();
     tracing::Span::current().record(
         "cognee.result.count",
@@ -618,79 +600,64 @@ async fn embed_query(
 #[derive(Debug, Default)]
 struct QueryHits {
     /// node id -> cosine distance (lower = better), the nearest across
-    /// collections.
+    /// collections. Edges have no entry of their own: they are scored from
+    /// these when ranked ([`ProjectedGraph::rank`]).
     node_distances: HashMap<String, f32>,
-    /// EdgeType vector-row point id -> cosine distance (lower = better).
-    ///
-    /// NOT keyed by the bare `relationship_name`. cognify builds one EdgeType
-    /// row per edge *retrieval text* — the nonblank `edge_text` property
-    /// falling back to the relationship name (`EdgeType::retrieval_text`) —
-    /// and both the row's point id and its `relationship_name` metadata carry
-    /// that retrieval text, not the relation label. Since `fact_extraction`
-    /// asks the LLM for a description on every edge, keying on the label made
-    /// the lookup miss for essentially every edge, so every edge silently took
-    /// the `triplet_distance_penalty` and edge vectors never influenced
-    /// ranking at all.
-    ///
-    /// Python matches by point id for the same reason: `CogneeGraph.add_edge`
-    /// stamps `edge_type_id = EdgeType.id_for(edge_text or relationship_type)`
-    /// on each edge (`CogneeGraph.py:58-61`) and
-    /// `map_vector_distances_to_graph_edges` looks the hit up by
-    /// `str(result.id)` (`CogneeGraph.py:392`). Rust's hybrid lane already did
-    /// the same via `connection_edge_type_id`. The ranking recomputes the id
-    /// with the shared `edge_type_point_id` helper.
-    edge_type_distances: HashMap<String, f32>,
 }
 
 impl QueryHits {
-    /// Merge one collection's search results for this query. A node's dataset
-    /// id is first-wins across collections (and, in a batch, across queries:
-    /// it is the row's metadata, the same whichever query found it).
+    /// Merge one node collection's search results for this query. A node's
+    /// dataset id is first-wins across collections (and, in a batch, across
+    /// queries: it is the row's metadata, the same whichever query found it).
     fn absorb(
         &mut self,
-        data_type: &str,
-        field_name: &str,
         results: Vec<SearchResult>,
         node_dataset_ids: &mut HashMap<String, String>,
     ) {
         for result in results {
-            // Convert cosine similarity to cosine distance: distance = 1 - similarity
-            let distance = 1.0 - result.score;
-
-            if is_edge_type_collection(data_type, field_name) {
-                // The row's point id IS `EdgeType::deterministic_id(retrieval_text)`
-                // (cognify builds these with `EdgeType::new_deterministic`), which is
-                // exactly what the ranking recomputes per graph edge. Take it
-                // straight off the hit rather than re-deriving it from the
-                // `relationship_name` metadata: identical in value, but it is the
-                // point's actual identity and matches Python's `str(result.id)`.
-                //
-                // Deliberately NOT a node distance: an EdgeType id is never a graph
-                // node id, and seeding the node set with it would widen the
-                // neighborhood load for nothing.
-                keep_nearest(
-                    &mut self.edge_type_distances,
-                    result.id.to_string(),
-                    distance,
-                );
-            } else {
-                // Node distances keyed by vector point ID.
-                // Use min to merge across collections (lower distance = better match).
-                let node_id = result.id.to_string();
-                keep_nearest(&mut self.node_distances, node_id.clone(), distance);
-                if let Some(dataset_id) = result.metadata.get("dataset_id").and_then(|v| v.as_str())
-                {
-                    node_dataset_ids
-                        .entry(node_id)
-                        .or_insert_with(|| dataset_id.to_string());
-                }
+            // Use min to merge across collections (lower distance = better match).
+            let node_id = result.id.to_string();
+            keep_nearest(
+                &mut self.node_distances,
+                node_id.clone(),
+                similarity_to_distance(result.score),
+            );
+            if let Some(dataset_id) = result.metadata.get("dataset_id").and_then(|v| v.as_str()) {
+                node_dataset_ids
+                    .entry(node_id)
+                    .or_insert_with(|| dataset_id.to_string());
             }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.node_distances.is_empty() && self.edge_type_distances.is_empty()
+        self.node_distances.is_empty()
     }
+}
+
+/// A cosine similarity as a cosine distance (`1 - similarity`), never below
+/// zero.
+///
+/// An exact match computed in floating point can land a hair above a
+/// similarity of 1 (a distance of about -1e-7); it is a distance of 0, as
+/// Python's `map_vector_distances_to_graph_nodes` clamps it. Without the clamp
+/// such a node would count as no match when an edge is scored from it
+/// ([`matched_distance`]). A NaN (pgvector's similarity for a zero-norm row)
+/// stays NaN, so it keeps ranking last.
+fn similarity_to_distance(similarity: f32) -> f32 {
+    let distance = 1.0 - similarity;
+    if distance < 0.0 { 0.0 } else { distance }
+}
+
+/// A node's vector distance as an edge may be scored from it, or `None` when
+/// the node has only the penalty.
+///
+/// Python's `CogneeGraph._matched_distance`: a value at or above the penalty,
+/// or outside a cosine distance's range `[0, 2]`, is not a match. A NaN is
+/// not one either (Rust-only: Python would carry it into the edge's mean,
+/// where it would poison the edge's score).
+fn matched_distance(distance: Option<f32>, penalty: f32) -> Option<f32> {
+    distance.filter(|&distance| distance < penalty && (0.0..=2.0).contains(&distance))
 }
 
 /// A loaded graph, projected the way Python's `CogneeGraph` projects it, ready
@@ -700,6 +667,9 @@ struct ProjectedGraph {
     node_names: HashMap<String, String>,
     node_texts: HashMap<String, String>,
     node_descriptions: HashMap<String, String>,
+    /// node id -> its `type` property, which decides whether a `contains`
+    /// edge from it speaks for a chunk ([`edge_distance`]).
+    node_types: HashMap<String, String>,
     /// node id -> (importance_weight, feedback_weight)
     node_weights: HashMap<String, (f32, f32)>,
     /// Internal nodes (Python's `InternalDataPoint`, e.g. per-user preference
@@ -715,6 +685,7 @@ impl ProjectedGraph {
             node_names: HashMap::new(),
             node_texts: HashMap::new(),
             node_descriptions: HashMap::new(),
+            node_types: HashMap::new(),
             node_weights: HashMap::new(),
             internal_node_ids: HashSet::new(),
         };
@@ -737,6 +708,11 @@ impl ProjectedGraph {
                 graph
                     .node_descriptions
                     .insert(node_id.clone(), desc.to_string());
+            }
+            if let Some(node_type) = properties.get("type").and_then(|v| v.as_str()) {
+                graph
+                    .node_types
+                    .insert(node_id.clone(), node_type.to_string());
             }
             // Python only projects `feedback_weight` when feedback influences the
             // ranking; reading it always is equivalent, since the blend ignores
@@ -771,10 +747,62 @@ impl ProjectedGraph {
         }
     }
 
+    /// The distance of each edge of `candidates` (indices into `edges`) to the
+    /// query: [`edge_distance`] from its endpoints' matched distances and the
+    /// share of `query`'s words its retrieval text carries, weighed over the
+    /// candidates' texts; `penalty` for an edge no endpoint scores.
+    ///
+    /// Port of Python's `CogneeGraph.map_node_distances_to_graph_edges` for
+    /// one query. The text is `EdgeType::retrieval_text` (Python's
+    /// `get_edge_retrieval_text`): the nonblank `edge_text`, else the
+    /// relationship name.
+    fn edge_distances(
+        &self,
+        query: &str,
+        hits: &QueryHits,
+        candidates: &[usize],
+        penalty: f32,
+    ) -> Vec<f32> {
+        let texts: Vec<String> = candidates
+            .iter()
+            .map(|&index| {
+                let (_, _, relationship_name, properties) = &self.edges[index];
+                EdgeType::retrieval_text(nonblank_edge_text(properties), relationship_name)
+            })
+            .collect();
+        let text_matches = relation_text_matches(query, &texts);
+        candidates
+            .iter()
+            .zip(text_matches)
+            .map(|(&index, text_match)| {
+                let (source_id, target_id, relationship_name, _) = &self.edges[index];
+                let matched = |node_id: &String| {
+                    matched_distance(hits.node_distances.get(node_id).copied(), penalty)
+                };
+                edge_distance(
+                    Some(relationship_name.as_str()),
+                    self.node_types.get(source_id).map(String::as_str),
+                    matched(source_id),
+                    matched(target_id),
+                    text_match,
+                )
+                .unwrap_or(penalty)
+            })
+            .collect()
+    }
+
     /// The `top_k` edges for one query's `hits`, best first. With
     /// `seed_filter`, only edges with an endpoint in it are ranked.
+    ///
+    /// Each edge's own distance comes from its endpoints and `query`'s words
+    /// ([`edge_distance`]), as Python's `map_node_distances_to_graph_edges`
+    /// scores it. The words are weighed over every edge ranked here — the edges
+    /// Python's fragment holds: the seed filter's edges (Python's id-filtered
+    /// projection keeps an edge with at least one endpoint among the ids), or
+    /// every loaded edge. An edge no endpoint scores keeps the penalty.
     fn rank(
         &self,
+        query: &str,
         hits: &QueryHits,
         seed_filter: Option<&HashSet<String>>,
         node_dataset_ids: &HashMap<String, String>,
@@ -782,67 +810,57 @@ impl ProjectedGraph {
     ) -> Vec<RankedGraphEdge> {
         let default_penalty = config.triplet_distance_penalty;
 
-        // Score every candidate edge against borrowed data; the owned
-        // `RankedGraphEdge` (names, texts, descriptions, edge text) is built only
-        // for the `top_k` that survive the cut below.
-        let mut scored = self
+        let candidates: Vec<usize> = self
             .edges
             .iter()
             .enumerate()
-            .filter_map(
-                |(index, (source_id, target_id, relationship_name, properties))| {
-                    if seed_filter.is_some_and(|seeds| {
-                        !seeds.contains(source_id) && !seeds.contains(target_id)
-                    }) {
-                        return None;
-                    }
-                    if self.internal_node_ids.contains(source_id)
-                        || self.internal_node_ids.contains(target_id)
-                    {
-                        return None;
-                    }
+            .filter(|(_, (source_id, target_id, _, _))| {
+                !seed_filter
+                    .is_some_and(|seeds| !seeds.contains(source_id) && !seeds.contains(target_id))
+                    && !self.internal_node_ids.contains(source_id)
+                    && !self.internal_node_ids.contains(target_id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let edge_distances = self.edge_distances(query, hits, &candidates, default_penalty);
 
-                    // Unmatched nodes get the default penalty distance (not 0.0)
-                    let source_dist = hits
-                        .node_distances
-                        .get(source_id)
-                        .copied()
-                        .unwrap_or(default_penalty);
-                    let target_dist = hits
-                        .node_distances
-                        .get(target_id)
-                        .copied()
-                        .unwrap_or(default_penalty);
+        // Score every candidate edge against borrowed data; the owned
+        // `RankedGraphEdge` (names, texts, descriptions, edge text) is built only
+        // for the `top_k` that survive the cut below.
+        let mut scored = candidates
+            .into_iter()
+            .zip(edge_distances)
+            .map(|(index, edge_dist)| {
+                let (source_id, target_id, _, properties) = &self.edges[index];
+                // Unmatched nodes get the default penalty distance (not 0.0)
+                let source_dist = hits
+                    .node_distances
+                    .get(source_id)
+                    .copied()
+                    .unwrap_or(default_penalty);
+                let target_dist = hits
+                    .node_distances
+                    .get(target_id)
+                    .copied()
+                    .unwrap_or(default_penalty);
 
-                    // Recompute the EdgeType vector-row id this edge was indexed under and
-                    // look the distance up by that. `edge_type_point_id` returns `None`
-                    // only when both the `edge_text` property and the relationship name
-                    // are blank — cognify skips building a row for such an edge, so there
-                    // is nothing to match and the penalty is correct.
-                    // Unmatched edge types get the default penalty distance.
-                    let edge_dist =
-                        edge_type_point_id(nonblank_edge_text(properties), relationship_name)
-                            .and_then(|point_id| hits.edge_type_distances.get(&point_id).copied())
-                            .unwrap_or(default_penalty);
+                // Python's edge projection carries `feedback_weight` but never
+                // `importance_weight`, so an edge's importance is the default.
+                let edge = TripletElement {
+                    feedback_weight: element_weight(properties.get("feedback_weight")),
+                    ..TripletElement::new(edge_dist)
+                };
 
-                    // Python's edge projection carries `feedback_weight` but never
-                    // `importance_weight`, so an edge's importance is the default.
-                    let edge = TripletElement {
-                        feedback_weight: element_weight(properties.get("feedback_weight")),
-                        ..TripletElement::new(edge_dist)
-                    };
-
-                    let score = rank_edge_score(
-                        self.node_element(source_id, source_dist, config),
-                        self.node_element(target_id, target_dist, config),
-                        edge,
-                        config.feedback_influence,
-                        config.personal_influence,
-                        default_penalty,
-                    );
-                    Some((index, score))
-                },
-            )
+                let score = rank_edge_score(
+                    self.node_element(source_id, source_dist, config),
+                    self.node_element(target_id, target_dist, config),
+                    edge,
+                    config.feedback_influence,
+                    config.personal_influence,
+                    default_penalty,
+                );
+                (index, score)
+            })
             .collect::<Vec<_>>();
 
         // Sort ascending: lowest total distance = best match (matches Python heapq.nsmallest).
@@ -979,10 +997,6 @@ fn keep_nearest(map: &mut HashMap<String, f32>, id: String, distance: f32) {
     }
 }
 
-fn is_edge_type_collection(data_type: &str, field_name: &str) -> bool {
-    data_type == "EdgeType" && field_name == "relationship_name"
-}
-
 /// Reject a non-positive `neighborhood_depth` / `neighborhood_seed_top_k`,
 /// with the messages Python's `cognee.search()` raises.
 pub(crate) fn validate_neighborhood(
@@ -1081,7 +1095,11 @@ async fn score_neighborhood_expansion(
         };
         for result in scored {
             let node_id = result.id.to_string();
-            keep_nearest(node_distances, node_id.clone(), 1.0 - result.score);
+            keep_nearest(
+                node_distances,
+                node_id.clone(),
+                similarity_to_distance(result.score),
+            );
             if let Some(dataset_id) = result.metadata.get("dataset_id").and_then(|v| v.as_str()) {
                 node_dataset_ids
                     .entry(node_id)
@@ -1194,29 +1212,285 @@ mod penalty_default_tests {
         assert_eq!(cfg.triplet_distance_penalty, 6.5);
     }
 
-    /// Verifies that SEARCH_COLLECTIONS includes ("Triplet", "text"), mirroring
-    /// Python's _get_vector_index_collections() which enumerates all DataPoint
-    /// subclasses including Triplet (graph_completion_retriever.py:88-99).
-    /// Triplet declares metadata = {"index_fields": ["text"]} (Triplet.py:9).
+    /// Edges have no vectors: only node collections are searched (Python's
+    /// `test_brute_force_triplet_search_default_collections` and
+    /// `..._never_adds_an_edge_collection`).
     #[test]
-    fn search_collections_includes_triplet_text() {
-        let has_triplet_text = SEARCH_COLLECTIONS
-            .iter()
-            .any(|&(dt, fn_)| dt == "Triplet" && fn_ == "text");
+    fn search_collections_are_the_python_defaults_without_an_edge_collection() {
+        assert_eq!(
+            SEARCH_COLLECTIONS,
+            [
+                ("Entity", "name"),
+                ("TextSummary", "text"),
+                ("EntityType", "name"),
+                ("DocumentChunk", "text"),
+                ("DltRow", "text"),
+            ]
+        );
         assert!(
-            has_triplet_text,
-            "SEARCH_COLLECTIONS must include (\"Triplet\", \"text\") to match Python's \
-             dynamic enumeration of DataPoint index collections"
+            SEARCH_COLLECTIONS
+                .iter()
+                .all(|&(data_type, _)| data_type != "EdgeType" && data_type != "Triplet")
         );
     }
 
-    /// Graph completion covers DLT row text: rows live in `DltRow_text`, not
-    /// `DocumentChunk_text` (Python's `DltRow.vector_collection()` in
-    /// `brute_force_triplet_search`'s default collections).
+    fn node(id: &str, node_type: &str) -> GraphNode {
+        let mut properties = cognee_graph::NodeData::new();
+        properties.insert(Cow::Borrowed("type"), Value::String(node_type.to_string()));
+        properties.insert(Cow::Borrowed("name"), Value::String(id.to_string()));
+        (id.to_string(), properties)
+    }
+
+    fn edge(source: &str, target: &str, relationship: &str, edge_text: Option<&str>) -> EdgeData {
+        let mut properties = HashMap::new();
+        if let Some(text) = edge_text {
+            properties.insert(Cow::Borrowed("edge_text"), Value::String(text.to_string()));
+        }
+        (
+            source.to_string(),
+            target.to_string(),
+            relationship.to_string(),
+            properties,
+        )
+    }
+
+    fn hits(distances: &[(&str, f32)]) -> QueryHits {
+        QueryHits {
+            node_distances: distances
+                .iter()
+                .map(|(id, distance)| ((*id).to_string(), *distance))
+                .collect(),
+        }
+    }
+
+    /// Every edge's distance for one query, as `map_node_distances_to_graph_edges`
+    /// leaves them.
+    fn edge_distances(
+        graph: &ProjectedGraph,
+        query: &str,
+        hits: &QueryHits,
+        penalty: f32,
+    ) -> Vec<f32> {
+        let all: Vec<usize> = (0..graph.edges.len()).collect();
+        graph.edge_distances(query, hits, &all, penalty)
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+        for (left, right) in actual.iter().zip(expected) {
+            assert!((left - right).abs() < 1e-6, "{actual:?} vs {expected:?}");
+        }
+    }
+
+    // Ports of the mapping tests in Python's `cognee_graph_test.py`.
+
     #[test]
-    fn search_collections_include_dlt_rows_and_triplets() {
-        assert_eq!(SEARCH_COLLECTIONS.len(), 7);
-        assert!(SEARCH_COLLECTIONS.contains(&("DltRow", "text")));
-        assert!(SEARCH_COLLECTIONS.contains(&("DocumentChunk", "text")));
+    fn edge_between_entities_takes_the_mean_of_its_endpoints() {
+        let graph = ProjectedGraph::new(
+            vec![node("a", "Entity"), node("b", "Entity")],
+            vec![edge("a", "b", "works_at", None)],
+        );
+        let distances = edge_distances(&graph, "a question", &hits(&[("a", 0.2), ("b", 0.6)]), 6.5);
+        assert_close(&distances, &[0.4]);
+    }
+
+    #[test]
+    fn edge_with_one_matched_endpoint_takes_that_distance_not_the_penalty() {
+        let graph = ProjectedGraph::new(
+            vec![node("a", "Entity"), node("b", "Timestamp")],
+            vec![edge("a", "b", "joined_on", None)],
+        );
+        let distances = edge_distances(&graph, "a question", &hits(&[("a", 0.3)]), 6.5);
+        assert_close(&distances, &[0.3]);
+    }
+
+    /// Only a chunk's own contains edge is the chunk's word; the reverse is an
+    /// ordinary edge.
+    #[test]
+    fn contains_edge_of_a_chunk_takes_the_chunk_distance() {
+        let graph = ProjectedGraph::new(
+            vec![node("chunk", "DocumentChunk"), node("a", "Entity")],
+            vec![
+                edge("chunk", "a", "contains", None),
+                edge("a", "chunk", "contains", None),
+            ],
+        );
+        let distances = edge_distances(
+            &graph,
+            "a question",
+            &hits(&[("chunk", 0.1), ("a", 0.9)]),
+            6.5,
+        );
+        assert_close(&distances, &[0.1, 0.5]);
+    }
+
+    /// An exact match can come back as about -1e-7 from floating point; it is
+    /// a match.
+    #[test]
+    fn a_distance_rounded_below_zero_is_a_match_of_distance_zero() {
+        let mut query_hits = QueryHits::default();
+        let mut dataset_ids = HashMap::new();
+        let result = |id: Uuid, score: f32| SearchResult {
+            id,
+            score,
+            metadata: HashMap::new(),
+        };
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        query_hits.absorb(
+            vec![result(a, 1.0 + 1.2e-7), result(b, 0.4)],
+            &mut dataset_ids,
+        );
+        assert_eq!(query_hits.node_distances[&a.to_string()], 0.0);
+
+        let graph = ProjectedGraph::new(
+            vec![
+                node(&a.to_string(), "Entity"),
+                node(&b.to_string(), "Entity"),
+            ],
+            vec![edge(&a.to_string(), &b.to_string(), "works_at", None)],
+        );
+        assert_close(
+            &edge_distances(&graph, "a question", &query_hits, 6.5),
+            &[0.3],
+        );
+    }
+
+    /// b holds only the penalty, so the edge takes a's distance, not the mean
+    /// of 0.2 and 1.5.
+    #[test]
+    fn a_penalty_inside_the_distance_range_is_not_taken_for_a_match() {
+        let graph = ProjectedGraph::new(
+            vec![node("a", "Entity"), node("b", "Entity")],
+            vec![edge("a", "b", "works_at", None)],
+        );
+        let distances = edge_distances(&graph, "a question", &hits(&[("a", 0.2), ("b", 1.5)]), 1.5);
+        assert_close(&distances, &[0.2]);
+    }
+
+    #[test]
+    fn edge_without_a_matched_endpoint_keeps_the_penalty() {
+        let graph = ProjectedGraph::new(
+            vec![node("a", "Entity"), node("b", "Entity")],
+            vec![edge("a", "b", "rel", None)],
+        );
+        assert_eq!(edge_distances(&graph, "a question", &hits(&[]), 6.5), [6.5]);
+        // Rust-only: a NaN distance (a zero-norm pgvector row) is no match either.
+        assert_eq!(
+            edge_distances(&graph, "a question", &hits(&[("a", f32::NAN)]), 6.5),
+            [6.5]
+        );
+    }
+
+    #[test]
+    fn edge_distances_are_scored_per_query() {
+        let graph = ProjectedGraph::new(
+            vec![node("a", "Entity"), node("b", "Entity")],
+            vec![edge("a", "b", "rel", None)],
+        );
+        let first = edge_distances(&graph, "a question", &hits(&[("a", 0.2), ("b", 0.4)]), 6.5);
+        let second = edge_distances(&graph, "a question", &hits(&[("b", 0.8)]), 6.5);
+        assert_close(&first, &[0.3]);
+        assert_close(&second, &[0.8]);
+    }
+
+    /// "Who has an office in Oslo?": the office relation outranks a closer
+    /// chunk edge, which its endpoints alone would not.
+    #[test]
+    fn a_triplet_whose_relation_carries_the_query_s_words_ranks_first() {
+        let graph = ProjectedGraph::new(
+            vec![
+                node("acme", "Entity"),
+                node("oslo", "Entity"),
+                node("chunk", "DocumentChunk"),
+            ],
+            vec![
+                edge(
+                    "acme",
+                    "oslo",
+                    "has_office_in",
+                    Some("Acme has an office in Oslo."),
+                ),
+                edge(
+                    "chunk",
+                    "acme",
+                    "contains",
+                    Some("Document chunk mentions acme: Acme is a company."),
+                ),
+            ],
+        );
+        let query_hits = hits(&[("acme", 0.7), ("oslo", 0.5), ("chunk", 0.45)]);
+        let config = GraphRetrievalConfig {
+            top_k: 1,
+            ..GraphRetrievalConfig::default()
+        };
+        let first = graph.rank(
+            "Who works at Acme?",
+            &query_hits,
+            None,
+            &HashMap::new(),
+            &config,
+        );
+        assert_eq!(first[0].relationship_name, "contains");
+        let first = graph.rank(
+            "Who has an office in Oslo?",
+            &query_hits,
+            None,
+            &HashMap::new(),
+            &config,
+        );
+        assert_eq!(first[0].relationship_name, "has_office_in");
+    }
+
+    /// Rust-only: the words are weighed over the edges ranked, not every
+    /// loaded edge. With a seed filter, an edge between two non-seeds neither
+    /// ranks nor makes a word more common.
+    #[test]
+    fn the_words_are_weighed_over_the_ranked_edges_only() {
+        let graph = ProjectedGraph::new(
+            vec![
+                node("a", "Entity"),
+                node("b", "Entity"),
+                node("c", "Entity"),
+                node("d", "Entity"),
+            ],
+            vec![
+                // Ranked: carries "oslo" but not "office".
+                edge("a", "b", "rel", Some("Oslo")),
+                // Not ranked (no seed endpoint), also carries "oslo": counted
+                // in the corpus it would make "oslo" commoner and so lower
+                // the ranked edge's match.
+                edge("c", "d", "rel", Some("Oslo")),
+            ],
+        );
+        let query_hits = hits(&[("a", 0.4), ("b", 0.4)]);
+        let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
+        let ranked = graph.rank(
+            "Oslo office",
+            &query_hits,
+            Some(&seeds),
+            &HashMap::new(),
+            &GraphRetrievalConfig::default(),
+        );
+        assert_eq!(ranked.len(), 1);
+        // BM25 IDF of a word carried by `f` of `n` texts.
+        let idf = |n: f32, f: f32| (1.0 + (n - f + 0.5) / (f + 0.5)).ln();
+        // The share of the query's word weight the ranked edge carries, with
+        // the corpus of the ranked edge alone, and with both edges.
+        let ranked_only = idf(1.0, 1.0) / (idf(1.0, 1.0) + idf(1.0, 0.0));
+        let every_edge = idf(2.0, 2.0) / (idf(2.0, 2.0) + idf(2.0, 0.0));
+        let score = |share: f32| {
+            // At the default importance (0.5) every element counts 1.5 times.
+            0.4 * 1.5 * 2.0 + 0.4 * (1.0 - 0.5 * share) * 1.5
+        };
+        assert!(
+            (score(ranked_only) - score(every_edge)).abs() > 1e-3,
+            "precondition: the two corpora give different scores"
+        );
+        assert!(
+            (ranked[0].score - score(ranked_only)).abs() < 1e-5,
+            "{} (every loaded edge would give {})",
+            ranked[0].score,
+            score(every_edge)
+        );
     }
 }

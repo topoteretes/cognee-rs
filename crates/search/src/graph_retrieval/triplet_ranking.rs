@@ -18,8 +18,9 @@ pub const DEFAULT_ELEMENT_WEIGHT: f32 = 0.5;
 /// the ranking sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TripletElement {
-    /// Cosine distance to the query (lower = better), or the triplet distance
-    /// penalty when the element had no vector match.
+    /// Distance to the query (lower = better), or the triplet distance penalty
+    /// when the element has none: a node's cosine distance, an edge's the one
+    /// derived from its endpoints (graph search's `edge_distance`).
     pub distance: f32,
     /// `importance_weight`: the distance is multiplied by `2 - w` before
     /// feedback blending, so `1.0` keeps it, the `0.5` default scales it by

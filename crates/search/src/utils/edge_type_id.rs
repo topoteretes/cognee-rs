@@ -1,41 +1,35 @@
-//! The one derivation of an `EdgeType` vector-row id from a graph edge.
+//! The one derivation of an edge's `EdgeType` id from a graph edge, used only
+//! as a dedupe key.
 //!
-//! Every retrieval lane that wants to line a `EdgeType_relationship_name` vector
-//! hit up with the graph edge it came from has to recompute that row's point id,
-//! because cognify does **not** store `edge_type_id` on the graph edge (Python
-//! does not either — `CogneeGraph.add_edge` stamps it onto the in-memory edge at
-//! load time, `CogneeGraph.py:58-61`).
+//! Edges have no vectors of their own any more (SDK-1613): cognify does not
+//! write an `EdgeType_relationship_name` collection and search does not read
+//! one. The id survives as the key two edges that say the same thing share,
+//! so the hybrid retriever does not print a fact an entity bullet already
+//! shows (Python's `connection_edge_type_id`, `hybrid/facts.py`, keeps
+//! `EdgeType.id_for` for the same purpose).
 //!
-//! The row is built by `cognee-cognify`'s `add_data_points`:
-//! `EdgeType::new_deterministic(retrieval_text, …)`, so its point id is
-//! `EdgeType::deterministic_id(retrieval_text)` where the retrieval text is the
-//! nonblank `edge_text` edge property falling back to the bare
+//! The id is `EdgeType::deterministic_id(retrieval_text)`, where the retrieval
+//! text is the nonblank `edge_text` edge property falling back to the bare
 //! `relationship_name` ([`EdgeType::retrieval_text`], a port of Python's
-//! `get_edge_retrieval_text`).
-//!
-//! Each lane extracts `edge_text` from its own edge shape — a JSON payload in the
-//! hybrid retriever, a typed `(src, tgt, rel, properties)` triple in graph
-//! retrieval — and then calls [`edge_type_point_id`] for the hashing itself, so
-//! the rule that has to match the writer exists in exactly one place.
+//! `get_edge_retrieval_text`). The hybrid lane extracts `edge_text` from its
+//! JSON edge payload and calls [`edge_type_point_id`] for the hashing, so the
+//! rule exists in exactly one place.
 
 use cognee_models::EdgeType;
 
-/// Recompute the `EdgeType` vector-row point id for one graph edge.
+/// The `EdgeType` id of one graph edge's retrieval text: its dedupe key.
 ///
 /// `edge_text` is the edge's description when it has one; a `None`, empty or
 /// whitespace-only value falls back to `relationship_name`. Returns `None` when
-/// both are blank — cognify skips such edges when building `EdgeType` rows
-/// (`tasks.rs`: `if edge_text.is_empty() { continue; }`), so there is no row to
-/// match and the caller should treat the edge as unmatched.
+/// both are blank: such an edge says nothing to dedupe on, and the caller
+/// leaves it out of the fact candidates.
 pub(crate) fn edge_type_point_id(
     edge_text: Option<&str>,
     relationship_name: &str,
 ) -> Option<String> {
-    // SDK-699: the derivation itself now lives in `cognee-models` as
-    // `EdgeType::point_id_for`, shared with the edge-reindex backfill. The
-    // cognify writer still reaches the same value the long way round, through
-    // `edge_retrieval_text` + `new_deterministic`. This wrapper only adapts it
-    // to the `String` shape the retrieval lanes compare against.
+    // SDK-699: the derivation itself lives in `cognee-models` as
+    // `EdgeType::point_id_for`. This wrapper only adapts it to the `String`
+    // shape the hybrid lane compares against.
     EdgeType::point_id_for(edge_text, relationship_name).map(|id| id.to_string())
 }
 

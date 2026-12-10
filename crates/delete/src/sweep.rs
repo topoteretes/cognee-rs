@@ -408,15 +408,23 @@ impl RunSweeper {
         // Every edge incident to a node the sweep deletes leaves the graph
         // with it, named by a row or not (SDK-709, SDK-1879): its text is
         // read while it is still there, and weighed with the rows' texts.
-        let (cascaded, cascade_warning) = crate::edge_type_points::incident_edge_texts(
-            Some(&self.graph_db),
-            &crate::graph_node_ids(&nodes),
-        )
-        .await;
-        outcome.warnings.extend(cascade_warning);
-        let (edge_type_ids, edge_texts) = self
-            .deletable_edge_type_ids(&run_scope, &edges, &cascaded)
-            .await?;
+        // Only a store that still holds the legacy collection has points to
+        // free (SDK-2041).
+        let (edge_types_stored, stored_warning) =
+            crate::edge_type_points::edge_type_points_stored(Some(&self.vector_db)).await;
+        outcome.warnings.extend(stored_warning);
+        let (edge_type_ids, edge_texts) = if edge_types_stored {
+            let (cascaded, cascade_warning) = crate::edge_type_points::incident_edge_texts(
+                Some(&self.graph_db),
+                &crate::graph_node_ids(&nodes),
+            )
+            .await;
+            outcome.warnings.extend(cascade_warning);
+            self.deletable_edge_type_ids(&run_scope, &edges, &cascaded)
+                .await?
+        } else {
+            Default::default()
+        };
 
         // 3. Artifacts first: the nodes, then the edges no document holds any
         //    more whose endpoints both stay (`delete_unowned_edges`, as

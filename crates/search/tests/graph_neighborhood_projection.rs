@@ -222,11 +222,13 @@ async fn depth_two_ranks_every_projected_edge_with_rescored_expansion() {
     let scores = scores_by_relationship(&ranked);
 
     assert_eq!(scores.len(), 2, "got {scores:?}");
-    // s is an exact hit (0); x1 is in no collection and the edge type has no
-    // vector, so both take the penalty.
-    assert_close(scores["s_x1"], SCALE * 2.0 * PENALTY, "s_x1");
-    // x2 was not a top-1 hit, so only `score_by_ids` gives it 1 - 0.6 = 0.4.
-    assert_close(scores["x1_x2"], SCALE * (0.4 + 2.0 * PENALTY), "x1_x2");
+    // s is an exact hit (0); x1 is in no collection, so it takes the
+    // penalty. The edge has no vector of its own: it takes the mean of its
+    // matched endpoints, here s's 0.
+    assert_close(scores["s_x1"], SCALE * PENALTY, "s_x1");
+    // x2 was not a top-1 hit, so only `score_by_ids` gives it 1 - 0.6 = 0.4,
+    // and the edge takes that 0.4 too.
+    assert_close(scores["x1_x2"], SCALE * (0.4 + PENALTY + 0.4), "x1_x2");
     assert_eq!(
         ranked[0].relationship_name, "s_x1",
         "the seed edge stays first"

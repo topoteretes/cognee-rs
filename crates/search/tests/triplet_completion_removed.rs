@@ -118,10 +118,8 @@ async fn search_ignores_a_legacy_triplet_text_collection() {
     }
 }
 
-/// The graph search is the one reader of `Triplet_text` (it is in
-/// `SEARCH_COLLECTIONS`, as in Python's `brute_force_triplet_search`), so this
-/// is the search that must keep working on a database that still holds the
-/// legacy collection: it succeeds and ranks the same edges as without it.
+/// Graph search must keep working on a database that still holds the legacy
+/// collection: it succeeds and ranks the same edges as without it.
 #[tokio::test]
 async fn graph_search_succeeds_on_a_legacy_triplet_text_collection() {
     let a = Uuid::from_u128(0x0A);
@@ -198,14 +196,13 @@ async fn graph_search_succeeds_on_a_legacy_triplet_text_collection() {
     assert!((actual[0].score - expected[0].score).abs() < 1e-6);
 }
 
-/// The legacy collection is actually *queried*, not merely tolerated: here it
-/// is the only collection holding a hit (no `Entity`, `DocumentChunk`, ... at
-/// all), so the graph search finds its seed node through `Triplet_text` alone.
-/// Dropping `("Triplet", "text")` from the searched collections leaves no
-/// candidate nodes and this test fails with an empty result. Python includes
-/// `Triplet_text` in the same enumeration (graph_completion_retriever.py:88-99).
+/// The legacy collection is not read at all: Python's default collections no
+/// longer list it (SDK-1613, edges have no vectors). Here it is the only
+/// collection holding a hit (no `Entity`, `DocumentChunk`, ... at all), so a
+/// search that still read `Triplet_text` would find its seed node through it;
+/// one that does not finds no candidate node and returns nothing.
 #[tokio::test]
-async fn graph_search_reads_the_legacy_triplet_text_collection() {
+async fn graph_search_does_not_read_the_legacy_triplet_text_collection() {
     let a = Uuid::from_u128(0x0A);
     let b = Uuid::from_u128(0x0B);
 
@@ -247,10 +244,8 @@ async fn graph_search_reads_the_legacy_triplet_text_collection() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        ranked.len(),
-        1,
-        "the legacy Triplet_text hit must seed the graph search: {ranked:?}"
+    assert!(
+        ranked.is_empty(),
+        "a legacy Triplet_text hit must not seed the graph search: {ranked:?}"
     );
-    assert_eq!(ranked[0].relationship_name, "works_at");
 }
