@@ -2943,6 +2943,55 @@ impl GraphDBTrait for LadybugAdapter {
         Ok((nodes, edges))
     }
 
+    /// Nodes of `node_type` with exactly one incident edge, without loading
+    /// the graph (SDK-2018): the default reads every node and edge through
+    /// [`Self::get_graph_data`], twice per Hard delete sweep.
+    ///
+    /// Only the nodes of `node_type` are matched (the writer keeps `type` in
+    /// its own column, never in the properties blob, so the column is what the
+    /// default's parsed `type` reads), and each one's edges are counted from
+    /// the adjacency lists. Out- and in-edges are counted apart so a self-loop
+    /// counts twice, as in the default; an undirected `-[r]-` pattern would
+    /// leave that to the engine. Only the degree-one rows are parsed, so a
+    /// malformed payload elsewhere in the graph cannot fail the read.
+    async fn get_degree_one_nodes(&self, node_type: &str) -> GraphDBResult<Vec<GraphNode>> {
+        let query = format!(
+            "MATCH (n:Node) WHERE n.type = '{}' \
+             OPTIONAL MATCH (n)-[o:EDGE]->(:Node) \
+             WITH n, count(o) AS out_degree \
+             OPTIONAL MATCH (n)<-[i:EDGE]-(:Node) \
+             WITH n, out_degree, count(i) AS in_degree \
+             WHERE out_degree + in_degree = 1 \
+             RETURN n.id AS id, n.name AS name, n.type AS type, n.properties AS properties",
+            Self::escape_cypher_string(node_type)
+        );
+        let mut nodes = Vec::new();
+        for row in self.execute_query(&query)? {
+            if row.len() < Self::NODE_QUERY_COLUMN_COUNT {
+                continue;
+            }
+            let Some(id) = row[0].as_str() else {
+                continue;
+            };
+            let mut node_data = NodeData::new();
+            node_data.insert(Cow::Borrowed("id"), json!(id));
+            if let Some(name) = row[1].as_str() {
+                node_data.insert(Cow::Borrowed("name"), json!(name));
+            }
+            if let Some(node_type) = row[2].as_str() {
+                node_data.insert(Cow::Borrowed("type"), json!(node_type));
+            }
+            if let Some(props) = row[3].as_str() {
+                node_data.insert(Cow::Borrowed("properties"), json!(props));
+            }
+            let parsed = self.parse_node_data(node_data)?;
+            if let Some(parsed_id) = parsed.get("id").and_then(|v| v.as_str()) {
+                nodes.push((parsed_id.to_string(), parsed));
+            }
+        }
+        Ok(nodes)
+    }
+
     async fn get_graph_metrics(
         &self,
         _include_optional: bool,

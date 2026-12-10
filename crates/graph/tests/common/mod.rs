@@ -2878,3 +2878,93 @@ pub async fn test_get_incident_edges(db: &dyn GraphDBTrait) {
     );
     db.delete_graph().await.unwrap();
 }
+
+/// `get_degree_one_nodes` keeps the nodes of the asked type that are an
+/// endpoint of exactly one edge, in either direction, and agrees with the
+/// full-graph trait default (SDK-2018). Covers out-only and in-only leaves,
+/// two parallel edges, a self-loop (degree two), an edgeless node, a hub, a
+/// degree-one node of another type, a type that needs escaping, and a node
+/// whose degree drops to one when a neighbour is deleted.
+pub async fn test_get_degree_one_nodes_matches_default(db: &dyn GraphDBTrait) {
+    async fn check(db: &dyn GraphDBTrait, node_type: &str, expected: &[&str]) {
+        let by_id = |mut nodes: Vec<cognee_graph::GraphNode>| {
+            nodes.sort_by(|a, b| a.0.cmp(&b.0));
+            nodes
+        };
+        let native = by_id(db.get_degree_one_nodes(node_type).await.unwrap());
+        let default = by_id(
+            cognee_graph::default_degree_one_nodes(db, node_type)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(native, default, "type {node_type:?}");
+        let ids: Vec<&str> = native.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, expected, "type {node_type:?}");
+    }
+
+    db.delete_graph().await.unwrap();
+    let nodes = [
+        ("chunk", "DocumentChunk"),
+        ("e_leaf", "Entity"),
+        ("e_in", "Entity"),
+        ("e_two", "Entity"),
+        ("e_inout", "Entity"),
+        ("e_loop", "Entity"),
+        ("e_lonely", "Entity"),
+        ("e_hub", "Entity"),
+        ("t1", "EntityType"),
+        ("t_leaf", "EntityType"),
+        ("t_alone", "EntityType"),
+        ("h1", "Other"),
+        ("h2", "Other"),
+        ("h3", "Other"),
+        ("x_leaf", "Other"),
+        ("quoted", "O'Brien \\ type"),
+    ];
+    db.add_nodes_raw(nodes.iter().map(|(id, t)| view_node(id, t)).collect())
+        .await
+        .unwrap();
+    let edge =
+        |s: &str, t: &str, r: &str| -> EdgeData { (s.into(), t.into(), r.into(), HashMap::new()) };
+    db.add_edges(&[
+        // Out-only leaf.
+        edge("e_leaf", "t1", "is_a"),
+        // In-only leaf.
+        edge("chunk", "e_in", "contains"),
+        // Two parallel edges: degree two.
+        edge("e_two", "t1", "is_a"),
+        edge("e_two", "t1", "also_a"),
+        // One in, one out: degree two; its type has degree one.
+        edge("chunk", "e_inout", "contains"),
+        edge("e_inout", "t_leaf", "is_a"),
+        // A self-loop alone: degree two.
+        edge("e_loop", "e_loop", "self"),
+        // A hub.
+        edge("chunk", "e_hub", "contains"),
+        edge("e_hub", "h1", "r"),
+        edge("e_hub", "h2", "r"),
+        edge("h3", "e_hub", "r"),
+        edge("e_hub", "t1", "is_a"),
+        // A degree-one node of another type, and one whose type needs
+        // escaping.
+        edge("x_leaf", "chunk", "r"),
+        edge("chunk", "quoted", "r"),
+    ])
+    .await
+    .unwrap();
+
+    check(db, "Entity", &["e_in", "e_leaf"]).await;
+    check(db, "EntityType", &["t_leaf"]).await;
+    check(db, "Other", &["h1", "h2", "h3", "x_leaf"]).await;
+    check(db, "O'Brien \\ type", &["quoted"]).await;
+    check(db, "DocumentChunk", &[]).await;
+    check(db, "Missing", &[]).await;
+
+    // Deleting `t_leaf` drops `e_inout` to degree one.
+    db.delete_node("t_leaf").await.unwrap();
+    check(db, "Entity", &["e_in", "e_inout", "e_leaf"]).await;
+    check(db, "EntityType", &[]).await;
+
+    db.delete_graph().await.unwrap();
+    check(db, "Entity", &[]).await;
+}
