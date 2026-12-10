@@ -1479,6 +1479,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The delete's `EdgeType` in-use check reads a stored point instead of
+  every edge (SDK-2041).** Ladybug and pgGraph now store each edge's
+  `EdgeType` point id in a new `edge_type_point` column, set by every write
+  that sets the edge's properties. `find_edge_type_points_in_use` compares the
+  asked point ids against that column instead of reading and parsing every
+  edge: 100k edges on Ladybug, 10.6 ms instead of 378 ms for the full-graph
+  default; 300k edges on pgGraph, 1.3 ms through the new index instead of a
+  table scan (debug builds). pgGraph gains a migration
+  (`m20251210_000003_edge_type_point`: the column, `idx_graph_edge_type_point`,
+  a partial index over unknown points, and a `BEFORE UPDATE` trigger that
+  clears the point when another writer changes an edge's `relationship_name`
+  or `edge_text`); Ladybug adds the column to an existing `EDGE` table when it
+  first writes or looks up. Edges written before the column, or by a writer
+  that does not set it, read `NULL`: the lookup computes their points from
+  their properties, so its answer is unchanged, and stores them, so a store
+  pays that read once (300k edges: 7 s on the first delete, debug build).
+  Running an older release against a Ladybug store and then this one again
+  can leave a point stale where the older release changed an `edge_text`;
+  clear the column then with
+  `MATCH ()-[r:EDGE]->() SET r.edge_type_point = NULL`. The answer of
+  `find_edge_type_points_in_use` itself is unchanged, checked by the shared
+  contract cases against the trait default.
+
 - **Deletes free the `EdgeType` points of cascaded edges (SDK-709, SDK-1879,
   behaviour change).** A graph node a delete removes takes its incident edges
   with it, and no ledger row names some of them: an ontology or legacy edge
@@ -1507,8 +1530,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Turso adapter) reads and parses every edge's `relationship_name` and
   `properties`, O(edges); pgGraph's SQL narrows the rows returned but still
   scans the edge table (a sequential scan extracting `edge_text` from each
-  edge's jsonb). An indexed, normalised point key on the edges is the
-  follow-up. `crates/delete/README.md` describes the repair
+  edge's jsonb). SDK-2041 replaces both reads with a stored point (see the
+  entry above). `crates/delete/README.md` describes the repair
   for points leaked before, or written under the pre-1.2.0 id scheme: drop
   `EdgeType_relationship_name` and run `cognee-cli edge-reindex --apply`.
 

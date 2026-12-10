@@ -96,6 +96,7 @@ ladybug_test!(test_get_entity_type_names_matches_default);
 ladybug_test!(test_entity_with_several_is_a_edges);
 ladybug_test!(test_has_edges_matches_labels_exactly);
 ladybug_test!(test_find_edge_type_points_in_use_matches_default);
+ladybug_test!(test_find_edge_type_points_follows_edge_changes);
 ladybug_test!(test_get_degree_one_nodes_matches_default);
 ladybug_test!(test_get_incident_edges);
 
@@ -174,4 +175,73 @@ async fn degree_one_timing_on_a_large_graph() {
             native.len()
         );
     }
+}
+
+/// Timing of `find_edge_type_points_in_use` against the full-graph trait
+/// default on a cognify-shaped graph, each edge carrying its own sentence
+/// (SDK-2041). Ignored: it prints the timings rather than asserting them. Run with
+/// `cargo test -p cognee-graph --features ladybug --test ladybug_integration
+/// edge_type_points_timing -- --ignored --nocapture`.
+#[tokio::test]
+#[serial]
+#[ignore = "timing check: prints the timings, does not assert them"]
+async fn edge_type_points_timing_on_a_large_graph() {
+    use cognee_graph::EdgeData;
+    use serde_json::json;
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    const NODES: usize = 20_000;
+    const EDGES_PER_NODE: usize = 5;
+
+    let (adapter, _dir) = make_adapter().await;
+    let nodes = (0..NODES)
+        .map(|i| json!({"id": format!("n{i}"), "name": format!("entity {i}"), "type": "Entity"}))
+        .collect();
+    adapter.add_nodes_raw(nodes).await.unwrap();
+    let sentence = |i: usize, k: usize| {
+        format!(
+            "Entity {i} is related to entity {} through relation {k}.",
+            (i + k * 7) % NODES
+        )
+    };
+    let mut edges: Vec<EdgeData> = Vec::new();
+    for i in 0..NODES {
+        for k in 1..=EDGES_PER_NODE {
+            edges.push((
+                format!("n{i}"),
+                format!("n{}", (i + k * 7) % NODES),
+                format!("relation_{k}"),
+                HashMap::from([
+                    (Cow::Borrowed("edge_text"), json!(sentence(i, k))),
+                    (Cow::Borrowed("source_node_id"), json!(format!("n{i}"))),
+                    (Cow::Borrowed("weight"), json!(1.0)),
+                ]),
+            ));
+        }
+    }
+    let edge_count = edges.len();
+    adapter.add_edges(&edges).await.unwrap();
+    // A document delete's ask: its edges' texts, plus some no edge has.
+    let asked: Vec<String> = (0..50)
+        .map(|i| sentence(i, 1))
+        .chain((0..10).map(|i| format!("gone {i}")))
+        .collect();
+
+    let started = Instant::now();
+    let native = adapter.find_edge_type_points_in_use(&asked).await.unwrap();
+    let native_time = started.elapsed();
+    let started = Instant::now();
+    let default = cognee_graph::default_edge_type_points_in_use(&adapter, &asked)
+        .await
+        .unwrap();
+    let default_time = started.elapsed();
+    assert_eq!(native, default);
+    println!(
+        "{edge_count} edges, {} asked, {} in use: stored points {native_time:?}, \
+         default {default_time:?}",
+        asked.len(),
+        native.len()
+    );
 }

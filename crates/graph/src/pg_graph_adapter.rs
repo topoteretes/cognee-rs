@@ -59,67 +59,45 @@ const ID_BATCH: usize = 20_000;
 /// 13; see its own note.
 const PLAN_CACHE_LOCAL: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
 
-/// The characters Rust's `str::trim` strips from an ASCII-only string
-/// (`char::is_whitespace` on U+0000..U+007F): tab, LF, VT, FF, CR, space.
-/// Python's `str.strip` also strips U+001C..U+001F; Rust does not, and the
-/// Rust point id is what is matched here.
-const RUST_ASCII_WHITESPACE: &str = "\t\n\u{0B}\u{0C}\r ";
-
-/// Every edge's `(relationship_name, edge_text)` pair, deduplicated: the
-/// unnarrowed read of [`GraphDBTrait::find_edge_type_points_in_use`]. An
-/// `edge_text` that is not a JSON string reads as NULL, as
-/// [`crate::stored_edge_type_point`] ignores it.
-const EDGE_TYPE_TEXTS_ALL_SQL: &str = "\
-    SELECT DISTINCT relationship_name AS rel, \
+/// The unknown-point edges: those whose `edge_type_point` is `NULL`, with
+/// the two values their point is computed from. An `edge_text` that is not a
+/// JSON string reads as NULL, as [`crate::stored_edge_type_point`] ignores
+/// it. Answered from `idx_graph_edge_type_point_unknown`.
+const EDGE_TYPE_POINT_UNKNOWN_SQL: &str = "\
+    SELECT source_id, target_id, relationship_name AS rel, \
            CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
                 THEN properties->>'edge_text' END AS txt \
-    FROM graph_edge";
+    FROM graph_edge WHERE edge_type_point IS NULL";
 
-/// [`EDGE_TYPE_TEXTS_ALL_SQL`] narrowed to the edges whose point can be one of
-/// the asked ones. `$1` holds the asked [`edge_type_ascii_keys`], `$2`
-/// [`RUST_ASCII_WHITESPACE`].
-///
-/// Superset argument. An edge whose `relationship_name` and string
-/// `edge_text` are both ASCII has an ASCII retrieval text, and for ASCII text
-/// the key built here (trim the Rust whitespace set, lowercase A-Z under the
-/// `"C"` collation, spaces to `_`, apostrophes removed) is byte for byte
-/// `normalize_identifier` of the Rust retrieval text: the string the point id
-/// hashes. Its point can be asked only if its key is among the asked ones,
-/// and every ASCII asked key is sent. Any edge with a non-ASCII character in
-/// either column is returned unconditionally, so Unicode case folding,
-/// Unicode whitespace and database locales never decide anything; Rust does.
-/// The ASCII test (`octet_length <> char_length`) holds on a UTF8 database
-/// only, which is why the caller narrows on UTF8 alone.
-const EDGE_TYPE_TEXTS_NARROWED_SQL: &str = "\
-    SELECT DISTINCT rel, txt FROM ( \
-        SELECT relationship_name AS rel, \
-               CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
-                    THEN properties->>'edge_text' END AS txt \
-        FROM graph_edge \
-    ) e \
-    WHERE octet_length(rel) <> char_length(rel) \
-       OR octet_length(txt) <> char_length(txt) \
-       OR replace(replace(lower(COALESCE(NULLIF(btrim(txt, $2), ''), btrim(rel, $2)) \
-                                COLLATE \"C\"), ' ', '_'), '''', '') = ANY($1::text[])";
+/// Stores the points computed for unknown-point edges. A row is filled only
+/// while its point is still unknown and its `edge_text` is still the one the
+/// point was computed from, so a write that lands between the read and this
+/// statement is never given a stale point (it stays `NULL` and is read again).
+const EDGE_TYPE_POINT_FILL_SQL: &str = "\
+    UPDATE graph_edge e SET edge_type_point = u.k::uuid \
+    FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bool[]) \
+         AS u(s, t, r, x, k, h) \
+    WHERE e.source_id = u.s AND e.target_id = u.t AND e.relationship_name = u.r \
+      AND e.edge_type_point IS NULL \
+      AND (CASE WHEN jsonb_typeof(e.properties->'edge_text') = 'string' \
+                THEN e.properties->>'edge_text' END) \
+          IS NOT DISTINCT FROM (CASE WHEN u.h THEN u.x END)";
 
-/// The normalised keys ([`cognee_utils::normalize_identifier`] of the trimmed
-/// text) of `edge_texts` that an ASCII edge can have: the ASCII ones, sorted
-/// and deduplicated. A non-ASCII key can only be an edge's whose text has a
-/// non-ASCII character, and those edges are read regardless. A key with a NUL
-/// is dropped: stored text has none (`sanitize_str`), and Postgres refuses a
-/// NUL inside a bound `text[]`. A key is taken from the normalised text, not
-/// the raw one, because a non-ASCII character can lowercase to ASCII (the
-/// Kelvin sign `K` becomes `k`).
-fn edge_type_ascii_keys(edge_texts: &[String]) -> Vec<String> {
-    edge_texts
-        .iter()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .map(cognee_utils::normalize_identifier)
-        .filter(|key| key.is_ascii() && !key.contains('\0'))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
+/// The asked points some stored edge maps to, from `idx_graph_edge_type_point`.
+const EDGE_TYPE_POINTS_IN_USE_SQL: &str = "\
+    SELECT DISTINCT edge_type_point::text AS point FROM graph_edge \
+    WHERE edge_type_point = ANY($1::uuid[])";
+
+/// The `edge_type_point` value of an edge: its point id, or the nil UUID when
+/// it has none (both its `edge_text` and its relationship name are blank).
+/// Computed from the values as stored (sanitized), as a reader computes it.
+fn edge_type_point_value(relationship_name: &str, properties: &Value) -> String {
+    cognee_models::EdgeType::point_id_for(
+        properties.get("edge_text").and_then(Value::as_str),
+        relationship_name,
+    )
+    .unwrap_or(uuid::Uuid::nil())
+    .to_string()
 }
 
 /// Nodes of the materialized id-set CTE `ids` plus the edges induced on it:
@@ -1912,12 +1890,16 @@ impl GraphDBTrait for PgGraphAdapter {
             let mut dst = Vec::with_capacity(chunk.len());
             let mut rel = Vec::with_capacity(chunk.len());
             let mut props = Vec::with_capacity(chunk.len());
+            let mut points = Vec::with_capacity(chunk.len());
             for &(_, last) in chunk {
                 // Edge properties carry LLM-authored descriptions and, through
                 // them, source text — same NUL exposure as node properties.
                 let json = serde_json::to_value(&edges[last].3)
                     .map_err(GraphDBError::SerializationError)?;
-                props.push(sanitize_json(json));
+                let json = sanitize_json(json);
+                // From the sanitized values, the ones stored and read back.
+                points.push(edge_type_point_value(&keys[last].2, &json));
+                props.push(json);
                 let (s, t, r) = std::mem::take(&mut keys[last]);
                 src.push(s);
                 dst.push(t);
@@ -1927,11 +1909,13 @@ impl GraphDBTrait for PgGraphAdapter {
                 DatabaseBackend::Postgres,
                 concat!(
                     "INSERT INTO graph_edge (source_id, target_id, relationship_name, properties, \
-                                             created_at, updated_at) \
-                     SELECT s, t, r, p, $5::timestamptz, $5::timestamptz \
-                     FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[]) AS u(s, t, r, p) \
+                                             created_at, updated_at, edge_type_point) \
+                     SELECT s, t, r, p, $5::timestamptz, $5::timestamptz, k::uuid \
+                     FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], $6::text[]) \
+                          AS u(s, t, r, p, k) \
                      ON CONFLICT (source_id, target_id, relationship_name) \
-                     DO UPDATE SET properties = EXCLUDED.properties || ",
+                     DO UPDATE SET edge_type_point = EXCLUDED.edge_type_point, \
+                                   properties = EXCLUDED.properties || ",
                     stored_learned!("graph_edge.properties", learned_edge_keys!()),
                     ", updated_at = CURRENT_TIMESTAMP"
                 ),
@@ -1941,6 +1925,7 @@ impl GraphDBTrait for PgGraphAdapter {
                     sea_orm::Value::from(rel),
                     sea_orm::Value::from(props),
                     sea_orm::Value::from(now.clone()),
+                    sea_orm::Value::from(points),
                 ],
             ))
             .await
@@ -2426,19 +2411,21 @@ impl GraphDBTrait for PgGraphAdapter {
         .await
     }
 
-    /// The trait's answer from the edges that can match, instead of the whole
-    /// graph: Rust decides on the returned `(relationship_name, edge_text)`
-    /// pairs exactly as the default does ([`crate::stored_edge_type_point`]),
-    /// and SQL only narrows. The narrowing is a superset by construction (see
-    /// [`EDGE_TYPE_TEXTS_NARROWED_SQL`]); this mirrors the two lessons of
-    /// Python's `8c0de128e` ("Keep edge text lookup exact"):
+    /// An indexed lookup of the stored `edge_type_point` column (SDK-2041)
+    /// instead of a scan of every edge's `properties`:
+    /// [`EDGE_TYPE_POINTS_IN_USE_SQL`] probes `idx_graph_edge_type_point` with
+    /// the asked point ids.
     ///
-    /// - It narrows only on a UTF8 database. On another encoding the
-    ///   non-ASCII test below does not hold, so every edge is read.
-    /// - It narrows only when more edges remain than keys are asked. After a
-    ///   large delete the asked array can be far bigger than what is left, and
-    ///   reading the few remaining edges is then cheaper than shipping and
-    ///   probing the array. The count stops at keys + 1 rows.
+    /// Edges whose point is `NULL` are not known to the index: edges written
+    /// before the column existed, written by another writer (Python's adapter
+    /// does not set it), or whose `relationship_name` or `edge_text` an update
+    /// changed (the `graph_edge_type_point_stale` trigger clears it then).
+    /// They are read through the partial `idx_graph_edge_type_point_unknown`
+    /// index ([`EDGE_TYPE_POINT_UNKNOWN_SQL`]), and Rust decides their point
+    /// from `(relationship_name, edge_text)` exactly as the default does
+    /// ([`crate::stored_edge_type_point`]), so the answer never depends on the
+    /// column. Their points are then stored ([`EDGE_TYPE_POINT_FILL_SQL`]), so
+    /// each is read once; a failed fill is logged and the answer stands.
     async fn find_edge_type_points_in_use(
         &self,
         edge_texts: &[String],
@@ -2447,57 +2434,83 @@ impl GraphDBTrait for PgGraphAdapter {
         if wanted.is_empty() {
             return Ok(HashSet::new());
         }
-        let keys = edge_type_ascii_keys(edge_texts);
-        let limit = i64::try_from(keys.len())
-            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
-            .saturating_add(1);
-        let probe = self
-            .query_one_tuned(Statement::from_sql_and_values(
+        let mut in_use = HashSet::new();
+
+        let unknown = self
+            .query_all_tuned(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT (SELECT pg_encoding_to_char(encoding) = 'UTF8' FROM pg_database \
-                         WHERE datname = current_database()) AS utf8, \
-                        (SELECT count(*) FROM (SELECT 1 FROM graph_edge LIMIT $1) e) AS edges",
-                [limit.into()],
+                EDGE_TYPE_POINT_UNKNOWN_SQL,
             ))
             .await
-            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
-            .ok_or_else(|| GraphDBError::QueryError("edge text probe returned no row".into()))?;
-        let utf8: Option<bool> = probe
-            .try_get("", "utf8")
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-        let edges: i64 = probe
-            .try_get("", "edges")
-            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-        if edges == 0 {
-            return Ok(HashSet::new());
+        // Source, target, relationship, edge_text ('' when it has none),
+        // point; and whether the edge has an edge_text (a text array cannot
+        // bind a NULL element here).
+        let mut fill: [Vec<String>; 5] = Default::default();
+        let mut has_text: Vec<bool> = Vec::with_capacity(unknown.len());
+        for row in &unknown {
+            let get = |column: &str| -> GraphDBResult<Option<String>> {
+                row.try_get("", column)
+                    .map_err(|e| GraphDBError::QueryError(e.to_string()))
+            };
+            let relationship_name = get("rel")?.unwrap_or_default();
+            let edge_text = get("txt")?;
+            let point =
+                cognee_models::EdgeType::point_id_for(edge_text.as_deref(), &relationship_name);
+            if let Some(point) = point
+                && wanted.contains(&point)
+            {
+                in_use.insert(point);
+            }
+            fill[0].push(get("source_id")?.unwrap_or_default());
+            fill[1].push(get("target_id")?.unwrap_or_default());
+            fill[2].push(relationship_name);
+            has_text.push(edge_text.is_some());
+            fill[3].push(edge_text.unwrap_or_default());
+            fill[4].push(point.unwrap_or(uuid::Uuid::nil()).to_string());
         }
-        let stmt = if utf8 == Some(true) && edges >= limit {
-            Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                EDGE_TYPE_TEXTS_NARROWED_SQL,
-                [keys.into(), RUST_ASCII_WHITESPACE.into()],
-            )
-        } else {
-            Statement::from_string(DatabaseBackend::Postgres, EDGE_TYPE_TEXTS_ALL_SQL)
-        };
+        for start in (0..has_text.len()).step_by(WRITE_BATCH) {
+            let end = (start + WRITE_BATCH).min(has_text.len());
+            let mut values: Vec<sea_orm::Value> = fill
+                .iter()
+                .map(|column| sea_orm::Value::from(column[start..end].to_vec()))
+                .collect();
+            values.push(sea_orm::Value::from(has_text[start..end].to_vec()));
+            if let Err(error) = self
+                .execute_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    EDGE_TYPE_POINT_FILL_SQL,
+                    values,
+                ))
+                .await
+            {
+                tracing::warn!(
+                    "Failed to store the EdgeType points of {} graph_edge rows: {error}; they \
+                     are read again next time",
+                    fill[0].len()
+                );
+                break;
+            }
+        }
+
+        let asked: Vec<String> = wanted.iter().map(uuid::Uuid::to_string).collect();
         let rows = self
-            .query_all_tuned(stmt)
+            .query_all_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                EDGE_TYPE_POINTS_IN_USE_SQL,
+                [asked.into()],
+            ))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-        let mut points = Vec::with_capacity(rows.len());
         for row in &rows {
-            let relationship_name: String = row
-                .try_get("", "rel")
+            let point: String = row
+                .try_get("", "point")
                 .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            let edge_text: Option<String> = row
-                .try_get("", "txt")
-                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            points.push(cognee_models::EdgeType::point_id_for(
-                edge_text.as_deref(),
-                &relationship_name,
-            ));
+            if let Ok(point) = point.parse::<uuid::Uuid>() {
+                in_use.insert(point);
+            }
         }
-        Ok(crate::edge_type_points::points_in_use(&wanted, points))
+        Ok(in_use)
     }
 
     /// The seeds' `depth`-hop neighbourhood: every node within `depth`
@@ -3240,7 +3253,82 @@ mod migrator {
         }
 
         fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-            vec![Box::new(CreateGraphTables), Box::new(GraphAutovacuum)]
+            vec![
+                Box::new(CreateGraphTables),
+                Box::new(GraphAutovacuum),
+                Box::new(EdgeTypePoint),
+            ]
+        }
+    }
+
+    /// Each edge's `EdgeType` point id, stored and indexed (SDK-2041), so a
+    /// delete asks an index which points edges still use instead of reading
+    /// every edge's `properties`
+    /// ([`GraphDBTrait::find_edge_type_points_in_use`](crate::GraphDBTrait::find_edge_type_points_in_use)).
+    ///
+    /// - `edge_type_point uuid`: the point, the nil UUID for an edge with no
+    ///   point, `NULL` when not known. Existing rows start `NULL`; the lookup
+    ///   computes and stores their points the first time it runs, so this
+    ///   migration reads no row and stays quick on a large table.
+    /// - `idx_graph_edge_type_point`: the lookup's index.
+    /// - `idx_graph_edge_type_point_unknown`: a partial index over the `NULL`
+    ///   rows, so finding them costs nothing once there are none.
+    /// - `graph_edge_type_point_stale`: a `BEFORE UPDATE` trigger that clears
+    ///   the point when an update changes the `relationship_name` or the
+    ///   `edge_text` without setting the point itself. That covers this
+    ///   adapter's own `jsonb ||` property update and any writer that does not
+    ///   know the column (Python's adapter shares the table), so a stored
+    ///   point is never stale. A new row from such a writer reads `NULL`.
+    struct EdgeTypePoint;
+
+    impl MigrationName for EdgeTypePoint {
+        fn name(&self) -> &str {
+            "m20251210_000003_edge_type_point"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for EdgeTypePoint {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let conn = manager.get_connection();
+            for statement in [
+                "ALTER TABLE graph_edge ADD COLUMN IF NOT EXISTS edge_type_point uuid",
+                "CREATE INDEX IF NOT EXISTS idx_graph_edge_type_point \
+                 ON graph_edge(edge_type_point)",
+                "CREATE INDEX IF NOT EXISTS idx_graph_edge_type_point_unknown \
+                 ON graph_edge(source_id) WHERE edge_type_point IS NULL",
+                "CREATE OR REPLACE FUNCTION graph_edge_type_point_stale() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                     IF NEW.edge_type_point IS NOT DISTINCT FROM OLD.edge_type_point \
+                        AND (NEW.relationship_name IS DISTINCT FROM OLD.relationship_name \
+                             OR NEW.properties->'edge_text' IS DISTINCT FROM \
+                                OLD.properties->'edge_text') THEN \
+                         NEW.edge_type_point := NULL; \
+                     END IF; \
+                     RETURN NEW; \
+                 END $$",
+                "DROP TRIGGER IF EXISTS graph_edge_type_point_stale ON graph_edge",
+                "CREATE TRIGGER graph_edge_type_point_stale BEFORE UPDATE ON graph_edge \
+                 FOR EACH ROW EXECUTE FUNCTION graph_edge_type_point_stale()",
+            ] {
+                conn.execute_unprepared(statement).await?;
+            }
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let conn = manager.get_connection();
+            for statement in [
+                "DROP TRIGGER IF EXISTS graph_edge_type_point_stale ON graph_edge",
+                "DROP FUNCTION IF EXISTS graph_edge_type_point_stale()",
+                "DROP INDEX IF EXISTS idx_graph_edge_type_point_unknown",
+                "DROP INDEX IF EXISTS idx_graph_edge_type_point",
+                "ALTER TABLE graph_edge DROP COLUMN IF EXISTS edge_type_point",
+            ] {
+                conn.execute_unprepared(statement).await?;
+            }
+            Ok(())
         }
     }
 
@@ -3953,38 +4041,5 @@ mod learned_property_sql_tests {
                 "{statement}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod edge_type_key_tests {
-    use super::edge_type_ascii_keys;
-
-    fn keys(texts: &[&str]) -> Vec<String> {
-        edge_type_ascii_keys(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn ascii_keys_are_normalised_sorted_and_deduplicated() {
-        assert_eq!(
-            keys(&[
-                " Alice uses SQLite. ",
-                "alice uses sqlite.",
-                "Bob's job",
-                "works at"
-            ]),
-            ["alice_uses_sqlite.", "bobs_job", "works_at"]
-        );
-    }
-
-    #[test]
-    fn blank_non_ascii_and_nul_keys_are_not_sent() {
-        assert!(keys(&["", " \t ", "École", "a\0b"]).is_empty());
-    }
-
-    #[test]
-    fn a_key_is_ascii_after_lowercasing() {
-        // KELVIN SIGN lowercases to ASCII `k`, so an ASCII edge can match it.
-        assert_eq!(keys(&["\u{212A}nows"]), ["knows"]);
     }
 }

@@ -2803,6 +2803,121 @@ pub async fn test_find_edge_type_points_in_use_matches_default(db: &dyn GraphDBT
     );
 }
 
+/// `find_edge_type_points_in_use` follows every change to an edge's point
+/// (SDK-2041): a backend that stores each edge's point must move it when an
+/// upsert or `update_edge_property` changes the `edge_text`, keep it through
+/// an unrelated property update, and drop it with the edge. After each step
+/// the answer must equal the full-graph default's.
+pub async fn test_find_edge_type_points_follows_edge_changes(db: &dyn GraphDBTrait) {
+    use cognee_models::EdgeType;
+    use std::collections::HashSet;
+
+    let point = |text: &str| EdgeType::deterministic_id(text);
+    let asked = strings(&[
+        "First text.",
+        "Second text.",
+        "Third text.",
+        "knows",
+        "likes",
+    ]);
+    async fn check(db: &dyn GraphDBTrait, asked: &[String], expected: HashSet<uuid::Uuid>) {
+        let got = db.find_edge_type_points_in_use(asked).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(
+            got,
+            cognee_graph::default_edge_type_points_in_use(db, asked)
+                .await
+                .unwrap()
+        );
+    }
+
+    db.delete_graph().await.unwrap();
+    db.add_nodes_raw(
+        ["ca", "cb", "cc"]
+            .iter()
+            .map(|id| view_node(id, "Entity"))
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let text = |value: &str| HashMap::from([(Cow::Borrowed("edge_text"), json!(value))]);
+    db.add_edges(&[
+        (
+            "ca".into(),
+            "cb".into(),
+            "knows".into(),
+            text("First text."),
+        ),
+        ("cb".into(), "cc".into(), "likes".into(), HashMap::new()),
+    ])
+    .await
+    .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("first text."), point("likes")]),
+    )
+    .await;
+
+    // An upsert of the same edge with another text moves it to that point.
+    db.add_edges(&[(
+        "ca".into(),
+        "cb".into(),
+        "knows".into(),
+        text("Second text."),
+    )])
+    .await
+    .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("second text."), point("likes")]),
+    )
+    .await;
+
+    // So does an `edge_text` update in place.
+    db.update_edge_property("ca", "cb", "knows", "edge_text", json!("Third text."))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("likes")]),
+    )
+    .await;
+
+    // Setting `edge_text` on an edge that had none moves it off its name.
+    db.update_edge_property("cb", "cc", "likes", "edge_text", json!("First text."))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("first text.")]),
+    )
+    .await;
+
+    // Another property leaves the point where it is.
+    db.update_edge_property("ca", "cb", "knows", "feedback_weight", json!(0.9))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("first text.")]),
+    )
+    .await;
+
+    // A deleted edge, and an edge that goes with its endpoint, use nothing.
+    db.delete_edge_triples(&[("ca".into(), "cb".into(), "knows".into())])
+        .await
+        .unwrap();
+    check(db, &asked, HashSet::from([point("first text.")])).await;
+    db.delete_node("cc").await.unwrap();
+    check(db, &asked, HashSet::new()).await;
+    db.delete_graph().await.unwrap();
+}
+
 /// `get_incident_edges` (SDK-709) returns every stored edge with an endpoint
 /// among the ids, once each, in its stored direction, with its properties:
 /// what a `delete_nodes` of those ids takes with it. Unknown and repeated ids
