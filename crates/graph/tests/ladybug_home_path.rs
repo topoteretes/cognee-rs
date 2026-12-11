@@ -16,7 +16,7 @@ use std::path::Path;
 
 use cognee_graph::{
     GraphDBError, LBUG_STORAGE_VERSION, LadybugAdapter, read_store_storage_version,
-    resolve_store_path,
+    remove_legacy_store, resolve_store_path,
 };
 
 #[tokio::test]
@@ -77,4 +77,14 @@ async fn a_tilde_path_is_checked_claimed_and_opened_as_one_file() {
         Some(LBUG_STORAGE_VERSION),
         "the engine opened the file under $HOME"
     );
+
+    // remove_legacy_store resolves `~` the same way: a store refused for its
+    // pending lbug 0.14 WAL under `~` is removed, with its WAL.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug");
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug"), &store).unwrap();
+    let wal = home.path().join("tilde-graph.wal");
+    std::fs::copy(fixtures.join("lbug-0.14.1-pending-wal.lbug.wal"), &wal).unwrap();
+    assert!(remove_legacy_store("~/tilde-graph").unwrap());
+    assert!(!store.exists(), "the store under $HOME is gone");
+    assert!(!wal.exists(), "its WAL is gone");
 }

@@ -516,23 +516,29 @@ wheel wrote through the adapter's schema, then a `SIGKILL`:
 | the same kill, written by ladybug 0.16.1 (version 40 with the marker) | — | WAL dropped the same way (lbug 0.23.0 drops it too) |
 
 So `LadybugAdapter::new` refuses a storage-version-40 store (with or
-without the marker) next to a `<graph>.wal` or `<graph>.wal.checkpoint` in
-the 0.12–0.17 format, before the engine sees it, and leaves every file
-untouched. The WAL's first record decides. After the header (the 16-byte
+without the marker), or a version-41 one (lbug 0.17.x, the last release
+before record lengths), next to a `<graph>.wal` or `<graph>.wal.checkpoint`
+in the 0.12–0.17 format, before the engine sees it, and leaves every file
+untouched. If another process holds that store's file lock, the WAL is live
+rather than left behind, and the error says the store is in use instead. The WAL's first record decides. After the header (the 16-byte
 database id, the checksum flag and, with checksums on, the header's 8-byte
 checksum), a 0.18+ WAL continues with a little-endian `u64` record length
 below 2^32 and then the record type, `BEGIN_TRANSACTION` (1) or `CHECKPOINT`
 (254). A checksummed 0.12–0.17 WAL continues with the type byte and its
 checksum, `01 08 9d e3 02 ...`, which reads as a length above 2^60
-(`unreplayable_wal` in `crates/graph/src/ladybug.rs`). An empty WAL, one
-without a complete record, and one in the 0.18+ format are not refused. The
+(`unreplayable_wal` in `crates/graph/src/ladybug.rs`). A WAL written with
+checksums off cannot be told apart this way (a 0.12–0.17 record stream can
+read as a small length and a valid type), so next to such a header it is
+refused as soon as it holds anything past its header; every engine cognee
+runs writes checksums. An empty WAL, one without a complete record, and a
+checksummed one in the 0.18+ format are not refused. The
 `InitializationError` says the log "is not in the record format of lbug 0.18
 and later" and that the engine "cannot replay a WAL in that format", names
 the WAL and its size, and offers three ways out:
 
 1. open and close the store once with the build that wrote it (lbug 0.14 for
    a cognee-rs store; the ladybug 0.15/0.16 that Python cognee v1.0.4-v1.4.x
-   used): a clean close checkpoints the log into the store and deletes it,
+   used, or ladybug 0.17 for a version-41 store): a clean close checkpoints the log into the store and deletes it,
    and the store then opens here;
 2. delete `<graph>.wal` and `<graph>.wal.checkpoint` to accept losing those
    commits;

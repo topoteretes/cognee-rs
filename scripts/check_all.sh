@@ -29,12 +29,6 @@ if command -v sccache > /dev/null 2>&1; then
     export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
 fi
 
-# Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB commit
-# built from source (.cargo/config.toml, LBUG_LIBRARY_DIR). Built once per
-# machine and commit, then only linked; a no-op once a release prebuilt is
-# pinned again.
-bash "$REPO_ROOT/scripts/build-lbug-engine.sh" "$REPO_ROOT"
-
 # Native build tools. Unlike the sccache probe above -- which degrades
 # gracefully -- these are hard requirements for the default feature set this
 # script checks: `cmake` drives Ladybug's and AWS-LC's bundled C++ builds, and
@@ -57,6 +51,24 @@ if [ ${#missing_tools[@]} -gt 0 ]; then
     echo "  See docs/build/prerequisites.md (incl. compiler floors)." >&2
     exit 1
 fi
+
+# Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB commit
+# built from source (.cargo/config.toml, LBUG_LIBRARY_DIR). Built once per
+# machine and commit, then only linked; a no-op once a release prebuilt is
+# pinned again. After the tool check above, which it needs (cmake). The
+# build script supports Linux and macOS only, so say that plainly elsewhere.
+case "$(uname -s)" in
+    Linux | Darwin)
+        bash "$REPO_ROOT/scripts/build-lbug-engine.sh" "$REPO_ROOT"
+        ;;
+    *)
+        echo "ERROR: while the Ladybug engine is pinned to a LadybugDB commit" >&2
+        echo "  (SDK-1694 F5), scripts/build-lbug-engine.sh builds it on Linux and" >&2
+        echo "  macOS only, so this check cannot run on $(uname -s). Use Linux or" >&2
+        echo "  macOS (WSL works) until the pin is a Ladybug release again." >&2
+        exit 1
+        ;;
+esac
 
 echo "================================================================"
 echo "=== Rust: Checking formatting ==="

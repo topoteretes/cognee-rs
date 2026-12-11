@@ -1242,3 +1242,159 @@ async fn an_empty_symlinked_store_with_sidecars_is_refused() {
     assert!(err.to_string().contains("symbolic link"), "{err}");
     assert_eq!(dir_entries(dir.path()), ["link", "link.wal", "target"]);
 }
+
+/// Storage version lbug 0.17.0 and 0.17.1 stamp: still the WAL format
+/// without record lengths.
+const STORAGE_VERSION_0_17: u64 = 41;
+
+/// [`copy_fixture_with_wal`] with the header's storage version set to
+/// `version`.
+fn copy_fixture_with_wal_at_version(
+    name: &str,
+    wal_suffix: &str,
+    version: u64,
+) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = copy_fixture_with_wal(name, wal_suffix);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4..12].copy_from_slice(&version.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    (dir, path)
+}
+
+/// lbug 0.17 (storage version 41) still wrote WAL records without a length,
+/// which the linked engine drops: such a store with a pending WAL is refused
+/// like a version-40 one, left untouched, and `remove_legacy_store` removes it.
+#[tokio::test]
+async fn a_version_41_store_with_a_pending_wal_is_refused_and_removable() {
+    for name in PENDING_WAL_FIXTURES {
+        let (dir, path) = copy_fixture_with_wal_at_version(name, ".wal", STORAGE_VERSION_0_17);
+        let path_str = path.to_str().unwrap();
+        let before = dir_contents(dir.path());
+        let err = match LadybugAdapter::new(path_str).await {
+            Ok(_) => panic!("{name}: a version-41 store with an lbug 0.17 WAL must be refused"),
+            Err(e) => e,
+        };
+        let GraphDBError::InitializationError(message) = &err else {
+            panic!("expected InitializationError, got {err:?}");
+        };
+        for needle in [
+            "has storage version 41",
+            "written by lbug 0.17",
+            "cannot replay a WAL in that format",
+            "refused before opening and nothing was modified",
+        ] {
+            assert!(
+                message.contains(needle),
+                "{name}: missing {needle:?}: {message}"
+            );
+        }
+        assert_eq!(dir_contents(dir.path()), before, "{name}: untouched");
+
+        #[cfg(unix)]
+        {
+            assert!(remove_legacy_store(path_str).unwrap(), "{name}: removed");
+            assert!(!path.exists(), "{name}: store gone");
+            assert!(
+                !Path::new(&format!("{path_str}.wal")).exists(),
+                "{name}: WAL gone"
+            );
+        }
+    }
+}
+
+const RAW_LOCK_PATH: &str = "COGNEE_TEST_LADYBUG_RAW_LOCK_PATH";
+
+/// Not a test of its own: the child process of
+/// [`a_refusable_store_another_process_holds_is_reported_in_use`]. It takes
+/// the whole-file `fcntl` write lock lbug takes on an open store, as a live
+/// lbug 0.12-0.17 writer would, prints `LOCKED`, and holds it until its stdin
+/// closes.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "child process of a_refusable_store_another_process_holds_is_reported_in_use"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn raw_lock_holder_child() {
+    use std::os::fd::AsRawFd;
+    let Ok(path) = std::env::var(RAW_LOCK_PATH) else {
+        return;
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // SAFETY: `file` is open for the call and `lock` is initialised.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
+    assert_eq!(rc, 0, "could not lock {path}");
+    println!("LOCKED");
+    let mut sink = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut sink).unwrap();
+    drop(file);
+}
+
+/// A store that would be refused for its WAL, but another process holds its
+/// file lock: the WAL is a live writer's, not one left behind, so the error
+/// says the store is in use and gives no advice to delete the WAL.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refusable_store_another_process_holds_is_reported_in_use() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let (dir, path) = copy_fixture_with_wal(PENDING_WAL_FIXTURES[0], ".wal");
+    let path_str = path.to_str().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "raw_lock_holder_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(RAW_LOCK_PATH, path_str)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while stdout.read_line(&mut line).unwrap() > 0 && !line.contains("LOCKED") {
+        line.clear();
+    }
+    assert!(line.contains("LOCKED"), "the child never locked the store");
+    let before = dir_contents(dir.path());
+
+    let result = LadybugAdapter::new(path_str).await;
+
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "child failed: {rest}");
+
+    let err = match result {
+        Ok(_) => panic!("a store another process holds must not open"),
+        Err(e) => e,
+    };
+    let message = err.to_string();
+    assert!(message.contains("in use by another process"), "{message}");
+    for wrong in ["delete", "never checkpointed", "cognify"] {
+        assert!(
+            !message.contains(wrong),
+            "a live writer's store must not carry {wrong:?}: {message}"
+        );
+    }
+    assert_eq!(dir_contents(dir.path()), before, "untouched");
+
+    // Once the writer is gone, the same store is refused for its WAL.
+    let err = match LadybugAdapter::new(path_str).await {
+        Ok(_) => panic!("the store must still be refused for its WAL"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("refused before opening"), "{err}");
+}
