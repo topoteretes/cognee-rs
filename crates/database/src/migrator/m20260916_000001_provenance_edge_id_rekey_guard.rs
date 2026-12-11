@@ -27,7 +27,16 @@
 //! (`cognify::tasks::provenance_node_id`) are derived from UUIDs alone, never
 //! from edge text, so #149 did not move them.
 //!
-//! # Known false positives
+//! # Postgres is never refused
+//!
+//! Postgres never stored the NUL bytes (it rejects them), so every `edges` row
+//! on Postgres is keyed on text without them, exactly as this build keys it.
+//! The guard returns early there: refusing a Postgres database with
+//! provenance edges could only be a false positive, and it blocked existing
+//! deployments (a cognee-rs server on an older build, a Python-cognified
+//! database) from upgrading.
+//!
+//! # Known false positives (SQLite)
 //!
 //! The guard cannot tell a pre-#149 Rust database from one whose `edges` rows
 //! are already correctly keyed, so it refuses both:
@@ -79,6 +88,14 @@ impl MigrationTrait for Migration {
         // baseline creates `edges` and sorts before this migration, so the table
         // is always there by the time this runs.
         let db = manager.get_connection();
+        // Postgres rejects NUL bytes in text, so no row it holds was keyed on
+        // unstripped text: its ids are what this build derives, and there is
+        // nothing to refuse. Refusing anyway blocked every Postgres database
+        // that already held provenance edges from moving forward, a cognee-rs
+        // deployment on an older build and a cognified Python database alike.
+        if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+            return Ok(());
+        }
         // `LIMIT 1` rather than `COUNT(*)`: emptiness is the whole question, the
         // answer needs no decoding, and it does not scan a large table.
         let existing = db
