@@ -130,10 +130,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable)
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust-target }}
+
+      # rust-toolchain.toml pins the toolchain and wins over @stable, so the
+      # action's `targets:` input would add the target to the wrong toolchain
+      # (E0463 `can't find crate for std` once stable moves past the pin).
+      # `rustup target add` from the checkout honours the pin — same as the
+      # wasm32 lane in ci.yml.
+      - name: Add the target to the pinned toolchain
+        run: rustup target add ${{ matrix.rust-target }}
 
       # Install cross for cross-compilation jobs.
       - name: Install cross
