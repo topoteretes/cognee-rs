@@ -17,8 +17,8 @@ pub use cognee_config_core::{EnvSource, MapEnv};
 mod keys;
 pub use cognee_config_core::{
     CallSection, ConfigSchema, ConfigSection, ConfigValues, CredentialSafe, KeyDef, KeyError,
-    REDACTED, Redacted, SectionSchema, mask_secret, redact_credentials, secret_is_set,
-    section_from_object,
+    REDACTED, Redacted, SectionSchema, mask_secret, redact_credentials, redact_json_credentials,
+    secret_is_set, section_from_object,
 };
 pub use keys::{KeySpec, builtin_schema, key_spec, keys, schema_with};
 
@@ -192,6 +192,17 @@ pub struct Settings {
     /// `COGNEE_CHUNK_SIZE`, `cognee config set chunk_size`, or `--chunk-size`.
     pub chunk_size: Option<u32>,
     pub chunk_overlap: u32,
+
+    // -- Ingestion ----------------------------------------------------------------
+    /// Per-document extraction budget in bytes (`ingestion.max_extracted_bytes`,
+    /// env `COGNEE_MAX_EXTRACTED_BYTES`; default 256 MiB): the most text the
+    /// CSV loader may produce and the most the ZIP-backed extractors (docx,
+    /// epub, odp, odt, pptx; xlsx/ods by declared size) may decompress for one
+    /// document, at `add` and at cognify. Past it a document fails with
+    /// `LoaderError::LimitExceeded`; nothing is truncated. Rust-only: Python
+    /// has no such cap. Must be positive.
+    #[serde(rename = "ingestion.max_extracted_bytes")]
+    pub max_extracted_bytes: u64,
 
     /// libpq-style TLS mode appended to every Postgres URL cognee *builds*
     /// (relational + pgvector + Postgres-graph). Empty string means: append
@@ -494,6 +505,12 @@ impl Settings {
         )
     }
 
+    /// `ingestion.max_extracted_bytes` as a `usize` for the loaders (a value
+    /// past the address space is no tighter than `usize::MAX`).
+    pub fn max_extracted_bytes_usize(&self) -> usize {
+        usize::try_from(self.max_extracted_bytes).unwrap_or(usize::MAX)
+    }
+
     pub fn cognify_config(&self) -> cognee_cognify::CognifyConfig {
         use cognee_cognify::{FailureStop, RollbackScope};
 
@@ -579,6 +596,10 @@ impl Settings {
         } else {
             cognee_cognify::EndpointScope::Chunk
         });
+        // `ontology.mode`: an unknown value warns and runs as `annotate`.
+        cfg = cfg.with_ontology_mode(cognee_ontology::OntologyMode::parse_lenient(
+            &self.ontology().mode,
+        ));
         // 0 counts as 1: a window of none would admit no document.
         cfg = cfg.with_max_unsaved_documents((cognify.max_unsaved_documents as usize).max(1));
         // Run-ownership markers live under the system root, as Python's
@@ -586,6 +607,7 @@ impl Settings {
         cfg = cfg.with_run_ownership_dir(self.run_ownership_dir());
         // The CODE_REPO route runs enola with the `code_graph.*` section.
         cfg = cfg.with_code_graph(self.code_graph());
+        cfg = cfg.with_max_extracted_bytes(self.max_extracted_bytes_usize());
         if let Some(schema) = &self.summarization_schema {
             // Validated when it was set; checked again because a bulk-loaded
             // config could still carry one that fails.
@@ -1317,6 +1339,8 @@ impl Default for Settings {
             chunk_size: None,
             chunk_overlap: 10,
 
+            max_extracted_bytes: cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES as u64,
+
             db_sslmode: String::new(),
 
             default_system_prompt_path: DEFAULT_SYSTEM_PROMPT_PATH.to_string(),
@@ -1532,13 +1556,23 @@ impl ConfigManager {
     /// with its current or default value. Unknown section entries are kept.
     /// With `mask = Some(marker)`, every non-null section secret (an empty one
     /// too, so its presence leaks nothing) is replaced by `marker` (callers mask `Settings` secrets themselves, e.g. with
-    /// `cognee_bindings_common::redact_config_json`).
+    /// `cognee_bindings_common::redact_config_json`), and every other value,
+    /// `Settings` fields included, is shown with the credentials embedded in it
+    /// masked ([`redact_json_credentials`]): a connection URL's password, a
+    /// password-like `key=value`. `mask = None` returns every value verbatim.
+    ///
+    /// A masked snapshot is for display only: writing one of its values back
+    /// with [`ConfigManager::set`] stores the marker, which for a URL breaks
+    /// the connection.
     pub fn snapshot(&self, mask: Option<&str>) -> serde_json::Value {
         // Lock order: `schema` before `inner` (see `ConfigManager`).
         let schema = self.schema.read().expect("lock poison is unrecoverable"); // lock poison is unrecoverable
         let s = self.read();
         let mut value = serde_json::to_value(&*s)
             .expect("Settings serializes to JSON: all fields are plain data");
+        if mask.is_some() {
+            value = redact_json_credentials(value);
+        }
         if let serde_json::Value::Object(map) = &mut value {
             for (key, v) in schema.snapshot(&s.sections, mask) {
                 map.insert(key, v);
@@ -2850,6 +2884,27 @@ mod tests {
     }
 
     #[test]
+    fn ontology_mode_reaches_the_cognify_config() {
+        let cm = ConfigManager::new(Settings::default());
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Annotate
+        );
+        cm.set("ontology.mode", serde_json::json!("strict"))
+            .unwrap();
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Strict
+        );
+        // The Python alias, and an unknown value falling back to annotate.
+        cm.set("ontology_mode", serde_json::json!("bogus")).unwrap();
+        assert_eq!(
+            cm.read().cognify_config().ontology_mode,
+            cognee_ontology::OntologyMode::Annotate
+        );
+    }
+
+    #[test]
     #[serial_test::serial]
     fn overlay_ignores_empty_ontology_file_path() {
         // SAFETY: test is serial — no other thread reads/writes env concurrently.
@@ -3285,6 +3340,33 @@ mod tests {
         );
     }
 
+    /// SDK-2007: `ingestion.max_extracted_bytes` reaches cognify's loaders
+    /// (`CognifyConfig`) and the add pipeline's (`Settings` lowering), from
+    /// `ConfigManager::set` and from env; 0 is rejected.
+    #[test]
+    fn max_extracted_bytes_reaches_the_loaders() {
+        let cm = ConfigManager::new(Settings::default());
+        assert_eq!(
+            cm.read().cognify_config().max_extracted_bytes,
+            cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES
+        );
+        cm.set("ingestion.max_extracted_bytes", serde_json::json!(4096))
+            .unwrap();
+        assert_eq!(cm.read().cognify_config().max_extracted_bytes, 4096);
+        assert_eq!(cm.read().max_extracted_bytes_usize(), 4096);
+        assert!(
+            cm.set("ingestion.max_extracted_bytes", serde_json::json!(0))
+                .is_err()
+        );
+        assert_eq!(cm.read().max_extracted_bytes_usize(), 4096);
+
+        let mut s = Settings::default();
+        s.overlay_from(&MapEnv::new().with("COGNEE_MAX_EXTRACTED_BYTES", "1024"));
+        assert_eq!(s.max_extracted_bytes, 1024);
+        s.overlay_from(&MapEnv::new().with("COGNEE_MAX_EXTRACTED_BYTES", "0"));
+        assert_eq!(s.max_extracted_bytes, 1024, "0 from env is ignored");
+    }
+
     /// `overlay_from` reads only the `EnvSource` it is given — no process-env
     /// mutation, so no `#[serial]` — and keeps `overlay_from_env`'s rules:
     /// aliases fall back, empty values count as unset.
@@ -3553,28 +3635,20 @@ mod tests {
         );
     }
 
-    /// An unrecognised boolean in one of the two fail-safe engine flags keeps
-    /// its default instead of reading as `false`: a typo in
-    /// `RAISE_INCREMENTAL_LOADING_ERRORS` stays fail-fast, and only an
-    /// explicit falsy `ALLOW_CYPHER_QUERY` disables graph queries (Python
-    /// disables only on `false`).
+    /// An unrecognised boolean in `RAISE_INCREMENTAL_LOADING_ERRORS` keeps its
+    /// default instead of reading as `false`: a typo stays fail-fast.
     #[test]
     fn engine_flags_ignore_unrecognised_booleans() {
         use cognee_cognify::FailureStop;
 
         for raw in ["ture", "2", "enabled", "  "] {
             let mut s = Settings::default();
-            s.overlay_from(
-                &MapEnv::new()
-                    .with("RAISE_INCREMENTAL_LOADING_ERRORS", raw)
-                    .with("ALLOW_CYPHER_QUERY", raw),
-            );
+            s.overlay_from(&MapEnv::new().with("RAISE_INCREMENTAL_LOADING_ERRORS", raw));
             assert_eq!(
                 s.cognify_config().failure_stop,
                 FailureStop::FailFast,
                 "{raw:?}"
             );
-            assert!(s.search_tuning().allow_cypher_query, "{raw:?}");
         }
         for (raw, stop) in [
             ("true", FailureStop::FailFast),
@@ -3583,17 +3657,43 @@ mod tests {
             ("off", FailureStop::RunToEnd),
         ] {
             let mut s = Settings::default();
-            s.overlay_from(
-                &MapEnv::new()
-                    .with("RAISE_INCREMENTAL_LOADING_ERRORS", raw)
-                    .with("ALLOW_CYPHER_QUERY", raw),
-            );
+            s.overlay_from(&MapEnv::new().with("RAISE_INCREMENTAL_LOADING_ERRORS", raw));
             assert_eq!(s.cognify_config().failure_stop, stop, "{raw:?}");
-            assert_eq!(
-                s.search_tuning().allow_cypher_query,
-                stop == FailureStop::FailFast,
-                "{raw:?}"
-            );
+        }
+    }
+
+    /// `ALLOW_CYPHER_QUERY` is off unless set, and only `true|1|yes` turns it
+    /// on: everything else, `on` and typos included, leaves graph queries
+    /// refused, as Python's `cypher_queries_allowed`
+    /// (topoteretes/cognee@351fc3274
+    /// `cognee/modules/search/search_type_policy.py:10-12`) (SDK-2000).
+    #[test]
+    fn cypher_queries_are_opt_in_as_in_python() {
+        assert!(!Settings::default().search_tuning().allow_cypher_query);
+        let mut unset = Settings::default();
+        unset.overlay_from(&MapEnv::new());
+        assert!(!unset.search_tuning().allow_cypher_query);
+
+        for (raw, allowed) in [
+            ("true", true),
+            ("TRUE ", true),
+            ("1", true),
+            ("yes", true),
+            (" Yes", true),
+            ("on", false),
+            ("ON", false),
+            ("ture", false),
+            ("2", false),
+            ("enabled", false),
+            ("  ", false),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+        ] {
+            let mut s = Settings::default();
+            s.overlay_from(&MapEnv::new().with("ALLOW_CYPHER_QUERY", raw));
+            assert_eq!(s.search_tuning().allow_cypher_query, allowed, "{raw:?}");
         }
     }
 
@@ -5140,6 +5240,29 @@ mod tests {
             .decode_utf8()
             .expect("test inputs are UTF-8")
             .into_owned()
+    }
+
+    /// The masked snapshot hides the password of a connection URL (a
+    /// non-secret key); the unmasked one returns it verbatim.
+    #[test]
+    fn masked_snapshot_hides_connection_url_passwords() {
+        let cm = ConfigManager::new(Settings::default());
+        cm.set(
+            "relational.url",
+            serde_json::json!("postgres://u:hunter2@h/db"),
+        )
+        .expect("relational.url takes a string");
+        let masked = cm.snapshot(Some(REDACTED));
+        assert_eq!(
+            masked["relational.url"],
+            serde_json::json!("postgres://u:***REDACTED***@h/db")
+        );
+        assert!(!masked.to_string().contains("hunter2"));
+        let raw = cm.snapshot(None);
+        assert_eq!(
+            raw["relational.url"],
+            serde_json::json!("postgres://u:hunter2@h/db")
+        );
     }
 
     #[test]

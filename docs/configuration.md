@@ -153,7 +153,33 @@ A setting marked `secret` (a registry row or a section key) is masked as
 `config.get()` output when it is set. An unset secret (`null`, or `""` for a
 string-typed one) is shown as itself: its emptiness reveals nothing, and the
 marker would claim it is set (`cognee_config_core::secret_is_set` /
-`mask_secret`).
+`mask_secret`). Every other value in that output is shown with the credentials
+embedded in it masked (`cognee_config_core::redact_json_credentials`, the same
+rule as `Debug` below), so a connection URL such as `relational.url` comes back
+as `postgres://u:***REDACTED***@h/db`. The output is for display only: writing
+a masked value back with `set` stores the marker, which for a URL breaks the
+connection. `ConfigManager::snapshot(None)` returns every value verbatim.
+
+Where a masked credential ends: never at `;`, `,`, `)` or `}` (RFC 3986
+userinfo and libpq values may hold them unencoded), but always at whitespace
+or, in `Debug` output, an unescaped `"` (in `config.get()` / snapshot values a
+`"` is a literal byte of the value, so `postgres://u:p"w@h` is masked whole),
+and also
+
+* for a URL password, at the end of the authority (`/`, `?` or `#`), at the
+  next `'` when an apostrophe opened the URL, and at the scheme of the next
+  URL when several are joined without whitespace, so every password in
+  `postgres://u:a@h,redis://x:y@z` is masked. When the scan stops at
+  whitespace with no `@` before it but an `@` follows before any of those
+  stops, the authority runs on to it, so a password holding a space
+  (`postgres://u:pa ss@h`) is masked too, as Python's `redact_url` does;
+* for a `key=value` that follows `?` or `&` (a query string), at the next
+  `&`. Anywhere else (a libpq keyword DSN) `&` is part of the value, so
+  `password=pa&ss host=x` is masked whole.
+
+A `;`-separated string without whitespace (`?password=x;sslmode=require`,
+`Password=x;Database=d`) is therefore masked through to its end; over-masking
+a display value is the safe direction.
 
 `Debug` output follows the same rule, so `{:?}` of a configuration does not
 print credentials:
@@ -1032,6 +1058,37 @@ Differences from Python: there is no periodic re-check inside the library (a
 long-running server calls `recover_stale_pipeline_runs` itself on an
 interval), and recovery sends no `Pipeline Run Errored` telemetry event.
 
+## Ingestion — extraction limits
+
+A per-document budget on what the document loaders may produce, at `add` and
+again at cognify. It is a cognee-wide `Settings` key, so `ConfigManager::set`,
+every binding's `set` and `cognee-cli config` reach it.
+
+| Env var | Key | Default |
+|---|---|---|
+| `COGNEE_MAX_EXTRACTED_BYTES` | `ingestion.max_extracted_bytes` | `268435456` (256 MiB) |
+
+* **CSV**: the formatted rows (`col: val, …`, counted as cognify joins them,
+  with `"\n\n"` between rows) may total at most this many bytes. A row repeats
+  every header, so a wide header over many short rows can expand far past the
+  file's own size.
+* **docx, epub, odp, odt, pptx**: the ZIP entries read for one document
+  (all of a pptx's slides; an epub's container, OPF and every spine chapter,
+  a repeated chapter counted each time) may decompress to at most this many
+  bytes in total.
+* **xlsx, ods**: calamine decompresses these itself, so the uncompressed sizes
+  the archive *declares* are summed against the budget before it opens the
+  file. That is best effort: declared sizes are written by whoever made the
+  file and can lie. An `.xls` (not a ZIP) is not checked.
+
+A document past the budget fails with `LoaderError::LimitExceeded`; nothing is
+truncated. The value must be positive: `0` is an error from the setter and is
+ignored from the environment. This is a Rust-only hardening — Python bounds
+neither its CSV output nor what `unstructured` decompresses, so a document
+larger than the budget fails here where Python would try to hold it in memory.
+Output under the budget is unchanged. Python's 131072-character per-field CSV
+limit (`csv.field_size_limit`) is deliberately not mirrored.
+
 ## Chunking & tokenizer
 
 Read by [`crates/chunking/src/config.rs`](../crates/chunking/src/config.rs).
@@ -1288,16 +1345,15 @@ configuration**. `COGNEE_COGNIFY_ROLLBACK_SCOPE=nothing` (or `none`) is
 rejected like any other unknown value and leaves the default in place; the
 variant is reachable only in code, via
 `CognifyConfig::with_rollback_scope(RollbackScope::Nothing)`. It is off the
-configuration surface because a retry does not repair what it leaves behind.
-A run that wrote graph edges and then died before the vector stage leaves
-those edges in the graph with no `EdgeType_relationship_name` point. The
-completion marker is unset, so a retry processes the item again, but
-`retrieve_existing_edges` finds the orphaned edges and the retry only claims
-them: it records its ownership and writes neither the edge nor its vector
-again. Setting `incremental_loading = false` does not help; that dedup filter
-is not the incremental one. Only `cognee-cli edge-reindex`
-(`reindex_edge_types`) writes the missing points, or a later run that writes
-a new edge with the same text. `WholeRun` and
+configuration surface because a retry does not clean up what it leaves
+behind. A run that wrote graph edges and then died before the vector stage
+keeps those edges in the graph. The completion marker is unset, so a retry
+processes the item again, but `retrieve_existing_edges` finds the orphaned
+edges and the retry only claims them: it records its ownership and does not
+write them again. Setting `incremental_loading = false` does not help; that
+dedup filter is not the incremental one. Edges carry no vector of their own
+since SDK-2041 (search ranks an edge by its endpoints' vectors), so a claimed
+edge misses nothing it needs. `WholeRun` and
 `FailedItems` both converge on a retry, because both remove the half-written
 artifacts first; `Nothing` is the only scope that cannot. After a stop — a
 `FailFast` failure, or a failed save — a `Nothing` run saves nothing more: the
@@ -1407,7 +1463,7 @@ cognee hands them to `SearchBuilder::with_tuning` (`Settings::search_tuning`).
 
 | Env var | Key (alias) | Default | Effect |
 |---|---|---|---|
-| `ALLOW_CYPHER_QUERY` | `search.allow_cypher_query` (`allow_cypher_query`) | `true` | `false` (or `0`/`no`/`off`) refuses the CYPHER and NATURAL_LANGUAGE search types (Python's flag). Any other value is ignored with a warning and keeps them allowed, as Python disables only on `false`. |
+| `ALLOW_CYPHER_QUERY` | `search.allow_cypher_query` (`allow_cypher_query`) | `false` | Allows the CYPHER and NATURAL_LANGUAGE search types (Python's flag). Off by default; only `true`/`1`/`yes` (trimmed, any case) turn it on, and every other value, `on` included, leaves them refused, as in Python. FEELING_LUCKY never picks either type while it is off. An allowed query still runs read-only: the graph backend refuses one that writes ([external providers](guides/external-providers.md#raw-graph-queries-query_read_only)). Only allow it when every user of the deployment is trusted. |
 | `COGNEE_HYBRID_MAX_CONTEXT_TOKENS` | `search.hybrid.max_context_tokens` | _(unset — the LLM's context length)_ | HYBRID_COMPLETION context budget in tokens; `0` turns budgeting off. |
 | `COGNEE_HYBRID_SUMMARIZE_OVERFLOW` | `search.hybrid.summarize_overflow` | `false` | Summarize passages that overflow the budget instead of dropping them. |
 | `COGNEE_HYBRID_SUMMARIZE_BATCH` | `search.hybrid.summarize_batch` | `1` | Overflow passages per summarization call. |
@@ -1513,14 +1569,12 @@ Python.
 removed from returned passage objects and completion context. When true, only
 non-null keys named by `external_metadata_keys` are returned and rendered as
 `key: value` lines above a passage. Missing, malformed, and non-object values
-produce `external_metadata: null` and do not fail search. This PR is a consumer
-only: SDK-1057 owns copying metadata to normal chunk and DLT vector payloads
-(the `DltRow_text` payload carries Python's `IndexSchema` keys apart from
-`document_name`, `source_chunk_id` and `external_metadata`, plus Rust-only
-`name`, `cut_type` and `chunk_size`; a missing `external_metadata` reads as
-`null`, so the projection needs no change once the producer lands).
-Existing datasets need re-cognification after that producer lands; there is no
-backfill or migration in SDK-1045.
+produce `external_metadata: null` and do not fail search. Every chunk, DLT
+rows included, carries its document's metadata, and so do both its
+`DocumentChunk_text` and `DltRow_text` payloads (SDK-1828;
+`DocumentChunk::inherit_document_refs`, and one `index_schema_payload` row
+shape for both collections). Datasets cognified before then need
+re-cognification; there is no backfill or migration in SDK-1045.
 
 **DLT rows.** Cognify indexes a DLT row (a document whose `external_metadata`
 has `source: "dlt"`) into `DltRow_text`, never `DocumentChunk_text`, as Python
@@ -1691,10 +1745,31 @@ With no file path the no-op resolver is used, whatever the resolver id.
 | `ONTOLOGY_FILE_PATH` | `ontology.file_path` (`ontology_file_path`) | _(empty)_ |
 | `ONTOLOGY_RESOLVER` | `ontology.resolver` (`ontology_resolver`) | `rdflib` |
 | `ONTOLOGY_MATCHING_STRATEGY` | `ontology.matching_strategy` (`ontology_matching_strategy`) | `fuzzy` |
+| `ONTOLOGY_MODE` | `ontology.mode` (`ontology_mode`) | `annotate` |
 
 Only `rdflib` is built in; an unregistered resolver id with a file path set is an
 error. `rdflib` implements only `fuzzy` matching and warns on any other strategy.
 The CLI's `--ontology-file` overrides `ontology.file_path` for one run.
+
+`ontology.file_path` (and `--ontology-file`) may name several files separated by
+commas; each entry is trimmed and every file is loaded into one ontology, as in
+Python. The resolver skips a missing file with a warning, so a missing file in
+`ontology.file_path` (`ONTOLOGY_FILE_PATH`) is skipped, not refused. Only the
+CLI's `--ontology-file` is checked up front: `cognify`, `add-and-cognify` and
+`update` refuse to start when a file it lists is missing (`Ontology file not
+found: …`, exit code 1, as `cognee-cli cognify` does).
+
+`ontology.mode` is Python's `ONTOLOGY_MODE`. `annotate` (the default) only
+enriches the entities the ontology matches. `strict` also drops every extracted
+entity the ontology does not ground: no class match for its type (or for a class
+named at the end of its name's head noun phrase), and no individual match for
+its name. Its edges are dropped too, and one warning per run reports how many
+nodes and edges went. Chunks are stored and embedded either way, so chunk
+searches still find the dropped entities' text. Strict mode refuses a run, before
+any work, when the ontology loaded no class and no individual (often a mistyped
+`ontology.file_path`); without an ontology it has no effect. An unknown value
+warns and runs as `annotate`. `CognifyConfig::ontology_mode` overrides it for
+one run.
 
 ## File storage
 
@@ -2007,6 +2082,21 @@ How a search is scoped depends on storage, not on the ACL:
   `NATURAL_LANGUAGE`, `CHUNKS_LEXICAL`, `FEELING_LUCKY`, `CODING_RULES`) run
   again. `SearchOrchestrator::refuses_dataset_scope` is always `false`.
   `CYPHER` and `NATURAL_LANGUAGE` stay gated by `ALLOW_CYPHER_QUERY`.
+
+**An `AclDb` alone does not limit results to the caller's datasets.** Over the
+shared store it is a gate, not a filter: the datasets a request names are
+authorized (`PermissionDenied` if any is not readable), then one unscoped
+search runs over the shared graph and vector stores, so results can come from
+datasets the caller cannot read; a request that names no dataset runs that same
+search. This is what Python does with `ENABLE_BACKEND_ACCESS_CONTROL` off — it
+authorizes, then searches once with no dataset context ("Scoping to specific
+datasets requires `ENABLE_BACKEND_ACCESS_CONTROL`",
+`cognee/modules/search/methods/search.py` at topoteretes/cognee@351fc327) — and
+Rust follows it rather than refusing the configuration. **An embedder that
+attaches an `AclDb` and needs results limited to the caller's datasets must set
+`ENABLE_BACKEND_ACCESS_CONTROL=true`** (`enable_access_control`), as in Python.
+Storage that cannot isolate datasets is then an error at the first component
+build, never a silent fall-back to the shared store.
 
 The per-dataset checks outside search — `DatasetManager` (`list_data`,
 `has_data`, `empty_dataset`, `delete_data`), `AuthorizedDeleteService` and

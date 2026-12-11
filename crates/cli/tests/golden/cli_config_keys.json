@@ -96,6 +96,7 @@
     "improve.stages_disabled",
     "improve.trace_window_steps",
     "improve.trace_windows_per_run",
+    "ingestion.max_extracted_bytes",
     "llm.answer_streaming",
     "llm.anthropic.base_url",
     "llm.api_key",
@@ -136,6 +137,7 @@
     "monitoring_tool",
     "ontology.file_path",
     "ontology.matching_strategy",
+    "ontology.mode",
     "ontology.resolver",
     "otel_deployment_environment",
     "otel_exporter_otlp_endpoint",
@@ -212,6 +214,7 @@
     "chunk_engine",
     "chunk_size",
     "chunk_overlap",
+    "ingestion.max_extracted_bytes",
     "db_sslmode",
     "default_system_prompt_path",
     "auto_feedback",
@@ -359,6 +362,7 @@
     "ontology.file_path",
     "ontology.resolver",
     "ontology.matching_strategy",
+    "ontology.mode",
     "graph_extraction.backend",
     "code_graph.enola_path",
     "code_graph.enola_timeout_secs",
@@ -425,15 +429,15 @@
     "err": true
   },
   "set allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "set allow_cypher_query <- null": {
     "err": true
   },
   "set allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "set allow_cypher_query <- {\"a\":1}": {
     "err": true
@@ -8248,6 +8252,57 @@
   "set improve.trace_windows_per_run <- {\"a\":1}": {
     "err": true
   },
+  "set ingestion.max_extracted_bytes <- \"\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"1\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"s\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- \"true\"": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- -1": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 0": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 1": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 1
+    }
+  },
+  "set ingestion.max_extracted_bytes <- 1.5": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- 5000000000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 5000000000
+    }
+  },
+  "set ingestion.max_extracted_bytes <- 70000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 70000
+    }
+  },
+  "set ingestion.max_extracted_bytes <- [1]": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- false": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- null": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- true": {
+    "err": true
+  },
+  "set ingestion.max_extracted_bytes <- {\"a\":1}": {
+    "err": true
+  },
   "set llm.answer_streaming <- \"\"": {
     "err": true
   },
@@ -11898,6 +11953,59 @@
   "set ontology.matching_strategy <- {\"a\":1}": {
     "err": true
   },
+  "set ontology.mode <- \"\"": {
+    "ok": {
+      "ontology.mode": ""
+    }
+  },
+  "set ontology.mode <- \"1\"": {
+    "ok": {
+      "ontology.mode": "1"
+    }
+  },
+  "set ontology.mode <- \"s\"": {
+    "ok": {
+      "ontology.mode": "s"
+    }
+  },
+  "set ontology.mode <- \"true\"": {
+    "ok": {
+      "ontology.mode": "true"
+    }
+  },
+  "set ontology.mode <- -1": {
+    "err": true
+  },
+  "set ontology.mode <- 0": {
+    "err": true
+  },
+  "set ontology.mode <- 1": {
+    "err": true
+  },
+  "set ontology.mode <- 1.5": {
+    "err": true
+  },
+  "set ontology.mode <- 5000000000": {
+    "err": true
+  },
+  "set ontology.mode <- 70000": {
+    "err": true
+  },
+  "set ontology.mode <- [1]": {
+    "err": true
+  },
+  "set ontology.mode <- false": {
+    "err": true
+  },
+  "set ontology.mode <- null": {
+    "err": true
+  },
+  "set ontology.mode <- true": {
+    "err": true
+  },
+  "set ontology.mode <- {\"a\":1}": {
+    "err": true
+  },
   "set ontology.resolver <- \"\"": {
     "ok": {
       "ontology.resolver": ""
@@ -12053,6 +12161,59 @@
     "err": true
   },
   "set ontology_matching_strategy <- {\"a\":1}": {
+    "err": true
+  },
+  "set ontology_mode <- \"\"": {
+    "ok": {
+      "ontology.mode": ""
+    }
+  },
+  "set ontology_mode <- \"1\"": {
+    "ok": {
+      "ontology.mode": "1"
+    }
+  },
+  "set ontology_mode <- \"s\"": {
+    "ok": {
+      "ontology.mode": "s"
+    }
+  },
+  "set ontology_mode <- \"true\"": {
+    "ok": {
+      "ontology.mode": "true"
+    }
+  },
+  "set ontology_mode <- -1": {
+    "err": true
+  },
+  "set ontology_mode <- 0": {
+    "err": true
+  },
+  "set ontology_mode <- 1": {
+    "err": true
+  },
+  "set ontology_mode <- 1.5": {
+    "err": true
+  },
+  "set ontology_mode <- 5000000000": {
+    "err": true
+  },
+  "set ontology_mode <- 70000": {
+    "err": true
+  },
+  "set ontology_mode <- [1]": {
+    "err": true
+  },
+  "set ontology_mode <- false": {
+    "err": true
+  },
+  "set ontology_mode <- null": {
+    "err": true
+  },
+  "set ontology_mode <- true": {
+    "err": true
+  },
+  "set ontology_mode <- {\"a\":1}": {
     "err": true
   },
   "set ontology_resolver <- \"\"": {
@@ -13682,15 +13843,15 @@
     "err": true
   },
   "set search.allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "set search.allow_cypher_query <- null": {
     "err": true
   },
   "set search.allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "set search.allow_cypher_query <- {\"a\":1}": {
     "err": true
@@ -17261,6 +17422,13 @@
       "relational.port": 1
     }
   },
+  "unset ingestion.max_extracted_bytes": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
   "unset llm.answer_streaming": {
     "ok": {
       "chunk_size": 7,
@@ -17763,6 +17931,13 @@
       "relational.port": 1
     }
   },
+  "unset ontology.mode": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
   "unset ontology.resolver": {
     "ok": {
       "chunk_size": 7,
@@ -17778,6 +17953,13 @@
     }
   },
   "unset ontology_matching_strategy": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
+  "unset ontology_mode": {
     "ok": {
       "chunk_size": 7,
       "llm.model": "changed",

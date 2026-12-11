@@ -19,5 +19,6 @@ pub use expansion::{
     expand_extracted_graphs_by_unit, expand_with_nodes_and_edges,
     expand_with_nodes_and_edges_with_stats, merge_expansions,
 };
+pub(crate) use types::ONTOLOGY_EDGE_LEDGER_MARKER;
 pub use types::{ArtifactProducers, GraphEdgePair, GraphNodePair, TimestampNode};
 pub use units::extraction_units;

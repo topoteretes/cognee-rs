@@ -733,6 +733,15 @@ async fn a_retry_after_a_failed_edge_write_writes_the_vectors_of_the_restored_no
         .cloned()
         .collect();
     assert!(missing.is_empty(), "vectors never written: {missing:?}");
+    // Edges are not embedded (SDK-2041, Python SDK-1613): only node vectors.
+    for store in [&vector_db, &fresh_vector_db] {
+        assert!(
+            !store
+                .all_points()
+                .contains_key("EdgeType_relationship_name"),
+            "no edge-text vectors"
+        );
+    }
 }
 
 /// Another repository in the same graph is outside the sweep.

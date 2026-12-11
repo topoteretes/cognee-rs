@@ -159,6 +159,9 @@ pggraph_test!(test_replace_nodes_overwrites);
 pggraph_test!(test_node_feedback_weight_round_trip);
 pggraph_test!(test_node_feedback_weight_preserves_edges_and_siblings);
 pggraph_test!(test_edge_feedback_weight_round_trip);
+pggraph_test!(test_edge_feedback_weight_finds_unstamped_edges);
+pggraph_test!(test_edge_feedback_weights_by_key);
+pggraph_test!(test_learned_properties_survive_upsert);
 pggraph_test!(test_property_writes_tolerate_nul_in_value);
 pggraph_test!(test_edge_feedback_weight_rejects_non_finite);
 pggraph_test!(test_nul_bytes_in_text_are_persistable);
@@ -170,6 +173,10 @@ pggraph_test!(test_get_bounded_neighborhood_matches_default);
 pggraph_test!(test_get_entity_type_names_matches_default);
 pggraph_test!(test_entity_with_several_is_a_edges);
 pggraph_test!(test_has_edges_matches_labels_exactly);
+pggraph_test!(test_find_edge_type_points_in_use_matches_default);
+pggraph_test!(test_find_edge_type_points_follows_edge_changes);
+pggraph_test!(test_get_degree_one_nodes_matches_default);
+pggraph_test!(test_get_incident_edges);
 
 /// The same shared cases through [`PgGraphAdapter::from_connection`] — the
 /// constructor the single-shared-Postgres layout actually uses, and the one
@@ -358,6 +365,41 @@ mod first_description {
                 // every source stamp and `relations`, as in Python.
                 let node = stored(&db, "e").await;
                 assert_eq!(Value::Object(node), first);
+                assert_eq!(updated_column(&db, "e").await, before);
+            },
+        )
+        .await;
+    }
+
+    /// SDK-1828 N2/N5/N7: cognify no longer writes `is_a`, `metadata.chunk_id`
+    /// or `metadata.original_node_id` on an entity, and ranks it `0` where it
+    /// ranked it `3`. An entity stored before then still holds the old
+    /// values, and a new copy without them is still the same node: the stored
+    /// row, its first description included, is kept.
+    #[tokio::test]
+    async fn an_entity_stored_with_its_old_properties_is_kept() {
+        with_adapter(
+            "an_entity_stored_with_its_old_properties_is_kept",
+            |db| async move {
+                let mut old = entity("e", json!("Alice, an engineer."), 1);
+                old.as_object_mut()
+                    .unwrap()
+                    .insert("topological_rank".into(), json!(3));
+                db.add_nodes_raw(vec![old.clone()]).await.unwrap();
+                let before = updated_column(&db, "e").await;
+
+                let mut new = entity("e", json!("Alice, who lives in Paris."), 2);
+                let props = new.as_object_mut().unwrap();
+                props.insert("topological_rank".into(), json!(0));
+                props.remove("is_a");
+                let metadata = props["metadata"].as_object_mut().unwrap();
+                metadata.remove("chunk_id");
+                metadata.remove("original_node_id");
+                // SDK-1828 N3: a new copy carries Python's identity fields.
+                metadata.insert("identity_fields".into(), json!(["name"]));
+                db.add_nodes_raw(vec![new]).await.unwrap();
+
+                assert_eq!(Value::Object(stored(&db, "e").await), old);
                 assert_eq!(updated_column(&db, "e").await, before);
             },
         )

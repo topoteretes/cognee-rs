@@ -82,6 +82,9 @@ ladybug_test!(test_replace_nodes_overwrites);
 ladybug_test!(test_node_feedback_weight_round_trip);
 ladybug_test!(test_node_feedback_weight_preserves_edges_and_siblings);
 ladybug_test!(test_edge_feedback_weight_round_trip);
+ladybug_test!(test_edge_feedback_weight_finds_unstamped_edges);
+ladybug_test!(test_edge_feedback_weights_by_key);
+ladybug_test!(test_learned_properties_survive_upsert);
 ladybug_test!(test_property_writes_tolerate_nul_in_value);
 ladybug_test!(test_edge_feedback_weight_rejects_non_finite);
 ladybug_test!(test_nul_bytes_in_text_are_persistable);
@@ -92,3 +95,84 @@ ladybug_test!(test_get_bounded_neighborhood_matches_default);
 ladybug_test!(test_get_entity_type_names_matches_default);
 ladybug_test!(test_entity_with_several_is_a_edges);
 ladybug_test!(test_has_edges_matches_labels_exactly);
+ladybug_test!(test_find_edge_type_points_in_use_matches_default);
+ladybug_test!(test_find_edge_type_points_follows_edge_changes);
+ladybug_test!(test_get_degree_one_nodes_matches_default);
+ladybug_test!(test_get_incident_edges);
+
+/// Timing of `get_degree_one_nodes` against the full-graph trait default on a
+/// cognify-shaped graph (SDK-2018). Ignored: it prints the timings rather than
+/// asserting them. Run with
+/// `cargo test -p cognee-graph --features ladybug --test ladybug_integration
+/// degree_one_timing -- --ignored --nocapture`.
+#[tokio::test]
+#[serial]
+#[ignore = "timing check: prints the timings, does not assert them"]
+async fn degree_one_timing_on_a_large_graph() {
+    use cognee_graph::EdgeData;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    const CHUNKS: usize = 2_000;
+    const ENTITIES_PER_CHUNK: usize = 10;
+    const TYPES: usize = 500;
+
+    let (adapter, _dir) = make_adapter().await;
+    let text = "lorem ipsum ".repeat(100);
+    let mut nodes = Vec::new();
+    let mut edges: Vec<EdgeData> = Vec::new();
+    for t in 0..TYPES {
+        nodes.push(
+            json!({"id": format!("t{t}"), "name": format!("type {t}"), "type": "EntityType"}),
+        );
+    }
+    for c in 0..CHUNKS {
+        nodes.push(json!({
+            "id": format!("c{c}"),
+            "name": format!("chunk {c}"),
+            "type": "DocumentChunk",
+            "text": text,
+        }));
+        for e in 0..ENTITIES_PER_CHUNK {
+            let id = format!("e{c}_{e}");
+            nodes.push(json!({
+                "id": id,
+                "name": format!("entity {c} {e}"),
+                "type": "Entity",
+                "description": text,
+            }));
+            // The first entity of each chunk has lost its chunk edge: degree one.
+            if e != 0 {
+                edges.push((
+                    format!("c{c}"),
+                    id.clone(),
+                    "contains".into(),
+                    HashMap::new(),
+                ));
+            }
+            let t = (c * ENTITIES_PER_CHUNK + e) % TYPES;
+            edges.push((id, format!("t{t}"), "is_a".into(), HashMap::new()));
+        }
+    }
+    let (node_count, edge_count) = (nodes.len(), edges.len());
+    adapter.add_nodes_raw(nodes).await.unwrap();
+    adapter.add_edges(&edges).await.unwrap();
+
+    for node_type in ["Entity", "EntityType"] {
+        let started = Instant::now();
+        let native = adapter.get_degree_one_nodes(node_type).await.unwrap();
+        let native_time = started.elapsed();
+        let started = Instant::now();
+        let default = cognee_graph::default_degree_one_nodes(&adapter, node_type)
+            .await
+            .unwrap();
+        let default_time = started.elapsed();
+        assert_eq!(native.len(), default.len(), "{node_type}");
+        println!(
+            "{node_type}: {} degree-one of {node_count} nodes / {edge_count} edges; \
+             native {native_time:?}, default {default_time:?}",
+            native.len()
+        );
+    }
+}

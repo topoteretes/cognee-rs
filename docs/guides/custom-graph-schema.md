@@ -223,13 +223,15 @@ comes from a hand-written or `BaseModel` schema. For useful output, a
 transparent root must have at least one reachable non-transparent descendant;
 otherwise the custom graph intentionally stores no nodes.
 
-The root model needs a `title` that is a valid class name: it starts with an
-uppercase letter and holds only letters and ASCII digits (`ResearchGraph`, not
-`research_graph`, `Research Graph` or `Graph²`), and it may not be `None`,
-`True`, `False` or `DataPoint`. Python looks the generated class up by that
-title, and its code generator rewrites the other spellings, so Python fails on
-them too. The Rust check is slightly stricter in one place: it rejects
-non-ASCII digits, which Python keeps. A root given as a `$ref` still needs that
+The root model needs a `title` in ASCII PascalCase, Python
+`resolve_graph_model`'s pattern `[A-Z][A-Za-z0-9]*` (`ResearchGraph`, not
+`research_graph`, `Research Graph`, `Graph²` or `École`), and it may not be
+`None`, `True`, `False` or `DataPoint`. Python looks the generated class up by
+that title, and its code generator rewrites the other spellings; Python refuses
+those four later, with a server error rather than a 400. As in Python, `$defs`
+must be an object and the root must be an object (`"type": "object"`, or
+`properties` without a `type`); an object root without `properties` is a model
+with no fields of its own. A root given as a `$ref` still needs that
 top-level `title`, and it must equal the `$defs` key the `$ref` points at
 (`{"title": "Company", "$ref": "#/$defs/Company", ...}`): Python reads only the
 top-level title, raising `KeyError` without one, and any other title makes its
@@ -294,15 +296,33 @@ a transparent root. Use `with_chunk_attachment(ChunkAttachment::All)` to link
 it to every persisted DataPoint reached by the transparent storage walk.
 Chunk attachment requires a custom graph schema.
 
-### FromIdentity references (Rust-only keyword)
+### FromIdentity references
 
-A reference field marked `"x-cognee-from-identity": true` is answered by the
-LLM with the target's identity string (a list of them for an array field)
-instead of a nested object. The string is then widened back into the target
-node: `"Acme"` becomes `{"name": "Acme"}` for a target whose `identity_fields`
-is `["name"]`, so it gets the same id as the full `Acme` node, extracted
-alongside it or already in the graph. This is Python's
-`Annotated[Company, FromIdentity()]` marker:
+A reference field marked with `x-cognee-from-identity` is answered by the LLM
+with the target's identity string (a list of them for an array field) instead
+of a nested object. The string is then widened back into the target node:
+`"Acme"` becomes `{"name": "Acme"}` for a target whose `identity_fields` is
+`["name"]`, so it gets the same id as the full `Acme` node, extracted alongside
+it or already in the graph. This is Python's
+`Annotated[Company, FromIdentity()]` marker, and the keyword has two
+spellings.
+
+Python's, which `graph_model_to_graph_schema` writes (SDK-1408): the target
+class name on the flat property the LLM answers, a string, a string or `null`,
+or an array of strings (optionally or `null`). The class must be the root or a
+model in `$defs`; any other name is refused with Python's
+`UnresolvedSchemaReferenceError` wording.
+
+```json
+"employer": {
+    "anyOf": [{ "type": "string" }, { "type": "null" }],
+    "default": null,
+    "x-cognee-from-identity": "Company"
+}
+```
+
+Rust's older spelling, still accepted: `true` on a field that holds the target
+as a `$ref`. Python refuses it (a boolean names no class).
 
 ```json
 "employer": {
@@ -312,25 +332,25 @@ alongside it or already in the graph. This is Python's
 }
 ```
 
-**The keyword is Rust-only.** Python's marker exists only on hand-written
-Pydantic classes; its schema converter and spec DSL have no JSON form for it.
-A schema that uses the keyword still runs in Python, but Python ignores the
-keyword and asks for nested objects.
-
 The rules are Python's `_llm_identity_field_for`. They are checked when the
 schema is compiled, so a violation fails before any LLM call (as
 `DynamicGraphError::InvalidReferenceType`, with Python's
 `InvalidReferenceTypeError` wording):
 
-- **Shape:** the field holds one model as a `$ref`, a `$ref` or `null`, or an
-  array of `$ref` (optionally or `null`). A union of models, a scalar, a
-  non-model `$defs` entry and an array of nullable items are rejected.
+- **Shape (boolean spelling):** the field holds one model as a `$ref`, a
+  `$ref` or `null`, or an array of `$ref` (optionally or `null`). A union of
+  models, a scalar, a non-model `$defs` entry and an array of nullable items
+  are rejected. The class-name spelling reads the shape off the flat property,
+  as Python's `_identity_annotation` does: an `array` is a list, a single
+  `null` alternative makes it optional.
 - **Identity:** the target declares exactly one `identity_fields` entry.
 - **Constructible:** every other required field of the target has a default,
   so the target can be built from the identity string alone.
-- **Marker value:** the keyword takes `true` or `false`. It may sit on the
+- **Marker value:** a class name, `true` or `false`. A boolean may sit on the
   field or inside it, such as on the `anyOf` variant, as Python finds a marker
-  at any depth. The keyword is removed from the schema sent to the LLM in
+  at any depth. A class name counts only on the property itself, as Python
+  reads it there: one nested deeper is ignored and the field stays a plain
+  reference to a nested object. The keyword is removed from the schema sent to the LLM in
   every case, `false` included, so a strict structured-output request never
   sees it.
 
@@ -356,6 +376,79 @@ defaults, which has two consequences, both as in Python:
   properties** with those defaults: both Python's and Rust's Ladybug adapters
   overwrite the whole property blob on `MERGE ... ON MATCH SET`. A reference
   resolves to the right node but resets its other fields.
+
+### Typed edges
+
+Python's `list[Edge[Source, Target, RelationshipType]]` field travels as a list
+of flat rows marked with `x-cognee-edge`, naming the endpoint classes. This is
+what `graph_model_to_graph_schema` writes for
+`ties: list[Edge[Person, Person, Literal["friends_with", "married_to"]]] = []`:
+
+```json
+"ties": {
+    "default": [],
+    "items": { "$ref": "#/$defs/TiesEdge" },
+    "type": "array",
+    "x-cognee-edge": { "source": "Person", "target": "Person" }
+}
+```
+
+with `$defs.TiesEdge` holding `source`, `target` and a `relationship_type`
+property. The field is not a node and its rows are never stored. The LLM is
+asked for Python's row model, `<FieldPascal>Edge` (`TiesEdge`, `WorksAtEdge`):
+`source` and `target` are identity strings described as `"The {identity field}
+of a {Class} already in the graph"`, and `relationship_type` follows the rule
+read off the row:
+
+- an `enum` (a `Literal`): the LLM picks one, and the edge is named exactly so;
+- any other `relationship_type` (a `str`): free-form, normalized with Python's
+  `generate_edge_name` (lower case, spaces to `_`, apostrophes dropped);
+- no `relationship_type`: the edge is named after the field.
+
+An empty name falls back to the field name too. Once the whole answer is
+built, each row is resolved against the nodes storing the answer would write:
+the node of the endpoint class whose id is that class's identity id for the
+row's value (`Person` `"ann"` finds the `Ann` node). A row whose endpoint is
+missing, or is a node of another class, is skipped with a warning. Each
+resolved row is one edge from source to target, written with the owner's
+fields, so it gets the same default properties (`relationship_type`,
+`edge_object_id`, `feedback_weight` …), `edge_text` and ledger row as any
+other custom edge (no edge is embedded since SDK-2041). As in Python, a transparent owner never
+stores its typed edges, as it never stores itself.
+
+The checks are Python's, made when the schema is compiled: the keyword must
+be an object naming a `source` and a `target`, each the root or a model in
+`$defs` (`UnresolvedSchemaReferenceError` wording otherwise), and each
+endpoint class declares exactly one `identity_fields` entry
+(`InvalidReferenceTypeError` wording). An answer row that Python's row model
+would not validate (not an object, a non-string `source`/`target`, a missing
+or unlisted `relationship_type` under a rule) fails the chunk's extraction.
+
+The `enum` of a `relationship_type` reaches the LLM typed as Pydantic types the
+`Literal`: `"type": "string"`, `"integer"`, `"boolean"` or `"number"` when every
+choice has that JSON type, and no `type` for mixed choices (`[1.5, 2]`,
+`[1, "a"]`, `[1, true]`).
+
+### Known differences from Python
+
+- **An endpoint or FromIdentity target without exactly one `identity_fields`
+  entry is refused up front, on purpose.** Python's `resolve_graph_model`
+  accepts such a schema; the check lives in the prompt model
+  (`_single_identity_field`, reached from `_edge_row_model_for` and
+  `_llm_identity_field_for`), which Python builds inside the pipeline's graph
+  extraction. So Python's `/cognify` or `/remember` starts the run and it
+  fails there: a blocking `/cognify` answers HTTP 500, a blocking `/remember`
+  answers 409 with the errored result after its data is stored, and a
+  background run ends errored. Rust checks it when the schema is compiled, so
+  the request is refused with a 400 carrying Python's
+  `InvalidReferenceTypeError` message before anything runs or is stored. The other schema refusals (title, `$defs`, root,
+  `x-cognee-edge` shape, unknown class) are Python's own 400s from
+  `resolve_graph_model`; the fixture's `refusals` record which stage refused
+  each case.
+- **An empty typed-edge field or plain relationship list is not stored as a
+  node property.** Python keeps an empty list (`ties: []`, `people: []`) among
+  the node's plain fields, so its node carries a `[]` property for it; Rust,
+  as for every relationship field, stores neither.
 
 ### Spec DSL
 
@@ -481,7 +574,8 @@ item before the graph and vector stores see them, as the default path records
 its entities. A node that two data items produce keeps both owners and is
 removed only with the last of them. Data, dataset and `forget` deletes and the
 sweep after a failed run remove the item's custom nodes, their
-`{Model}_{field}` points and the `EdgeType` points of their field edges. The
+`{Model}_{field}` points and, in a store an earlier release wrote, the legacy
+`EdgeType` points of their field edges. The
 store-wide wipe (`DeleteScope::All`) drops the custom collections too, also on
 a vector backend that cannot list its collections.
 

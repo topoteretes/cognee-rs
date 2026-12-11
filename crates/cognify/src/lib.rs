@@ -15,8 +15,8 @@ pub mod dynamic_graph;
 pub mod early_indexing;
 /// Capture of the graph-edge evidence sidecar (`provenance_edge_evidence`).
 pub mod edge_evidence;
-/// Whole-graph repair for `EdgeType` vector rows a killed run never wrote.
-pub mod edge_reindex;
+/// Dropping the legacy edge-text vector collection (SDK-2041).
+pub mod edge_text_vectors;
 /// Error types module.
 pub mod error;
 /// Fact extraction module.
@@ -42,6 +42,8 @@ pub mod pipeline;
 pub mod rollback;
 /// Cognify routing policy: which task route a data item takes.
 pub mod routing;
+/// The properties a cognify node is stored with (SDK-1828 N2, N5).
+mod stored_node;
 /// Summarization module.
 pub mod summarization;
 /// Pipeline tasks module.
@@ -51,14 +53,14 @@ pub mod temporal_hints;
 
 pub use config::{
     ChunkAttachment, ChunkStrategy, CognifyConfig, ConfigError, CustomChunker, ExtractionStrategy,
-    GraphBackendHandle, parse_graph_schema,
+    GraphBackendHandle, OntologyMode, parse_graph_schema,
 };
 pub use dataset_resolver::{DatasetRef, DatasetResolver, cognify_dataset_refs, cognify_datasets};
 pub use dynamic_graph::{
     DynamicDataPoint, DynamicGraph, DynamicGraphError, DynamicGraphSchema, DynamicModelSchema,
-    DynamicRelationship, FROM_IDENTITY_KEYWORD, StoredDynamicGraph,
+    DynamicRelationship, DynamicTypedEdge, EDGE_KEYWORD, FROM_IDENTITY_KEYWORD, StoredDynamicGraph,
 };
-pub use edge_reindex::{EdgeReindexOptions, EdgeReindexReport, reindex_edge_types};
+pub use edge_text_vectors::{EDGE_TEXT_COLLECTION, drop_edge_text_vectors};
 pub use error::CognifyError;
 pub use fact_extraction::{Edge, FactExtractor, GraphModel, KnowledgeGraph, Node};
 pub use failure::{

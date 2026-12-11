@@ -18,7 +18,7 @@ workspace = true
 default = []
 # `.cogx.tar.gz` packing, needed to ship an archive to Python's
 # `POST /api/v1/remember` (`content_type=cogx-archive`) endpoint.
-archive = ["dep:tar", "dep:flate2"]
+archive = ["dep:tar", "dep:flate2", "dep:libc"]
 
 [dependencies]
 cognee-graph = { path = "../graph", version = "0.2.0" }
@@ -29,6 +29,11 @@ serde_json = { workspace = true }
 tar = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+# `O_NOFOLLOW` when packing (SDK-2006); std has no constant for it.
+# Already in the lockfile through other crates.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

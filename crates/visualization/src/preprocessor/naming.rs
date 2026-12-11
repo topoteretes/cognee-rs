@@ -51,25 +51,29 @@ pub(crate) fn looks_like_identifier(value: &Value) -> bool {
 /// simple length + character-class check is exact. Byte indexing is safe: any
 /// multi-byte character fails the hex-digit test anyway.
 pub(crate) fn is_identifier_shaped(raw: &str) -> bool {
-    let bytes = raw.trim().as_bytes();
+    let trimmed = raw.trim();
+    if is_dashed_uuid(trimmed) {
+        return true;
+    }
 
-    // Dashed UUID form: 8-4-4-4-12 hex digits.
-    if bytes.len() == 36 {
-        const DASH_POSITIONS: [usize; 4] = [8, 13, 18, 23];
-        let uuid_shaped = bytes.iter().enumerate().all(|(index, byte)| {
+    // Bare hash form: 32–64 hex digits.
+    let bytes = trimmed.as_bytes();
+    (32..=64).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// True for the dashed UUID form, 8-4-4-4-12 hex digits in either case, with
+/// no surrounding whitespace.
+pub(crate) fn is_dashed_uuid(raw: &str) -> bool {
+    const DASH_POSITIONS: [usize; 4] = [8, 13, 18, 23];
+    let bytes = raw.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| {
             if DASH_POSITIONS.contains(&index) {
                 *byte == b'-'
             } else {
                 byte.is_ascii_hexdigit()
             }
-        });
-        if uuid_shaped {
-            return true;
-        }
-    }
-
-    // Bare hash form: 32–64 hex digits.
-    (32..=64).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_hexdigit)
+        })
 }
 
 /// Pick a human-readable label for a node, falling back through

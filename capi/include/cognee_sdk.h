@@ -438,6 +438,9 @@ void cg_sdk_add(const CgSdk*        sdk,
  *   "earlyChunkIndexing" — boolean: index chunks before entity extraction
  *                      (Python's early_chunk_indexing); overrides the
  *                      cognify.early_chunk_indexing setting for this call.
+ *   "ontologyMode"   — "annotate" or "strict" (Python's per-call
+ *                      ontology_mode); overrides the ontology.mode setting
+ *                      for this call. An unknown value runs as "annotate".
  *
  * A wrongly-typed or invalid value, or an invalid combination, fails with
  * CG_ERR_SDK_VALIDATION before the dataset is looked up; an unknown key is
@@ -722,7 +725,11 @@ void cg_sdk_remember(const CgSdk*        sdk,
  *                 {"type":"feedback","qaId":"…",…}
  * dataset_name  — target dataset name (required).
  * session_id    — session identifier (required).
- * opts_json     — NULL or JSON object with optional "tenant" (UUID string).
+ * opts_json     — NULL or JSON object with optional "tenant" (UUID string)
+ *                 and "datasetId" (UUID string: target a dataset by id
+ *                 instead of by name). The session is bound to the dataset
+ *                 of its first entry; an entry naming another dataset, or
+ *                 one the caller may not write, is a validation error.
  *
  * result_json on success: RememberResult JSON object.
  *
@@ -826,7 +833,7 @@ void cg_sdk_wait_for_background_tasks(const CgSdk*        sdk,
  * Delete data from the knowledge graph.
  *
  * target_json  — ForgetTarget discriminated union (required, see above).
- * opts_json    — NULL or JSON object (reserved for future tenant support).
+ * opts_json    — NULL or JSON object with optional "tenant" (UUID string).
  *
  * result_json on success: ForgetResult JSON object.
  *
@@ -976,7 +983,8 @@ void cg_sdk_empty_dataset(const CgSdk*        sdk,
  * dataset_id — UUID string (C string).
  * data_id    — UUID string (C string).
  * opts_json  — NULL or JSON object with optional boolean fields:
- *              "softDelete" (default false),
+ *              "softDelete" (default true; false requests a hard
+ *              delete with the degree-one orphan sweep),
  *              "deleteDatasetIfEmpty" (default false).
  *
  * result_json on success: DeleteResult JSON object.
@@ -1182,7 +1190,10 @@ CgErrorCode cg_sdk_config_set_graph_db_config(const CgSdk* sdk,
  * The redacted fields are: llm_api_key, embedding_api_key, vector_db_key,
  * vector_db_password, graph_database_key, graph_database_password,
  * db_password, cache_password, default_user_password,
- * otel_exporter_otlp_headers.
+ * otel_exporter_otlp_headers. The password embedded in any other value
+ * (a connection URL such as postgres://u:pw@h/db) is masked the same way.
+ * The result is for display only: writing a masked value back with
+ * cg_sdk_config_set stores the marker, which for a URL breaks the connection.
  *
  * On success `*out_json` is set to a heap-allocated UTF-8 JSON string.
  * The caller must free it with `cg_string_destroy`.

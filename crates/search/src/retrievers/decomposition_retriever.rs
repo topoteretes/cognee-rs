@@ -730,6 +730,7 @@ mod tests {
             source_description: None,
             target_description: None,
             edge_text: None,
+            edge_object_id: format!("{source}-{relationship}-{target}"),
         }
     }
 

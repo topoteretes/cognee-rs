@@ -106,6 +106,321 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ladybug writes 54.
   - Error messages name the engine by its storage version, not by the `lbug`
     crate version.
+- **Edges are no longer embedded; the edge re-index is removed (SDK-2041,
+  Python SDK-1613).** Cognify, `add_data_points` and the code graph's
+  `index_vectors` write no `EdgeType_relationship_name` points, and search no
+  longer reads that collection (see Changed). Removed:
+  `cognee_cognify::{reindex_edge_types, EdgeReindexOptions,
+  EdgeReindexReport}` with the `edge_reindex` module, the `cognee-cli
+  edge-reindex` command, and `cognee_models::EdgeType::fold_texts`.
+  `cognee_code_graph::index_code_graph_vectors` lost its `edges` parameter.
+  `CognifyResult::edge_types` stays, always empty, and
+  `IndexedFieldsStats::edge_type_count()` always returns 0. New:
+  `cognee_cognify::drop_edge_text_vectors` and `EDGE_TEXT_COLLECTION`.
+
+- **`resolve_session_dataset` takes the caller's parent user (SDK-1883).**
+  `cognee::api::resolve_session_dataset` takes `parent_user_id:
+  Option<Uuid>` after `tenant_id`. A dataset it creates by name is granted
+  (with an `acl_db`) to that parent too — the human owner of an agent/service
+  caller, as Python's `create_authorized_dataset` grants
+  `user.parent_user_id`. Pass `None` to keep the previous behaviour. OSS has
+  no user store, so the id is granted as given: pass an already-resolved
+  parent.
+
+- **`remember_entry` binds the session to the entry's dataset (SDK-1884).**
+  `cognee::api::remember_entry` takes three more arguments: `dataset_id:
+  Option<Uuid>` (after `dataset_name`), and `acl_db` / `dataset_locks` (after
+  `db`). With a relational `db` it now resolves the entry's dataset as
+  Python's `_resolve_entry_dataset` does: a bound session targets its
+  binding, an unbound one `dataset_id` or else `dataset_name` (created for
+  the caller when missing), the caller must hold `write`
+  (`ApiError::PermissionDenied`, also for an unknown id), and a `dataset_id`
+  or non-default `dataset_name` that disagrees with the binding is
+  `ApiError::InvalidArgument`. The session row is bound through
+  `ensure_and_touch_session` (a failure now fails the entry instead of being
+  logged and ignored), and the result carries the resolved `dataset_id` and
+  `dataset_name`. Pass `None, …, None, None` for the new arguments to get
+  the name-based resolution without an ACL. The bindings' `remember_entry`
+  accepts an optional `datasetId` opt, and report a dataset the caller may
+  not write or a binding mismatch as a validation error (as `improve` does),
+  not a runtime error.
+
+- **Session rows: `agent_id` and embedding usage (SDK-1884).** A migration
+  adds `session_records.agent_id` (nullable, index
+  `ix_session_records_agent_id`), `embedding_tokens` and `embedding_cost_usd`
+  (`NOT NULL DEFAULT 0`), as Python's alembic `a7c2e9f4b8d1` /
+  `d4a8e2f6b1c9`, skipping what Python already added.
+  `session_record::Model` gains the three fields (a struct literal sets
+  them), and `to_dict()` emits them in Python's key order.
+  `SessionLifecycleDb::ensure_and_touch_session` takes an `agent_id:
+  Option<&str>` (filled only while the row's is null), the new
+  `set_session_agent` attributes an existing session fill-if-null, and
+  `accumulate_usage` takes `embedding_tokens`, `embedding_cost_usd` and a
+  `UsageKind`: embedding usage never reaches `tokens_in` / `cost_usd`, and
+  only an LLM sets `last_model`. Pass `None` / `0, 0.0, UsageKind::Llm` to
+  keep the old behaviour.
+
+- **CYPHER and NATURAL_LANGUAGE search are off by default and read-only
+  (SDK-2000).** `search.allow_cypher_query` (`ALLOW_CYPHER_QUERY`) now
+  defaults to `false`, as in Python, and only `true`/`1`/`yes` enable it;
+  every other value, `on` and typos included, leaves both types refused
+  (`SearchTuning::default()` and `CypherSearchRetriever::new` /
+  `NaturalLanguageRetriever::new` now refuse too, so a hand-built
+  orchestrator opts in with `allow_cypher_query: true` or
+  `with_allow_cypher_query(true)`). While it is off, FEELING_LUCKY falls back
+  instead of picking either type. When allowed, the query now runs through
+  the new `GraphDBTrait::query_read_only`, which Ladybug implements by
+  refusing anything that is not a single read-only statement or that would
+  touch files, extensions or other databases. Its default implementation
+  refuses every query, so an external graph backend serves these two types
+  only once it overrides it (see `docs/guides/external-providers.md`).
+
+- **URL ingestion vets every target host as Python does, proxied requests
+  included (SDK-2009).** With `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` set,
+  a domain URL (page, robots.txt probe and every redirect hop) is now resolved
+  and vetted before it is handed to the proxy; before, only IP-literal targets
+  were checked, so a domain resolving to a private address was fetched. On
+  direct and proxied requests alike, a host with *any* blocked address
+  (private, loopback, link-local, …) is now refused instead of being fetched
+  from its public addresses, and a host that does not resolve fails with a
+  non-retryable `UrlFetcherError::InvalidUrl` ("Could not resolve URL host
+  …") instead of a retried `HttpError`. The proxy's own host name is not held
+  to this rule: an `https://` proxy that fails to resolve is still a retried
+  connection error, and its blocked addresses are dropped as before.
+
+- **CSV and ZIP-backed documents are held to a per-document extraction
+  budget (SDK-2007).** The new `ingestion.max_extracted_bytes` setting (env
+  `COGNEE_MAX_EXTRACTED_BYTES`, default 256 MiB, must be positive) bounds the
+  text the CSV loader may produce (formatted rows plus their `"\n\n"`
+  joiners) and what the docx/epub/odp/odt/pptx extractors may decompress,
+  every ZIP entry and repeated epub spine read included; xlsx/ods are checked
+  by the uncompressed sizes their central directory declares. It applies at
+  `add` and at cognify. A document past it now fails with the new
+  `LoaderError::LimitExceeded { what, limit }` instead of being loaded, and
+  is never truncated; output under the budget is unchanged. Rust-only: Python
+  bounds none of this. `LoaderError` gains that variant, so an exhaustive
+  `match` needs an arm for it. `CsvLoader` and `UnstructuredLoader` are no
+  longer unit structs: build them with `CsvLoader::new(max_extracted_bytes)`
+  / `UnstructuredLoader::new(max_extracted_bytes)` or `::default()` (the
+  default budget) instead of the bare `CsvLoader` / `UnstructuredLoader`.
+  `LoaderRegistry::default_registry_with_max_extracted_bytes` builds a
+  registry with a given budget, and `CognifyConfig` gains
+  `max_extracted_bytes` (`with_max_extracted_bytes`), so a struct literal
+  adds that field.
+
+- **The Hard-mode `EdgeType` graph-node sweep is gone (SDK-709).**
+  `GraphDBTrait::get_zero_degree_edge_type_nodes` and
+  `GraphDBTrait::get_all_relationship_names` are removed; a backend that
+  overrode them drops the override. The sweep looked for zero-degree graph
+  nodes of type `EdgeType`, which cognify never writes (Rust and Python only
+  vector-index them), so it could delete nothing but a user's own custom model
+  named `EdgeType`, and it loaded the whole graph on every Hard delete on
+  backends without a native query (Ladybug). `DeleteResult::deleted_orphan_edge_types`
+  and `DeletePreview::orphaned_edge_types_to_delete` stay in the API; the
+  former now counts the `EdgeType` points the Hard node sweep frees (see
+  "Deletes free the `EdgeType` points of cascaded edges" under Changed), the
+  latter reports 0.
+
+- **`DeleteDb::get_edge_retrieval_texts_claimed` (SDK-709).** A new required
+  method: the candidate `EdgeType` retrieval texts any live edge row still
+  claims, in one dataset or in any. The Hard node sweep asks it before it frees
+  the `EdgeType` points of the edges that go with the nodes it removes. An
+  implementation without a provenance ledger may return an empty list.
+
+- **A delegating `GraphDBTrait` wrapper must forward the `EdgeType` point
+  reads (SDK-709).** `find_edge_type_points_in_use` and `get_incident_edges`
+  are new trait methods with defaults, so a wrapper that delegates to an inner
+  adapter still compiles without forwarding them, and silently gets the
+  defaults instead of the inner adapter's queries: a full `get_graph_data`
+  read for `find_edge_type_points_in_use`, and one `get_edges` per node for
+  `get_incident_edges`, on every delete that frees `EdgeType` points.
+  `DatasetRoutedGraphDB` forwards both.
+
+- **Telemetry id files, COGX export and the log-directory probe never follow
+  a planted symlink (SDK-2006).** `<project_root>/.anon_id` and
+  `~/.cognee/.persistent_id` are read only from a regular, non-symlink file
+  of at most 512 bytes and written via a fresh temp file renamed into place;
+  `.anon_id` must hold a UUID, `.persistent_id` a non-empty value of at most
+  256 bytes without control characters (any `TRACKING_ID` seed, spaces and
+  non-ASCII included). Anything else is left untouched and a per-process id
+  is used, so telemetry reports a different id than before for such files.
+  `CogxArchiveWriter::write` / `write_raw_node` / `finish` now fail with
+  `MigrationError::Io` when one of the archive's files reappears (e.g. as a
+  symlink) after `CogxArchiveWriter::new` cleared it, instead of truncating
+  and writing through it, and `pack_archive` (`archive` feature) fails when
+  an archive input is a symlink or not a regular file, or when the output
+  path is a symlink, instead of packing the link target. The shared
+  `/tmp/cognee_logs` fallback is used only when it is a real directory owned
+  by the current user and not world-writable. Rust-only: Python follows
+  symlinks in all of these places.
+
+- **`update` without an ACL store admits only the caller's own dataset, and
+  the bindings' `forget` honours `opts.tenant` (SDK-2010).** With
+  `acl_db: None`, `cognee::api::update::update` now requires the dataset to
+  exist, be owned by `owner_id` and be in `tenant_id` (strict: `None` admits
+  only a tenant-less dataset); an unknown, foreign or other-tenant dataset is
+  `ApiError::PermissionDenied` before anything is touched, as Python's
+  unconditional `get_authorized_dataset(user, dataset_id, "write")` check.
+  Before, no ACL store meant no check, so a binding's caller-chosen
+  `datasetId` could re-add and re-cognify in another owner's or tenant's
+  dataset. A dataset shared with the caller now needs an ACL store holding
+  its `write` grant; improve's session-summary replace re-checks through the
+  store the run authorized its dataset with (`OwnedImproveParams::acl_db`,
+  else `AddPipeline::acl_db`). An unknown dataset id is now
+  `PermissionDenied` instead of the delete service's not-found error, and a
+  missing relational database (`db: None`) is `ApiError::InvalidArgument`
+  instead of `ApiError::Cognify`. The
+  shared binding `forget` (Python, TS, Java, C) acts in `opts.tenant` like
+  every other op instead of always tenant-less, so a by-name target or `all`
+  in a tenant no longer deletes the owner's tenant-less datasets, and a
+  malformed tenant is a validation error.
+
+- **Session stores refuse ids that could escape or alias a key or file
+  (SDK-1999).** The Redis session store now rejects a `user_id` containing
+  `:` with `SessionError::InvalidParameter`, since user `a:b` with session
+  `c` shared a key with user `a` and session `b:c` (session ids may still
+  hold `:`). The filesystem store now encodes user and session ids that are
+  not safe as one file name, so a session whose id was stored verbatim but
+  now maps to an encoded name reads as empty after the upgrade: an id
+  starting with `%`, ending in `.traces` or `.context` or starting with
+  `_graph_context_` (case-insensitively), containing `/`, or equal to `""`,
+  `.` or `..` (and, on Windows, one with a reserved character
+  `\ < > : " | ? *` or a control character, a trailing dot or space, or a
+  device-name stem such as `con` or `COM1`). Their old files are not
+  migrated; rename them to the encoded name by hand if they matter.
+
+- **Deleting a session erases its agent trace steps, Redis traces move to
+  Python's `agent_traces:` key, and Redis `prune` is `FLUSHDB` (SDK-2002).**
+  `SessionStore::delete_session` now removes the session's trace steps too
+  (the FS store's `{session}.traces.json`, the Redis trace list) and reports
+  `true` for a session that held only traces, as Python's `delete_session`
+  counts the trace key. `RedisSessionStore` writes, reads, counts and erases
+  traces under Python's `agent_traces:{user}:{session}` instead of
+  `cognee:trace:{user}:{session}`, so both SDKs share one list. An existing
+  `cognee:trace:` list is migrated on the session's next `save_trace_step`
+  (renamed, or its older steps put in front of a list Python already
+  started); until then reads and counts treat it as the front of the trace
+  list, and `delete_session` erases it too. Redis `prune` now runs `FLUSHDB`,
+  as Python's does, instead of deleting only cognee's `agent_sessions:*`,
+  `session_context:*` and `graph_knowledge:*` keys: it empties the whole
+  Redis database the store is connected to — database 0 when built from
+  `session.redis.*` — including keys that are not cognee's, so do not share
+  that database with data that must survive a prune.
+
+- **Custom graph schemas: Python's wire form and checks (SDK-1046 O3).**
+  `DynamicGraph` gains a `typed_edges` field (a struct literal adds
+  `typed_edges: Vec::new()`). `DynamicGraphSchema::compile` now refuses, as
+  Python's `resolve_graph_model` does with a 400: a root `title` that is not
+  ASCII PascalCase (`École` compiled before), a `$defs` that is not an object
+  (`DynamicGraphError::DefinitionsNotObject`, ignored before) and a root that
+  is not an object (`RootNotObject`; a `{"title": "X"}` root was
+  `MissingProperties`). The title and `$defs` checks now run before the
+  external `$ref` guard, as in Python. A string `x-cognee-from-identity` names
+  the target class (Python's spelling) instead of being refused; one naming no
+  model is `UnresolvedReference`.
+
+- **Edge feedback weights are addressed by `edge_object_id` (SDK-1476).**
+  `GraphDBTrait::get_edge_feedback_weights` now takes `&[String]` object ids
+  and returns `HashMap<String, f64>`, with an edge that stores no
+  `feedback_weight` reading as 0.5 (Python's default);
+  `set_edge_feedback_weights` takes `HashMap<String, f64>`. The old
+  triple-keyed writer is `set_edge_feedback_weights_by_key`, and the new
+  `find_edges_by_object_id` resolves ids to edges, finding an edge with no
+  stored id by the id its triple generates. A backend that overrode the old
+  pair overrides `find_edges_by_object_id` (or keeps the default full-graph
+  scan) and renames its writer. Retrievers now record each used edge's
+  `edge_object_id` in `used_graph_element_ids.edge_ids`, the triplet items of
+  the graph-completion family and hybrid entity edges carry it as
+  `edge_object_id`, and memify maps a legacy `src|||tgt|||rel` edge id to its
+  object id instead of pruning it. The feedback-weights stage resolves the
+  edge ids of all its rows with one `find_edges_by_object_id` call per run,
+  so its read of the edges that store no id happens at most once, then reads
+  and writes by key through two new trait methods:
+  `get_edge_feedback_weights_by_key` (default: `get_edges` per source, so a
+  backend whose `get_edges` does not report the stored direction must
+  override it) and `set_edge_feedback_weights_resolved` (the setter without
+  the lookup; `set_edge_feedback_weights`' default now calls it). A wrapper
+  that forwards the edge feedback methods to an inner adapter forwards these
+  two too.
+
+- **`expand_extracted_graphs_by_unit` takes the ontology mode (SDK-1064 O5).**
+  It takes an `ontology_mode: OntologyMode` after `endpoint_scope`, for strict
+  ontology mode (see Added). Pass `OntologyMode::Annotate` to keep what it did.
+
+- **Ontology grounding uses Python's term matching (SDK-1064 O4).** Two
+  rules from Python's `term_matching.py` now decide which extracted entities
+  an ontology grounds, so annotate-mode graphs change wherever they apply:
+  - a fuzzy match of a multi-word type or name must contain every content
+    word, or it is no match (`multiword_match_is_sound`):
+    `enterprise customer acme` no longer grounds as `EnterpriseCustomer`;
+  - an entity whose type matches no class, but whose name ends its head noun
+    phrase with a class, is typed by that class (`find_class_named_in`):
+    `credit exposure to acme`, typed `financial metric`, becomes a
+    `CreditExposure`, while `customer feedback form` is a `Form`, not a
+    `Customer`.
+  The helpers are public in `cognee_ontology::term_matching`, and
+  `OntologyResolver::lookup_keys` (default: none) exposes a category's lookup
+  keys to them.
+
+- **Stored ontologies use Python's layout (SDK-1064 O3).** `OntologyManager`
+  now stores an upload as `<root>/<user_id>/<blake2s-128 hex of the key>.owl`,
+  next to a `metadata.json` that Python's `OntologyService` reads and writes:
+  entries are keyed by ontology key with no `ontology_key` field, and they
+  record `content_type` and `format`. Uploads used to be stored as
+  `<root>/ontologies/<user_id>/<key>.<ext>`. `OntologyManager::new` takes the
+  root the user directories live in, with no `ontologies` subdirectory, so pass
+  the data root to share a root with Python. Files stored in the old layout are
+  not read. What changes for callers:
+  - `upload` and `upload_batch` take an `OntologyUpload { ontology_key,
+    filename, content_type, content, description }`;
+  - keys must match Python's `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` after
+    trimming, on upload, read and delete (`OntologyError::InvalidKey`);
+  - the format comes from the extension (Python's nine), else the content
+    type, else `OntologyError::UnsupportedFormat` with Python's message;
+  - `OntologyMetadata` gains `content_type` and `format`;
+  - `build_resolver` is removed. Build a resolver from
+    `get_files(...)` → `StoredOntology::into_source`, which tries the format
+    recorded at upload first.
+
+- **Ontology files load as Python loads them (SDK-1064 O1).** A file path is
+  now parsed in the format rdflib's `guess_format` picks from its extension,
+  and an unknown extension is read as Turtle instead of being rejected. A path
+  that exists but does not parse now fails the load with
+  `OntologyError::ParseError` instead of being skipped. File objects
+  (`OntologyFileInput::Reader`/`Readers`) now fail the load when none of them
+  parses, instead of yielding an empty resolver. A missing path is still skipped.
+  So a resolver built from a broken ontology now fails instead of grounding
+  nothing.
+
+- **A binding `delete_data` without `softDelete` deletes soft, as Python does
+  (SDK-1566 S3).** `cognee_bindings_common::ops::datasets::delete_data` (and
+  so Python `datasets.delete_data`, TypeScript `datasets.deleteData`, Java
+  `DeleteDataOptions`, C `cg_sdk_delete_data`) defaulted `softDelete` to
+  `false` and ran `DeleteMode::Hard`; Python's `datasets.delete_data` always
+  deletes soft. What changes for callers:
+  - an absent (or non-boolean) `softDelete` now runs `DeleteMode::Soft`: the
+    data item's own nodes, edges and points still go, but no degree-one
+    sweep runs and the `DeleteResult` reports zero orphan counts;
+  - `softDelete: true` is unchanged (soft);
+  - pass `softDelete: false` (`soft_delete=False` in Python) to keep the
+    previous hard delete with its sweep.
+
+- **`DatasetManager::empty_dataset` and `delete_all` delete soft, as Python
+  does (SDK-1566 S2).** They ran `DeleteMode::Hard`, whose degree-one sweep
+  went over the whole store after the dataset's own artifacts were gone and
+  removed every degree-one `Entity` / `EntityType` node no ledger row names —
+  in a shared store, other datasets' nodes too. Python's `empty_dataset`
+  calls only `delete_dataset_nodes_and_edges`. What changes for callers:
+  - the dataset's own graph nodes, edges and vector points still go, but a
+    degree-one node no ledger row names (old data, leftovers of a failed
+    delete, nodes written from outside cognee) now stays, with its point;
+  - their `DeleteResult`s report `deleted_orphan_entities` and
+    `deleted_orphan_entity_types` as 0;
+  - to collect such nodes, delete with `DeleteMode::Hard` through
+    `DeleteService` or `DatasetManager::delete_data`, or run
+    `cleanup_unused_data`, which stays hard on purpose (a Rust-only
+    difference: Python's cleanup passes `mode="hard"`, which its
+    `delete_data` ignores).
 
 - **The bindings' `improve` result carries each stage's `run` (SDK-1694 F7).**
   Every stage object the `improve` op returns (Python, TypeScript, Java, C,
@@ -797,6 +1112,163 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Parent-user grant on auto-created datasets (SDK-1883).** Python grants an
+  agent/service caller's `parent_user_id` the same four permissions as the
+  owner on every dataset it auto-creates (`load_or_create_datasets` →
+  `create_authorized_dataset`). The OSS create paths now can too:
+  `AddPipeline::with_parent_user(Option<Uuid>)` (read back with
+  `AddPipeline::parent_user`) grants the parent on a dataset `add` creates by
+  name, under the same dataset guard as the owner's grant;
+  `cognee::api::remember_entry_with_parent` is `remember_entry` with the
+  parent; and a background `improve` grants the add pipeline's parent on a
+  dataset it creates. Only a newly created dataset is granted (never an
+  existing one, never the by-id path), only with an ACL, and a parent equal to
+  the owner adds nothing. A failed parent grant fails the call, as a failed
+  owner grant does. The existing `persist_data*` entry points and
+  `remember_entry` are unchanged (no parent).
+- **`cognee_ingestion::check_dataset_name` (SDK-1883).** Python's dataset-name
+  rule (no `.` and no space) is public, with an `InvalidDatasetName` error
+  whose `Display` is Python's `ValueError` text ("Dataset name cannot contain
+  spaces or dots."), and re-exported as `cognee::ingestion::check_dataset_name`,
+  so a host validates names with the same rule `resolve_session_dataset`
+  uses. `MockAclDb::failing_grants_to(principal)` fails every grant to one
+  principal.
+- **`cognee::api::resolve_session_dataset` and `bind_session_dataset`
+  (SDK-2031).** The dataset resolution and session binding `remember_entry`
+  runs (Python's `_resolve_entry_dataset` / `_bind_session_dataset`) are now
+  public, with a `SessionDataset { dataset, was_bound }` result, so a host
+  that stores a plain session write itself (the closed HTTP server's
+  multipart `/remember` with a `session_id`) resolves and binds the session's
+  dataset by the same rules: a bound session targets its binding, `write` is
+  required (`ApiError::PermissionDenied`, also for an unknown id), and a
+  disagreeing `dataset_id` or non-default `dataset_name` is
+  `ApiError::InvalidArgument` with Python's `ValueError` text. An unbound
+  session addressed by a dataset name with a dot or a space is now
+  `ApiError::InvalidArgument("Dataset name cannot contain spaces or dots.")`
+  (Python's `check_dataset_name`), refused before the dataset is created; this
+  applies to `remember_entry` too, which used to create such a dataset.
+
+- **`GraphDBTrait::find_edge_type_points_in_use` (SDK-709).** The Rust port of
+  Python's `GraphDBInterface.find_edge_texts_in_use`: given retrieval texts, it
+  returns the `EdgeType_relationship_name` point ids among them that a stored
+  edge still maps to. Unlike Python it answers on point ids, which hash the
+  normalised text, so "Alice uses SQLite." keeps the point of "alice uses
+  sqlite." in use and a `works at` edge that of `works_at` (SDK-2001). The
+  default (`default_edge_type_points_in_use`) reads the whole graph; Ladybug
+  reads only each edge's `relationship_name` and `properties`; pgGraph narrows
+  in SQL to the edges that can match and lets Rust decide, reading every edge
+  instead on a non-UTF8 database or when fewer edges remain than texts are
+  asked. `DatasetRoutedGraphDB` forwards it and `MockGraphDB` answers it in
+  memory. Every delete asks it before it frees an `EdgeType` point (see
+  Changed).
+
+- **`GraphDBTrait::get_incident_edges` (SDK-709).** Every stored edge with an
+  endpoint among the given node ids: the edges a `delete_nodes` of them takes
+  with it. The default asks `get_edges` once per id; pgGraph answers in one
+  query per chunk of ids and Ladybug in two (one per endpoint), in the stored
+  direction. `DatasetRoutedGraphDB` forwards it and `MockGraphDB` answers it
+  in memory.
+
+- **Typed edges and Python's FromIdentity spelling in custom graph schemas
+  (SDK-1046 O3).** A row-list property marked `x-cognee-edge: {source,
+  target}` (Python's `list[Edge[Source, Target, RelationshipType]]`, as
+  `graph_model_to_graph_schema` writes it) asks the LLM for Python's
+  `<FieldPascal>Edge {source, target[, relationship_type]}` rows and resolves
+  each into an edge between the answer's endpoint nodes by the endpoint
+  class's identity id, skipping an unresolved row with a warning. A `Literal`
+  name is kept, a free one goes through `generate_edge_name`, and none names
+  the edge after the field. `"x-cognee-from-identity": "<Class>"` on the flat
+  string property is accepted next to `true` on a `$ref`. An `enum` rule
+  reaches the LLM typed as Pydantic types the `Literal` (`string`, `integer`,
+  `boolean`, `number`, or no type for mixed choices). An endpoint or
+  FromIdentity target without exactly one `identity_fields` entry is refused
+  at compile time with Python's message, a deliberate difference: Python
+  refuses it only when the pipeline builds the prompt model. Tests replay a
+  fixture Python generated (`crates/cognify/tests/fixtures/typed_edges`),
+  which records the stage that refused each bad schema. See
+  `docs/guides/custom-graph-schema.md`.
+
+- **Ontology guide, rdflib differences and wiring tests (SDK-1064 O7).**
+  `docs/guides/ontology.md` documents `ONTOLOGY_MODE` and strict mode,
+  comma-separated `ONTOLOGY_FILE_PATH` / `--ontology-file`, `--ontology-mode`,
+  the per-call `ontologyMode` option and the real format rules; `.env.example`
+  lists `ONTOLOGY_MODE`. The guide and the `cognee-ontology` README list what
+  rdflib reads and Rust does not: N3 with rules or formulae, non-UTF-8
+  RDF/XML, `.trix` by path, and XML that is not RDF/XML (OWL/XML), each of
+  which fails the run that loads it.
+  New tests pin `cognee-cli remember` building the configured ontology, and
+  `--ontology-mode` being parsed by, and reaching the run of, `cognify`,
+  `add-and-cognify`, `update` and `remember`.
+
+- **Per-call ontology mode (SDK-1064 O6).** Every binding's `cognify` /
+  `addAndCognify` takes an `ontologyMode` option (`"annotate"` or `"strict"`),
+  which overrides `ontology.mode` for one call. It is Python's per-call
+  `config["ontology_config"]["ontology_mode"]`, and an unknown value runs as
+  `"annotate"`. The option appears as:
+  - Python `opts={"ontology_mode": ...}`, or compat
+    `cognify(config={"ontology_config": {"ontology_mode": ...}})`;
+  - TypeScript `CognifyOptions.ontologyMode`;
+  - Java `CognifyOptions.ontologyMode(String)`;
+  - C `"ontologyMode"` in `opts_json`.
+
+  The mode applies to the configured ontology. Upstream Python uses no
+  ontology when `config` is passed without an `ontology_resolver`, so the
+  compat mapping deliberately differs: there strict mode drops nothing.
+
+  The CLI's `cognify`, `add-and-cognify`, `update` and `remember` take
+  `--ontology-mode annotate|strict`, a flag Python's CLI does not have.
+  `cognee-cli remember` now grounds in the configured ontology
+  (`ontology.file_path`), as Python's `remember()` does; it used to use none.
+
+- **`ontology.file_path` accepts a comma-separated list (SDK-1064 O2).**
+  `ONTOLOGY_FILE_PATH=a.ttl,b.owl` (and the CLI's `--ontology-file`) loads
+  every listed file into one ontology, each entry trimmed, as Python's
+  `get_ontology_resolver_from_env` does. A list used to be read as one path
+  that did not exist, so grounding was silently off. `cognee-cli cognify`,
+  `add-and-cognify` and `update` refuse to start when a listed file is
+  missing (`Ontology file not found: …`, exit code 1, as Python's CLI).
+  `cognee::ontology_file_paths` splits such a list.
+
+- **Strict ontology mode (SDK-1064 O5).** `ontology.mode` / `ONTOLOGY_MODE`
+  (`annotate`, the default, or `strict`; an unknown value warns and runs as
+  `annotate`), Python's `ONTOLOGY_MODE`. In strict mode cognify drops every
+  extracted entity the ontology does not ground, meaning no class match for its
+  type (or for a class its name names) and no individual match for its name,
+  together with its edges, and warns once per run with the counts
+  (`EdgeResolutionStats::strict_*`). Strict mode refuses a run over an ontology
+  that loaded nothing, before any work
+  (`CognifyError::EmptyOntologyInStrictMode`,
+  `OntologyError::EmptyInStrictMode`, Python's message). With no ontology it has
+  no effect. Other additions:
+  - `CognifyConfig::ontology_mode` / `with_ontology_mode` sets the mode per run;
+  - `cognee_ontology::OntologyMode` and `ensure_ontology_usable_in_strict_mode`
+    are new;
+  - `OntologyResolver::lookup_is_empty` defaults to "not checked".
+
+- **More ontology formats and Python's format detection (SDK-1064 O1).**
+  `cognee-ontology` now reads N3 (with the Turtle parser), TriG and N-Quads
+  (default graph only) besides RDF/XML, Turtle, N-Triples and JSON-LD.
+  `RdfFormat` is public, with rdflib's parser names, Python's upload extension
+  and MIME tables (`from_extension`, `from_content_type`, `detect`,
+  `supported_extensions`, `supported_content_types`) and rdflib's
+  `guess_format` (`guess_from_filename`). `OntologySource` (and
+  `OntologyFileInput::Sources`) carries a file object's stored format,
+  filename and content type. Formats are tried in Python's order: stored
+  format, filename, content type, then `RdfFormat::FALLBACK` (`xml`, `turtle`,
+  `n3`, `nt`, `json-ld`, `trig`, `nquads`). Readers with no metadata try the
+  fallback chain in that order. They used to try RDF/XML, Turtle, JSON-LD,
+  then N-Triples. N-Triples now uses the strict N-Triples parser. JSON-LD no longer panics when
+  loaded from async code (sophia's parser starts its own tokio runtime, so it
+  now runs on a scoped thread), and content that is not JSON is refused
+  before the JSON-LD parser runs, as Python's `refuse_remote_jsonld_contexts`
+  does.
+  Relative IRIs now resolve the way rdflib resolves them:
+  - a file path resolves against its percent-encoded `file:` URL, so a path
+    with a space, `#` or `%` no longer breaks Turtle, N3 or TriG;
+  - a file object resolves against `file:///<filename>`, so RDF/XML without
+    `xml:base` (`rdf:about="#Car"`) or Turtle `<#Car>` loads instead of failing
+    in every format.
+
 - **Per-item cognify outcome (SDK-1694 O8).** `CognifyResult::items` lists
   every data item handed to `cognify()`, in input order, as an `ItemOutcome
   { data_id, status }`: `Completed` (processed and kept by this run),
@@ -1138,6 +1610,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remember's automatic improve — and report `{finished, pending}`.
 
 ### Changed
+
+- **Search ranks edges by the vectors of their endpoints; the edge-text
+  collection is dropped (SDK-2041, port of Python SDK-1613, `d414f56c0`,
+  `remove_edge_text_vectors`).** Edge texts are no longer embedded, so an
+  edge's distance comes from its endpoints (`edge_distance`, Python's
+  `edge_distance.py`): a `contains` edge from a `DocumentChunk` or `DltRow`
+  takes the chunk's distance, any other edge the mean of its matched
+  endpoints' distances, and either is lowered by up to half
+  (`RELATION_TEXT_WEIGHT = 0.5`) by the IDF-weighted share of the query's
+  words its retrieval text carries. An edge with no matched endpoint keeps
+  the triplet distance penalty.
+  - **Graph completion** searches Python's five default node collections
+    (`Entity_name`, `TextSummary_text`, `EntityType_name`,
+    `DocumentChunk_text`, `DltRow_text`), no longer `EdgeType_relationship_name`
+    or `Triplet_text`. Scores change: an edge with a matched endpoint no
+    longer takes the penalty, and edges whose text shares the query's words
+    rank higher.
+  - **Hybrid** search ranks the matched entities' neighbourhood edges by
+    their endpoints (`score_by_ids` on the neighbours' type collections), and
+    its related facts are those neighbourhood edges, nearest first: a query
+    with no entity hit gets no facts, as in Python. Python's hub bounding
+    (entities with more than 1,000 relations) is not ported yet. A vector
+    store that does not implement `VectorDB::score_by_ids` (LanceDB,
+    pgvector and the brute-force store do; an external adapter may not)
+    leaves the neighbours unscored, so an entity's edges then share its
+    distance and are ordered by their text match alone, as Python does for
+    such a store.
+  - **Deletes under per-dataset storage** count no `EdgeType` point for an
+    edge: the dataset's store is dropped whole and holds none.
+  - **Every cognify and code-graph run** drops a dataset's legacy
+    `EdgeType_relationship_name` collection, inside the dataset's scope and
+    lock, as Python's migration does at its first cognify; a failed drop is a
+    warning. Cognify makes no edge embedding calls, and the largest collection
+    of a dataset goes away.
+  - **Deletes** check for the collection first and, without it, skip the
+    `EdgeType` cleanup entirely (no incident-edge read, ledger claim query or
+    graph lookup), as Python's `_cleanup_orphaned_edge_types` returns early;
+    a failed check is a warning and keeps the points. A store that still
+    holds the collection is cleaned as before.
+
+- **A delete reads only the retrieval texts of the edges that go with its
+  nodes (SDK-2041).** New `GraphDBTrait::get_incident_edge_retrieval_texts`
+  returns the distinct `EdgeType` retrieval texts of the edges
+  `get_incident_edges` would return; the deletes call it instead of loading
+  every incident edge with all its properties, which a dataset delete held in
+  memory at once. pgGraph answers it with `SELECT DISTINCT relationship_name,
+  edge_text`; Ladybug folds the texts per chunk of ids. The default folds
+  `get_incident_edges`, so a delegating wrapper should forward the new method
+  too (`DatasetRoutedGraphDB` does). The data, dataset and run-sweep deletes
+  also ask the vector store once, not twice, whether the `EdgeType` points
+  they free exist: the vector cleanup takes the answer the in-use check
+  already got.
+
+- **Deletes free the `EdgeType` points of cascaded edges (SDK-709, SDK-1879,
+  behaviour change).** A graph node a delete removes takes its incident edges
+  with it, and no ledger row names some of them: an ontology or legacy edge
+  that outlived its rows, the one edge of a degree-one node the Hard sweep
+  removes. Their `EdgeType_relationship_name` points were left behind. The data
+  and dataset deletes, the run sweep and the Hard node sweep now read the
+  incident edges of the nodes they delete first (`get_incident_edges`) and
+  weigh their texts with those of the edges their rows name. A point is freed
+  only when no surviving ledger row claims its text and no edge
+  left in the graph maps to it (`find_edge_type_points_in_use`), so a point a
+  surviving edge still uses is kept even when no row names that edge (a legacy
+  bare `is_a`), and texts differing only by case or spacing protect each other.
+  The graph check is new for the edges rows name too. The graph check compares
+  point ids, not raw text; the ledger check does so only in the run sweep: the
+  data and dataset deletes and the Hard node sweep ask the ledger for the
+  candidate texts by exact trimmed text (SDK-2001's prefilter, unchanged), so
+  there a case variant protects a point only through the graph check, and not
+  at all without a graph database. Python frees no point of an edge
+  that goes with an endpoint, so Rust is stricter here. Freed points count in
+  `deleted_vector_points`, except the Hard node sweep's, which count in
+  `deleted_orphan_edge_types` (only points known to exist: when the existence
+  probe fails, the sweep still deletes the points no edge uses but does not
+  count them, and says so in a warning). The cleanup is best-effort: a failed
+  lookup keeps the points and adds a warning. Its cost: a delete that weighs an
+  existing, unclaimed point reads every edge once. Ladybug (and the closed
+  Turso adapter) reads and parses every edge's `relationship_name` and
+  `properties`, O(edges); pgGraph's SQL narrows the rows returned but still
+  scans the edge table (a sequential scan extracting `edge_text` from each
+  edge's jsonb). An indexed, normalised point key on the edges is the
+  follow-up. `crates/delete/README.md` describes the repair
+  for points leaked before, or written under the pre-1.2.0 id scheme: drop
+  `EdgeType_relationship_name` and run `cognee-cli edge-reindex --apply`.
 
 - **On the Postgres graph an entity keeps its first non-empty description
   across runs, as Python's does (SDK-1694 F1, behaviour change).** Python's
@@ -3028,6 +3585,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `make_*_task_with_rank` builders let a custom pipeline supply its own values.
 
 ### Fixed
+
+- **Re-adding a node or edge keeps what `improve()` learned (SDK-1046).**
+  Every cognify that wrote an existing node or edge again — an entity a new
+  document extracts, the structural `is_a` / `contains` / `is_part_of` /
+  `made_from` edges and custom-schema edges it re-sends every run — reset its
+  `feedback_weight` to the 0.5 default and dropped the node's truth state,
+  because the Ladybug, Postgres and (closed) Turso upserts replace the whole
+  property blob. They now keep the stored values of
+  `cognee_graph::LEARNED_NODE_PROPERTIES` (`feedback_weight`,
+  `truth_alignment`, `truth_epoch`) and `LEARNED_EDGE_PROPERTIES`
+  (`feedback_weight`), as Python's adapters do since `07c010856`: a stored
+  learned value wins, every other property is rewritten. The Postgres node
+  comparison no longer counts those keys as a difference, and the adapter's
+  own property setters write through a new overwriting upsert.
+
+- **Visualization no longer shows the dataset id in `belongs_to_set`
+  (SDK-1828).** `DataPoint::new` seeds `belongs_to_set` with the dataset id,
+  so every rendered node listed it, and a node with no NodeSet showed
+  `["<dataset id>"]` where Python shows `null`. `preprocess` now removes bare
+  dashed-UUID strings from `belongs_to_set`; NodeSet names and objects stay,
+  and a list left empty becomes `null`. This applies to the HTML render and to
+  the JSON payloads built from `preprocess`. Stored graphs are unchanged.
+
+- **Cognify provenance matches Python's: the content hash, and no rank on
+  extracted entities (SDK-1828, behaviour change).**
+  - The document node carries its data item's content hash as
+    `source_content_hash`, and its chunks and summaries copy it, as Python's
+    provenance stamp does (`run_tasks_base._extract_content_hash`). Entities
+    and entity types carry none, as in Python. Vector payloads are unchanged
+    (they keep Python's `IndexSchema` default, `null`).
+  - The Entities, EntityTypes and Timestamps that graph extraction builds no
+    longer get a `topological_rank` (it stays `0`); the visualization falls
+    back to their stage order, as it does for Python's, whose extraction stamp
+    writes no rank. `make_extract_graph_task_with_rank` and
+    `make_cognify_documents_task_with_ranks` still rank what else their stage
+    emits (summaries, custom-schema nodes). The Postgres graph adapter leaves
+    `topological_rank` out of an entity's "same node" comparison, so an
+    entity stored before this (rank 3) keeps its first description.
+  - With early chunk indexing on (the default), the default pipeline ranks
+    summaries and custom-schema nodes 4 and what `add_data_points` stamps 5,
+    as Python, whose task list then has `find_indexed_chunks` as slot 3; with
+    it off they stay 3 and 4. New: `tasks::cognify_documents_task_ranks`,
+    `FIND_INDEXED_CHUNKS_TASK_RANK`, `EARLY_INDEXING_EXTRACT_GRAPH_TASK_RANK`
+    and `EARLY_INDEXING_ADD_DATA_POINTS_TASK_RANK`. The `*_TASK_RANK`
+    constants keep the early-indexing-off values the standalone factories use.
+  - `cognee::api::remember_code_with_user_email` runs `remember_code` with the
+    owner's email, so its runs' provenance label is Python's
+    `user.email or str(user.id)`; `remember_code` keeps the owner's id. The
+    code nodes carry no `source_user` either way, as Python's.
+
+- **Cognify stores nodes with Python's fields (SDK-1828, behaviour
+  change).** Graph nodes and their ownership-ledger `attributes` no longer
+  carry the relation fields Python stores only as edges: a chunk's
+  `is_part_of` and `contains`, an entity's `is_a`, a summary's `made_from`.
+  One that names no node yields no edge in Python and stays on its node, so
+  it does here too: a chunk with no entities keeps `contains: []`, an
+  untyped entity `is_a: null`. Nor do they carry the Rust-only fields
+  nothing reads back from a stored node: a document's `document_type`,
+  `extension` and `data_id` (its id is the data item's id), a summary's
+  `model` and `description`, and an entity's `metadata.chunk_id` and
+  `metadata.original_node_id`. The edges, the vector
+  payloads and the models themselves (and so binding output) are unchanged.
+  A graph written before keeps these properties and every reader accepts
+  both shapes; the Postgres graph adapter still leaves the old entity keys
+  out of its "same node" comparison, so such an entity keeps its first
+  description.
+
+- **Cognify stores Python's chunk and entity fields (SDK-1828).**
+  - Document chunks carry `document_name` (the document's name, else the
+    basename of its location) and `external_metadata` (the document's
+    metadata as Python's one-line JSON, `None` unless it is a non-empty
+    object), as Python's chunks do; chunks cut by the paragraph chunker (the
+    default, Python's `TextChunker`) also carry `content_hash` (hex SHA-256 of
+    the text) and `max_chunk_tokens`. Cognify and the standalone
+    `ExtractTextChunksPipeline` both stamp them. New public helpers:
+    `cognee_models::normalize_external_metadata`,
+    `DocumentChunk::inherit_document_refs`, `Document::display_name` and
+    `cognee_chunking::chunk_content_hash`. A document's `external_metadata`
+    text now escapes DEL as `\u007f`, as Python's `json.dumps` does. The
+    `DocumentChunk_text` vector
+    payload now carries the chunk's `external_metadata` instead of `null`.
+    Chunk ids are unchanged (still positional; Python derives them from the
+    content hash).
+  - `Entity` and `EntityType` carry Python's `metadata.identity_fields`
+    (`["name"]`), and their stored graph nodes and ledger rows carry
+    `relations: []` (the relations themselves stay edges), except one that
+    owns a new relationship edge in the write (an ontology edge, for a
+    class), which carries no `relations`, as Python strips the field once
+    `attach_new_edges_to_data_points` filled it. Like Python's, that depends
+    on the batch: a document that only mentions the entity stores `[]`. The Postgres graph
+    adapter leaves `metadata.identity_fields` out of its "same node"
+    comparison, so an entity stored before this keeps its first description.
 
 - **Ladybug store cleanup follow-ups (SDK-1694).**
   - `cognee_graph::remove_legacy_store` removes the sidecars before it

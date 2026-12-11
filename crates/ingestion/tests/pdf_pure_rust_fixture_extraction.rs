@@ -50,6 +50,11 @@
 //! emits neither the blank lines nor `\n` (it uses `\r\n`). The two expected
 //! files record that measured difference rather than a claim, and the
 //! divergence is now described where it matters, in the `loaders::pdf` docs.
+//!
+//! The difference is **by design** (SDK-667): PDF extraction guarantees only
+//! structural (page-envelope) parity, across backends and with Python, so the
+//! two expected files are meant to differ. Do not merge them, and do not add
+//! whitespace normalisation to the loader to make them agree.
 #![allow(
     clippy::disallowed_methods,
     reason = "tests drive configuration through the process env"

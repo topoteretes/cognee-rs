@@ -33,6 +33,9 @@ chrono.workspace = true
 lbug = { workspace = true, optional = true }
 # Expands a leading `~` in a Ladybug store path before lbug does (ladybug.rs).
 dirs = { workspace = true, optional = true }
+# Word boundaries of the read-only query scan, as lbug's lexer draws them
+# (ladybug.rs `cypher_tokens`).
+unicode-ident = { workspace = true, optional = true }
 
 # PostgreSQL graph (feature-gated)
 sea-orm = { version = "1.1", features = [
@@ -55,7 +58,7 @@ cognee-models = { path = "../models", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 
 [features]
-ladybug = ["dep:lbug", "dep:dirs", "dep:libc"]
+ladybug = ["dep:lbug", "dep:dirs", "dep:libc", "dep:unicode-ident"]
 postgres = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures"]
 testing = []
 

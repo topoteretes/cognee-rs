@@ -25,9 +25,8 @@
 //!   document as graph nodes, the chunks' `is_part_of` edges (NodeSet
 //!   membership is a property, `belongs_to_set`, not an edge), their
 //!   ownership rows, and the chunk and document vectors.
-//!   No `EdgeType` point: Python's `index_chunks_for_search` calls
-//!   `add_data_points(..., index_edges=False)`, and the cognify run's write
-//!   indexes the edges. DLT rows are left out (Python routes a DLT manifest to
+//!   No edge vectors: no write embeds edges any more (SDK-2041, Python
+//!   SDK-1613). DLT rows are left out (Python routes a DLT manifest to
 //!   an empty indexing task list), and so are code items, which never reach
 //!   chunking.
 //! - **What it saves later.** The cognify run's writer starts from a
@@ -257,10 +256,8 @@ pub(crate) async fn index_chunks(
         db: stores.db.as_ref(),
         ledger,
         evidence: None,
-        user_id: input.user_id,
         config,
         run_chunk_documents: None,
-        index_edge_types: false,
     };
     let fail_fast = config.failure_policy().stop == FailureStop::FailFast;
     let scope = config.effective_rollback_scope();

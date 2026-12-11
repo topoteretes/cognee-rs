@@ -2,9 +2,12 @@
 //! for one dataset id — drives the "stop at the first failing dataset"
 //! (`DeleteError::Partial`) paths of the per-dataset deletes — and, with
 //! [`FailingDeleteDb::with_failing_delete_data`], whose `delete_data` fails
-//! for one data id.
+//! for one data id. With [`FailingDeleteDb::with_failing_tenant_lookup`],
+//! `get_dataset_by_id` fails once a delete has selected its edge rows: the
+//! lookup of the ledger tenants (SDK-1565 S4).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use cognee_database::{ClaimantScope, DatabaseError, DeleteDb, GraphEdge, GraphNode};
@@ -18,6 +21,8 @@ pub struct FailingDeleteDb {
     inner: Arc<dyn DeleteDb>,
     fail_delete_of: Option<Uuid>,
     fail_delete_data_of: Option<Uuid>,
+    fail_tenant_lookup: bool,
+    edges_selected: AtomicBool,
 }
 
 impl FailingDeleteDb {
@@ -28,7 +33,23 @@ impl FailingDeleteDb {
             inner,
             fail_delete_of,
             fail_delete_data_of: None,
+            fail_tenant_lookup: false,
+            edges_selected: AtomicBool::new(false),
         }
+    }
+
+    /// Also fail `get_dataset_by_id` once `get_unique_edges_for_data` or
+    /// `get_unique_edges_for_datasets` has been called: the delete has
+    /// resolved its targets and selected its rows, and now looks up the
+    /// ledger tenants of their datasets.
+    #[must_use]
+    pub fn with_failing_tenant_lookup(mut self) -> Self {
+        self.fail_tenant_lookup = true;
+        self
+    }
+
+    fn mark_edges_selected(&self) {
+        self.edges_selected.store(true, Ordering::SeqCst);
     }
 
     /// Also fail `delete_data` for `data_id`.
@@ -198,6 +219,7 @@ impl DeleteDb for FailingDeleteDb {
         dataset_id: Uuid,
         scope: ClaimantScope,
     ) -> Result<Vec<GraphEdge>, DatabaseError> {
+        self.mark_edges_selected();
         DeleteDb::get_unique_edges_for_data(self.inner.as_ref(), data_id, dataset_id, scope).await
     }
 
@@ -212,7 +234,17 @@ impl DeleteDb for FailingDeleteDb {
         &self,
         dataset_ids: &[Uuid],
     ) -> Result<Vec<GraphEdge>, DatabaseError> {
+        self.mark_edges_selected();
         DeleteDb::get_unique_edges_for_datasets(self.inner.as_ref(), dataset_ids).await
+    }
+
+    async fn get_dataset_by_id(&self, id: Uuid) -> Result<Option<Dataset>, DatabaseError> {
+        if self.fail_tenant_lookup && self.edges_selected.load(Ordering::SeqCst) {
+            return Err(DatabaseError::QueryError(
+                "simulated get_dataset_by_id failure".into(),
+            ));
+        }
+        DeleteDb::get_dataset_by_id(self.inner.as_ref(), id).await
     }
 
     async fn get_structural_edges_for_data(
@@ -252,6 +284,15 @@ impl DeleteDb for FailingDeleteDb {
             candidates,
         )
         .await
+    }
+
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError> {
+        DeleteDb::get_edge_retrieval_texts_claimed(self.inner.as_ref(), dataset_id, candidates)
+            .await
     }
 
     async fn get_edge_retrieval_texts_claimed_outside_datasets(

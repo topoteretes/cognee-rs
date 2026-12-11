@@ -92,7 +92,8 @@ impl ExtractTextChunksPipeline {
             // `\r`; cognify gets the same from its loader rerun.
             let content = cognee_utils::universal_newlines(&content);
 
-            let chunks = chunk_text(document.base.id, &content, max_chunk_size, counter, mode);
+            let mut chunks = chunk_text(document.base.id, &content, max_chunk_size, counter, mode);
+            DocumentChunk::inherit_document_refs(&mut chunks, document);
             debug!(chunk_count = chunks.len(), document_id = %document.base.id, "document chunked");
             all_chunks.extend(chunks);
         }
@@ -158,6 +159,10 @@ mod tests {
         // All chunks should have text content
         for chunk in &chunks {
             assert!(!chunk.text.is_empty());
+            // Python's `TextChunker` fields, and the document's name.
+            assert_eq!(chunk.document_name.as_deref(), Some("test.txt"));
+            assert_eq!(chunk.max_chunk_tokens, Some(100));
+            assert!(chunk.content_hash.is_some());
         }
     }
 

@@ -44,16 +44,16 @@
     "key": "allow_cypher_query"
   },
   "allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "allow_cypher_query <- null": {
     "err": "TypeMismatch",
     "key": "allow_cypher_query"
   },
   "allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "allow_cypher_query <- {\"a\":1}": {
     "err": "TypeMismatch",
@@ -9566,6 +9566,69 @@
     "err": "TypeMismatch",
     "key": "improve.trace_windows_per_run"
   },
+  "ingestion.max_extracted_bytes <- \"\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"1\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"s\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- \"true\"": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- -1": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 0": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 1": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 1
+    }
+  },
+  "ingestion.max_extracted_bytes <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- 5000000000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 5000000000
+    }
+  },
+  "ingestion.max_extracted_bytes <- 70000": {
+    "ok": {
+      "ingestion.max_extracted_bytes": 70000
+    }
+  },
+  "ingestion.max_extracted_bytes <- [1]": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- false": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- null": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- true": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
+  "ingestion.max_extracted_bytes <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "ingestion.max_extracted_bytes"
+  },
   "llm.answer_streaming <- \"\"": {
     "err": "TypeMismatch",
     "key": "llm.answer_streaming"
@@ -14038,6 +14101,70 @@
     "err": "TypeMismatch",
     "key": "ontology.matching_strategy"
   },
+  "ontology.mode <- \"\"": {
+    "ok": {
+      "ontology.mode": ""
+    }
+  },
+  "ontology.mode <- \"1\"": {
+    "ok": {
+      "ontology.mode": "1"
+    }
+  },
+  "ontology.mode <- \"s\"": {
+    "ok": {
+      "ontology.mode": "s"
+    }
+  },
+  "ontology.mode <- \"true\"": {
+    "ok": {
+      "ontology.mode": "true"
+    }
+  },
+  "ontology.mode <- -1": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- 0": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- 1": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- 70000": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- [1]": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- false": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- null": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- true": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
+  "ontology.mode <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "ontology.mode"
+  },
   "ontology.resolver <- \"\"": {
     "ok": {
       "ontology.resolver": ""
@@ -14227,6 +14354,70 @@
   "ontology_matching_strategy <- {\"a\":1}": {
     "err": "TypeMismatch",
     "key": "ontology_matching_strategy"
+  },
+  "ontology_mode <- \"\"": {
+    "ok": {
+      "ontology.mode": ""
+    }
+  },
+  "ontology_mode <- \"1\"": {
+    "ok": {
+      "ontology.mode": "1"
+    }
+  },
+  "ontology_mode <- \"s\"": {
+    "ok": {
+      "ontology.mode": "s"
+    }
+  },
+  "ontology_mode <- \"true\"": {
+    "ok": {
+      "ontology.mode": "true"
+    }
+  },
+  "ontology_mode <- -1": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- 0": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- 1": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- 70000": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- [1]": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- false": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- null": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- true": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
+  },
+  "ontology_mode <- {\"a\":1}": {
+    "err": "TypeMismatch",
+    "key": "ontology_mode"
   },
   "ontology_resolver <- \"\"": {
     "ok": {
@@ -16219,16 +16410,16 @@
     "key": "search.allow_cypher_query"
   },
   "search.allow_cypher_query <- false": {
-    "ok": {
-      "search.allow_cypher_query": false
-    }
+    "ok": {}
   },
   "search.allow_cypher_query <- null": {
     "err": "TypeMismatch",
     "key": "search.allow_cypher_query"
   },
   "search.allow_cypher_query <- true": {
-    "ok": {}
+    "ok": {
+      "search.allow_cypher_query": true
+    }
   },
   "search.allow_cypher_query <- {\"a\":1}": {
     "err": "TypeMismatch",

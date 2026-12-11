@@ -252,6 +252,11 @@ pub async fn recover_stale_pipeline_runs(
             report.graph_nodes_deleted += outcome.graph_nodes_deleted;
             report.graph_edges_deleted += outcome.graph_edges_deleted;
             report.vector_points_deleted += outcome.vector_points_deleted;
+            for notice in &outcome.notices {
+                warn!(pipeline_run_id = %current.pipeline_run_id, "recovery: {notice}");
+            }
+            // A notice (`SweepOutcome::notices`) is not a failure: the sweep
+            // finished, and retrying would leave the same edges.
             if !outcome.warnings.is_empty() {
                 // Python lets the handler's exception abort this run's
                 // recovery: the row stays STARTED and the next pass retries.

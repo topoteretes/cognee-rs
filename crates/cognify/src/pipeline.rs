@@ -28,7 +28,10 @@ pub struct CognifyResult {
     /// Text summaries generated from chunks
     pub summaries: Vec<TextSummary>,
 
-    /// Edge types aggregated from relationship names
+    /// Always empty. Cognify no longer embeds edges (SDK-2041, Python
+    /// SDK-1613): search ranks an edge by the vectors of the nodes it joins,
+    /// so there is no `EdgeType` row to build. The field stays so code that
+    /// reads it keeps compiling, and will be removed in a later release.
     pub edge_types: Vec<EdgeType>,
 
     /// Embeddings for chunks, entities, and summaries — **empty unless**
@@ -296,7 +299,9 @@ impl IndexedFieldsStats {
         self.get("TextSummary", "text")
     }
 
-    /// Number of EdgeType.relationship_name fields indexed.
+    /// Number of EdgeType.relationship_name fields indexed: always zero, as
+    /// cognify no longer embeds edges (SDK-2041, Python SDK-1613). Kept so
+    /// callers that read it keep compiling.
     pub fn edge_type_count(&self) -> usize {
         self.get("EdgeType", "relationship_name")
     }

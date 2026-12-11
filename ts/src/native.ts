@@ -170,7 +170,7 @@ export interface NativeBindings {
     entry: CogneeMemoryEntry,
     datasetName: string,
     sessionId: string,
-    opts?: { tenant?: string }
+    opts?: { tenant?: string; datasetId?: string }
   ): Promise<CogneeRememberResult>;
   cogneeImprove(
     handle: NativeBox,
@@ -223,7 +223,11 @@ export interface NativeBindings {
     handle: NativeBox,
     datasetId: string,
     dataId: string,
-    opts?: { softDelete?: boolean; deleteDatasetIfEmpty?: boolean }
+    opts?: {
+      /** Default `true` (soft, as Python); `false` requests a hard delete. */
+      softDelete?: boolean;
+      deleteDatasetIfEmpty?: boolean;
+    }
   ): Promise<CogneeDeleteResult>;
   cogneeDeleteAllDatasets(handle: NativeBox): Promise<CogneeDeleteResult[]>;
 
@@ -334,7 +338,10 @@ export interface NativeBindings {
   configSetVectorDbConfig(handle: NativeBox, values: object): void;
   configSetGraphDbConfig(handle: NativeBox, values: object): void;
   // `getConfig` returns a snapshot of the current Settings with secret fields
-  // (api keys, passwords, OTLP headers) blanked to "***REDACTED***".
+  // (api keys, passwords, OTLP headers) blanked to "***REDACTED***", and the
+  // password embedded in any other value (a connection URL's userinfo) masked
+  // the same way. Display only: writing a masked value back with `configSet`
+  // stores the marker, which for a URL breaks the connection.
   getConfig(handle: NativeBox): Record<string, unknown>;
   // Canonical section key -> its plain (Python-compatible) alias.
   configKeyAliases(handle: NativeBox): Record<string, string>;

@@ -262,17 +262,19 @@ pub(crate) fn format_hybrid_context(
     sections.join("\n\n")
 }
 
-/// Collect the graph node ids a hybrid context drew on, **excluding facts**.
+/// The graph node and edge ids a hybrid context drew on, **excluding facts**.
 ///
-/// Port of `extract_context_object_ids` (`context.py:33-58`). Facts are
-/// intentionally skipped: their ids are `EdgeType` vector rows, not graph nodes.
-/// Walks the tagged context by its `"kind"` payload discriminator — chunk ids
-/// via [`result_id`], entity ids plus each entity edge's `source_id`/`target_id`
-/// — and returns them sorted and deduplicated. Consumed by the orchestrator's
-/// `build_used_graph_element_ids` (P1-10) to fold hybrid node ids into the
-/// session-cache `used_graph_element_ids` snapshot.
-pub(crate) fn extract_used_ids(context: &[SearchItem]) -> Vec<String> {
+/// Port of `extract_context_object_ids` (`hybrid/context.py:42-75`). Facts are
+/// intentionally skipped: their ids are the dedupe ids of their text
+/// (`EdgeType::deterministic_id`), not graph elements. Walks the tagged context by its `"kind"` payload discriminator —
+/// chunk ids via [`result_id`], entity ids plus each entity edge's
+/// `source_id`/`target_id` as nodes, and each entity edge's `edge_object_id`
+/// as an edge — and returns `(node_ids, edge_ids)`, each sorted and
+/// deduplicated. Consumed by the orchestrator's `build_used_graph_element_ids`
+/// to fill the session-cache `used_graph_element_ids` snapshot.
+pub(crate) fn extract_used_ids(context: &[SearchItem]) -> (Vec<String>, Vec<String>) {
     let mut node_ids: BTreeSet<String> = BTreeSet::new();
+    let mut edge_ids: BTreeSet<String> = BTreeSet::new();
 
     for item in context {
         match item.payload.get("kind").and_then(Value::as_str) {
@@ -292,15 +294,21 @@ pub(crate) fn extract_used_ids(context: &[SearchItem]) -> Vec<String> {
                                 node_ids.insert(node_id);
                             }
                         }
+                        if let Some(edge_id) = edge.get("edge_object_id").and_then(display_value) {
+                            edge_ids.insert(edge_id);
+                        }
                     }
                 }
             }
-            // Facts (and any unknown kind) contribute no graph node ids.
+            // Facts (and any unknown kind) contribute no graph ids.
             _ => {}
         }
     }
 
-    node_ids.into_iter().collect()
+    (
+        node_ids.into_iter().collect(),
+        edge_ids.into_iter().collect(),
+    )
 }
 
 #[cfg(test)]
@@ -550,8 +558,10 @@ mod tests {
                     "id": "entity-1",
                     "name": "Alice",
                     "edges": [
-                        { "source_id": "entity-1", "target_id": "acme-id" },
-                        { "source_id": "entity-1", "target_id": "tennis-id" }
+                        { "source_id": "entity-1", "target_id": "acme-id",
+                          "edge_object_id": "edge-acme" },
+                        { "source_id": "entity-1", "target_id": "tennis-id",
+                          "edge_object_id": null }
                     ]
                 }),
             },
@@ -562,7 +572,9 @@ mod tests {
             },
         ];
 
-        let ids = extract_used_ids(&context);
+        let (ids, edge_ids) = extract_used_ids(&context);
+        // Each entity edge's object id is an edge id; a missing one is none.
+        assert_eq!(edge_ids, vec!["edge-acme".to_string()]);
         assert!(ids.contains(&"chunk-1".to_string()));
         assert!(ids.contains(&"entity-1".to_string()));
         assert!(ids.contains(&"acme-id".to_string()));

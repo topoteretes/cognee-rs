@@ -92,14 +92,11 @@ One pipeline run, timing each phase with `time.time()`:
    dataset (it runs after cognify and search, so nodes, edges and vectors are
    all present), timed as `dataset_delete_time_s`.
 
-   Caveat on this one metric: the Rust bench reaches `empty_dataset` with
-   `DeleteMode::Hard`, which also runs an orphan-node/edge-type sweep that
-   Python's `empty_dataset` never performs (Python's degree-one sweep sits in
-   `legacy_delete`, reachable only from `delete_data`). The sweep runs after
-   the dataset's own nodes are gone, so on a single-dataset bench it scans a
-   near-empty graph — a small near-constant Rust-side overhead, not something
-   that scales with the corpus. Compare the two `dataset_delete_time_s` series
-   by trend rather than by absolute level.
+   Neither side sweeps orphans here: the Rust bench reaches `empty_dataset`,
+   which deletes in `DeleteMode::Soft` (SDK-1566), and Python's
+   `empty_dataset` calls only `delete_dataset_nodes_and_edges`. The Rust
+   `dataset_delete_time_s` series no longer carries the store-wide sweep it
+   had while `empty_dataset` ran `DeleteMode::Hard`.
 
 Each phase is wrapped in try/except so a failure is recorded in `status` rather
 than aborting the run. Results are serialized to `--output`.

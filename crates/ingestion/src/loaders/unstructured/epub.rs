@@ -5,33 +5,37 @@
 //! spine for chapter order, reads each chapter's XHTML, and strips
 //! HTML tags using `scraper`. Chapters are joined with `"\n\n"`.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use scraper::{Html, Selector};
 
 use super::super::LoaderError;
 
-/// Extract text from an EPUB file.
-pub(crate) fn extract(bytes: &[u8]) -> Result<String, LoaderError> {
+/// Extract text from an EPUB file, decompressing at most `max_extracted_bytes`
+/// across the container, the OPF and every spine chapter (a chapter the spine
+/// repeats is charged each time).
+pub(crate) fn extract(bytes: &[u8], max_extracted_bytes: usize) -> Result<String, LoaderError> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| LoaderError::ExtractionFailed(format!("Failed to open EPUB as ZIP: {e}")))?;
 
+    let mut budget = super::ExtractBudget::new(max_extracted_bytes);
+
     // Step 1: Read META-INF/container.xml to find the OPF file path
-    let opf_path = find_opf_path(&mut archive)?;
+    let opf_path = find_opf_path(&mut archive, &mut budget)?;
 
     // Determine the base directory of the OPF file for resolving relative paths
     let opf_dir = opf_path.rfind('/').map(|i| &opf_path[..=i]).unwrap_or("");
     let opf_dir = opf_dir.to_string();
 
     // Step 2: Read the OPF file and parse the spine/manifest
-    let opf_content = read_zip_entry(&mut archive, &opf_path)?;
+    let opf_content = read_zip_entry(&mut archive, &opf_path, &mut budget)?;
     let chapter_paths = parse_opf_spine(&opf_content, &opf_dir)?;
 
     // Step 3: Read each chapter and strip HTML
     let mut elements: Vec<String> = Vec::new();
     for path in &chapter_paths {
-        match read_zip_entry(&mut archive, path) {
+        match read_zip_entry(&mut archive, path, &mut budget) {
             Ok(html_content) => {
                 let text = strip_html(&html_content);
                 let trimmed = text.trim().to_string();
@@ -39,6 +43,9 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<String, LoaderError> {
                     elements.push(trimmed);
                 }
             }
+            // The budget is per document: a spine that repeats one large
+            // chapter must stop here, not skip on to the next copy.
+            Err(e @ LoaderError::LimitExceeded { .. }) => return Err(e),
             Err(_) => {
                 // Some spine items may reference non-existent files; skip them
                 continue;
@@ -49,24 +56,24 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<String, LoaderError> {
     Ok(elements.join("\n\n"))
 }
 
-/// Read a file entry from the ZIP archive as a String.
+/// Read a file entry from the ZIP archive as a String, charging `budget`.
 fn read_zip_entry(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     name: &str,
+    budget: &mut super::ExtractBudget,
 ) -> Result<String, LoaderError> {
-    let mut content = String::new();
-    let mut file = archive.by_name(name).map_err(|e| {
+    let file = archive.by_name(name).map_err(|e| {
         LoaderError::ExtractionFailed(format!("Failed to find '{name}' in EPUB: {e}"))
     })?;
-    file.read_to_string(&mut content).map_err(|e| {
-        LoaderError::ExtractionFailed(format!("Failed to read '{name}' in EPUB: {e}"))
-    })?;
-    Ok(content)
+    budget.read_entry(file, &format!("'{name}' in EPUB"))
 }
 
 /// Find the OPF file path from `META-INF/container.xml`.
-fn find_opf_path(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<String, LoaderError> {
-    let container_xml = read_zip_entry(archive, "META-INF/container.xml")?;
+fn find_opf_path(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    budget: &mut super::ExtractBudget,
+) -> Result<String, LoaderError> {
+    let container_xml = read_zip_entry(archive, "META-INF/container.xml", budget)?;
 
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
@@ -250,6 +257,7 @@ fn strip_html(html: &str) -> String {
 )]
 mod tests {
     use super::*;
+    use crate::loaders::DEFAULT_MAX_EXTRACTED_BYTES;
 
     #[test]
     fn strip_html_basic() {
@@ -271,7 +279,7 @@ mod tests {
 
     #[test]
     fn invalid_zip_returns_error() {
-        let result = extract(b"not a zip file");
+        let result = extract(b"not a zip file", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -282,7 +290,50 @@ mod tests {
 
     #[test]
     fn empty_bytes_returns_error() {
-        let result = extract(b"");
+        let result = extract(b"", DEFAULT_MAX_EXTRACTED_BYTES);
         assert!(result.is_err());
+    }
+
+    const CONTAINER: &str = r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+
+    /// An epub whose spine lists `idrefs` in order; `ch1` is
+    /// `OEBPS/ch1.xhtml` with `chapter`, and `gone` names a missing file.
+    fn epub(idrefs: &[&str], chapter: &str) -> Vec<u8> {
+        let itemrefs: String = idrefs
+            .iter()
+            .map(|id| format!(r#"<itemref idref="{id}"/>"#))
+            .collect();
+        let opf = format!(
+            r#"<package><manifest><item id="ch1" href="ch1.xhtml"/><item id="gone" href="gone.xhtml"/></manifest><spine>{itemrefs}</spine></package>"#
+        );
+        let html = format!("<html><body><p>{chapter}</p></body></html>");
+        super::super::test_zip::zip_of(&[
+            ("META-INF/container.xml", CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/ch1.xhtml", html.as_bytes()),
+        ])
+    }
+
+    /// SDK-2007: a spine that repeats one chapter is charged for every copy,
+    /// and passing the budget stops extraction instead of being skipped like
+    /// a missing chapter.
+    #[test]
+    fn repeated_spine_chapter_past_the_budget_is_limit_exceeded() {
+        let chapter = "a".repeat(1000);
+        let bytes = epub(&["ch1"; 50], &chapter);
+        match extract(&bytes, 16 * 1024) {
+            Err(LoaderError::LimitExceeded { limit, .. }) => assert_eq!(limit, 16 * 1024),
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+    }
+
+    /// A missing chapter is still skipped, and the rest extracts unchanged.
+    #[test]
+    fn missing_chapter_is_still_skipped_under_the_budget() {
+        let bytes = epub(&["gone", "ch1", "ch1"], "Hello");
+        assert_eq!(
+            extract(&bytes, DEFAULT_MAX_EXTRACTED_BYTES).unwrap(),
+            "Hello\n\nHello"
+        );
     }
 }

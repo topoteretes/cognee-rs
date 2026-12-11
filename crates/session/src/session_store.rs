@@ -79,8 +79,9 @@ pub trait SessionStore: Send + Sync {
         user_id: Option<&str>,
     ) -> Result<Vec<SessionQAEntry>, SessionError>;
 
-    /// Delete all entries for a session, its session-context rows included.
-    /// Returns `true` if the session existed.
+    /// Delete all entries for a session, its session-context rows and trace
+    /// steps included. Returns `true` if the session existed (any of them
+    /// was stored).
     async fn delete_session(
         &self,
         session_id: &str,

@@ -332,8 +332,33 @@ def _cognify_opts(kwargs: dict) -> Optional[dict]:
     Unknown keywords are
     logged as a warning natively — upstream forwards them into the LLM call
     rather than raising — and wrongly-typed or invalid values raise.
+
+    ``config={"ontology_config": {"ontology_mode": ...}}`` becomes the native
+    ``ontology_mode`` option, which applies to the configured ontology
+    (``ontology.file_path``). This deliberately differs from upstream:
+    upstream's ``get_configured_ontology_resolver`` uses no ontology at all
+    when ``config`` is passed without an ``ontology_resolver``, so there its
+    strict mode drops nothing, while here strict mode grounds in, and drops
+    against, the configured ontology.
     """
     opts = dict(kwargs)
+    # Upstream's per-call ontology mode lives in
+    # ``config["ontology_config"]["ontology_mode"]``; the native option is
+    # ``ontology_mode``. Anything else in ``config`` stays, so the native side
+    # warns about it as an unknown option.
+    config = opts.get("config")
+    if isinstance(config, dict) and isinstance(config.get("ontology_config"), dict):
+        ontology_config = dict(config["ontology_config"])
+        mode = ontology_config.pop("ontology_mode", None)
+        if mode is not None and "ontology_mode" not in opts:
+            opts["ontology_mode"] = mode
+        rest = {k: v for k, v in config.items() if k != "ontology_config"}
+        if ontology_config:
+            rest["ontology_config"] = ontology_config
+        if rest:
+            opts["config"] = rest
+        else:
+            opts.pop("config")
     if "graph_model" in opts:
         if opts.get("graph_schema") is not None:
             raise CogneeValidationError("pass either graph_model or graph_schema, not both")
@@ -408,6 +433,12 @@ async def cognify(
     with ``cognee.low_level.graph_spec_to_json_schema`` — or directly as
     ``graph_spec=spec``. An invalid value raises
     :exc:`~cognee_py.CogneeValidationError`.
+
+    ``config={"ontology_config": {"ontology_mode": "strict"}}`` sets the ontology
+    mode for this call, applied to the configured ontology
+    (``ontology.file_path``). Upstream instead uses no ontology when ``config``
+    carries no ``ontology_resolver``, so its strict mode drops nothing there;
+    this difference is deliberate (see :func:`_cognify_opts`).
     """
     dataset_name = datasets if isinstance(datasets, str) else _default_dataset_name()
     opts = _cognify_opts(kwargs)

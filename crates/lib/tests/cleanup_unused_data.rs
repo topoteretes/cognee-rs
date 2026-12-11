@@ -286,3 +286,71 @@ async fn a_document_without_a_dataset_is_skipped() {
     assert!(exists(&f, &orphan).await);
     assert!(exists(&f, &tracked).await);
 }
+
+/// Cleanup deletes hard (SDK-1566 D3) while dataset deletes run soft: on a
+/// shared store a stray `Stray -is_a-> thing` pair no ledger row names, the
+/// degree-one leftovers a soft delete keeps, is swept with its vector points
+/// when cleanup removes an unused document.
+#[tokio::test]
+async fn a_real_run_deletes_hard_and_sweeps_an_unledgered_degree_one_node() {
+    use std::collections::HashMap;
+
+    use cognee::models::{Entity, EntityType};
+    use cognee_graph::GraphDBTrait;
+    use cognee_test_utils::{MockGraphDB, MockVectorDB};
+    use cognee_vector::{VectorDB, VectorPoint};
+    use serde_json::json;
+
+    let f = fixture().await;
+    let graph_db = Arc::new(MockGraphDB::new());
+    let vector_db = Arc::new(MockVectorDB::new());
+    let service = DeleteService::new(Arc::clone(&f.storage), f.db.clone() as Arc<dyn DeleteDb>)
+        .with_graph_db(graph_db.clone() as Arc<dyn GraphDBTrait>)
+        .with_vector_db(vector_db.clone() as Arc<dyn VectorDB>);
+
+    let stray = Entity::id_for("Stray");
+    let thing = EntityType::id_for("thing");
+    for (id, node_type, name) in [(stray, "Entity", "Stray"), (thing, "EntityType", "thing")] {
+        graph_db
+            .add_node_raw(json!({"id": id.to_string(), "type": node_type, "name": name}))
+            .await
+            .unwrap();
+        let point = VectorPoint {
+            id,
+            vector: vec![0.5; 8],
+            metadata: HashMap::from([("text".to_string(), json!(name))]),
+        };
+        vector_db
+            .upsert_raw_vectors(node_type, "name", &[point])
+            .await
+            .unwrap();
+    }
+    graph_db
+        .add_edge(&stray.to_string(), &thing.to_string(), "is_a", None)
+        .await
+        .unwrap();
+    assert!(graph_db.has_node(&stray.to_string()).await.unwrap());
+    assert!(vector_db.get_payload("Entity", "name", stray).is_some());
+
+    let owner = Uuid::new_v4();
+    let stale = add_text(&f, "cleanup_ds", "stale notes", owner).await;
+    let recent = add_text(&f, "cleanup_ds", "recent notes", owner).await;
+    accessed(&f, &stale, 600).await;
+    accessed(&f, &recent, 1).await;
+
+    let result = cleanup_unused_data(params(false, Some(owner)), true, f.db.as_ref(), &service)
+        .await
+        .unwrap();
+    assert_eq!(result.status, CleanupStatus::Completed);
+    assert_eq!(result.deleted_count.unwrap().documents, 1);
+    assert!(!exists(&f, &stale).await);
+    assert!(exists(&f, &recent).await);
+    assert!(
+        !graph_db.has_node(&stray.to_string()).await.unwrap(),
+        "a hard cleanup sweeps the unledgered degree-one node"
+    );
+    assert!(
+        vector_db.get_payload("Entity", "name", stray).is_none(),
+        "with its vector point"
+    );
+}

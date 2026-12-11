@@ -35,6 +35,12 @@
 //! second and third questions). Cost decays only as the questions cover the
 //! document, which for a 76-chunk document is most of a demo.
 //!
+//! Those measurements predate a change to what is cached: only summaries from
+//! single-passage calls (`summarize_batch == 1`) enter the cache now. Batched
+//! summaries, line-matched or not, are never cached (see [`cache`] for why),
+//! so with `summarize_batch > 1` a repeat of the same question re-summarizes
+//! its overflow and does not get the 24 s warm case above.
+//!
 //! So this stays switched off ([`SUMMARIZE_ENV`]), and the seam stays, because
 //! the idea is sound and only the summarizer is inadequate. A better one — a
 //! larger model, the cloud path, or cognify-time summarization on a machine
@@ -42,7 +48,7 @@
 //! ([`load`]) is how a candidate summarizer gets evaluated before it is wired
 //! in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -78,9 +84,20 @@ const CACHE_CAPACITY: usize = 512;
 /// are not.
 ///
 /// Keyed by text rather than chunk id because the cache outlives any one
-/// request, user or dataset: a summary is a pure function of its passage, so a
-/// lookup by text can only ever return a summary of text the caller already
-/// retrieved — no cross-tenant read is possible, whatever the id scheme.
+/// request, user or dataset. That is only safe for a summary produced from its
+/// passage *alone*: then a lookup by text can only ever return a summary of
+/// text the caller already retrieved, whatever the id scheme. So only
+/// single-passage calls are cached ([`summarize`]). A batched call shows the
+/// model several passages at once, and nothing proves a line it returns
+/// describes only the passage it is attributed to (a non-compliant batch is
+/// attributed whole to its first passage), so batched output is request-scoped:
+/// returned to the caller that retrieved every passage in the batch, never
+/// cached where another request, dataset or tenant could read it by text.
+///
+/// Rust-only: Python's `HybridRetriever` has no overflow summarization and no
+/// summary cache (topoteretes/cognee@351fc3274
+/// cognee/modules/retrieval/hybrid_retriever.py), so this changes no result
+/// Python would give.
 fn cache() -> &'static Mutex<HashMap<String, String>> {
     static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -109,7 +126,12 @@ pub(crate) fn known(chunks: &[SearchItem], summary_file: Option<&Path>) -> HashM
     summaries
 }
 
-/// Summarize `passages` with `llm`, caching each result.
+/// Summarize `passages` with `llm`, caching each single-passage result.
+///
+/// Every result is returned, but only a summary from a single-passage call
+/// (`batch == 1`, or a lone trailing passage) enters the process-wide
+/// [`cache`]. Batched results — line-matched or not — are request-scoped; see
+/// [`cache`] for why.
 ///
 /// `batch` passages go into one call. The token count is the same either way —
 /// the same text is prefilled and a similar number of tokens is generated —
@@ -123,6 +145,10 @@ pub(crate) async fn summarize(
 ) -> HashMap<String, String> {
     let batch = batch.max(1);
     let mut produced: HashMap<String, String> = HashMap::new();
+    // Ids whose summary came from a call that saw only that passage — the only
+    // results that are a function of their passage alone, and so the only ones
+    // safe to share across requests through the text-keyed cache.
+    let mut cacheable: HashSet<String> = HashSet::new();
 
     for group in passages.chunks(batch) {
         let user_prompt = if group.len() == 1 {
@@ -167,6 +193,7 @@ pub(crate) async fn summarize(
         if group.len() == 1 {
             if let Some((id, _)) = group.first() {
                 produced.insert(id.clone(), content.to_string());
+                cacheable.insert(id.clone());
             }
             continue;
         }
@@ -202,6 +229,9 @@ pub(crate) async fn summarize(
 
     let mut cache = cache().lock().unwrap_or_else(PoisonError::into_inner);
     for (id, text) in passages {
+        if !cacheable.contains(id) {
+            continue;
+        }
         let Some(summary) = produced.get(id) else {
             continue;
         };
@@ -262,6 +292,105 @@ fn strip_list_marker(line: &str) -> &str {
 )]
 mod tests {
     use super::*;
+    use cognee_test_utils::MockLlm;
+    use uuid::Uuid;
+
+    /// Passages with process-unique text: the cache is process-wide and shared
+    /// by every test running in parallel.
+    fn passages(count: usize) -> Vec<(String, String)> {
+        let run = Uuid::new_v4();
+        (0..count)
+            .map(|index| {
+                (
+                    Uuid::new_v4().to_string(),
+                    format!("Passage {index} of run {run}: Alice meets the Rabbit."),
+                )
+            })
+            .collect()
+    }
+
+    /// The retrieved chunks `known` would see for `passages`, as the hybrid
+    /// retriever hands them over (payload `id` + `text`).
+    fn chunks_for(passages: &[(String, String)]) -> Vec<SearchItem> {
+        passages
+            .iter()
+            .map(|(id, text)| SearchItem {
+                id: None,
+                score: None,
+                payload: serde_json::json!({ "id": id, "text": text }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chunks_for_round_trips_through_result_id_and_text() {
+        let items = passages(1);
+        let chunk = &chunks_for(&items)[0];
+        assert_eq!(result_id(chunk).as_deref(), Some(items[0].0.as_str()));
+        assert_eq!(
+            payload(chunk)
+                .get("text")
+                .and_then(display_value)
+                .as_deref(),
+            Some(items[0].1.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_passage_result_is_cached() {
+        let items = passages(1);
+        let llm = MockLlm::new(vec!["Alice meets the White Rabbit.".to_string()]);
+        let produced = summarize(&llm, &items, 1).await;
+        assert_eq!(
+            produced.get(&items[0].0).map(String::as_str),
+            Some("Alice meets the White Rabbit.")
+        );
+
+        // A later request retrieving the same text gets the summary by text,
+        // under whatever id it has there.
+        let mut later = items.clone();
+        later[0].0 = Uuid::new_v4().to_string();
+        let known = known(&chunks_for(&later), None);
+        assert_eq!(
+            known.get(&later[0].0).map(String::as_str),
+            Some("Alice meets the White Rabbit.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_noncompliant_batch_is_returned_but_not_cached() {
+        let items = passages(3);
+        let blob = "Alice meets the Rabbit; the Duchess sneezes; the Queen shouts.";
+        let llm = MockLlm::new(vec![blob.to_string()]);
+        let produced = summarize(&llm, &items, 3).await;
+        assert_eq!(produced.get(&items[0].0).map(String::as_str), Some(blob));
+        assert!(!produced.contains_key(&items[1].0));
+        assert!(!produced.contains_key(&items[2].0));
+
+        // The blob carries facts from p1 and p2; it must not be served to a
+        // later request that only retrieved p0's text.
+        let known = known(&chunks_for(&items), None);
+        assert!(
+            known.is_empty(),
+            "batched blob leaked into the cache: {known:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_matched_batch_is_returned_but_not_cached() {
+        let items = passages(3);
+        let llm = MockLlm::new(vec!["1. a\n2. b\n3. c".to_string()]);
+        let produced = summarize(&llm, &items, 3).await;
+        assert_eq!(produced.get(&items[0].0).map(String::as_str), Some("a"));
+        assert_eq!(produced.get(&items[1].0).map(String::as_str), Some("b"));
+        assert_eq!(produced.get(&items[2].0).map(String::as_str), Some("c"));
+
+        let known = known(&chunks_for(&items), None);
+        assert!(
+            known.is_empty(),
+            "batched lines leaked into the cache: {known:?}"
+        );
+    }
 
     #[test]
     fn list_markers_are_stripped_but_prose_is_not() {

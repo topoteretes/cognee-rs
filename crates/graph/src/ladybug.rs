@@ -840,6 +840,242 @@ impl From<&LadybugConfig> for LadybugOpenOptions {
 use crate::types::parse_audit_timestamp;
 use crate::{EdgeData, GraphDBError, GraphDBResult, GraphDBTrait, GraphNode, NodeData};
 
+/// Keywords a read-only raw query may not contain (outside string literals,
+/// comments, backquoted names and `x.property` access). lbug 0.23 classes
+/// several of these statements as read-only transactions although they act
+/// outside the graph: `COPY … TO` and `EXPORT DATABASE` write files, `LOAD
+/// FROM` (also mid-query), `COPY FROM` and `IMPORT DATABASE` read them,
+/// `INSTALL` / `LOAD EXTENSION` bring in native code, and `ATTACH` / `DETACH`
+/// / `USE` switch databases. Matching the word anywhere rather than only in
+/// the leading position also covers a mid-query `LOAD FROM` and comment
+/// syntaxes this scan does not skip; a variable or alias spelled like one of
+/// these is refused too, which fails closed.
+const READ_ONLY_DENIED_KEYWORDS: &[&str] = &[
+    "ATTACH",
+    "COPY",
+    "DETACH",
+    "EXPORT",
+    "IMPORT",
+    "INSTALL",
+    "LOAD",
+    "UNINSTALL",
+    "USE",
+];
+
+/// Procedures a read-only raw query may not `CALL`: they build or drop an
+/// index or a projected graph, or clear state, rather than read.
+const READ_ONLY_DENIED_PROCEDURES: &[&str] = &[
+    "CLEAR_WARNINGS",
+    "CREATE_FTS_INDEX",
+    "CREATE_VECTOR_INDEX",
+    "DROP_FTS_INDEX",
+    "DROP_PROJECTED_GRAPH",
+    "DROP_VECTOR_INDEX",
+    "PROJECT_GRAPH",
+    "PROJECT_GRAPH_CYPHER",
+];
+
+/// A token of a Cypher query, as far as [`refuse_side_effecting_statement`]
+/// needs one.
+#[derive(Debug, PartialEq)]
+enum CypherToken {
+    /// A bare word, upper-cased; `after_dot` when it follows `.` (a property).
+    Word {
+        text: String,
+        after_dot: bool,
+    },
+    /// A string literal or a backquoted name; its content is never a keyword.
+    Quoted,
+    /// A number literal; it ends where lbug's number tokens end, so a word
+    /// glued after it is a separate token.
+    Number,
+    /// A `$` parameter: `$name` or `$123`.
+    Parameter,
+    Symbol(char),
+}
+
+/// Split `query` into [`CypherToken`]s, skipping whitespace, `//` and `/* */`
+/// comments.
+///
+/// Token boundaries follow lbug's lexer (`lbug-src/src/antlr4/Cypher.g4`),
+/// which needs no space between tokens (`( oC_ReadingClause SP? )*`): a
+/// keyword glued to a number (`1LOAD`), a parameter (`$1LOAD`), a literal or a
+/// comment is still a keyword there, so it must be one here. Where this
+/// splitter cannot match lbug exactly it splits *more* (a word only starts
+/// with an XID_Start letter or `_` and continues with XID_Continue
+/// characters, which lbug's `ID_Start`/`ID_Continue` contain), so a doubt
+/// refuses a query rather than hiding a keyword.
+fn cypher_tokens(query: &str) -> Vec<CypherToken> {
+    let chars: Vec<char> = query.chars().collect();
+    let len = chars.len();
+    let is_digit = |at: usize| chars.get(at).is_some_and(char::is_ascii_digit);
+    let is_word_start = |c: char| c == '_' || unicode_ident::is_xid_start(c);
+    let is_word_part = |c: char| unicode_ident::is_xid_continue(c);
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < len {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && next == Some('/') {
+            // `'//' ~[\n\r]* CR? ( LF | EOF )`: a lone `\r` does not end
+            // the comment, it makes it no comment at all.
+            let mut end = i + 2;
+            while end < len && !matches!(chars[end], '\n' | '\r') {
+                end += 1;
+            }
+            if end < len && chars[end] == '\r' {
+                end += 1;
+                if end < len && chars[end] != '\n' {
+                    tokens.push(CypherToken::Symbol(c));
+                    i += 1;
+                    continue;
+                }
+            }
+            i = end;
+        } else if c == '/' && next == Some('*') {
+            // `'/*' ( ~[*] | '*' ~[/] )* '*/'`: a `*` not followed by `/`
+            // takes the next character with it (so `**/` does not close),
+            // and a comment lbug cannot close is no comment.
+            let mut end = i + 2;
+            let mut closed = false;
+            while end < len {
+                if chars[end] != '*' {
+                    end += 1;
+                } else if chars.get(end + 1) == Some(&'/') {
+                    end += 2;
+                    closed = true;
+                    break;
+                } else {
+                    end += 2;
+                }
+            }
+            if closed {
+                i = end;
+            } else {
+                tokens.push(CypherToken::Symbol(c));
+                i += 1;
+            }
+        } else if matches!(c, '\'' | '"' | '`') {
+            i += 1;
+            while i < len && chars[i] != c {
+                // Strings take backslash escapes; backquoted names do not.
+                if chars[i] == '\\' && c != '`' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            tokens.push(CypherToken::Quoted);
+        } else if c.is_ascii_digit() || (c == '.' && is_digit(i + 1)) {
+            // `DecimalInteger`, `RegularDecimalReal` (`1.5`, `.5`) or
+            // `ExponentDecimalReal` (`1e5`, `1.5e-3`): digits only, so a
+            // letter after them starts the next token. lbug has no hex or
+            // octal literals.
+            while is_digit(i) {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'.') && is_digit(i + 1) {
+                i += 1;
+                while is_digit(i) {
+                    i += 1;
+                }
+            }
+            if matches!(chars.get(i), Some('e' | 'E')) {
+                let digits_at = if chars.get(i + 1) == Some(&'-') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if is_digit(digits_at) {
+                    i = digits_at;
+                    while is_digit(i) {
+                        i += 1;
+                    }
+                }
+            }
+            tokens.push(CypherToken::Number);
+        } else if c == '$' && next.is_some_and(|n| n.is_ascii_digit() || is_word_start(n)) {
+            // `'$' ( oC_SymbolicName | DecimalInteger )`. A backquoted name
+            // after `$` is left to the next round, as a quoted token.
+            i += 1;
+            if chars[i].is_ascii_digit() {
+                while is_digit(i) {
+                    i += 1;
+                }
+            } else {
+                while i < len && is_word_part(chars[i]) {
+                    i += 1;
+                }
+            }
+            tokens.push(CypherToken::Parameter);
+        } else if is_word_start(c) {
+            let start = i;
+            while i < len && is_word_part(chars[i]) {
+                i += 1;
+            }
+            let after_dot = matches!(tokens.last(), Some(CypherToken::Symbol('.')));
+            tokens.push(CypherToken::Word {
+                // lbug's keywords are ASCII case-insensitive (`( 'L' | 'l' )`).
+                text: chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_uppercase(),
+                after_dot,
+            });
+        } else {
+            tokens.push(CypherToken::Symbol(c));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// Refuse a read-only raw query that would act outside the graph (see
+/// [`READ_ONLY_DENIED_KEYWORDS`]), `CALL` a writing procedure (see
+/// [`READ_ONLY_DENIED_PROCEDURES`]) or set an option (`CALL name = value`).
+/// Rust-only hardening: Python runs the query as given (see
+/// [`GraphDBTrait::query_read_only`]).
+fn refuse_side_effecting_statement(query: &str) -> GraphDBResult<()> {
+    let tokens = cypher_tokens(query);
+    for (index, token) in tokens.iter().enumerate() {
+        let CypherToken::Word {
+            text,
+            after_dot: false,
+        } = token
+        else {
+            continue;
+        };
+        if READ_ONLY_DENIED_KEYWORDS.contains(&text.as_str()) {
+            return Err(GraphDBError::QueryError(format!(
+                "refused a {text} statement: only read-only queries that stay inside \
+                 the graph run here"
+            )));
+        }
+        if text == "CALL" {
+            let refused = match tokens.get(index + 1) {
+                Some(CypherToken::Word { text: name, .. }) => {
+                    tokens.get(index + 2) == Some(&CypherToken::Symbol('='))
+                        || READ_ONLY_DENIED_PROCEDURES.contains(&name.as_str())
+                }
+                // A backquoted procedure name cannot be checked against the
+                // list, so it is refused.
+                Some(CypherToken::Quoted) => true,
+                _ => false,
+            };
+            if refused {
+                return Err(GraphDBError::QueryError(
+                    "refused a CALL that sets an option or runs a writing procedure: \
+                     only read-only queries run here"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strip control characters (`\u{0000}`–`\u{001F}`, except `\t`, `\n`, `\r`)
 /// from all string values inside a `serde_json::Value` tree.
 ///
@@ -1435,6 +1671,20 @@ impl LadybugAdapter {
     ///
     /// Helper method that executes a Cypher query and converts the QueryResult
     /// to a Vec of Vec of JSON values for easier processing.
+    fn execute_query(&self, query: &str) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+        self.run_query(query, false)
+    }
+
+    /// [`execute_query`](Self::execute_query) for a query that must change
+    /// nothing (see [`GraphDBTrait::query_read_only`]). Refused before it
+    /// runs: a statement [`refuse_side_effecting_statement`] names, text
+    /// lbug cannot prepare as one statement (so `RETURN 1; CREATE …` is
+    /// refused whole), and a prepared statement lbug does not class as
+    /// read-only.
+    fn execute_read_only_query(&self, query: &str) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+        self.run_query(query, true)
+    }
+
     #[instrument(
         name = "cognee.db.graph.query",
         level = "info",
@@ -1446,7 +1696,11 @@ impl LadybugAdapter {
         ),
         err,
     )]
-    fn execute_query(&self, query: &str) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+    fn run_query(
+        &self,
+        query: &str,
+        read_only: bool,
+    ) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
         // Truncate-then-redact (locked decision 9). The 500-char
         // truncation must come BEFORE redact() so a redacted form
         // longer than 500 chars cannot be re-truncated and split the
@@ -1481,9 +1735,28 @@ impl LadybugAdapter {
             GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
         })?;
 
-        let result = conn
-            .query(query)
-            .map_err(|e| GraphDBError::QueryError(format!("Query failed: {e}")))?;
+        let result = if read_only {
+            // Checked before `prepare`, since binding `LOAD FROM` / `COPY FROM`
+            // already opens the file it names.
+            refuse_side_effecting_statement(query)?;
+            // lbug refuses to prepare more than one statement, so a read
+            // followed by a write cannot slip past the check below.
+            let mut prepared = conn
+                .prepare(query)
+                .map_err(|e| GraphDBError::QueryError(format!("Query failed: {e}")))?;
+            if !prepared.is_read_only() {
+                return Err(GraphDBError::QueryError(
+                    "refused a query that writes to the graph: only read-only \
+                     queries run here"
+                        .to_string(),
+                ));
+            }
+            conn.execute(&mut prepared, Vec::new())
+                .map_err(|e| GraphDBError::QueryError(format!("Query failed: {e}")))?
+        } else {
+            conn.query(query)
+                .map_err(|e| GraphDBError::QueryError(format!("Query failed: {e}")))?
+        };
 
         // lbug 0.23 converts each row fallibly; a value it cannot represent
         // fails the read rather than coming back as a silently wrong row.
@@ -1740,6 +2013,131 @@ impl LadybugAdapter {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    /// The [`LEARNED_NODE_PROPERTIES`](crate::LEARNED_NODE_PROPERTIES) the
+    /// stored nodes among `ids` hold, by id (Python
+    /// `_stored_learned_node_properties`). A node that holds none is left out.
+    ///
+    /// Read by the node writes before their `SET n.properties = <blob>`, which
+    /// replaces the whole blob, so a re-add keeps what `improve()` learned (see
+    /// [`crate::learned_properties`]). A failed read fails the write rather
+    /// than let it reset those values silently.
+    fn stored_learned_node_properties<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> GraphDBResult<HashMap<String, serde_json::Map<String, Value>>> {
+        let list = Self::cypher_id_list(ids);
+        if list.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = self.execute_query(&format!(
+            "MATCH (n:Node) WHERE n.id IN [{list}] RETURN n.id AS id, n.properties AS properties"
+        ))?;
+        let mut stored = HashMap::new();
+        for row in rows {
+            let (Some(id), Some(raw)) = (
+                row.first().and_then(Value::as_str),
+                row.get(1).and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let learned = crate::learned_properties::learned_of_json(
+                &sanitize_json_control_chars(raw),
+                crate::LEARNED_NODE_PROPERTIES,
+            );
+            if !learned.is_empty() {
+                stored.insert(id.to_string(), learned);
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The stored property maps of the edges among `keys`, by
+    /// `(source, target, relationship)`; keys no edge has are left out, and
+    /// an edge whose blob does not parse reads as an empty map.
+    ///
+    /// One `UNWIND … MATCH` per [`Self::EDGE_KEYS_PER_READ`] keys, each
+    /// endpoint bound by its primary key as Python's
+    /// `_stored_learned_edge_properties` binds them.
+    fn stored_edge_properties(
+        &self,
+        keys: &[(&str, &str, &str)],
+    ) -> GraphDBResult<HashMap<crate::EdgeKey, serde_json::Map<String, Value>>> {
+        let mut stored = HashMap::new();
+        for chunk in keys.chunks(Self::EDGE_KEYS_PER_READ) {
+            let items = chunk
+                .iter()
+                .map(|(source, target, relationship)| {
+                    format!(
+                        "{{from_id:'{}', to_id:'{}', relationship_name:'{}'}}",
+                        Self::escape_cypher_string(source),
+                        Self::escape_cypher_string(target),
+                        Self::escape_cypher_string(relationship),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rows = self.execute_query(&format!(
+                "UNWIND [{items}] AS edge \
+                 MATCH (a:Node {{id: edge.from_id}})\
+                       -[r:EDGE {{relationship_name: edge.relationship_name}}]->\
+                       (b:Node {{id: edge.to_id}}) \
+                 RETURN a.id AS source, b.id AS target, \
+                        r.relationship_name AS relationship, r.properties AS properties"
+            ))?;
+            for row in rows {
+                let (Some(source), Some(target), Some(relationship)) = (
+                    row.first().and_then(Value::as_str),
+                    row.get(1).and_then(Value::as_str),
+                    row.get(2).and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let properties = row
+                    .get(3)
+                    .and_then(Value::as_str)
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Map<String, Value>>(
+                            &sanitize_json_control_chars(raw),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                stored.insert(
+                    (
+                        source.to_string(),
+                        target.to_string(),
+                        relationship.to_string(),
+                    ),
+                    properties,
+                );
+            }
+        }
+        Ok(stored)
+    }
+
+    /// `properties_json` (an edge blob about to be written to the edges with
+    /// `key`) with the [`LEARNED_EDGE_PROPERTIES`](crate::LEARNED_EDGE_PROPERTIES)
+    /// the stored edge holds kept.
+    fn edge_blob_keeping_learned(
+        stored: &HashMap<crate::EdgeKey, serde_json::Map<String, Value>>,
+        key: (&str, &str, &str),
+        properties_json: String,
+    ) -> GraphDBResult<String> {
+        let Some(properties) =
+            stored.get(&(key.0.to_string(), key.1.to_string(), key.2.to_string()))
+        else {
+            return Ok(properties_json);
+        };
+        let learned =
+            crate::learned_properties::learned_of(properties, crate::LEARNED_EDGE_PROPERTIES);
+        crate::learned_properties::with_learned_json(&properties_json, &learned)
+            .map_err(GraphDBError::SerializationError)
+    }
+
+    /// Edge keys per [`Self::stored_edge_properties`] statement, the batch
+    /// size of the writes it serves.
+    const EDGE_KEYS_PER_READ: usize = 500;
 
     /// Build a [`NodeData`] from one row of the standard four-column node
     /// projection (`id`, `name`, `type`, `properties`).
@@ -2034,6 +2432,19 @@ impl GraphDBTrait for LadybugAdapter {
         self.execute_query(query)
     }
 
+    async fn query_read_only(
+        &self,
+        query: &str,
+        params: Option<HashMap<Cow<'static, str>, serde_json::Value>>,
+    ) -> GraphDBResult<Vec<Vec<serde_json::Value>>> {
+        if params.is_some() {
+            return Err(GraphDBError::QueryError(
+                "Ladybug adapter does not support parameterized queries".to_string(),
+            ));
+        }
+        self.execute_read_only_query(query)
+    }
+
     async fn delete_graph(&self) -> GraphDBResult<()> {
         // Two destructive statements that must not interleave with a concurrent
         // upsert, and the last write path here that was not taking the lock.
@@ -2074,8 +2485,17 @@ impl GraphDBTrait for LadybugAdapter {
     }
 
     async fn add_node_raw(&self, node: Value) -> GraphDBResult<()> {
-        let props = self.serialize_to_node_props(&node)?;
+        let mut props = self.serialize_to_node_props(&node)?;
         let _write_guard = self.write_lock.lock().await;
+        // The update replaces the whole blob: keep what `improve()` learned.
+        if let Some(learned) = self
+            .stored_learned_node_properties([props.id.as_str()])?
+            .get(&props.id)
+        {
+            props.properties =
+                crate::learned_properties::with_learned_json(&props.properties, learned)
+                    .map_err(GraphDBError::SerializationError)?;
+        }
         let db = self.db()?;
         let conn = Connection::new(&db).map_err(|e| {
             GraphDBError::ConnectionError(format!("Failed to create connection: {e}"))
@@ -2125,12 +2545,24 @@ impl GraphDBTrait for LadybugAdapter {
         // exists-check + CREATE/SET — one round-trip per batch, and MERGE makes
         // it idempotent without the extra COUNT query.
         for chunk in survivors.chunks(BATCH_SIZE) {
-            let mut items = Vec::with_capacity(chunk.len());
+            let mut rows = Vec::with_capacity(chunk.len());
             for &(first, last) in chunk {
                 let mut p = self.serialize_to_node_props(&nodes[last])?;
                 if first != last {
                     p.created_at = parse_audit_timestamp(nodes[first].get("created_at"))
                         .unwrap_or_else(Utc::now);
+                }
+                rows.push(p);
+            }
+            // `ON MATCH` replaces the whole blob: carry the stored learned
+            // properties into it (see `crate::learned_properties`).
+            let stored = self.stored_learned_node_properties(rows.iter().map(|p| p.id.as_str()))?;
+            let mut items = Vec::with_capacity(rows.len());
+            for mut p in rows {
+                if let Some(learned) = stored.get(&p.id) {
+                    p.properties =
+                        crate::learned_properties::with_learned_json(&p.properties, learned)
+                            .map_err(GraphDBError::SerializationError)?;
                 }
                 items.push(format!(
                     "{{id:'{}', name:'{}', type:'{}', properties:'{}', created_at:'{}', updated_at:'{}'}}",
@@ -2462,7 +2894,13 @@ impl GraphDBTrait for LadybugAdapter {
         })?;
 
         let now = Utc::now();
-        let props_json = self.serialize_edge_properties(properties)?;
+        let key = (source_id, target_id, relationship_name);
+        let stored = self.stored_edge_properties(&[key])?;
+        let props_json = Self::edge_blob_keeping_learned(
+            &stored,
+            key,
+            self.serialize_edge_properties(properties)?,
+        )?;
 
         self.upsert_edge_with_conn(
             &conn,
@@ -2507,9 +2945,20 @@ impl GraphDBTrait for LadybugAdapter {
         );
         let edges: Vec<&EdgeData> = survivors.iter().map(|&(_, last)| &edges[last]).collect();
         for chunk in edges.chunks(BATCH_SIZE) {
+            // `ON MATCH` replaces the whole blob: carry the stored learned
+            // properties into it (see `crate::learned_properties`).
+            let keys: Vec<(&str, &str, &str)> = chunk
+                .iter()
+                .map(|edge| (edge.0.as_str(), edge.1.as_str(), edge.2.as_str()))
+                .collect();
+            let stored = self.stored_edge_properties(&keys)?;
             let mut items = Vec::with_capacity(chunk.len());
             for edge in chunk {
-                let props_json = self.serialize_edge_properties(Some(edge.3.clone()))?;
+                let props_json = Self::edge_blob_keeping_learned(
+                    &stored,
+                    (&edge.0, &edge.1, &edge.2),
+                    self.serialize_edge_properties(Some(edge.3.clone()))?,
+                )?;
                 items.push(format!(
                     "{{from_id:'{}', to_id:'{}', relationship_name:'{}', properties:'{}', created_at:'{now}', updated_at:'{now}'}}",
                     Self::escape_cypher_string(&edge.0),
@@ -2566,6 +3015,140 @@ impl GraphDBTrait for LadybugAdapter {
         }
 
         Ok(edges)
+    }
+
+    /// Reads only the two edge columns a point depends on
+    /// (`relationship_name`, `properties`), never a node, instead of the
+    /// default's full [`GraphDBTrait::get_graph_data`]. The `properties` JSON
+    /// is parsed as `get_graph_data` parses it, and Rust decides each edge's
+    /// point with [`crate::stored_edge_type_point`], so the answer is the
+    /// default's. Cypher does no narrowing: the retrieval text lives inside the
+    /// JSON-encoded `properties` string, and matching it there would let the
+    /// engine's string semantics, not the point id, decide.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows = self.execute_query(
+            "MATCH (:Node)-[r:EDGE]->(:Node) RETURN r.relationship_name, r.properties",
+        )?;
+        let points = rows.iter().filter(|row| row.len() >= 2).map(|row| {
+            let relationship_name = row[0].as_str().unwrap_or("");
+            let properties = row[1]
+                .as_str()
+                .and_then(|raw| {
+                    serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                        &sanitize_json_control_chars(raw),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            crate::stored_edge_type_point(relationship_name, &properties)
+        });
+        Ok(crate::edge_type_points::points_in_use(&wanted, points))
+    }
+
+    /// Two directed matches per 500 ids (the `delete_nodes` batch), one with
+    /// the source in the chunk and one with the target in it, instead of the
+    /// default's `get_edges` per id or one match with an `OR` across both
+    /// endpoints. Every edge comes back in its stored direction, and once: an
+    /// edge both matches find (both endpoints asked, a self-loop) or whose
+    /// endpoints fall in two chunks is deduplicated by its key.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        const BATCH_SIZE: usize = 500;
+        let ids: Vec<&str> = node_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut seen: HashSet<crate::EdgeKey> = HashSet::new();
+        let mut edges = Vec::new();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let list = Self::cypher_id_list(chunk.iter().copied());
+            for endpoint in ["a", "b"] {
+                let query = format!(
+                    "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {endpoint}.id IN [{list}] \
+                     RETURN a.id, b.id, r.relationship_name, r.properties"
+                );
+                for row in self.execute_query(&query)? {
+                    if row.len() < Self::EDGE_QUERY_COLUMN_COUNT {
+                        continue;
+                    }
+                    let source_id = row[0].as_str().unwrap_or("").to_string();
+                    let target_id = row[1].as_str().unwrap_or("").to_string();
+                    let rel_name = row[2].as_str().unwrap_or("").to_string();
+                    if !seen.insert((source_id.clone(), target_id.clone(), rel_name.clone())) {
+                        continue;
+                    }
+                    let props = row[3]
+                        .as_str()
+                        .map(|raw| {
+                            serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                                &sanitize_json_control_chars(raw),
+                            )
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    edges.push((source_id, target_id, rel_name, props));
+                }
+            }
+        }
+        Ok(edges)
+    }
+
+    /// The matches of [`Self::get_incident_edges`], returning only the two
+    /// columns a retrieval text depends on and folding them into a set per
+    /// chunk, so no edge is held beyond its row. The text sits inside the
+    /// JSON `properties` string, so each blob is still parsed, as the edge
+    /// readers parse it. An edge both matches find adds its text once.
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        const BATCH_SIZE: usize = 500;
+        let ids: Vec<&str> = node_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut texts = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let list = Self::cypher_id_list(chunk.iter().copied());
+            for endpoint in ["a", "b"] {
+                let query = format!(
+                    "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {endpoint}.id IN [{list}] \
+                     RETURN r.relationship_name, r.properties"
+                );
+                for row in self.execute_query(&query)? {
+                    if row.len() < 2 {
+                        continue;
+                    }
+                    let properties = row[1]
+                        .as_str()
+                        .map(|raw| {
+                            serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                                &sanitize_json_control_chars(raw),
+                            )
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let text = crate::stored_edge_retrieval_text(
+                        row[0].as_str().unwrap_or(""),
+                        &properties,
+                    );
+                    if !text.is_empty() {
+                        texts.insert(text);
+                    }
+                }
+            }
+        }
+        Ok(texts.into_iter().collect())
     }
 
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>> {
@@ -2738,6 +3321,55 @@ impl GraphDBTrait for LadybugAdapter {
         }
 
         Ok((nodes, edges))
+    }
+
+    /// Nodes of `node_type` with exactly one incident edge, without loading
+    /// the graph (SDK-2018): the default reads every node and edge through
+    /// [`Self::get_graph_data`], twice per Hard delete sweep.
+    ///
+    /// Only the nodes of `node_type` are matched (the writer keeps `type` in
+    /// its own column, never in the properties blob, so the column is what the
+    /// default's parsed `type` reads), and each one's edges are counted from
+    /// the adjacency lists. Out- and in-edges are counted apart so a self-loop
+    /// counts twice, as in the default; an undirected `-[r]-` pattern would
+    /// leave that to the engine. Only the degree-one rows are parsed, so a
+    /// malformed payload elsewhere in the graph cannot fail the read.
+    async fn get_degree_one_nodes(&self, node_type: &str) -> GraphDBResult<Vec<GraphNode>> {
+        let query = format!(
+            "MATCH (n:Node) WHERE n.type = '{}' \
+             OPTIONAL MATCH (n)-[o:EDGE]->(:Node) \
+             WITH n, count(o) AS out_degree \
+             OPTIONAL MATCH (n)<-[i:EDGE]-(:Node) \
+             WITH n, out_degree, count(i) AS in_degree \
+             WHERE out_degree + in_degree = 1 \
+             RETURN n.id AS id, n.name AS name, n.type AS type, n.properties AS properties",
+            Self::escape_cypher_string(node_type)
+        );
+        let mut nodes = Vec::new();
+        for row in self.execute_query(&query)? {
+            if row.len() < Self::NODE_QUERY_COLUMN_COUNT {
+                continue;
+            }
+            let Some(id) = row[0].as_str() else {
+                continue;
+            };
+            let mut node_data = NodeData::new();
+            node_data.insert(Cow::Borrowed("id"), json!(id));
+            if let Some(name) = row[1].as_str() {
+                node_data.insert(Cow::Borrowed("name"), json!(name));
+            }
+            if let Some(node_type) = row[2].as_str() {
+                node_data.insert(Cow::Borrowed("type"), json!(node_type));
+            }
+            if let Some(props) = row[3].as_str() {
+                node_data.insert(Cow::Borrowed("properties"), json!(props));
+            }
+            let parsed = self.parse_node_data(node_data)?;
+            if let Some(parsed_id) = parsed.get("id").and_then(|v| v.as_str()) {
+                nodes.push((parsed_id.to_string(), parsed));
+            }
+        }
+        Ok(nodes)
     }
 
     async fn get_graph_metrics(
@@ -3741,40 +4373,121 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(out)
     }
 
-    async fn get_edge_feedback_weights(
+    /// Two reads, as [`crate::edge_feedback`] describes: the edges whose
+    /// properties contain a wanted id, then — only while an id is unmatched —
+    /// the edges without a stored `edge_object_id`, whose ids are generated
+    /// here.
+    ///
+    /// Python's adapter filters on `json_extract(r.properties,
+    /// '$.edge_object_id')`, which needs Ladybug's JSON extension; this
+    /// adapter never loads it (see [`GraphDBTrait::initialize`]), so the first
+    /// read narrows with a `CONTAINS` on the properties string and the match
+    /// is made on the parsed JSON. An id carrying a character JSON escapes
+    /// (a quote, a backslash, a control or non-ASCII character) cannot be
+    /// matched as text, so its batch reads every edge that stores an id
+    /// instead. The second read keeps the edges whose properties do not
+    /// mention `edge_object_id` at all.
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[crate::traits::EdgeKey],
-    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
-        if edge_keys.is_empty() {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
+        /// Ids per `CONTAINS` read, to bound the statement's length.
+        const IDS_PER_READ: usize = 200;
+        let mut matcher = crate::EdgeObjectIdMatcher::new(edge_object_ids);
+        if matcher.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut out = HashMap::with_capacity(edge_keys.len());
-        // Per-edge lookup: Ladybug's property filter on relationships is
-        // simplest when driven by (source_id, target_id, rel_name) tuples.
-        for key in edge_keys {
-            let src_esc = key.0.replace('\\', "\\\\").replace('\'', "\\'");
-            let tgt_esc = key.1.replace('\\', "\\\\").replace('\'', "\\'");
-            let rel_esc = key.2.replace('\\', "\\\\").replace('\'', "\\'");
-            let query = format!(
-                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE a.id = '{src_esc}' AND b.id = '{tgt_esc}' AND r.relationship_name = '{rel_esc}' RETURN r.properties AS properties"
-            );
-            let rows = self.execute_query(&query)?;
-            if let Some(row) = rows.first()
-                && let Some(props_str) = row.first().and_then(|v| v.as_str())
-            {
-                let clean = sanitize_json_control_chars(props_str);
-                if let Ok(map) =
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&clean)
-                    && let Some(v) = map.get("feedback_weight").and_then(|v| v.as_f64())
-                {
-                    out.insert(key.clone(), v);
+        let offer_rows = |matcher: &mut crate::EdgeObjectIdMatcher,
+                          rows: Vec<Vec<serde_json::Value>>,
+                          stored: bool| {
+            for row in rows {
+                let (Some(source), Some(target), Some(relationship)) = (
+                    row.first().and_then(|v| v.as_str()),
+                    row.get(1).and_then(|v| v.as_str()),
+                    row.get(2).and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                let properties = row
+                    .get(3)
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| {
+                        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                            &sanitize_json_control_chars(raw),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                let stored_id = crate::edge_feedback::stored_edge_object_id(&properties);
+                if stored != stored_id.is_some() {
+                    continue;
                 }
+                matcher.offer(
+                    source,
+                    target,
+                    relationship,
+                    stored_id,
+                    properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                );
             }
+        };
+        const RETURN: &str = "RETURN a.id AS source, b.id AS target, \
+             r.relationship_name AS relationship, r.properties AS properties";
+
+        for batch in matcher.wanted().chunks(IDS_PER_READ) {
+            let plain = batch.iter().all(|id| {
+                id.chars()
+                    .all(|c| c.is_ascii() && !c.is_ascii_control() && c != '"' && c != '\\')
+            });
+            let filter = if plain {
+                batch
+                    .iter()
+                    .map(|id| format!("r.properties CONTAINS '{}'", Self::escape_cypher_string(id)))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            } else {
+                "r.properties CONTAINS 'edge_object_id'".to_string()
+            };
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {filter} {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, true);
         }
-        Ok(out)
+        if !matcher.unmatched().is_empty() {
+            let rows = self.execute_query(&format!(
+                "MATCH (a:Node)-[r:EDGE]->(b:Node) \
+                 WHERE NOT r.properties CONTAINS 'edge_object_id' {RETURN}"
+            ))?;
+            offer_rows(&mut matcher, rows, false);
+        }
+        Ok(matcher.finish())
     }
 
-    async fn set_edge_feedback_weights(
+    /// One keyed read per [`Self::EDGE_KEYS_PER_READ`] keys, the read the
+    /// node and edge writes use to keep the learned properties.
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[crate::traits::EdgeKey],
+    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
+        let keys: Vec<(&str, &str, &str)> = keys
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|(s, t, r)| (s.as_str(), t.as_str(), r.as_str()))
+            .collect();
+        Ok(self
+            .stored_edge_properties(&keys)?
+            .into_iter()
+            .map(|(key, properties)| {
+                let weight = crate::feedback_weight_or_default(
+                    properties.get(crate::edge_properties::FEEDBACK_WEIGHT_KEY),
+                );
+                (key, weight)
+            })
+            .collect())
+    }
+
+    async fn set_edge_feedback_weights_by_key(
         &self,
         updates: &HashMap<crate::traits::EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, bool>> {
@@ -4112,6 +4825,166 @@ mod tests {
             .unwrap();
         adapter.initialize().await.unwrap();
         (adapter, temp_dir)
+    }
+
+    /// `query_read_only` runs a read and refuses every write — single
+    /// statements, a read followed by a write, and statements lbug classes
+    /// as read-only although they write or read files — leaving the graph
+    /// and the filesystem as they were (SDK-2000).
+    #[tokio::test]
+    #[serial]
+    async fn query_read_only_runs_reads_and_refuses_writes() {
+        let (adapter, dir) = setup_adapter().await;
+        adapter
+            .add_nodes_raw(vec![json!({"id": "a", "name": "original", "type": "T"})])
+            .await
+            .unwrap();
+
+        let rows = adapter
+            .query_read_only("MATCH (n:Node) RETURN n.id, n.name", None)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![vec![json!("a"), json!("original")]]);
+        let tables = adapter
+            .query_read_only("CALL show_tables() RETURN *", None)
+            .await
+            .unwrap();
+        assert!(!tables.is_empty());
+
+        let file = dir.path().join("out.csv");
+        let export = dir.path().join("export");
+        // A file that exists, so a LOAD FROM that slips past the keyword scan
+        // would return its rows rather than fail on a missing file.
+        let secret = dir.path().join("secret.csv");
+        std::fs::write(&secret, "top,secret\n").unwrap();
+        let secret = secret.display();
+        let refused = [
+            "CREATE (n:Node {id: 'x', name: 'x', type: 'T'})".to_string(),
+            "MATCH (n:Node) SET n.name = 'changed'".into(),
+            "MATCH (n:Node) DETACH DELETE n".into(),
+            "MERGE (n:Node {id: 'z'})".into(),
+            "MATCH (n) RETURN n; MATCH (n:Node) DETACH DELETE n".into(),
+            "MATCH (n:Node) DETACH DELETE n; MATCH (n) RETURN n".into(),
+            format!("COPY (MATCH (n:Node) RETURN n.id) TO '{}'", file.display()),
+            format!("EXPORT DATABASE '{}'", export.display()),
+            format!("LOAD FROM '{}' RETURN *", file.display()),
+            format!(
+                "MATCH (n:Node) WITH n LOAD FROM '{}' RETURN *",
+                file.display()
+            ),
+            "/* read */ install fts".into(),
+            "LOAD EXTENSION fts".into(),
+            "ATTACH 'other.db' AS other (dbtype lbug)".into(),
+            "USE other".into(),
+            "CALL checkpoint_threshold = 1".into(),
+            "CALL project_graph('g', ['Node'], [])".into(),
+            "CHECKPOINT".into(),
+            "CREATE NODE TABLE Other(id STRING, PRIMARY KEY(id))".into(),
+            // lbug's lexer ends a number at the first letter and needs no
+            // space before a clause, so a keyword glued to a number, a
+            // parameter or a comment is still that keyword.
+            format!("MATCH (n) WITH n LIMIT 1LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n SKIP 0LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n WHERE 2.0 > 1.5LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n WHERE 1e6 > 1e5LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n WHERE $1LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n LIMIT 1/* c */LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n, 'x'LOAD FROM '{secret}' RETURN *"),
+            format!("MATCH (n) WITH n, `x`LOAD FROM '{secret}' RETURN *"),
+        ];
+        for query in &refused {
+            let result = adapter.query_read_only(query, None).await;
+            assert!(result.is_err(), "{query:?} ran: {result:?}");
+        }
+
+        let rows = adapter
+            .execute_query("MATCH (n) RETURN n.id, n.name")
+            .unwrap();
+        assert_eq!(rows, vec![vec![json!("a"), json!("original")]]);
+        assert!(!file.exists(), "COPY TO wrote a file");
+        assert!(!export.exists(), "EXPORT DATABASE wrote a directory");
+        let tables = adapter
+            .execute_query("CALL show_tables() RETURN name")
+            .unwrap();
+        assert!(tables.contains(&vec![json!("Node")]), "{tables:?}");
+        assert!(
+            !tables.contains(&vec![json!("Other")]),
+            "a table was created: {tables:?}"
+        );
+    }
+
+    /// The keyword scan ignores words inside literals, comments, backquoted
+    /// names and property access, and refuses them everywhere else.
+    #[test]
+    fn side_effect_scan_skips_literals_and_properties() {
+        for allowed in [
+            "MATCH (n:Node) WHERE n.name = 'COPY TO x' RETURN n.id",
+            "MATCH (n:Node) WHERE n.name = \"it\\\"s LOAD\" RETURN n.id",
+            "MATCH (n:Node) RETURN n.load, n.use // EXPORT\n",
+            "MATCH (n:`USE`) /* ATTACH */ RETURN n",
+            "CALL show_tables() RETURN *",
+        ] {
+            assert!(
+                refuse_side_effecting_statement(allowed).is_ok(),
+                "{allowed:?}"
+            );
+        }
+        for refused in [
+            "copy (MATCH (n) RETURN n) TO '/tmp/x.csv'",
+            "  Export Database '/tmp/x'",
+            "MATCH (n) WITH n LOAD WITH HEADERS (a STRING) FROM 'x.csv' RETURN a",
+            "CALL threads = 1",
+            "CALL `project_graph`('g', ['Node'], [])",
+            "CALL drop_fts_index('Node', 'idx')",
+        ] {
+            assert!(
+                refuse_side_effecting_statement(refused).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// Tokens split where lbug's lexer splits them (Cypher.g4): a number
+    /// stops at the first letter, a `$` parameter is one token, a line
+    /// comment ends at `\r` or `\n` and a block comment lbug cannot close is
+    /// not a comment, so a keyword glued to any of them is still seen.
+    #[test]
+    fn cypher_tokens_split_numbers_and_parameters_as_lbug_does() {
+        let load = CypherToken::Word {
+            text: "LOAD".to_string(),
+            after_dot: false,
+        };
+        for glued in [
+            "LIMIT 1LOAD",
+            "LIMIT 0LOAD",
+            "LIMIT 1.5LOAD",
+            "LIMIT 1e5LOAD",
+            "LIMIT 1.5e-3LOAD",
+            "LIMIT .5LOAD",
+            "LIMIT $1LOAD",
+            "LIMIT $p LOAD",
+            "LIMIT 1// x\rLOAD",
+            "LIMIT 1 /* **/ LOAD",
+            "LIMIT 1 /* unterminated LOAD",
+        ] {
+            let tokens = cypher_tokens(glued);
+            assert!(tokens.contains(&load), "{glued:?}: {tokens:?}");
+            assert!(
+                refuse_side_effecting_statement(&format!("MATCH (n) WITH n {glued} FROM 'f'"))
+                    .is_err(),
+                "{glued:?}"
+            );
+        }
+        // A word may contain digits after its first letter, and a parameter
+        // or a property may be named like a keyword.
+        for not_keyword in ["x1LOAD", "$LOAD", "$load2", "n.load", "n.1"] {
+            let tokens = cypher_tokens(not_keyword);
+            assert!(!tokens.contains(&load), "{not_keyword:?}: {tokens:?}");
+        }
+        assert_eq!(
+            cypher_tokens("1.5e-3LOAD $p"),
+            vec![CypherToken::Number, load, CypherToken::Parameter,]
+        );
     }
 
     /// A repeated id in one `add_nodes_raw` call: the `created_at` column
@@ -5998,5 +6871,55 @@ mod tests {
         releaser.await.unwrap();
         writer.await.unwrap().unwrap();
         assert!(adapter.has_node("w").await.unwrap());
+    }
+
+    /// `find_edge_type_points_in_use` reads edges only (SDK-709): a node whose
+    /// stored properties are not JSON makes `get_graph_data` (the trait
+    /// default's read) fail, but not this override, which never reads a node
+    /// payload.
+    #[tokio::test]
+    #[serial]
+    async fn edge_type_points_in_use_reads_no_node_payload() {
+        let (adapter, _dir) = setup_adapter().await;
+        adapter
+            .add_nodes_raw(vec![
+                json!({"id": "a", "name": "A", "type": "T"}),
+                json!({"id": "b", "name": "B", "type": "T"}),
+            ])
+            .await
+            .unwrap();
+        adapter
+            .add_edges(&[
+                (
+                    "a".into(),
+                    "b".into(),
+                    "knows".into(),
+                    HashMap::from([(Cow::Borrowed("edge_text"), json!("A knows B."))]),
+                ),
+                ("b".into(), "a".into(), "works at".into(), HashMap::new()),
+            ])
+            .await
+            .unwrap();
+        adapter
+            .execute_query("MATCH (n:Node) WHERE n.id = 'a' SET n.properties = 'not json {'")
+            .unwrap();
+        assert!(
+            adapter.get_graph_data().await.is_err(),
+            "precondition: a node payload that is not JSON fails a full-graph read"
+        );
+
+        let asked = vec![
+            "a knows b.".to_string(),
+            "WORKS_AT".to_string(),
+            "knows".to_string(),
+        ];
+        let got = adapter.find_edge_type_points_in_use(&asked).await.unwrap();
+        assert_eq!(
+            got,
+            HashSet::from([
+                cognee_models::EdgeType::deterministic_id("a knows b."),
+                cognee_models::EdgeType::deterministic_id("works_at"),
+            ])
+        );
     }
 }

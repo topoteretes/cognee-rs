@@ -730,8 +730,14 @@ impl ComponentManager {
     /// error, so a text `add` stays quiet while an audio input says what is
     /// missing.
     pub async fn add_loader_registry(&self) -> Arc<cognee_ingestion::LoaderRegistry> {
+        // `ingestion.max_extracted_bytes` bounds what the CSV and unstructured
+        // loaders may produce for one document.
+        let max_extracted_bytes = self.config.read().max_extracted_bytes_usize();
         #[allow(unused_mut, reason = "mutated only with the media-loader features")]
-        let mut registry = cognee_ingestion::LoaderRegistry::default_registry();
+        let mut registry =
+            cognee_ingestion::LoaderRegistry::default_registry_with_max_extracted_bytes(
+                max_extracted_bytes,
+            );
         #[cfg(feature = "image-loader")]
         match self.llm().await {
             Ok(llm) => registry.register_image_loader(llm),
@@ -1877,6 +1883,53 @@ mod tests {
         let registry = cm.add_loader_registry().await;
         assert!(registry.get("text").is_some());
         assert!(registry.get("audio").is_none());
+    }
+
+    /// SDK-2007: the add registry's CSV loader enforces the configured
+    /// `ingestion.max_extracted_bytes`, not the 256 MiB default, so a CSV
+    /// that the default admits fails with `LimitExceeded` under a small cap.
+    #[cfg(feature = "csv-loader")]
+    #[tokio::test]
+    async fn add_loader_registry_applies_the_configured_extraction_cap() {
+        use cognee_ingestion::{LoaderError, LoaderOutput};
+
+        let doc = cognee_models::Document {
+            base: cognee_models::DataPoint::new("CsvDocument", None),
+            document_type: "csv".to_string(),
+            name: "wide.csv".to_string(),
+            raw_data_location: "file:///tmp/wide.csv".to_string(),
+            mime_type: "text/csv".to_string(),
+            extension: "csv".to_string(),
+            data_id: uuid::Uuid::new_v4(),
+            external_metadata: None,
+        };
+        // ~64 header bytes repeated on each of 200 rows: ~14 KiB of rows.
+        let mut csv =
+            String::from("column_one_with_a_long_name,column_two_with_a_long_name,col3\n");
+        for i in 0..200 {
+            csv.push_str(&format!("{i},{i},{i}\n"));
+        }
+
+        let cm = ComponentManager::new(ConfigManager::new(Settings::default()));
+        let registry = cm.add_loader_registry().await;
+        let csv_loader = registry.get("csv").expect("csv loader is registered");
+        assert!(matches!(
+            csv_loader.extract(csv.as_bytes(), &doc).await,
+            Ok(LoaderOutput::Rows(_))
+        ));
+
+        let settings = Settings {
+            max_extracted_bytes: 4096,
+            ..Settings::default()
+        };
+        let cm = ComponentManager::new(ConfigManager::new(settings));
+        let registry = cm.add_loader_registry().await;
+        let csv_loader = registry.get("csv").expect("csv loader is registered");
+        match csv_loader.extract(csv.as_bytes(), &doc).await {
+            Err(LoaderError::LimitExceeded { limit, .. }) => assert_eq!(limit, 4096),
+            Ok(_) => panic!("expected LimitExceeded at the configured cap, got rows"),
+            Err(e) => panic!("expected LimitExceeded at the configured cap, got {e}"),
+        }
     }
 
     /// A provider with transcription but no API key gets an audio loader whose

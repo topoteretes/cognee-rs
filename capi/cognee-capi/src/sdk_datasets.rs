@@ -198,7 +198,8 @@ pub unsafe extern "C" fn cg_sdk_empty_dataset(
 ///
 /// `dataset_id` and `data_id` are UUID strings (C strings).
 /// `opts_json` may be `NULL` or a JSON object with optional boolean fields:
-///   `"softDelete"` (default false), `"deleteDatasetIfEmpty"` (default false).
+///   `"softDelete"` (default true, as Python; `false` requests a hard delete),
+///   `"deleteDatasetIfEmpty"` (default false).
 ///
 /// On success `result_json` is a `DeleteResult` JSON object.
 ///

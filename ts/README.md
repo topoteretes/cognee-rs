@@ -309,6 +309,11 @@ const result = await c.rememberEntry(
 );
 ```
 
+`opts.datasetId` (a UUID string) targets a dataset by id instead of by name.
+The session is bound to the dataset of its first entry: a later entry naming
+another dataset, or one the caller may not write, is rejected as a validation
+error.
+
 ## Datasets
 
 ```ts

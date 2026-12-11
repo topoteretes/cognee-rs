@@ -29,12 +29,13 @@ use std::collections::BTreeMap;
 pub mod redact;
 pub mod section;
 pub use redact::{
-    CredentialSafe, REDACTED, Redacted, mask_secret, redact_credentials, secret_is_set,
+    CredentialSafe, REDACTED, Redacted, mask_secret, redact_credentials, redact_json_credentials,
+    secret_is_set,
 };
 pub use section::{
     CallSection, ConfigSchema, ConfigSection, ConfigValue, ConfigValues, KeyDef, KeyError,
-    LenientReport, SchemaError, SectionFieldDebug, SectionSchema, StrictBool, replace_section,
-    section_from_object, unknown_key,
+    LenientReport, OptInBool, SchemaError, SectionFieldDebug, SectionSchema, StrictBool,
+    replace_section, section_from_object, unknown_key,
 };
 
 /// Read-only view over an environment.

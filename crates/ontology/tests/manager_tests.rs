@@ -5,7 +5,10 @@
 )]
 //! Integration tests for OntologyManager CRUD operations.
 
-use cognee_ontology::{OntologyError, OntologyManager};
+use cognee_ontology::{
+    OntologyError, OntologyFileInput, OntologyManager, OntologyResolver, OntologyUpload,
+    RdfLibOntologyResolver, stored_file_name,
+};
 use uuid::Uuid;
 
 fn sample_turtle() -> Vec<u8> {
@@ -20,6 +23,16 @@ fn sample_turtle() -> Vec<u8> {
     .to_vec()
 }
 
+fn upload(key: &str, filename: &str, content: &[u8]) -> OntologyUpload {
+    OntologyUpload {
+        ontology_key: key.to_string(),
+        filename: filename.to_string(),
+        content_type: None,
+        content: content.to_vec(),
+        description: None,
+    }
+}
+
 #[tokio::test]
 async fn upload_and_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -29,10 +42,10 @@ async fn upload_and_list() {
     let meta = mgr
         .upload(
             user,
-            "vehicles",
-            "vehicles.ttl",
-            &sample_turtle(),
-            Some("Vehicle ontology"),
+            OntologyUpload {
+                description: Some("Vehicle ontology".into()),
+                ..upload("vehicles", "vehicles.ttl", &sample_turtle())
+            },
         )
         .await
         .unwrap();
@@ -41,11 +54,20 @@ async fn upload_and_list() {
     assert_eq!(meta.filename, "vehicles.ttl");
     assert_eq!(meta.size_bytes, sample_turtle().len() as u64);
     assert_eq!(meta.description.as_deref(), Some("Vehicle ontology"));
+    assert_eq!(meta.format.as_deref(), Some("turtle"));
 
     let list = mgr.list(user).await.unwrap();
     assert_eq!(list.len(), 1);
-    assert!(list.contains_key("vehicles"));
-    assert_eq!(list["vehicles"].filename, "vehicles.ttl");
+    assert_eq!(list["vehicles"], meta);
+
+    // Python's layout: <root>/<user_id>/<blake2s(key)>.owl next to metadata.json.
+    let user_dir = dir.path().join(user.to_string());
+    assert!(user_dir.join("metadata.json").is_file());
+    assert!(
+        user_dir
+            .join(stored_file_name("vehicles").unwrap())
+            .is_file()
+    );
 }
 
 #[tokio::test]
@@ -54,9 +76,12 @@ async fn duplicate_key_rejected() {
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    mgr.upload(user, "dup", "a.ttl", b"a", None).await.unwrap();
+    mgr.upload(user, upload("dup", "a.ttl", b"a"))
+        .await
+        .unwrap();
+    // The key is trimmed before the duplicate check, as in Python.
     let err = mgr
-        .upload(user, "dup", "b.owl", b"b", None)
+        .upload(user, upload(" dup ", "b.owl", b"b"))
         .await
         .unwrap_err();
     assert!(matches!(err, OntologyError::DuplicateKey(_)));
@@ -69,12 +94,11 @@ async fn get_contents_roundtrip() {
     let user = Uuid::new_v4();
     let content = sample_turtle();
 
-    mgr.upload(user, "rt", "schema.owl", &content, None)
+    mgr.upload(user, upload("rt", "schema.owl", &content))
         .await
         .unwrap();
 
-    let retrieved = mgr.get_contents(user, "rt").await.unwrap();
-    assert_eq!(retrieved, content);
+    assert_eq!(mgr.get_contents(user, "rt").await.unwrap(), content);
 }
 
 #[tokio::test]
@@ -83,12 +107,18 @@ async fn delete_removes_file_and_metadata() {
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    mgr.upload(user, "del", "s.ttl", b"x", None).await.unwrap();
+    mgr.upload(user, upload("del", "s.ttl", b"x"))
+        .await
+        .unwrap();
     mgr.delete(user, "del").await.unwrap();
 
-    let list = mgr.list(user).await.unwrap();
-    assert!(list.is_empty());
-
+    assert!(mgr.list(user).await.unwrap().is_empty());
+    assert!(
+        !dir.path()
+            .join(user.to_string())
+            .join(stored_file_name("del").unwrap())
+            .exists()
+    );
     let err = mgr.get_contents(user, "del").await.unwrap_err();
     assert!(matches!(err, OntologyError::NotFound(_)));
 }
@@ -99,48 +129,70 @@ async fn format_validation() {
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    // Rejected extensions
+    // Rejected: no accepted extension and no content type naming a format.
     for bad in ["data.txt", "data.csv", "data.json", "noext"] {
-        let result = mgr.upload(user, "bad", bad, b"x", None).await;
+        let result = mgr.upload(user, upload("bad", bad, b"x")).await;
         assert!(
-            matches!(result, Err(OntologyError::InvalidFormat(_))),
-            "Expected InvalidFormat for '{bad}', got {result:?}"
+            matches!(result, Err(OntologyError::UnsupportedFormat(_))),
+            "Expected UnsupportedFormat for '{bad}', got {result:?}"
         );
     }
 
-    // Accepted extensions
-    for (i, good) in ["a.owl", "b.ttl", "c.rdf", "d.xml", "e.nt", "f.jsonld"]
-        .iter()
-        .enumerate()
-    {
-        let key = format!("k{i}");
-        mgr.upload(user, &key, good, b"x", None).await.unwrap();
+    // Python's nine accepted extensions, case-insensitive.
+    let accepted = [
+        ("a.owl", "xml"),
+        ("b.RDF", "xml"),
+        ("c.xml", "xml"),
+        ("d.ttl", "turtle"),
+        ("e.n3", "n3"),
+        ("f.jsonld", "json-ld"),
+        ("g.nt", "nt"),
+        ("h.nq", "nquads"),
+        ("i.trig", "trig"),
+    ];
+    for (i, (good, format)) in accepted.iter().enumerate() {
+        let meta = mgr
+            .upload(user, upload(&format!("k{i}"), good, b"x"))
+            .await
+            .unwrap();
+        assert_eq!(meta.format.as_deref(), Some(*format), "{good}");
     }
-    assert_eq!(mgr.list(user).await.unwrap().len(), 6);
+    assert_eq!(mgr.list(user).await.unwrap().len(), accepted.len());
 }
 
 #[tokio::test]
-async fn build_resolver_loaded() {
+async fn stored_files_build_a_resolver() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    mgr.upload(user, "v", "vehicles.ttl", &sample_turtle(), None)
+    // Turtle uploaded under a name with no known extension, via its MIME type:
+    // stored as `.owl`, it still parses because the recorded format is tried first.
+    mgr.upload(
+        user,
+        OntologyUpload {
+            content_type: Some("text/turtle".into()),
+            ..upload("v", "vehicles", &sample_turtle())
+        },
+    )
+    .await
+    .unwrap();
+
+    let sources = mgr
+        .get_files(user, &["v"])
         .await
-        .unwrap();
-
-    let resolver = mgr.build_resolver(user).unwrap();
+        .unwrap()
+        .into_iter()
+        .map(|file| file.into_source())
+        .collect();
+    let resolver = RdfLibOntologyResolver::new(OntologyFileInput::Sources(sources)).unwrap();
     assert!(resolver.is_loaded());
-}
-
-#[tokio::test]
-async fn build_resolver_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let mgr = OntologyManager::new(dir.path());
-    let user = Uuid::new_v4();
-
-    let resolver = mgr.build_resolver(user).unwrap();
-    assert!(!resolver.is_loaded());
+    assert!(
+        resolver
+            .find_closest_match("Car", "classes")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -165,29 +217,21 @@ async fn batch_upload() {
     let user = Uuid::new_v4();
 
     let items = vec![
-        (
-            "k1".into(),
-            "a.ttl".into(),
-            b"aaa".to_vec(),
-            Some("first".into()),
-        ),
-        ("k2".into(), "b.owl".into(), b"bbb".to_vec(), None),
-        (
-            "k3".into(),
-            "c.rdf".into(),
-            b"ccc".to_vec(),
-            Some("third".into()),
-        ),
+        OntologyUpload {
+            description: Some("first".into()),
+            ..upload("k1", "a.ttl", b"aaa")
+        },
+        upload("k2", "b.owl", b"bbb"),
+        OntologyUpload {
+            description: Some("third".into()),
+            ..upload("k3", "c.rdf", b"ccc")
+        },
     ];
 
     let results = mgr.upload_batch(user, items).await.unwrap();
-    assert_eq!(results.len(), 3);
-    assert_eq!(results[0].ontology_key, "k1");
-    assert_eq!(results[1].ontology_key, "k2");
-    assert_eq!(results[2].ontology_key, "k3");
-
-    let list = mgr.list(user).await.unwrap();
-    assert_eq!(list.len(), 3);
+    let keys: Vec<&str> = results.iter().map(|m| m.ontology_key.as_str()).collect();
+    assert_eq!(keys, ["k1", "k2", "k3"]);
+    assert_eq!(mgr.list(user).await.unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -196,12 +240,10 @@ async fn batch_upload_rejects_internal_duplicates() {
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    let items = vec![
-        ("same".into(), "a.ttl".into(), b"x".to_vec(), None),
-        ("same".into(), "b.owl".into(), b"y".to_vec(), None),
-    ];
+    let items = vec![upload("same", "a.ttl", b"x"), upload("same", "b.owl", b"y")];
     let err = mgr.upload_batch(user, items).await.unwrap_err();
     assert!(matches!(err, OntologyError::DuplicateKey(_)));
+    assert!(mgr.list(user).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -211,10 +253,10 @@ async fn user_isolation() {
     let u1 = Uuid::new_v4();
     let u2 = Uuid::new_v4();
 
-    mgr.upload(u1, "shared", "a.ttl", b"user1", None)
+    mgr.upload(u1, upload("shared", "a.ttl", b"user1"))
         .await
         .unwrap();
-    mgr.upload(u2, "shared", "a.ttl", b"user2", None)
+    mgr.upload(u2, upload("shared", "a.ttl", b"user2"))
         .await
         .unwrap();
 
@@ -228,17 +270,36 @@ async fn user_isolation() {
 }
 
 #[tokio::test]
-async fn path_traversal_rejected() {
+async fn keys_breaking_the_python_rule_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = OntologyManager::new(dir.path());
     let user = Uuid::new_v4();
 
-    for bad_key in ["../escape", "foo/bar", "foo\\bar", "..", ".", "a\0b", ""] {
-        let result = mgr.upload(user, bad_key, "a.ttl", b"data", None).await;
+    for bad_key in [
+        "../escape",
+        "foo/bar",
+        "foo\\bar",
+        "..",
+        ".",
+        "a\0b",
+        "",
+        "-x",
+        "a b",
+    ] {
+        let result = mgr.upload(user, upload(bad_key, "a.ttl", b"data")).await;
         assert!(
-            result.is_err(),
-            "Expected error for key '{}', got Ok",
+            matches!(result, Err(OntologyError::InvalidKey(_))),
+            "Expected InvalidKey for '{}', got {result:?}",
             bad_key.escape_debug()
         );
+        assert!(matches!(
+            mgr.get_contents(user, bad_key).await,
+            Err(OntologyError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            mgr.delete(user, bad_key).await,
+            Err(OntologyError::InvalidKey(_))
+        ));
     }
+    assert!(mgr.list(user).await.unwrap().is_empty());
 }

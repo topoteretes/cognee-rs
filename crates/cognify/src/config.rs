@@ -13,6 +13,7 @@ use cognee_chunking::{
 };
 use cognee_embedding::engine::EmbeddingEngine;
 use cognee_llm::{Llm, Transcriber};
+pub use cognee_ontology::OntologyMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -43,6 +44,10 @@ pub const DEFAULT_MAX_UNSAVED_DOCUMENTS: usize = 32;
 
 fn default_max_unsaved_documents() -> usize {
     DEFAULT_MAX_UNSAVED_DOCUMENTS
+}
+
+fn default_max_extracted_bytes() -> usize {
+    cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES
 }
 
 /// Default ceiling on graph-extraction LLM calls in flight.
@@ -281,6 +286,19 @@ pub struct CognifyConfig {
     #[serde(default)]
     pub endpoint_scope: EndpointScope,
 
+    /// How strictly the run's ontology shapes the extracted graph (Python's
+    /// `ONTOLOGY_MODE`, or a per-call `ontology_config["ontology_mode"]`):
+    /// [`OntologyMode::Annotate`] enriches matched entities only;
+    /// [`OntologyMode::Strict`] also drops every extracted entity the
+    /// ontology does not ground — no class match for its type (or for a class
+    /// named in its name) and no individual match for its name — with its
+    /// edges, and refuses a run over an ontology that loaded nothing. It has
+    /// no effect without an ontology. Chunks are stored and embedded either
+    /// way, so chunk searches still see dropped entities' text. Set from
+    /// `ontology.mode`.
+    #[serde(default)]
+    pub ontology_mode: OntologyMode,
+
     /// How many documents may be in progress and not yet saved at once
     /// (SDK-1694 O4b). The cognify pipeline saves each document as soon as
     /// all its extraction and summary results are in; a document's chunks
@@ -295,6 +313,15 @@ pub struct CognifyConfig {
     /// [`DEFAULT_MAX_UNSAVED_DOCUMENTS`]).
     #[serde(default = "default_max_unsaved_documents")]
     pub max_unsaved_documents: usize,
+
+    /// Per-document extraction budget, in bytes, of the CSV and unstructured
+    /// loaders cognify runs over stored documents: a document whose formatted
+    /// rows or decompressed ZIP entries pass it fails with
+    /// `LoaderError::LimitExceeded`. Rust-only hardening (SDK-2007). Set from
+    /// `ingestion.max_extracted_bytes` (default
+    /// [`cognee_ingestion::DEFAULT_MAX_EXTRACTED_BYTES`]).
+    #[serde(default = "default_max_extracted_bytes")]
+    pub max_extracted_bytes: usize,
 
     /// Maximum number of graph-extraction LLM calls in flight.
     ///
@@ -793,7 +820,9 @@ impl Default for CognifyConfig {
 
             chunks_per_batch: DEFAULT_CHUNKS_PER_BATCH,
             endpoint_scope: EndpointScope::default(),
+            ontology_mode: OntologyMode::default(),
             max_unsaved_documents: DEFAULT_MAX_UNSAVED_DOCUMENTS,
+            max_extracted_bytes: default_max_extracted_bytes(),
             max_parallel_extractions: DEFAULT_MAX_PARALLEL_EXTRACTIONS,
             custom_extraction_prompt: None,
             extraction_strategy: ExtractionStrategy::default(),
@@ -913,10 +942,24 @@ impl CognifyConfig {
         self
     }
 
+    /// Set how strictly the run's ontology applies (see
+    /// [`Self::ontology_mode`]).
+    pub fn with_ontology_mode(mut self, mode: OntologyMode) -> Self {
+        self.ontology_mode = mode;
+        self
+    }
+
     /// Set how many documents may be in progress and not yet saved at once
     /// (see [`Self::max_unsaved_documents`]).
     pub fn with_max_unsaved_documents(mut self, limit: usize) -> Self {
         self.max_unsaved_documents = limit;
+        self
+    }
+
+    /// Set the loaders' per-document extraction budget
+    /// ([`Self::max_extracted_bytes`]).
+    pub fn with_max_extracted_bytes(mut self, limit: usize) -> Self {
+        self.max_extracted_bytes = limit;
         self
     }
 
@@ -2083,6 +2126,10 @@ mod tests {
             ),
             (
                 serde_json::json!({"title": "Graph"}),
+                crate::dynamic_graph::DynamicGraphError::RootNotObject,
+            ),
+            (
+                serde_json::json!({"title": "Graph", "type": "object", "properties": 5}),
                 crate::dynamic_graph::DynamicGraphError::MissingProperties {
                     model: "Graph".to_string(),
                 },

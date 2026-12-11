@@ -186,7 +186,9 @@ export interface CogneeConfigObject {
   setEmbeddingConfig(values: object): void;
   setVectorDbConfig(values: object): void;
   setGraphDbConfig(values: object): void;
-  // Read-back
+  // Read-back: secrets and the passwords embedded in other values (connection
+  // URLs) come back as "***REDACTED***". Display only: passing a masked value
+  // back to `set` stores the marker, which for a URL breaks the connection.
   get(): Record<string, unknown>;
 }
 
@@ -200,7 +202,11 @@ export interface CogneeDatasetObject {
   deleteData(
     datasetId: string,
     dataId: string,
-    opts?: { softDelete?: boolean; deleteDatasetIfEmpty?: boolean }
+    opts?: {
+      /** Default `true` (soft, as Python); `false` requests a hard delete. */
+      softDelete?: boolean;
+      deleteDatasetIfEmpty?: boolean;
+    }
   ): Promise<CogneeDeleteResult>;
   deleteAll(): Promise<CogneeDeleteResult[]>;
 }
@@ -572,7 +578,7 @@ export class Cognee {
     entry: CogneeMemoryEntry,
     datasetName: string,
     sessionId: string,
-    opts?: { tenant?: string }
+    opts?: { tenant?: string; datasetId?: string }
   ): Promise<CogneeRememberResult> {
     try {
       return await native.cogneeRememberEntry(this._handle, entry, datasetName, sessionId, opts);
@@ -620,6 +626,10 @@ export class Cognee {
    * - `{ kind: "item", dataId, dataset }` — remove a single data item
    * - `{ kind: "dataset", dataset }` — remove an entire dataset
    * - `{ kind: "all" }` — remove everything
+   *
+   * `opts.tenant` (UUID string) is the tenant the call acts in: dataset
+   * references resolve, and `all` deletes, only within it (omitted: the
+   * tenant-less datasets only).
    */
   async forget(
     target: CogneeForgetTarget,

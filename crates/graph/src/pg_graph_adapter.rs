@@ -59,6 +59,69 @@ const ID_BATCH: usize = 20_000;
 /// 13; see its own note.
 const PLAN_CACHE_LOCAL: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
 
+/// The characters Rust's `str::trim` strips from an ASCII-only string
+/// (`char::is_whitespace` on U+0000..U+007F): tab, LF, VT, FF, CR, space.
+/// Python's `str.strip` also strips U+001C..U+001F; Rust does not, and the
+/// Rust point id is what is matched here.
+const RUST_ASCII_WHITESPACE: &str = "\t\n\u{0B}\u{0C}\r ";
+
+/// Every edge's `(relationship_name, edge_text)` pair, deduplicated: the
+/// unnarrowed read of [`GraphDBTrait::find_edge_type_points_in_use`]. An
+/// `edge_text` that is not a JSON string reads as NULL, as
+/// [`crate::stored_edge_type_point`] ignores it.
+const EDGE_TYPE_TEXTS_ALL_SQL: &str = "\
+    SELECT DISTINCT relationship_name AS rel, \
+           CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                THEN properties->>'edge_text' END AS txt \
+    FROM graph_edge";
+
+/// [`EDGE_TYPE_TEXTS_ALL_SQL`] narrowed to the edges whose point can be one of
+/// the asked ones. `$1` holds the asked [`edge_type_ascii_keys`], `$2`
+/// [`RUST_ASCII_WHITESPACE`].
+///
+/// Superset argument. An edge whose `relationship_name` and string
+/// `edge_text` are both ASCII has an ASCII retrieval text, and for ASCII text
+/// the key built here (trim the Rust whitespace set, lowercase A-Z under the
+/// `"C"` collation, spaces to `_`, apostrophes removed) is byte for byte
+/// `normalize_identifier` of the Rust retrieval text: the string the point id
+/// hashes. Its point can be asked only if its key is among the asked ones,
+/// and every ASCII asked key is sent. Any edge with a non-ASCII character in
+/// either column is returned unconditionally, so Unicode case folding,
+/// Unicode whitespace and database locales never decide anything; Rust does.
+/// The ASCII test (`octet_length <> char_length`) holds on a UTF8 database
+/// only, which is why the caller narrows on UTF8 alone.
+const EDGE_TYPE_TEXTS_NARROWED_SQL: &str = "\
+    SELECT DISTINCT rel, txt FROM ( \
+        SELECT relationship_name AS rel, \
+               CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                    THEN properties->>'edge_text' END AS txt \
+        FROM graph_edge \
+    ) e \
+    WHERE octet_length(rel) <> char_length(rel) \
+       OR octet_length(txt) <> char_length(txt) \
+       OR replace(replace(lower(COALESCE(NULLIF(btrim(txt, $2), ''), btrim(rel, $2)) \
+                                COLLATE \"C\"), ' ', '_'), '''', '') = ANY($1::text[])";
+
+/// The normalised keys ([`cognee_utils::normalize_identifier`] of the trimmed
+/// text) of `edge_texts` that an ASCII edge can have: the ASCII ones, sorted
+/// and deduplicated. A non-ASCII key can only be an edge's whose text has a
+/// non-ASCII character, and those edges are read regardless. A key with a NUL
+/// is dropped: stored text has none (`sanitize_str`), and Postgres refuses a
+/// NUL inside a bound `text[]`. A key is taken from the normalised text, not
+/// the raw one, because a non-ASCII character can lowercase to ASCII (the
+/// Kelvin sign `K` becomes `k`).
+fn edge_type_ascii_keys(edge_texts: &[String]) -> Vec<String> {
+    edge_texts
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .map(cognee_utils::normalize_identifier)
+        .filter(|key| key.is_ascii() && !key.contains('\0'))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Nodes of the materialized id-set CTE `ids` plus the edges induced on it:
 /// each id's outgoing edges through the source-side index (a `LATERAL`
 /// subquery, fenced with `OFFSET 0`, so it is always a per-id index probe),
@@ -130,24 +193,33 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 /// they differ on every write of the same node; an `Entity` is described again
 /// by every document that mentions it, so its `description` and `relations`
 /// are left out for that type only. On any other type those two are content.
-/// Rust's `Entity` has no `relations` field; it is listed so a raw node that
-/// carries one is compared as Python compares it.
+/// Rust's `Entity` model has no `relations` field, but its stored node carries
+/// `relations: []` as Python's does (SDK-1828), and an entity stored before
+/// then has none, so it is compared as Python compares it.
 ///
-/// On an `Entity` this also leaves out what Rust's node carries and Python's
-/// does not, so the comparison sees what Python's sees. Each is per document
-/// or per dataset, so comparing it would rewrite a shared entity on every run
-/// and the rule would never keep a description:
+/// On an `Entity` this also leaves out what a Rust node carries, or carried,
+/// and Python's does not, so the comparison sees what Python's sees. Each is
+/// per document or per dataset, so comparing it would rewrite a shared entity
+/// on every run and the rule would never keep a description:
 ///
 /// - `metadata.chunk_id` and `metadata.original_node_id`, the chunk that
-///   extracted this copy and the extractor's own node id;
+///   extracted this copy and the extractor's own node id, and `is_a`, the
+///   primary type (Python stores it only as an `is_a` edge). Cognify no longer
+///   writes the two metadata keys, nor `is_a` on a typed entity (an untyped
+///   one keeps `is_a: null`, as Python's does) (SDK-1828 N2, N5); they stay
+///   listed for an entity stored before then, which still holds them. Without
+///   them that entity would differ from every new copy and be rewritten,
+///   losing its first description;
+/// - `topological_rank`, the pipeline slot of the stamp that ranked the node.
+///   Python's extraction stamp gives an entity none (`0`), and so does Rust's
+///   since SDK-1828 N7; an entity stored before then holds `3` and would
+///   differ from every new copy, as above;
+/// - `metadata.identity_fields`, always `["name"]`: Python's entities carry it
+///   and so do Rust's since SDK-1828 N3. An entity stored before then lacks it
+///   and would differ from every new copy, as above;
 /// - `metadata.original_name`, the extractor's spelling of an entity the
 ///   ontology resolved to a canonical individual. The ontology match is fuzzy,
 ///   so two documents can spell one individual differently;
-/// - `is_a`, the primary type. Python stores it only as an `is_a` edge, which
-///   a later run adds next to the earlier one without touching the node;
-///   here the node keeps the type it was first written with, its first
-///   declared type, and the later type is an `is_a` edge, as in one run
-///   (SDK-1694 D1, O6);
 /// - the dataset-id entries of `belongs_to_set`: the bare UUID strings
 ///   `DataPoint::new` seeds it with. Python's `belongs_to_set` holds only
 ///   NodeSet names (`_belongs_to_set_names`), so the same entity cognified into
@@ -155,6 +227,11 @@ const ALLOWED_FILTER_ATTRS: &[&str] = &["id", "name", "type"];
 ///   entries (objects, or names that are not UUIDs) stay content, as in
 ///   Python. A kept node keeps the dataset id it was first written with; no
 ///   reader takes a dataset from it (`index_schema` drops it).
+///
+/// The learned properties ([`crate::LEARNED_NODE_PROPERTIES`]) are left out
+/// on every type: `improve()` writes them after ingestion and a re-add
+/// carries only their defaults, so they never make a node differ — and a
+/// rewrite keeps them anyway (see [`node_upsert`]).
 ///
 /// The `metadata` keys are removed only when `metadata` is an object, and the
 /// dataset ids only when `belongs_to_set` is an array; any other shape is
@@ -167,13 +244,17 @@ macro_rules! comparable_node_properties {
             $properties,
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
-                         'source_content_hash', 'description', 'relations', 'is_a']) \
+                         'source_content_hash', 'description', 'relations', 'is_a', \
+                         'topological_rank', ",
+            learned_node_keys!(),
+            "]) \
                     || CASE WHEN jsonb_typeof(",
             $properties,
             " -> 'metadata') = 'object' \
                             THEN jsonb_build_object('metadata', (",
             $properties,
-            " -> 'metadata') - ARRAY['chunk_id', 'original_node_id', 'original_name']) \
+            " -> 'metadata') - ARRAY['chunk_id', 'original_node_id', 'original_name', \
+                                                         'identity_fields']) \
                             ELSE '{}'::jsonb END \
                     || CASE WHEN jsonb_typeof(",
             $properties,
@@ -189,21 +270,77 @@ macro_rules! comparable_node_properties {
             $properties,
             " - ARRAY['created_at', 'updated_at', \
                          'source_pipeline', 'source_task', 'source_node_set', 'source_user', \
-                         'source_content_hash'] \
+                         'source_content_hash', ",
+            learned_node_keys!(),
+            "] \
              END"
         )
     };
 }
 
-/// The node upsert, through `ON CONFLICT (id) DO UPDATE SET`. Every column
-/// travels as one array parameter (see [`PgGraphAdapter::upsert_nodes`]).
-macro_rules! node_upsert {
+/// The SQL list of [`crate::LEARNED_NODE_PROPERTIES`], quoted (pinned by
+/// `the_sql_learned_key_lists_match_the_crate_lists`).
+macro_rules! learned_node_keys {
     () => {
-        "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
+        "'feedback_weight', 'truth_alignment', 'truth_epoch'"
+    };
+}
+
+/// The SQL list of [`crate::LEARNED_EDGE_PROPERTIES`], quoted.
+macro_rules! learned_edge_keys {
+    () => {
+        "'feedback_weight'"
+    };
+}
+
+/// `$stored` (the stored row's `jsonb` properties) narrowed to the keys
+/// `$keys` lists: the object an upsert writes over the incoming properties
+/// with `||`, so a stored learned value wins over the incoming one (Python
+/// `_with_learned`; see [`crate::learned_properties`]). A key the stored
+/// object does not hold is left out, a stored JSON `null` is kept, and a
+/// stored value that is not an object holds nothing.
+macro_rules! stored_learned {
+    ($stored:literal, $keys:expr) => {
+        concat!(
+            "(SELECT COALESCE(jsonb_object_agg(learned.key, learned.value), '{}'::jsonb) \
+               FROM jsonb_each(CASE WHEN jsonb_typeof(",
+            $stored,
+            ") = 'object' THEN ",
+            $stored,
+            " ELSE '{}'::jsonb END) AS learned \
+               WHERE learned.key IN (",
+            $keys,
+            "))"
+        )
+    };
+}
+
+/// The node upsert, through `ON CONFLICT (id) DO UPDATE SET`, writing
+/// `$properties` over a stored row's properties. Every column travels as one
+/// array parameter (see [`PgGraphAdapter::upsert_nodes`]).
+macro_rules! node_upsert {
+    ($properties:expr) => {
+        concat!(
+            "INSERT INTO graph_node (id, name, type, properties, created_at, updated_at) \
              SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[], \
                                   $5::text[]::timestamptz[], $6::text[]::timestamptz[]) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, type = EXCLUDED.type, \
-               properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP"
+               properties = ",
+            $properties,
+            ", updated_at = CURRENT_TIMESTAMP"
+        )
+    };
+}
+
+/// The properties a node write stores over a stored row: the incoming ones,
+/// keeping the stored learned ones ([`stored_learned`]), so a re-add never
+/// resets what `improve()` learned.
+macro_rules! incoming_keeping_learned {
+    () => {
+        concat!(
+            "EXCLUDED.properties || ",
+            stored_learned!("graph_node.properties", learned_node_keys!())
+        )
     };
 }
 
@@ -236,7 +373,7 @@ macro_rules! node_upsert {
 /// deliberately does not (SDK-1694 D5). An `ontology_valid` entity whose real
 /// description equals its name is taken for a placeholder too.
 const NODE_UPSERT_KEEPING: &str = concat!(
-    node_upsert!(),
+    node_upsert!(incoming_keeping_learned!()),
     " WHERE (graph_node.name, graph_node.type) IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.type) \
         OR (",
     comparable_node_properties!("graph_node.properties"),
@@ -255,8 +392,17 @@ const NODE_UPSERT_KEEPING: &str = concat!(
 );
 
 /// [`GraphDBTrait::replace_nodes_raw`]'s upsert: every stored node is
-/// rewritten with the incoming one (Python `add_nodes(replace=True)`).
-const NODE_UPSERT_REPLACING: &str = node_upsert!();
+/// rewritten with the incoming one (Python `add_nodes(replace=True)`), its
+/// learned properties kept.
+const NODE_UPSERT_REPLACING: &str = node_upsert!(incoming_keeping_learned!());
+
+/// The upsert of this adapter's own property setters
+/// ([`GraphDBTrait::update_node_property`],
+/// [`GraphDBTrait::set_node_feedback_weights`],
+/// [`GraphDBTrait::set_node_truth_state`]): they write the stored row back
+/// with deliberately changed properties, learned ones included, so the
+/// incoming properties are stored exactly as given.
+const NODE_UPSERT_OVERWRITING: &str = node_upsert!("EXCLUDED.properties");
 
 // ---------------------------------------------------------------------------
 // Table / column identifiers for sea_query
@@ -599,7 +745,7 @@ impl PgGraphAdapter {
     /// scope of the setting: a generic plan can differ from a custom one only
     /// where there is a parameter to be costed blind. The unparameterised
     /// statements here — the `count(*)`s, `is_empty`, `get_graph_data`,
-    /// `get_all_relationship_names`, the `reltuples` probe — plan identically
+    /// the `reltuples` probe — plan identically
     /// either way, so wrapping them would buy a transaction and a round trip
     /// for nothing. `ANALYZE` could not take it at all: it cannot run inside a
     /// transaction block.
@@ -731,8 +877,9 @@ impl PgGraphAdapter {
         })
     }
 
-    /// Upsert `nodes` with `statement`, [`NODE_UPSERT_KEEPING`] or
-    /// [`NODE_UPSERT_REPLACING`]: the one write path of every node.
+    /// Upsert `nodes` with `statement`, [`NODE_UPSERT_KEEPING`],
+    /// [`NODE_UPSERT_REPLACING`] or [`NODE_UPSERT_OVERWRITING`]: the one write
+    /// path of every node.
     async fn upsert_nodes(&self, nodes: Vec<Value>, statement: &'static str) -> GraphDBResult<()> {
         if nodes.is_empty() {
             return Ok(());
@@ -1125,8 +1272,9 @@ impl GraphDBTrait for PgGraphAdapter {
         updates: &HashMap<String, crate::NodeTruthState>,
     ) -> GraphDBResult<HashMap<String, bool>> {
         // Fetch current full property maps in one round-trip, merge the two
-        // truth-state fields into each, then upsert via `replace_nodes_raw`
-        // (`INSERT ... ON CONFLICT DO UPDATE`), which never touches edges — so
+        // truth-state fields into each, then upsert with
+        // [`NODE_UPSERT_OVERWRITING`] (`INSERT ... ON CONFLICT DO UPDATE`),
+        // which never touches edges — so
         // unlike the default's per-property delete+re-add it cannot drop edges.
         let ids: Vec<String> = updates.keys().cloned().collect();
         let nodes = self.get_nodes(&ids).await?;
@@ -1153,10 +1301,11 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
-        // The replacing upsert: the stored row plus two deliberately changed
-        // properties, which must land whatever they are.
+        // The overwriting upsert: the stored row plus two deliberately changed
+        // learned properties, which must land whatever they are (the
+        // replacing one would keep the stored ones).
         if !merged.is_empty() {
-            self.replace_nodes_raw(merged).await?;
+            self.upsert_nodes(merged, NODE_UPSERT_OVERWRITING).await?;
         }
         Ok(out)
     }
@@ -1170,11 +1319,12 @@ impl GraphDBTrait for PgGraphAdapter {
     /// transaction. An interruption between the delete and the re-add loses the
     /// node *and* its edges, and the edge read is `unwrap_or_default()`, so a
     /// failed read silently drops every edge on the recreate. This override
-    /// merges the property into the fetched map and upserts through
-    /// `replace_nodes_raw` (`INSERT ... ON CONFLICT DO UPDATE`), which never touches
-    /// the edge table — the approach `set_node_truth_state` above already uses.
+    /// merges the property into the fetched map and upserts with
+    /// [`NODE_UPSERT_OVERWRITING`] (`INSERT ... ON CONFLICT DO UPDATE`), which
+    /// never touches the edge table — the approach `set_node_truth_state` above
+    /// already uses.
     ///
-    /// Going through `replace_nodes_raw` rather than a raw `jsonb ||` update keeps
+    /// Going through the node upsert rather than a raw `jsonb ||` update keeps
     /// `serialize_node_to_row`'s split between the core `id`/`name`/`type`
     /// columns and the `properties` JSONB, so `key` lands exactly where
     /// `parse_node_row` reads it back from.
@@ -1202,11 +1352,13 @@ impl GraphDBTrait for PgGraphAdapter {
         }
         obj.insert(key.to_string(), value);
 
-        // The replacing upsert (SDK-1694 F1): the comparing one would keep the
+        // The overwriting upsert (SDK-1694 F1): the comparing one would keep the
         // stored row when `key` is one it leaves out — an `Entity`'s
-        // `description`, a timestamp, a `source_*` stamp — and this call
-        // changes `key` on purpose.
-        self.replace_nodes_raw(vec![Value::Object(obj)]).await
+        // `description`, a timestamp, a `source_*` stamp — and the replacing one
+        // would keep a stored learned property; this call changes `key` on
+        // purpose.
+        self.upsert_nodes(vec![Value::Object(obj)], NODE_UPSERT_OVERWRITING)
+            .await
     }
 
     /// One round-trip for the whole batch, versus the default's `get_node` per
@@ -1273,9 +1425,9 @@ impl GraphDBTrait for PgGraphAdapter {
             out.insert(id, true);
         }
 
-        // The replacing upsert, as in `set_node_truth_state`.
+        // The overwriting upsert, as in `set_node_truth_state`.
         if !merged.is_empty() {
-            self.replace_nodes_raw(merged).await?;
+            self.upsert_nodes(merged, NODE_UPSERT_OVERWRITING).await?;
         }
         Ok(out)
     }
@@ -1463,76 +1615,123 @@ impl GraphDBTrait for PgGraphAdapter {
         Ok(())
     }
 
-    /// One round-trip for the whole batch, replacing the base trait's default
-    /// (which returns an empty map and warns, because the generic trait has no
-    /// per-edge property read).
-    ///
-    /// Matches the node-side contract: only edges that exist *and* carry a
-    /// numeric `feedback_weight` appear in the result.
-    async fn get_edge_feedback_weights(
+    /// The two reads [`crate::edge_feedback`] describes, each one statement:
+    /// the edges whose `edge_object_id` is one of the wanted ids, then — only
+    /// while an id is unmatched — the edges that store no string
+    /// `edge_object_id`, whose ids are generated here. Neither read has an
+    /// index to use, so each scans `graph_edge`, as Python's Neo4j adapter
+    /// scans its relationships.
+    async fn find_edges_by_object_id(
         &self,
-        edge_keys: &[crate::traits::EdgeKey],
-    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
-        if edge_keys.is_empty() {
+        edge_object_ids: &[String],
+    ) -> GraphDBResult<HashMap<String, crate::EdgeObjectMatch>> {
+        let mut matcher = crate::EdgeObjectIdMatcher::new(edge_object_ids);
+        if matcher.is_empty() {
             return Ok(HashMap::new());
         }
+        const COLUMNS: &str = "SELECT source_id AS s, target_id AS t, relationship_name AS r, \
+                properties ->> 'edge_object_id' AS id, properties -> 'feedback_weight' AS w \
+             FROM graph_edge";
+        let offer_rows = |matcher: &mut crate::EdgeObjectIdMatcher,
+                          rows: &[sea_orm::QueryResult],
+                          stored: bool|
+         -> GraphDBResult<()> {
+            for row in rows {
+                let get = |column: &str| -> GraphDBResult<String> {
+                    row.try_get("", column)
+                        .map_err(|e| GraphDBError::QueryError(e.to_string()))
+                };
+                let (s, t, r) = (get("s")?, get("t")?, get("r")?);
+                let id: Option<String> = row.try_get("", "id").unwrap_or(None);
+                let weight: Option<Value> = row.try_get("", "w").unwrap_or(None);
+                let id = id.filter(|id| stored && !id.is_empty());
+                matcher.offer(&s, &t, &r, id.as_deref(), weight.as_ref());
+            }
+            Ok(())
+        };
 
-        // Probe triples are sanitized, as `has_edges` does: `add_edges` keys
-        // rows on the sanitized triple, and a NUL inside a bound `text[]`
-        // element makes Postgres reject the whole statement.
-        let keys: Vec<crate::traits::EdgeKey> = edge_keys
+        // A NUL inside a bound `text[]` element makes Postgres reject the whole
+        // statement, and no stored value holds one (writes sanitize them).
+        let wanted: Vec<String> = matcher
+            .wanted()
             .iter()
-            .map(|k| {
-                (
-                    sanitize_str(&k.0).into_owned(),
-                    sanitize_str(&k.1).into_owned(),
-                    sanitize_str(&k.2).into_owned(),
-                )
-            })
+            .map(|id| sanitize_str(id).into_owned())
             .collect();
-        let sources: Vec<String> = keys.iter().map(|k| k.0.clone()).collect();
-        let targets: Vec<String> = keys.iter().map(|k| k.1.clone()).collect();
-        let rels: Vec<String> = keys.iter().map(|k| k.2.clone()).collect();
-
         let rows = self
             .query_all_tuned(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT e.source_id AS s, e.target_id AS t, e.relationship_name AS r, \
-                        e.properties -> 'feedback_weight' AS w \
-                 FROM graph_edge e \
-                 JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(s, t, r) \
-                   ON e.source_id = v.s AND e.target_id = v.t \
-                  AND e.relationship_name = v.r",
-                [sources.into(), targets.into(), rels.into()],
+                format!("{COLUMNS} WHERE properties ->> 'edge_object_id' = ANY($1::text[])"),
+                [wanted.into()],
             ))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        offer_rows(&mut matcher, &rows, true)?;
 
-        let mut stored: HashMap<crate::traits::EdgeKey, f64> = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let s: String = row
-                .try_get("", "s")
+        if !matcher.unmatched().is_empty() {
+            let rows = self
+                .query_all_tuned(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "{COLUMNS} WHERE jsonb_typeof(properties -> 'edge_object_id') \
+                         IS DISTINCT FROM 'string' OR properties ->> 'edge_object_id' = ''"
+                    ),
+                ))
+                .await
                 .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            let t: String = row
-                .try_get("", "t")
-                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            let r: String = row
-                .try_get("", "r")
-                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-            // A NULL / absent property decodes to `None`; a non-numeric one
-            // fails `as_f64`. Both are "no weight", matching the node side.
-            let w: Option<Value> = row.try_get("", "w").unwrap_or(None);
-            if let Some(weight) = w.as_ref().and_then(Value::as_f64) {
-                stored.insert((s, t, r), weight);
+            offer_rows(&mut matcher, &rows, false)?;
+        }
+        Ok(matcher.finish())
+    }
+
+    /// One primary-key join per `ID_BATCH` keys instead of the default's
+    /// `get_edges` per source. Keys are sanitized as `has_edges` sanitizes
+    /// them and reported under the caller's own key.
+    async fn get_edge_feedback_weights_by_key(
+        &self,
+        keys: &[crate::traits::EdgeKey],
+    ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, f64>> {
+        let mut by_stored: HashMap<crate::traits::EdgeKey, Vec<&crate::traits::EdgeKey>> =
+            HashMap::with_capacity(keys.len());
+        for key in keys {
+            let stored = (
+                sanitize_str(&key.0).into_owned(),
+                sanitize_str(&key.1).into_owned(),
+                sanitize_str(&key.2).into_owned(),
+            );
+            let callers = by_stored.entry(stored).or_default();
+            if !callers.contains(&key) {
+                callers.push(key);
             }
         }
-
-        // Rows carry the sanitized key; report under the caller's own key, the
-        // way `has_edges` returns the caller's `EdgeData` untouched.
-        let mut out = HashMap::with_capacity(stored.len());
-        for (original, sanitized) in edge_keys.iter().zip(&keys) {
-            if let Some(weight) = stored.get(sanitized) {
-                out.insert(original.clone(), *weight);
+        let stored_keys: Vec<&crate::traits::EdgeKey> = by_stored.keys().collect();
+        let mut out = HashMap::with_capacity(keys.len());
+        for chunk in stored_keys.chunks(ID_BATCH) {
+            let sources: Vec<String> = chunk.iter().map(|k| k.0.clone()).collect();
+            let targets: Vec<String> = chunk.iter().map(|k| k.1.clone()).collect();
+            let rels: Vec<String> = chunk.iter().map(|k| k.2.clone()).collect();
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT e.source_id AS s, e.target_id AS t, e.relationship_name AS r, \
+                            e.properties -> 'feedback_weight' AS w \
+                     FROM graph_edge e \
+                     JOIN unnest($1::text[], $2::text[], $3::text[]) AS v(s, t, r) \
+                       ON e.source_id = v.s AND e.target_id = v.t AND e.relationship_name = v.r",
+                    [sources.into(), targets.into(), rels.into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let get = |column: &str| -> GraphDBResult<String> {
+                    row.try_get("", column)
+                        .map_err(|e| GraphDBError::QueryError(e.to_string()))
+                };
+                let stored = (get("s")?, get("t")?, get("r")?);
+                let weight: Option<Value> = row.try_get("", "w").unwrap_or(None);
+                let weight = crate::feedback_weight_or_default(weight.as_ref());
+                for caller in by_stored.get(&stored).into_iter().flatten() {
+                    out.insert((*caller).clone(), weight);
+                }
             }
         }
         Ok(out)
@@ -1546,7 +1745,7 @@ impl GraphDBTrait for PgGraphAdapter {
     /// array-parameter shape `has_edges` uses — then merged into each edge's
     /// JSONB. `RETURNING` reports which edges actually matched, so the success
     /// map reflects real writes; every requested key defaults to `false`.
-    async fn set_edge_feedback_weights(
+    async fn set_edge_feedback_weights_by_key(
         &self,
         updates: &HashMap<crate::traits::EdgeKey, f64>,
     ) -> GraphDBResult<HashMap<crate::traits::EdgeKey, bool>> {
@@ -1572,8 +1771,8 @@ impl GraphDBTrait for PgGraphAdapter {
             // — `jsonb_build_object('feedback_weight', 'inf'::float8)` yields
             // the *string* `"Infinity"` — so an unguarded non-finite weight
             // would quietly store a value that `get_edge_feedback_weights`
-            // then drops on `as_f64`, leaving a junk property behind and
-            // reporting success for a weight nobody can read. Skipping the key
+            // then reads as the 0.5 default, leaving a junk property behind
+            // and reporting success for a weight nobody can read. Skipping the key
             // keeps it out of the blob and reports `false` honestly.
             if !weight.is_finite() {
                 continue;
@@ -1724,25 +1923,28 @@ impl GraphDBTrait for PgGraphAdapter {
                 dst.push(t);
                 rel.push(r);
             }
-            self
-                .execute_tuned(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
+            self.execute_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                concat!(
                     "INSERT INTO graph_edge (source_id, target_id, relationship_name, properties, \
                                              created_at, updated_at) \
                      SELECT s, t, r, p, $5::timestamptz, $5::timestamptz \
                      FROM unnest($1::text[], $2::text[], $3::text[], $4::jsonb[]) AS u(s, t, r, p) \
                      ON CONFLICT (source_id, target_id, relationship_name) \
-                     DO UPDATE SET properties = EXCLUDED.properties, updated_at = CURRENT_TIMESTAMP",
-                    [
-                        sea_orm::Value::from(src),
-                        sea_orm::Value::from(dst),
-                        sea_orm::Value::from(rel),
-                        sea_orm::Value::from(props),
-                        sea_orm::Value::from(now.clone()),
-                    ],
-                ))
-                .await
-                .map_err(|e| GraphDBError::EdgeError(format!("Failed to upsert edges: {e}")))?;
+                     DO UPDATE SET properties = EXCLUDED.properties || ",
+                    stored_learned!("graph_edge.properties", learned_edge_keys!()),
+                    ", updated_at = CURRENT_TIMESTAMP"
+                ),
+                [
+                    sea_orm::Value::from(src),
+                    sea_orm::Value::from(dst),
+                    sea_orm::Value::from(rel),
+                    sea_orm::Value::from(props),
+                    sea_orm::Value::from(now.clone()),
+                ],
+            ))
+            .await
+            .map_err(|e| GraphDBError::EdgeError(format!("Failed to upsert edges: {e}")))?;
         }
         if survivors.len() >= ANALYZE_MIN_ROWS {
             self.analyze_if_never_analyzed("graph_edge").await;
@@ -1772,6 +1974,88 @@ impl GraphDBTrait for PgGraphAdapter {
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
 
         rows.iter().map(Self::parse_edge_row).collect()
+    }
+
+    /// One `= ANY($1)` probe of each endpoint index per `ID_BATCH` ids, as in
+    /// `delete_nodes`, instead of the default's `get_edges` per id. Each row
+    /// is read once per chunk; an edge whose endpoints fall in two chunks is
+    /// returned once.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        let ids: Vec<String> = node_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut seen: HashSet<crate::EdgeKey> = HashSet::new();
+        let mut out = Vec::new();
+        for chunk in ids.chunks(ID_BATCH) {
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT source_id, target_id, relationship_name, properties FROM graph_edge \
+                     WHERE source_id = ANY($1::text[]) OR target_id = ANY($1::text[])",
+                    [chunk.to_vec().into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let edge = Self::parse_edge_row(row)?;
+                if seen.insert((edge.0.clone(), edge.1.clone(), edge.2.clone())) {
+                    out.push(edge);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The incident edges' distinct `(relationship_name, edge_text)` pairs,
+    /// through the same endpoint probes as [`Self::get_incident_edges`], in
+    /// place of every edge's whole `properties`. Rust turns each pair into a
+    /// retrieval text as [`crate::stored_edge_retrieval_text`] does (an
+    /// `edge_text` that is not a JSON string reads as NULL here, as it is
+    /// ignored there).
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        let ids: Vec<String> = node_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut texts = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(ID_BATCH) {
+            let rows = self
+                .query_all_tuned(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT DISTINCT relationship_name AS rel, \
+                            CASE WHEN jsonb_typeof(properties->'edge_text') = 'string' \
+                                 THEN properties->>'edge_text' END AS txt \
+                     FROM graph_edge \
+                     WHERE source_id = ANY($1::text[]) OR target_id = ANY($1::text[])",
+                    [chunk.to_vec().into()],
+                ))
+                .await
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            for row in &rows {
+                let relationship_name: String = row
+                    .try_get("", "rel")
+                    .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+                let edge_text: Option<String> = row
+                    .try_get("", "txt")
+                    .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+                let text = cognee_models::EdgeType::retrieval_text(
+                    edge_text.as_deref(),
+                    &relationship_name,
+                );
+                if !text.is_empty() {
+                    texts.insert(text);
+                }
+            }
+        }
+        Ok(texts.into_iter().collect())
     }
 
     // -- graph query operations ----------------------------------------------
@@ -2191,38 +2475,78 @@ impl GraphDBTrait for PgGraphAdapter {
         .await
     }
 
-    async fn get_all_relationship_names(&self) -> GraphDBResult<HashSet<String>> {
-        let rows = self
-            .db
-            .query_all(Statement::from_string(
+    /// The trait's answer from the edges that can match, instead of the whole
+    /// graph: Rust decides on the returned `(relationship_name, edge_text)`
+    /// pairs exactly as the default does ([`crate::stored_edge_type_point`]),
+    /// and SQL only narrows. The narrowing is a superset by construction (see
+    /// [`EDGE_TYPE_TEXTS_NARROWED_SQL`]); this mirrors the two lessons of
+    /// Python's `8c0de128e` ("Keep edge text lookup exact"):
+    ///
+    /// - It narrows only on a UTF8 database. On another encoding the
+    ///   non-ASCII test below does not hold, so every edge is read.
+    /// - It narrows only when more edges remain than keys are asked. After a
+    ///   large delete the asked array can be far bigger than what is left, and
+    ///   reading the few remaining edges is then cheaper than shipping and
+    ///   probing the array. The count stops at keys + 1 rows.
+    async fn find_edge_type_points_in_use(
+        &self,
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let keys = edge_type_ascii_keys(edge_texts);
+        let limit = i64::try_from(keys.len())
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
+            .saturating_add(1);
+        let probe = self
+            .query_one_tuned(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT DISTINCT relationship_name FROM graph_edge".to_string(),
+                "SELECT (SELECT pg_encoding_to_char(encoding) = 'UTF8' FROM pg_database \
+                         WHERE datname = current_database()) AS utf8, \
+                        (SELECT count(*) FROM (SELECT 1 FROM graph_edge LIMIT $1) e) AS edges",
+                [limit.into()],
             ))
             .await
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?
+            .ok_or_else(|| GraphDBError::QueryError("edge text probe returned no row".into()))?;
+        let utf8: Option<bool> = probe
+            .try_get("", "utf8")
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
-        rows.iter()
-            .map(|r| {
-                r.try_get("", "relationship_name")
-                    .map_err(|e| GraphDBError::QueryError(e.to_string()))
-            })
-            .collect()
-    }
-
-    /// `EdgeType` nodes with no incident edge whose `relationship_name`
-    /// property (default "") names no edge — the trait default's predicate,
-    /// evaluated in SQL instead of over the loaded graph.
-    async fn get_zero_degree_edge_type_nodes(&self) -> GraphDBResult<Vec<GraphNode>> {
-        self.graph_nodes_where(
-            "SELECT n.id, n.name, n.type, n.properties FROM graph_node n \
-             WHERE n.type = 'EdgeType' \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.source_id = n.id) \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.target_id = n.id) \
-               AND NOT EXISTS (SELECT 1 FROM graph_edge e WHERE e.relationship_name = \
-                   CASE WHEN jsonb_typeof(n.properties->'relationship_name') = 'string' \
-                        THEN n.properties->>'relationship_name' ELSE '' END)",
-            vec![],
-        )
-        .await
+        let edges: i64 = probe
+            .try_get("", "edges")
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        if edges == 0 {
+            return Ok(HashSet::new());
+        }
+        let stmt = if utf8 == Some(true) && edges >= limit {
+            Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                EDGE_TYPE_TEXTS_NARROWED_SQL,
+                [keys.into(), RUST_ASCII_WHITESPACE.into()],
+            )
+        } else {
+            Statement::from_string(DatabaseBackend::Postgres, EDGE_TYPE_TEXTS_ALL_SQL)
+        };
+        let rows = self
+            .query_all_tuned(stmt)
+            .await
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        let mut points = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let relationship_name: String = row
+                .try_get("", "rel")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            let edge_text: Option<String> = row
+                .try_get("", "txt")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            points.push(cognee_models::EdgeType::point_id_for(
+                edge_text.as_deref(),
+                &relationship_name,
+            ));
+        }
+        Ok(crate::edge_type_points::points_in_use(&wanted, points))
     }
 
     /// The seeds' `depth`-hop neighbourhood: every node within `depth`
@@ -3652,5 +3976,64 @@ mod temporal_sql_tests {
             sql.contains("THEN btrim(n.properties->>'time_at')::bigint"),
             "the guarded string must still be cast to bigint: {sql}"
         );
+    }
+}
+
+#[cfg(test)]
+mod learned_property_sql_tests {
+    /// The SQL key lists the upserts keep and the node comparison skips are
+    /// the crate's lists, so a key added there cannot be missed here.
+    #[test]
+    fn the_sql_learned_key_lists_match_the_crate_lists() {
+        let quoted = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_eq!(learned_node_keys!(), quoted(crate::LEARNED_NODE_PROPERTIES));
+        assert_eq!(learned_edge_keys!(), quoted(crate::LEARNED_EDGE_PROPERTIES));
+        assert!(!super::NODE_UPSERT_OVERWRITING.contains("jsonb_object_agg"));
+        for statement in [super::NODE_UPSERT_KEEPING, super::NODE_UPSERT_REPLACING] {
+            assert!(
+                statement.contains(
+                    "properties = EXCLUDED.properties || (SELECT COALESCE(jsonb_object_agg"
+                ),
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod edge_type_key_tests {
+    use super::edge_type_ascii_keys;
+
+    fn keys(texts: &[&str]) -> Vec<String> {
+        edge_type_ascii_keys(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn ascii_keys_are_normalised_sorted_and_deduplicated() {
+        assert_eq!(
+            keys(&[
+                " Alice uses SQLite. ",
+                "alice uses sqlite.",
+                "Bob's job",
+                "works at"
+            ]),
+            ["alice_uses_sqlite.", "bobs_job", "works_at"]
+        );
+    }
+
+    #[test]
+    fn blank_non_ascii_and_nul_keys_are_not_sent() {
+        assert!(keys(&["", " \t ", "École", "a\0b"]).is_empty());
+    }
+
+    #[test]
+    fn a_key_is_ascii_after_lowercasing() {
+        // KELVIN SIGN lowercases to ASCII `k`, so an ASCII edge can match it.
+        assert_eq!(keys(&["\u{212A}nows"]), ["knows"]);
     }
 }

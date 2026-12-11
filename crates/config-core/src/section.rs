@@ -122,6 +122,62 @@ impl ConfigValue for StrictBool {
     }
 }
 
+/// A boolean gate that is off unless explicitly opted into. From env, only
+/// `true | 1 | yes` (trimmed, case-insensitive) is true; every other value,
+/// `on` included, is false. A value outside `true | 1 | yes` and `false | 0
+/// | no | off` is warned about, but still disables, so a typo can never turn
+/// the gate on. Its JSON form is a plain boolean.
+///
+/// This is Python's `ALLOW_CYPHER_QUERY` rule (topoteretes/cognee@351fc3274
+/// `cognee/modules/search/search_type_policy.py:10-12`:
+/// `os.getenv(...).strip().lower() in ("true", "1", "yes")`), for a security
+/// gate where [`StrictBool`]'s "keep the previous value" and its `on` would
+/// both differ from Python.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OptInBool(pub bool);
+
+impl OptInBool {
+    /// The wrapped value.
+    #[must_use]
+    pub fn get(self) -> bool {
+        self.0
+    }
+}
+
+impl From<bool> for OptInBool {
+    fn from(value: bool) -> Self {
+        Self(value)
+    }
+}
+
+impl From<OptInBool> for bool {
+    fn from(value: OptInBool) -> Self {
+        value.0
+    }
+}
+
+impl ConfigValue for OptInBool {
+    fn parse_env(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(Self(true)),
+            "false" | "0" | "no" | "off" => Some(Self(false)),
+            _ => {
+                tracing::warn!(
+                    value = raw,
+                    "config value is not true/1/yes; treating it as false"
+                );
+                Some(Self(false))
+            }
+        }
+    }
+    fn from_json(value: &Value) -> Result<Self, String> {
+        bool::from_json(value).map(Self)
+    }
+    fn to_json(&self) -> Value {
+        Value::Bool(self.0)
+    }
+}
+
 macro_rules! unsigned_config_value {
     ($($t:ty),*) => {$(
         impl ConfigValue for $t {
@@ -739,14 +795,18 @@ impl ConfigSchema {
     /// its default), keyed canonically. With `mask = Some(marker)`, every
     /// secret that is set ([`secret_is_set`](crate::secret_is_set): not null
     /// and not `""`) is replaced by `marker`; an unset one keeps its `null` or
-    /// `""`.
+    /// `""`. Every other value is shown with the credentials embedded in it
+    /// masked ([`redact_json_credentials`](crate::redact_json_credentials)):
+    /// a connection URL is a non-secret key, but `postgres://u:pw@h/db` must
+    /// not come back with `pw`. `mask = None` returns every value verbatim.
     pub fn snapshot(&self, values: &ConfigValues, mask: Option<&str>) -> ConfigValues {
         self.key_defs()
             .map(|def| {
                 let value = values.get(def.key).cloned().unwrap_or_else(def.default);
                 let shown = match mask {
                     Some(marker) if def.secret => crate::mask_secret(value, marker),
-                    _ => value,
+                    Some(_) => crate::redact_json_credentials(value),
+                    None => value,
                 };
                 (def.key.to_string(), shown)
             })
@@ -1106,6 +1166,29 @@ mod tests {
             );
         }
         assert!(format!("{conn:?}").contains("password: \"\""));
+    }
+
+    /// The masked snapshot (what a binding's `config.get()` returns) shows a
+    /// non-secret connection URL without its password; the unmasked one keeps
+    /// every value verbatim.
+    #[test]
+    fn masked_snapshot_masks_credentials_in_non_secret_values() {
+        let mut schema = ConfigSchema::new();
+        schema.add(Conn::schema()).expect("no collision");
+        let mut values = ConfigValues::new();
+        values.insert("conn.url".into(), json!("postgres://u:pw@h/db"));
+        values.insert("conn.password".into(), json!("hunter2"));
+
+        let masked = schema.snapshot(&values, Some(crate::REDACTED));
+        assert_eq!(
+            masked["conn.url"],
+            json!("postgres://u:***REDACTED***@h/db")
+        );
+        assert_eq!(masked["conn.password"], json!(crate::REDACTED));
+
+        let raw = schema.snapshot(&values, None);
+        assert_eq!(raw["conn.url"], json!("postgres://u:pw@h/db"));
+        assert_eq!(raw["conn.password"], json!("hunter2"));
     }
 
     #[test]

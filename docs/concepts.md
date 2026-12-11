@@ -15,7 +15,7 @@ all three; search reads across them.
 | Store | Role | Crate | Default backend |
 |---|---|---|---|
 | **Relational** | Document tracking, deduplication, provenance/lineage, sessions | [`cognee-database`](../crates/database/) | SQLite via SeaORM (Postgres supported) |
-| **Vector** | Semantic similarity over embeddings (chunks, entities, summaries, edge types) | [`cognee-vector`](../crates/vector/) | LanceDB embedded (brute-force on Android / `:memory:`; pgvector via feature) |
+| **Vector** | Semantic similarity over embeddings (chunks, entities, summaries; edges are not embedded) | [`cognee-vector`](../crates/vector/) | LanceDB embedded (brute-force on Android / `:memory:`; pgvector via feature) |
 | **Graph** | Entity relationships — the knowledge graph itself | [`cognee-graph`](../crates/graph/) | Embedded Ladybug |
 
 Backend selection and connection settings are covered in
@@ -169,7 +169,8 @@ not a finished feature.
 ### Ontologies
 
 An **ontology** grounds extracted entities in external, structured knowledge.
-cognee-rust loads RDF/OWL ontologies (Turtle, RDF/XML, N-Triples, JSON-LD) and
+cognee-rust loads RDF/OWL ontologies (RDF/XML, Turtle, N3, N-Triples, JSON-LD,
+TriG, N-Quads) and
 uses them for fuzzy entity matching and subgraph enrichment during cognify. The
 default is a no-op resolver (no grounding), matching Python's
 `ontology_file=None`.

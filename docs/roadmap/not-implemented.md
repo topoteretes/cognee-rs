@@ -66,18 +66,19 @@ from the docs is correct). The four memory-API CLI verbs (`remember` / `recall` 
   extraction; Rust uses its own structured-output path in [`cognee-llm`](../../crates/llm/).
 - **Entity disambiguation / canonicalization** — Python documents entity disambiguation,
   post-extraction canonicalization, and entity-description consolidation (guides/POCs). Not ported.
-- **Hybrid external-metadata producer/backfill** — the query-time consumer is ported: normal and
-  DLT passage hits remove raw metadata by default and can expose only caller-allowlisted keys.
-  SDK-1057 still owns copying document metadata into vector payloads (including `DltRow_text`,
-  whose payload shape is otherwise Python's). Existing datasets require re-cognification after
-  that producer lands; SDK-1045 provides no migration or backfill.
+- **Hybrid external-metadata backfill** — the query-time consumer and the producer are ported:
+  normal and DLT passage hits remove raw metadata by default and can expose only
+  caller-allowlisted keys, and every chunk, DLT rows included, carries its document's metadata
+  (`DocumentChunk.external_metadata`, as Python's do), as do its `DocumentChunk_text` and
+  `DltRow_text` payloads (SDK-1828). Datasets cognified before then require re-cognification;
+  SDK-1045 provides no migration or backfill.
 - **DLT source ingestion and some DLT graph detail** — cognify produces Python's `DltRow` nodes
   (`DltRow_text`), `SchemaTable` / `SchemaRelationship` nodes (`*_name`, `*_description`) and
   `DltColumn` cell-value nodes (`DltColumn_properties`) from documents whose `external_metadata`
   says `source: "dlt"`. Not ported: running dlt itself (`ingest_dlt_source`, connectors, the
   manifest-based `DltSourceDocument` with one data item per source), `Timestamp` edges from
-  temporal cells (`dlt_temporal`), and the per-source table scoping Python records on `SchemaTable`; `document_name`, `source_chunk_id` and `external_metadata` on the `DltRow_text` payload
-  (the last is SDK-1057); the `SchemaTable` primary key (its row count and Python's
+  temporal cells (`dlt_temporal`), and the per-source table scoping Python records on `SchemaTable`;
+  the `SchemaTable` primary key (its row count and Python's
   description wording are written, counting the rows of the batch cognified); `DltRow`,
   `DltColumn`, `SchemaTable` and `SchemaRelationship` colors and stages in the visualization
   (Python colors `DltRow` `#0DFF00`; Rust renders these nodes with the default color and stage).
@@ -129,11 +130,12 @@ Partial stages:
   `GRAPH_COMPLETION`, whose session guidance merges the user's durable preference lines into
   the `Preferences` section. Rust's `TripletRetriever` has no graph store to read preferences
   from, so its guidance carries the stored session entries only.
-- **`update_user_preferences`** — ported. Differences: the graph trait has no edge delete, so a
-  retired `prefers` edge is always rewritten as neutral (weight 0.5, turn 0) — Python's fallback
-  for backends without `delete_edge_triples` — and the node is always written in full (every
-  adapter's node write is an upsert). The feedback rows that infer ratings
-  (`referenced_qa_rating`) and the `preferences`-section entries that become the preference
+- **`update_user_preferences`** — ported. Differences: a retired `prefers` edge is always
+  deleted through `GraphDBTrait::delete_edge_triples` (every adapter has one, so Python's
+  neutral-rewrite fallback for backends without it is not ported); the prune still skips rows at
+  exactly neutral, as Python's does, so a neutral row an older build wrote stays (it carries no
+  ranking signal); and the node is always written in full (every adapter's node write is an upsert). The feedback rows
+  that infer ratings (`referenced_qa_rating`) and the `preferences`-section entries that become the preference
   text are written by the session-turn analysis (`prepare_session_turn`), which is ported
   (SDK-1045): generative session searches write them, and an explicit `feedback_score`
   (`add_feedback`) remains a rating source. Stored entries of either kind are honoured.
@@ -201,6 +203,39 @@ Differences from the Python SDK that are deliberate, not gaps (SDK-1045):
   hits through the same metadata projection as every other hybrid result; Python returns the
   raw metadata there.
 
+## Intentional divergences from Python (delete)
+
+Differences in how a delete removes graph edges whose endpoints both survive (SDK-1565; see
+[`crates/delete/README.md`](../../crates/delete/README.md#graph-edges-between-surviving-entities)):
+
+- **Older ledger rows leave the edge until an endpoint goes.** Rust removes such an edge with
+  the last *per-document* ledger row naming it, as Python removes it with its last source ref.
+  Rows that do not say who else holds the edge never remove it directly: nil-`data_id` rows,
+  rows Python wrote (one per edge, first writer wins) and Rust rows from before per-document
+  ids (SDK-1694 O6). On such a store the edge stays until a later delete takes an endpoint.
+- **Ontology edges stay until an endpoint goes.** An ontology edge's ledger row never removes
+  the edge directly: on a store from before SDK-1694 O5a it can be the one row of an edge later
+  documents also produced, and it looks like a per-document row. Python removes the edge with the
+  last looking-up document's source ref.
+- **Rows written under another tenant** match no key the delete tries (none, the dataset's
+  tenant), so their edge stays; the delete and the run sweep report how many such edges stayed.
+- **`GraphDBTrait::delete_edge_triples` has a working default** (delete the source node,
+  re-add it, restore its other edges) where Python's interface default raises
+  `UnsupportedProvenanceCapability`. Python's callers have a fallback (the ledger delete path,
+  the neutral `prefers` rewrite); Rust's have none, so every caller can rely on the method. No
+  adapter shipped here uses the default.
+
+Where a delete runs the hard-mode degree-one sweep (SDK-1566; see
+[`docs/operations.md`](../operations.md#forget)). Python never sweeps on a production path:
+`datasets.delete_data` always deletes soft and `empty_dataset` has no sweep.
+
+- **`cleanup_unused_data` deletes hard.** Python passes `mode="hard"` there, but the mode is
+  ignored. Rust keeps hard because collecting orphans is what cleanup is for, and the sweep
+  removes only degree-one nodes no ledger row names (cognee-rs #496).
+- **An explicit hard request is honoured** (`DeleteMode::Hard`, the CLI's `--mode hard`, a
+  binding `delete_data` with `softDelete: false`) until SDK-734 decides whether Python rejects
+  `mode="hard"`. `DatasetManager::empty_dataset` and `delete_all` delete soft, as Python does.
+
 ## HTTP server
 
 `cognee-http-server` is not in this repository; its known gaps (server, notebook
@@ -256,13 +291,17 @@ from the result" behavior to rely on.
 
 ## Session stores
 
-- **`FsSessionStore` on-disk container differs from Python.** The Rust `FsSessionStore`
+- **`FsSessionStore` has no Python counterpart.** The Rust `FsSessionStore`
   (`crates/session/src/fs_store.rs`) stores sessions as plain JSON files at
-  `{base_dir}/{user_id}/{session_id}.json` — one JSON array of `QaEntry` objects per file. The
-  Python `FsSessionStore` uses a `diskcache` SQLite database at `.cognee_fs_cache/sessions_db/`
-  with its own key-hashing layout. The *entry shape* is compatible (matching field names and JSON
-  types); the *container format* is not. A Rust FS session store and a Python FS session store
-  cannot read each other's files. For cross-process or cross-SDK session sharing, use the
+  `{base_dir}/{user_id}/{session_id}.json` — one JSON array of `QaEntry` objects per file
+  (an id that could leave `base_dir` or alias another kind of file, such as `..`, one with a `/`
+  or NUL, or one ending in `.traces`, is stored under a `%`-escaped name; every other id is used
+  verbatim, and on Windows ids with reserved characters or device names are escaped as well).
+  Python has no filesystem cache adapter: its cache backends are Redis, tapes and
+  sqlite/turso/postgres (topoteretes/cognee@351fc3274
+  `cognee/infrastructure/databases/cache/get_cache_engine.py:116-172`). The *entry shape* matches
+  Python's `SessionQAEntry` (field names and JSON types), but the file layout is a Rust-only
+  contract that no Python process reads. For cross-process or cross-SDK session sharing, use the
   `SeaOrm` or `Redis` session store backends instead.
 
 ## Visualization

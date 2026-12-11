@@ -422,11 +422,59 @@ impl GraphDBTrait for MockGraphDB {
         Ok(())
     }
 
+    /// Sets `key` on every stored edge with this triple; an edge the mock does
+    /// not hold is an `EdgeError`, as on the real backends.
+    async fn update_edge_property(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        relationship_name: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> GraphDBResult<()> {
+        let mut edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        let mut found = false;
+        for (src, tgt, rel, properties) in edges.iter_mut() {
+            if src == source_id && tgt == target_id && rel == relationship_name {
+                properties.insert(Cow::Owned(key.to_string()), value.clone());
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(GraphDBError::EdgeError(format!(
+                "Edge not found: {source_id} -> {target_id} ({relationship_name})"
+            )))
+        }
+    }
+
     async fn get_edges(&self, node_id: &str) -> GraphDBResult<Vec<EdgeData>> {
         let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
         Ok(edges
             .iter()
             .filter(|(src, tgt, _, _)| src == node_id || tgt == node_id)
+            .cloned()
+            .collect())
+    }
+
+    /// Stands in for a backend with a batched read, as pgGraph and Ladybug
+    /// have: every stored edge with an endpoint among `node_ids`, once, in
+    /// its stored direction. Recorded in the call log as
+    /// `get_incident_edges`, so a delete test can assert it read the edges
+    /// in one call instead of one `get_edges` per node.
+    async fn get_incident_edges(&self, node_ids: &[String]) -> GraphDBResult<Vec<EdgeData>> {
+        self.call_log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push("get_incident_edges".to_string());
+        let wanted: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        Ok(edges
+            .iter()
+            .filter(|(src, tgt, _, _)| {
+                wanted.contains(src.as_str()) || wanted.contains(tgt.as_str())
+            })
             .cloned()
             .collect())
     }
@@ -551,50 +599,31 @@ impl GraphDBTrait for MockGraphDB {
             .collect())
     }
 
-    async fn get_all_relationship_names(&self) -> GraphDBResult<HashSet<String>> {
-        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
-        Ok(edges.iter().map(|(_, _, rel, _)| rel.clone()).collect())
-    }
-
-    async fn get_zero_degree_edge_type_nodes(
+    /// Stands in for a backend with a native lookup, as Ladybug and pgGraph
+    /// have: the default's answer, read from the in-memory edges. Recorded in
+    /// the call log as `find_edge_type_points_in_use`, so a delete test can
+    /// assert it asked the graph. Since this override never calls
+    /// `get_graph_data`, a delete test on the mock cannot show that a real
+    /// backend's lookup avoids a full read; the backends' own tests do.
+    async fn find_edge_type_points_in_use(
         &self,
-    ) -> GraphDBResult<Vec<(String, crate::types::NodeData)>> {
-        let nodes = self.nodes.lock().unwrap(); // lock poison is unrecoverable
-        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
-
-        // Collect active relationship names from edges
-        let active_rel_names: HashSet<String> =
-            edges.iter().map(|(_, _, rel, _)| rel.clone()).collect();
-
-        // Build degree map
-        let mut degree: HashMap<String, usize> = HashMap::new();
-        for (src, tgt, _, _) in edges.iter() {
-            *degree.entry(src.clone()).or_default() += 1;
-            *degree.entry(tgt.clone()).or_default() += 1;
+        edge_texts: &[String],
+    ) -> GraphDBResult<HashSet<uuid::Uuid>> {
+        self.call_log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push("find_edge_type_points_in_use".to_string());
+        let wanted = crate::edge_type_point_ids(edge_texts);
+        if wanted.is_empty() {
+            return Ok(HashSet::new());
         }
-
-        Ok(nodes
-            .iter()
-            .filter(|(id, data)| {
-                let is_edge_type = data
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t == "EdgeType");
-                if !is_edge_type {
-                    return false;
-                }
-                let deg = degree.get(*id).copied().unwrap_or(0);
-                if deg > 0 {
-                    return false;
-                }
-                let rel_name = data
-                    .get("relationship_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                !active_rel_names.contains(rel_name)
-            })
-            .map(|(id, data)| (id.clone(), data.clone()))
-            .collect())
+        let edges = self.edges.lock().unwrap(); // lock poison is unrecoverable
+        Ok(crate::edge_type_points::points_in_use(
+            &wanted,
+            edges.iter().map(|(_, _, relationship_name, properties)| {
+                crate::stored_edge_type_point(relationship_name, properties)
+            }),
+        ))
     }
 
     /// Stands in for the best case a real backend can manage: the exact
@@ -1190,73 +1219,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_all_relationship_names_returns_distinct() {
-        let db = MockGraphDB::new();
-
-        db.add_edge("a", "b", "knows", None).await.unwrap();
-        db.add_edge("c", "d", "knows", None).await.unwrap();
-        db.add_edge("a", "c", "works_at", None).await.unwrap();
-
-        let names = db.get_all_relationship_names().await.unwrap();
-        assert_eq!(names.len(), 2);
-        assert!(names.contains("knows"));
-        assert!(names.contains("works_at"));
-    }
-
-    #[tokio::test]
-    async fn get_all_relationship_names_empty_graph() {
-        let db = MockGraphDB::new();
-        let names = db.get_all_relationship_names().await.unwrap();
-        assert!(names.is_empty());
-    }
-
-    #[tokio::test]
-    async fn get_zero_degree_edge_type_nodes_finds_orphans() {
-        let db = MockGraphDB::new();
-
-        // Orphaned EdgeType (no edges at all, relationship_name not in any edge)
-        db.add_node_raw(serde_json::json!({
-            "id": "et_orphan",
-            "type": "EdgeType",
-            "relationship_name": "obsolete_rel"
-        }))
-        .await
-        .unwrap();
-
-        // Non-orphaned EdgeType (edges with "knows" exist)
-        db.add_node_raw(serde_json::json!({
-            "id": "et_active",
-            "type": "EdgeType",
-            "relationship_name": "knows"
-        }))
-        .await
-        .unwrap();
-
-        // Non-EdgeType node (should be ignored)
-        db.add_node_raw(serde_json::json!({
-            "id": "e1",
-            "type": "Entity",
-            "name": "Alice"
-        }))
-        .await
-        .unwrap();
-
-        // Edge with "knows" relationship
-        db.add_edge("e1", "e1", "knows", None).await.unwrap();
-
-        let orphans = db.get_zero_degree_edge_type_nodes().await.unwrap();
-        assert_eq!(orphans.len(), 1);
-        assert_eq!(orphans[0].0, "et_orphan");
-    }
-
-    #[tokio::test]
-    async fn get_zero_degree_edge_type_nodes_empty_graph() {
-        let db = MockGraphDB::new();
-        let orphans = db.get_zero_degree_edge_type_nodes().await.unwrap();
-        assert!(orphans.is_empty());
-    }
-
-    #[tokio::test]
     async fn get_neighborhood_preserves_edge_direction() {
         let db = MockGraphDB::new();
         db.add_node_raw(serde_json::json!({"id": "seed", "type": "T"}))
@@ -1407,36 +1369,6 @@ mod tests {
 
         assert!(!db.has_edge("a", "b", "r").await.unwrap());
         assert_eq!(db.edge_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn get_zero_degree_edge_type_with_edges_not_orphaned() {
-        let db = MockGraphDB::new();
-
-        // EdgeType node that is directly connected via an edge (degree > 0)
-        db.add_node_raw(serde_json::json!({
-            "id": "et1",
-            "type": "EdgeType",
-            "relationship_name": "related"
-        }))
-        .await
-        .unwrap();
-        db.add_node_raw(serde_json::json!({
-            "id": "other",
-            "type": "Entity",
-            "name": "X"
-        }))
-        .await
-        .unwrap();
-        db.add_edge("et1", "other", "structural", None)
-            .await
-            .unwrap();
-
-        let orphans = db.get_zero_degree_edge_type_nodes().await.unwrap();
-        assert!(
-            orphans.is_empty(),
-            "EdgeType with degree > 0 should not be orphaned"
-        );
     }
 
     /// The mock's direct scans agree with the trait defaults the real

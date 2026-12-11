@@ -5,7 +5,7 @@
 //! sweep is *told* a scope and executes it — every decision about which scope
 //! to hand it belongs to run orchestration, not here.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use cognee_database::{GraphEdge, RelationalDb, RunScope};
@@ -15,10 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{Span, error, instrument, warn};
 use uuid::Uuid;
 
-use crate::{
-    DeleteError, delete_graph_artifacts, delete_vector_artifacts, edge_retrieval_text,
-    edge_type_vector_id,
-};
+use crate::{DeleteError, delete_graph_artifacts, delete_vector_artifacts, edge_retrieval_text};
 
 /// Which ownership rows a single sweep is responsible for.
 ///
@@ -109,7 +106,17 @@ pub struct SweepOutcome {
     /// common case. An item whose clear failed is reported in `warnings`
     /// instead of counted here.
     pub data_items_unmarked: usize,
+    /// What went wrong: a failed phase, an artifact that could not be
+    /// removed, a marker that could not be cleared. Startup recovery leaves a
+    /// run whose sweep reports any of these `STARTED`, for a later retry.
     pub warnings: Vec<String>,
+    /// What the sweep did right but an operator should know about: the edges
+    /// of rows written under a tenant other than the dataset's, which it
+    /// leaves in the graph ([`crate::foreign_tenant_edges_warning`],
+    /// SDK-1565 S4). Not a failure: retrying would change nothing, so
+    /// recovery closes the run as usual.
+    #[serde(default)]
+    pub notices: Vec<String>,
 }
 
 /// Removes one pipeline run's contribution to one dataset.
@@ -378,15 +385,46 @@ impl RunSweeper {
         //     an endpoint the sweep deletes, and those whose last per-document
         //     row the sweep takes, removed below (SDK-1694 O6 review). An edge
         //     that stays keeps its point.
-        let tenants =
-            match cognee_database::DeleteDb::get_dataset_by_id(&*self.database, scope.dataset_id)
+        //     The dataset's tenant is a candidate for the rows' ids
+        //     (`ledger_tenants`). A failed lookup fails the sweep, as every
+        //     other ledger read of this phase does: nothing has been removed
+        //     yet, so the run's rows stay for a retry, where falling back to
+        //     no tenant would leave a tenant dataset's edges behind silently
+        //     (SDK-1565 S4). A dataset that is gone has no tenant to try.
+        let dataset =
+            cognee_database::DeleteDb::get_dataset_by_id(&*self.database, scope.dataset_id)
                 .await
-            {
-                Ok(dataset) => crate::ledger_tenants(dataset.iter()),
-                Err(_) => crate::ledger_tenants(std::iter::empty()),
-            };
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to read dataset {} for its ledger tenant: {e}",
+                        scope.dataset_id
+                    ))
+                })?;
+        let tenants = crate::ledger_tenants(dataset.iter());
+        outcome.notices.extend(crate::foreign_tenant_edges_warning(
+            &edges, &nodes, &tenants,
+        ));
         let edges = crate::removed_edges(&edges, &nodes, &tenants);
-        let edge_type_ids = self.deletable_edge_type_ids(&run_scope, &edges).await?;
+        // Every edge incident to a node the sweep deletes leaves the graph
+        // with it, named by a row or not (SDK-709, SDK-1879): its text is
+        // read while it is still there, and weighed with the rows' texts.
+        // Only a store that still holds the legacy collection has points to
+        // free (SDK-2041).
+        let (edge_types_stored, stored_warning) =
+            crate::edge_type_points::edge_type_points_stored(Some(&self.vector_db)).await;
+        outcome.warnings.extend(stored_warning);
+        let (edge_type_ids, edge_texts) = if edge_types_stored {
+            let (cascaded, cascade_warning) = crate::edge_type_points::incident_edge_texts(
+                Some(&self.graph_db),
+                &crate::graph_node_ids(&nodes),
+            )
+            .await;
+            outcome.warnings.extend(cascade_warning);
+            self.deletable_edge_type_ids(&run_scope, &edges, &cascaded)
+                .await?
+        } else {
+            Default::default()
+        };
 
         // 3. Artifacts first: the nodes, then the edges no document holds any
         //    more whose endpoints both stay (`delete_unowned_edges`, as
@@ -401,8 +439,24 @@ impl RunSweeper {
             .extend(crate::delete_unowned_edges(Some(&self.graph_db), &edges, &nodes).await?);
         outcome.graph_edges_deleted = crate::graph_edge_count(&edges);
 
-        let (vector_points, vector_warnings) =
-            delete_vector_artifacts(Some(&self.vector_db), &nodes, &edges, &edge_type_ids).await?;
+        // Of the unclaimed points, those no edge left in the graph uses.
+        let unused = crate::edge_type_points::points_no_edge_uses(
+            Some(&self.graph_db),
+            Some(&self.vector_db),
+            &edge_texts,
+            edge_type_ids,
+        )
+        .await;
+        outcome.warnings.extend(unused.warnings);
+
+        let (vector_points, vector_warnings) = delete_vector_artifacts(
+            Some(&self.vector_db),
+            &nodes,
+            &edges,
+            &unused.ids,
+            unused.known_to_exist,
+        )
+        .await?;
         outcome.vector_points_deleted = vector_points;
         outcome.warnings.extend(vector_warnings);
 
@@ -469,22 +523,26 @@ impl RunSweeper {
         Ok(())
     }
 
-    /// The `EdgeType` point ids `edges` may take with them: those whose
-    /// retrieval text no surviving row still claims.
+    /// The `EdgeType` point ids `edges` and the incident edges of the deleted
+    /// nodes (`cascaded`, their texts) may take with them: those no surviving
+    /// row claims a text of, compared on point ids. Returned with the
+    /// candidate texts, for the graph half of the check
+    /// ([`crate::edge_type_points::points_no_edge_uses`]).
     ///
-    /// The claimant query is skipped when there are no edges to filter: it is
+    /// The claimant query is skipped when there is nothing to filter: it is
     /// a scan, and for an empty scope it would honestly answer "everything is
     /// claimed".
     async fn deletable_edge_type_ids(
         &self,
         run_scope: &RunScope<'_>,
         edges: &[GraphEdge],
-    ) -> Result<Vec<Uuid>, DeleteError> {
-        if edges.is_empty() {
-            return Ok(Vec::new());
+        cascaded: &[String],
+    ) -> Result<(BTreeSet<Uuid>, Vec<String>), DeleteError> {
+        if edges.is_empty() && cascaded.is_empty() {
+            return Ok((BTreeSet::new(), Vec::new()));
         }
 
-        let claimed: HashSet<String> =
+        let claimed: Vec<String> =
             cognee_database::ProvenanceDb::get_edge_retrieval_texts_claimed_outside_run(
                 &*self.database,
                 run_scope,
@@ -495,14 +553,23 @@ impl RunSweeper {
                     "Failed to get the edge retrieval texts claimed outside run {}: {e}",
                     run_scope.pipeline_run_id
                 ))
-            })?
+            })?;
+
+        // A row that records no text weighs the text its graph edge carries
+        // too (see `graph_retrieval_texts`); the edges are still in the graph.
+        let graph_texts = crate::graph_retrieval_texts(Some(&self.graph_db), edges).await;
+        let candidates: Vec<String> = edges
+            .iter()
+            .map(edge_retrieval_text)
+            .filter(|text| !text.is_empty())
+            .chain(graph_texts)
+            .chain(cascaded.iter().cloned())
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-
-        Ok(edges
-            .iter()
-            .filter(|edge| !claimed.contains(&edge_retrieval_text(edge)))
-            .filter_map(edge_type_vector_id)
-            .collect())
+        Ok((
+            crate::edge_type_points::unclaimed_points(&candidates, claimed),
+            candidates,
+        ))
     }
 }

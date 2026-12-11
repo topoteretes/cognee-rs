@@ -405,7 +405,7 @@ impl RunContext<'_> {
             data_items_unmarked = outcome.data_items_unmarked,
             "cognify: run sweep finished"
         );
-        for warning in &outcome.warnings {
+        for warning in outcome.warnings.iter().chain(&outcome.notices) {
             warn!(pipeline_run_id = %pipeline_run_id, "cognify: {warning}");
         }
     }
@@ -597,7 +597,6 @@ pub(crate) async fn on_run_failed(
 /// Never returns an error: the run completed.
 pub(crate) async fn on_run_completed(ctx: &RunContext<'_>, report: &FailureReport) {
     let scope = ctx.config.failure_policy().scope;
-    let outstanding = outstanding_items(report);
 
     if let SweepDecision::Items(items) = decide_sweep(scope, &RunEnding::Completed(report))
         && let Some(run_id) = ctx.sweepable_run_id()
@@ -619,13 +618,33 @@ pub(crate) async fn on_run_completed(ctx: &RunContext<'_>, report: &FailureRepor
     // A document the run already completed as it went is marked already; what
     // is left is a DLT document, completed only now that its foreign-key
     // edges are written, or every survivor of a run without a log.
-    let survivors: Vec<Uuid> = ctx
-        .processed
-        .iter()
-        .filter(|id| !outstanding.contains(id) && !ctx.completed.contains(id))
-        .copied()
-        .collect();
+    let survivors = survivors(&ctx.processed, report, &ctx.completed);
     ctx.mark_complete(&survivors).await;
+}
+
+/// The processed items a completed run still has to mark complete, in
+/// `processed` order: every one that neither failed, went unreached, nor was
+/// already completed as the run went.
+///
+/// Membership is tested against the report's own `BTreeSet`s, so this is
+/// O(processed · log n) with no allocation beyond the result. It used to
+/// collect failed ∪ unreached into a `Vec` and scan it once per processed
+/// item, O(processed × outstanding); only the complexity changed, never the
+/// result.
+///
+/// Rust-only: Python has no end-of-run survivor filter. Its `run_tasks`
+/// stamps each data item `DATA_ITEM_PROCESSING_COMPLETED` as soon as that
+/// item's own tasks finish, and a failed item never reaches the stamp
+/// (topoteretes/cognee@351fc3274
+/// cognee/modules/pipelines/operations/run_tasks_data_item.py:248-267).
+fn survivors(processed: &[Uuid], report: &FailureReport, completed: &BTreeSet<Uuid>) -> Vec<Uuid> {
+    let failed = report.failed_items();
+    let unreached = report.unreached_items();
+    processed
+        .iter()
+        .filter(|id| !failed.contains(id) && !unreached.contains(id) && !completed.contains(id))
+        .copied()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +760,50 @@ mod tests {
             report.mark_unreached(*id);
         }
         report
+    }
+
+    /// The survivor filter keeps exactly the processed items that neither
+    /// failed, went unreached, nor were completed as the run went, in
+    /// `processed` order. Pins the result of the complexity fix (SDK-1996).
+    #[test]
+    fn survivors_are_the_untouched_processed_items_in_order() {
+        let ids: Vec<Uuid> = (0..7).map(|_| Uuid::new_v4()).collect();
+        let [
+            keep_a,
+            failed,
+            unreached,
+            done,
+            done_and_failed,
+            keep_b,
+            never,
+        ] = ids.as_slice()
+        else {
+            unreachable!("seven ids were generated");
+        };
+        // `done_and_failed` is completed as the run went yet failed later. No
+        // item is both failed and unreached: `FailureReport::mark_unreached`
+        // ignores an item that already failed.
+        let report = report_with(&[*failed, *done_and_failed], &[*unreached, *never]);
+        let completed: BTreeSet<Uuid> = [*done, *done_and_failed].into_iter().collect();
+        // `never` is outstanding but was never processed: it must not appear.
+        let processed = [
+            *keep_b,
+            *failed,
+            *done,
+            *unreached,
+            *keep_a,
+            *done_and_failed,
+        ];
+
+        assert_eq!(
+            survivors(&processed, &report, &completed),
+            vec![*keep_b, *keep_a]
+        );
+        assert!(survivors(&[], &report, &completed).is_empty());
+        assert_eq!(
+            survivors(&processed, &FailureReport::default(), &BTreeSet::new()),
+            processed.to_vec()
+        );
     }
 
     #[test]

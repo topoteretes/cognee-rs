@@ -59,6 +59,14 @@ export interface CogneeCognifyOptions {
    */
   earlyChunkIndexing?: boolean;
   /**
+   * How strictly the ontology applies to this run — Python's per-call
+   * `ontology_config["ontology_mode"]`: `"annotate"` enriches matched
+   * entities only; `"strict"` also drops every extracted entity the ontology
+   * does not ground, with its edges. Overrides the `ontology.mode` setting
+   * for this call; an unknown value runs as `"annotate"`.
+   */
+  ontologyMode?: "annotate" | "strict";
+  /**
    * Graph extractor for this run — Python's `extractor`: `"auto"` (the
    * LLM when one is usable, else the local GLiNER extractor), `"llm"`,
    * `"gliner"` (alias `"gliner_demo"`) or another registered kind.
@@ -902,6 +910,7 @@ export interface CogneeDeleteResultDetail {
   deleted_provenance_edges: number;
   deleted_orphan_entities: number;
   deleted_orphan_entity_types: number;
+  /** `EdgeType` vector points the Hard-mode orphan sweep freed with the edges of the degree-one nodes it removed (SDK-709); 0 for a soft delete. Points the data and dataset cleanups free count in `deleted_vector_points`. */
   deleted_orphan_edge_types: number;
   deleted_pipeline_runs: number;
   cleared_pipeline_statuses: number;

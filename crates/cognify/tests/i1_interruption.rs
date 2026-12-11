@@ -815,7 +815,7 @@ async fn census_of_the_writes_one_run_performs() {
 /// is what tells the reader they did.
 const NODE_WRITES: usize = 5;
 const EDGE_WRITES: usize = 2;
-const INDEX_WRITES: usize = 6;
+const INDEX_WRITES: usize = 5;
 
 /// `RollbackScope::Nothing` — the sweep is disabled, so I1 can only be
 /// upheld by the order the stages write in.

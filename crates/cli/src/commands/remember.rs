@@ -7,7 +7,7 @@ use cognee::api::{
 };
 use cognee::core::RayonThreadPool;
 use cognee::models::DataInput;
-use cognee::ontology::{NoOpOntologyResolver, OntologyResolver};
+use cognee::ontology::OntologyResolver;
 use cognee::session::SessionStore;
 use cognee::{ComponentManager, PipelineContext};
 use tracing::info;
@@ -79,7 +79,8 @@ pub fn run(args: RememberArgs, cm: Arc<ComponentManager>) -> Result<(), CliError
         // `graph_extraction.backend`, resolved before any side effect: an
         // unregistered kind is an error, never a silent LLM-extractor run. A
         // session-scoped remember does not cognify, so it resolves none.
-        let mut cognify_config = cm.settings().cognify_config();
+        let mut cognify_config =
+            super::apply_ontology_mode_arg(cm.settings().cognify_config(), &args.ontology_mode);
         if args.session_id.is_none()
             && let Some(backend) = cm
                 .graph_extractor(
@@ -150,7 +151,12 @@ pub fn run(args: RememberArgs, cm: Arc<ComponentManager>) -> Result<(), CliError
             .map_err(|e| CliError::Runtime(format!("session store init failed: {e}")))?;
         let session_manager = Arc::new(cm.settings().session_manager(Arc::clone(&session_store)));
 
-        let ontology_resolver: Arc<dyn OntologyResolver> = Arc::new(NoOpOntologyResolver::new());
+        // The configured ontology (`ontology.file_path`), as Python's
+        // `remember()` cognifies with it; none configured is the no-op one.
+        let ontology_resolver: Arc<dyn OntologyResolver> =
+            cm.ontology_resolver(None).await.map_err(|error| {
+                CliError::Runtime(format!("Ontology initialization failed: {error}"))
+            })?;
         let cognify_config = Arc::new(cognify_config);
 
         let (improve_config, personalization, auto_feedback) = {
@@ -228,7 +234,10 @@ fn run_code(
             .with_vector_db(Arc::clone(&vector_db))
             .with_database(Arc::clone(&database))
             // Remote repositories are cloned under `code_graph.clones_dir`.
-            .with_repo_sources(repo_sources),
+            .with_repo_sources(repo_sources)
+            // The configured registry, so `ingestion.max_extracted_bytes`
+            // bounds what this path loads, as on every other `add`.
+            .with_loader_registry(cm.add_loader_registry().await),
         );
         let cognify_config = Arc::new(cm.settings().cognify_config());
         let skip_connection_test = cm.settings().skip_connection_test;

@@ -9,7 +9,7 @@
 //! Keys are namespaced (`<section>.<field>`); each keeps the Python SDK's flat
 //! name as an alias (`llm_model`), and the env vars it has always had.
 
-use cognee_config_core::{StrictBool, config_section};
+use cognee_config_core::{OptInBool, StrictBool, config_section};
 use serde_json::{Map, Value};
 
 use crate::context::AwsInputs;
@@ -612,8 +612,8 @@ config_section! {
     /// Ontology grounding of extracted entities. Registered by the ontology
     /// kind.
     pub struct OntologyConfig in "ontology" {
-        /// Ontology file(s) (`.owl`, `.ttl`, `.rdf`, …); empty disables
-        /// ontology grounding (the no-op resolver).
+        /// Ontology file(s) (`.owl`, `.ttl`, `.rdf`, …), several separated
+        /// by commas; empty disables ontology grounding (the no-op resolver).
         pub file_path: String = String::new() => {
             env: ["ONTOLOGY_FILE_PATH"], alias: ["ontology_file_path"], secret: false,
         },
@@ -624,6 +624,14 @@ config_section! {
         /// Entity-name matching strategy (`fuzzy`).
         pub matching_strategy: String = "fuzzy".to_string() => {
             env: ["ONTOLOGY_MATCHING_STRATEGY"], alias: ["ontology_matching_strategy"], secret: false,
+        },
+        /// How strictly the ontology is applied: `annotate` (enrich only, the
+        /// default) or `strict` (also drop extracted entities the ontology
+        /// does not ground, with their edges). An unknown value warns and
+        /// falls back to `annotate`. A per-run `CognifyConfig::ontology_mode`
+        /// overrides it.
+        pub mode: String = "annotate".to_string() => {
+            env: ["ONTOLOGY_MODE"], alias: ["ontology_mode"], secret: false,
         },
     }
 }
@@ -949,11 +957,13 @@ config_section! {
     /// sections.
     pub struct SearchSettings in "search" {
         /// Allow the CYPHER and NATURAL_LANGUAGE search types to run graph
-        /// queries (Python's `ALLOW_CYPHER_QUERY`). Only an explicit
-        /// `false|0|no|off` disables them; any other value from env is
-        /// ignored with a warning and keeps them enabled, as in Python, which
-        /// disables only on `false`.
-        pub allow_cypher_query: StrictBool = StrictBool(true) => {
+        /// queries (Python's `ALLOW_CYPHER_QUERY`). Off by default; from env
+        /// only `true|1|yes` enables them and every other value, `on`
+        /// included, disables them, as Python's `cypher_queries_allowed`
+        /// (topoteretes/cognee@351fc3274
+        /// `cognee/modules/search/search_type_policy.py:10-12`). An allowed
+        /// query still runs read-only.
+        pub allow_cypher_query: OptInBool = OptInBool(false) => {
             env: ["ALLOW_CYPHER_QUERY"], alias: ["allow_cypher_query"], secret: false,
         },
         /// Neighbours expanded per seed node in triplet search; unset or 0

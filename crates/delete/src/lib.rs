@@ -14,6 +14,7 @@
 mod authorized;
 mod code_repo_cleanup;
 pub mod code_repo_rebuild;
+mod edge_type_points;
 mod startup_recovery;
 mod sweep;
 
@@ -248,6 +249,9 @@ pub struct DeletePreview {
     pub provenance_nodes_to_delete: usize,
     pub provenance_edges_to_delete: usize,
     pub search_queries_to_delete: usize,
+    /// Always 0: the preview does not run the Hard-mode orphan sweep, whose
+    /// freed `EdgeType` points [`DeleteResult::deleted_orphan_edge_types`]
+    /// counts. Kept for API compatibility.
     pub orphaned_edge_types_to_delete: usize,
 }
 
@@ -288,6 +292,17 @@ pub struct DeleteResult {
     pub deleted_provenance_edges: usize,
     pub deleted_orphan_entities: usize,
     pub deleted_orphan_entity_types: usize,
+    /// The `EdgeType_relationship_name` points the Hard-mode orphan sweep
+    /// freed: those of the edges that went with the degree-one nodes it
+    /// removed, once no surviving ledger row claims their text and no edge
+    /// left in the graph maps to them (SDK-709). Like
+    /// [`Self::deleted_orphan_entities`], not part of
+    /// [`Self::deleted_vector_points`], which counts the `EdgeType` points the
+    /// data and dataset cleanups free (the edges their rows name and those
+    /// that cascade with the nodes they delete). 0 for a Soft delete.
+    ///
+    /// It used to count the `EdgeType` graph nodes a former Hard-mode sweep
+    /// removed, which never existed: cognify only vector-indexes `EdgeType`s.
     pub deleted_orphan_edge_types: usize,
     pub deleted_pipeline_runs: usize,
     /// Data rows whose `pipeline_status` the delete changed: the rows of a
@@ -855,8 +870,9 @@ impl DeleteService {
             provenance_nodes_to_delete: counts.provenance_nodes,
             provenance_edges_to_delete: counts.provenance_edges,
             search_queries_to_delete,
-            // Orphaned EdgeType count is only known at execution time (after
-            // graph nodes are deleted and edges disappear), so preview reports 0.
+            // No delete sweeps orphaned `EdgeType`s on their own (SDK-709):
+            // the `EdgeType` points a delete frees are counted in
+            // `vector_points_to_delete`, so this stays 0.
             orphaned_edge_types_to_delete: 0,
         })
     }
@@ -1231,13 +1247,24 @@ impl DeleteService {
         // O9): Python's ledger delete keeps every slug another row names, and
         // its degree sweep runs only for data with no ledger rows. See
         // `sweep_orphan_nodes`.
+        //
+        // There is no `EdgeType` sweep here. Cognify only vector-indexes
+        // `EdgeType`s (into `EdgeType_relationship_name`), as Python's
+        // `index_graph_edges` does, and never writes them as graph nodes, so
+        // the former sweep for zero-degree `EdgeType` graph nodes could never
+        // find one, yet loaded the whole graph on backends without a native
+        // query (SDK-709). Every delete frees the `EdgeType` point of each
+        // edge it removes, those that cascade with a deleted node included,
+        // once no surviving row claims its text and no surviving edge uses it
+        // (`edge_type_points`); this sweep frees those of the edges of the
+        // nodes it removes, counted in `deleted_orphan_edge_types`.
 
         let mut deleted_orphan_entities = 0usize;
         let mut deleted_orphan_entity_types = 0usize;
         let mut deleted_orphan_edge_types = 0usize;
 
         if matches!(request.mode, DeleteMode::Hard) {
-            // The sweeps read the whole store they reach. Under per-dataset
+            // The sweep reads the whole store it reaches. Under per-dataset
             // storage that is one dataset's: sweep each dataset an item was
             // detached from (a deleted dataset's databases are gone already).
             let sweep_scopes: Vec<Option<Uuid>> = if self.dataset_storage.is_some() {
@@ -1254,20 +1281,15 @@ impl DeleteService {
                 vec![None]
             };
             for scope in sweep_scopes {
-                let sweeps = async {
-                    let nodes = self.sweep_orphan_nodes(scope).await?;
-                    let edge_types = self.sweep_orphan_edge_types().await?;
-                    Ok::<_, DeleteError>((nodes, edge_types))
-                };
-                let ((oe, oet, sweep_warnings), (oedge, edge_sweep_warnings)) = match scope {
-                    Some(dataset_id) => with_dataset(dataset_id, sweeps).await?,
-                    None => sweeps.await?,
+                let sweep = self.sweep_orphan_nodes(scope);
+                let (oe, oet, oedt, sweep_warnings) = match scope {
+                    Some(dataset_id) => with_dataset(dataset_id, sweep).await?,
+                    None => sweep.await?,
                 };
                 deleted_orphan_entities += oe;
                 deleted_orphan_entity_types += oet;
+                deleted_orphan_edge_types += oedt;
                 warnings.extend(sweep_warnings);
-                deleted_orphan_edge_types += oedge;
-                warnings.extend(edge_sweep_warnings);
             }
         }
 
@@ -1666,14 +1688,16 @@ impl DeleteService {
         // The item's edges no other owner claims, of those the ones that
         // leave the graph: with an endpoint, or removed directly because the
         // item held their last per-document row.
-        let tenants = self.ledger_tenants_of(&[dataset_id]).await;
+        let tenants = self.ledger_tenants_of(&[dataset_id]).await?;
         let edges = removed_edges(&unique_edges, &nodes, &tenants);
+        let foreign_tenant_warning = foreign_tenant_edges_warning(&unique_edges, &nodes, &tenants);
         let selected_edges = unique_edges.len();
         Ok(DataItemSelection {
             nodes,
             edges,
             selected_edges,
             structural_edges,
+            foreign_tenant_warning,
         })
     }
 
@@ -1844,7 +1868,7 @@ impl DeleteService {
             // The dataset's own vector store is gone and was never reachable
             // from here, so no legacy `Triplet_text` point is counted; the
             // preview counts the same way.
-            let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
+            let (gn, vp) = ledger_artifact_counts(&nodes);
             graph_node_count += gn;
             graph_edge_total += graph_edge_count(&edges);
             vector_point_count += vp;
@@ -1879,14 +1903,40 @@ impl DeleteService {
                         "Failed to get unshared provenance edges for dataset {dataset_id}: {e}"
                     ))
                 })?;
-            let edge_type_ids = self
-                .edge_type_ids_unclaimed_outside(&dataset_ids, &edges)
-                .await?;
-            let tenants = self.ledger_tenants_of(&dataset_ids).await;
+            let tenants = self.ledger_tenants_of(&dataset_ids).await?;
             let removed = removed_edges(&unique_edges, &unique_nodes, &tenants);
+            warnings.extend(foreign_tenant_edges_warning(
+                &unique_edges,
+                &unique_nodes,
+                &tenants,
+            ));
             // The edges that leave the graph: the removed rows, and the
             // dataset's other rows with a deleted endpoint.
             let leaving = triplet_edges(&edges, &removed, &unique_nodes);
+            // Only those free their `EdgeType` text, as on the data-scoped
+            // delete and the run sweep: an edge that stays in the graph keeps
+            // its point, even when the row of the dataset that still produces
+            // it records another text (SDK-1565: a document that found the
+            // edge already in the graph records no default `edge_text`).
+            // Every edge incident to a deleted node leaves too, named by a row
+            // or not (SDK-709, SDK-1879): read them before the nodes go.
+            // Only a store that still holds the legacy collection has points
+            // to free (SDK-2041).
+            let (edge_types_stored, sw) =
+                edge_type_points::edge_type_points_stored(self.vector_db.as_ref()).await;
+            warnings.extend(sw);
+            let (edge_type_ids, edge_texts) = if edge_types_stored {
+                let (cascaded, cw) = edge_type_points::incident_edge_texts(
+                    self.graph_db.as_ref(),
+                    &graph_node_ids(&unique_nodes),
+                )
+                .await;
+                warnings.extend(cw);
+                self.edge_type_ids_unclaimed_outside(&dataset_ids, &leaving, &cascaded)
+                    .await?
+            } else {
+                Default::default()
+            };
 
             // --- Graph cleanup ---
             let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &unique_nodes).await?;
@@ -1898,13 +1948,23 @@ impl DeleteService {
             if self.graph_db.is_some() {
                 graph_edge_total += graph_edge_count(&leaving);
             }
+            // Of those, the points no edge left in the graph still uses.
+            let unused = edge_type_points::points_no_edge_uses(
+                self.graph_db.as_ref(),
+                self.vector_db.as_ref(),
+                &edge_texts,
+                edge_type_ids,
+            )
+            .await;
+            warnings.extend(unused.warnings);
 
             // --- Vector cleanup ---
             let (vp, vw) = delete_vector_artifacts(
                 self.vector_db.as_ref(),
                 &unique_nodes,
                 &leaving,
-                &edge_type_ids,
+                &unused.ids,
+                unused.known_to_exist,
             )
             .await?;
             vector_point_count += vp;
@@ -2007,8 +2067,32 @@ impl DeleteService {
             nodes,
             edges,
             structural_edges,
+            foreign_tenant_warning,
             ..
         } = selection;
+        warnings.extend(foreign_tenant_warning);
+
+        // The `EdgeType` points the leaving edges free, weighed against the
+        // ledger before the graph cleanup: a row that records no text is read
+        // from its edge, and every edge incident to a deleted node is read
+        // too, as it goes with the node whether or not a row names it
+        // (SDK-709, SDK-1879). Only a store that still holds the legacy
+        // collection has points to free (SDK-2041).
+        let (edge_types_stored, sw) =
+            edge_type_points::edge_type_points_stored(self.vector_db.as_ref()).await;
+        warnings.extend(sw);
+        let (edge_type_ids, edge_texts) = if edge_types_stored {
+            let (cascaded, cw) = edge_type_points::incident_edge_texts(
+                self.graph_db.as_ref(),
+                &graph_node_ids(&nodes),
+            )
+            .await;
+            warnings.extend(cw);
+            self.edge_type_ids_to_delete(data_id, dataset_id, &edges, &structural_edges, &cascaded)
+                .await?
+        } else {
+            Default::default()
+        };
 
         // --- Graph cleanup ---
         let (gn, gw) = delete_graph_artifacts(self.graph_db.as_ref(), &nodes).await?;
@@ -2018,14 +2102,25 @@ impl DeleteService {
         if self.graph_db.is_some() {
             graph_edge_total += graph_edge_count(&leaving);
         }
+        // Of those, the points no edge left in the graph still uses.
+        let unused = edge_type_points::points_no_edge_uses(
+            self.graph_db.as_ref(),
+            self.vector_db.as_ref(),
+            &edge_texts,
+            edge_type_ids,
+        )
+        .await;
+        warnings.extend(unused.warnings);
 
         // --- Vector cleanup ---
-        let edge_type_ids = self
-            .edge_type_ids_to_delete(data_id, dataset_id, &edges, &structural_edges)
-            .await?;
-        let (vp, vw) =
-            delete_vector_artifacts(self.vector_db.as_ref(), &nodes, &leaving, &edge_type_ids)
-                .await?;
+        let (vp, vw) = delete_vector_artifacts(
+            self.vector_db.as_ref(),
+            &nodes,
+            &leaving,
+            &unused.ids,
+            unused.known_to_exist,
+        )
+        .await?;
         vector_point_count += vp;
         warnings.extend(vw);
 
@@ -2094,16 +2189,46 @@ impl DeleteService {
     /// are looked up, so the query reads the rows that could claim one of
     /// them rather than every edge row in the database.
     /// [`ledger_tenants`] of these datasets, as the database has them. A
-    /// dataset it cannot read contributes nothing, which only makes fewer
-    /// rows count as per-document: fewer edges are removed directly.
-    async fn ledger_tenants_of(&self, dataset_ids: &[Uuid]) -> Vec<Option<Uuid>> {
+    /// dataset that is gone contributes nothing; a failed lookup is an error,
+    /// not a silent narrowing of the candidates (SDK-1565 S4). It runs before
+    /// the cleanup of the dataset (or item) it serves removes anything, so
+    /// that cleanup can be retried. In a delete of several datasets
+    /// (`execute_datasets_by_id`) the datasets cleaned up before the failing
+    /// one stay deleted: the run stops with a [`DeleteError::Partial`] that
+    /// reports them, and a retry has only the rest to do.
+    async fn ledger_tenants_of(
+        &self,
+        dataset_ids: &[Uuid],
+    ) -> Result<Vec<Option<Uuid>>, DeleteError> {
         let mut datasets = Vec::new();
         for dataset_id in dataset_ids {
-            if let Ok(Some(dataset)) = self.database.get_dataset_by_id(*dataset_id).await {
-                datasets.push(dataset);
-            }
+            let dataset = self
+                .database
+                .get_dataset_by_id(*dataset_id)
+                .await
+                .map_err(|e| {
+                    DeleteError::Runtime(format!(
+                        "Failed to read dataset {dataset_id} for its ledger tenant: {e}"
+                    ))
+                })?;
+            datasets.extend(dataset);
         }
-        ledger_tenants(datasets.iter())
+        Ok(ledger_tenants(datasets.iter()))
+    }
+
+    /// The `EdgeType` retrieval texts a delete weighs for the rows `edges`
+    /// (whose edges leave the graph): each row's own text and, for a row that
+    /// records none, the text the graph edge carries (see
+    /// [`graph_retrieval_texts`]), plus the texts `cascaded` of the edges
+    /// incident to the deleted nodes
+    /// ([`edge_type_points::incident_edge_texts`]). Called before the graph
+    /// cleanup, while the edges are still there.
+    async fn edge_text_candidates(&self, edges: &[GraphEdge], cascaded: &[String]) -> Vec<String> {
+        let mut candidates: BTreeSet<String> =
+            retrieval_text_candidates(edges).into_iter().collect();
+        candidates.extend(graph_retrieval_texts(self.graph_db.as_ref(), edges).await);
+        candidates.extend(cascaded.iter().cloned());
+        candidates.into_iter().collect()
     }
 
     async fn edge_type_ids_to_delete(
@@ -2112,10 +2237,12 @@ impl DeleteService {
         dataset_id: Uuid,
         edges: &[GraphEdge],
         structural_edges: &[GraphEdge],
-    ) -> Result<Vec<Uuid>, DeleteError> {
-        let candidates = retrieval_text_candidates(edges.iter().chain(structural_edges));
+        cascaded: &[String],
+    ) -> Result<(BTreeSet<Uuid>, Vec<String>), DeleteError> {
+        let leaving: Vec<GraphEdge> = edges.iter().chain(structural_edges).cloned().collect();
+        let candidates = self.edge_text_candidates(&leaving, cascaded).await;
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok((BTreeSet::new(), candidates));
         }
         let claimed = self
             .database
@@ -2131,12 +2258,16 @@ impl DeleteService {
                     "Failed to get surviving edge texts for data {data_id}: {e}"
                 ))
             })?;
-        Ok(unclaimed_edge_type_ids(&candidates, claimed))
+        Ok((
+            edge_type_points::unclaimed_points(&candidates, claimed),
+            candidates,
+        ))
     }
 
     /// The `EdgeType` point ids a delete of `dataset_ids` may remove from a
-    /// shared store: the retrieval texts of `edges` (the datasets' edge rows)
-    /// that no live edge row outside those datasets still produces.
+    /// shared store: the retrieval texts of `edges` (the datasets' edge rows
+    /// whose edge leaves the graph) that no live edge row outside those
+    /// datasets still produces.
     ///
     /// The dataset-scoped sibling of [`Self::edge_type_ids_to_delete`]. Python
     /// deletes the point of every deleted edge's text on this path
@@ -2147,10 +2278,11 @@ impl DeleteService {
         &self,
         dataset_ids: &[Uuid],
         edges: &[GraphEdge],
-    ) -> Result<Vec<Uuid>, DeleteError> {
-        let candidates = retrieval_text_candidates(edges);
+        cascaded: &[String],
+    ) -> Result<(BTreeSet<Uuid>, Vec<String>), DeleteError> {
+        let candidates = self.edge_text_candidates(edges, cascaded).await;
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok((BTreeSet::new(), candidates));
         }
         let claimed = self
             .database
@@ -2161,7 +2293,10 @@ impl DeleteService {
                     "Failed to get surviving edge texts outside datasets {dataset_ids:?}: {e}"
                 ))
             })?;
-        Ok(unclaimed_edge_type_ids(&candidates, claimed))
+        Ok((
+            edge_type_points::unclaimed_points(&candidates, claimed),
+            candidates,
+        ))
     }
 
     /// Hard-mode orphan sweep: find and delete degree-one Entity/EntityType
@@ -2181,11 +2316,16 @@ impl DeleteService {
     /// storage, where the sweep reads that dataset's graph alone. The claims
     /// of both node kinds are read in one batched lookup.
     ///
-    /// Returns `(orphan_entities, orphan_entity_types, warnings)`.
+    /// The one edge of each removed node goes with it. Its `EdgeType` point
+    /// is freed when no ledger row claims its text and no edge left in the
+    /// graph uses it (SDK-709; see [`Self::sweep_edge_type_points`]).
+    ///
+    /// Returns `(orphan_entities, orphan_entity_types, freed_edge_type_points,
+    /// warnings)`.
     async fn sweep_orphan_nodes(
         &self,
         dataset_id: Option<Uuid>,
-    ) -> Result<(usize, usize, Vec<String>), DeleteError> {
+    ) -> Result<(usize, usize, usize, Vec<String>), DeleteError> {
         let mut warnings = Vec::new();
 
         let graph_db = match &self.graph_db {
@@ -2193,7 +2333,7 @@ impl DeleteService {
             None => {
                 warnings
                     .push("Graph DB not configured; hard-mode orphan sweep skipped.".to_string());
-                return Ok((0, 0, warnings));
+                return Ok((0, 0, 0, warnings));
             }
         };
 
@@ -2236,7 +2376,7 @@ impl DeleteService {
         let type_count = orphan_types.len();
 
         if entity_count == 0 && type_count == 0 {
-            return Ok((0, 0, warnings));
+            return Ok((0, 0, 0, warnings));
         }
 
         // Collect all orphan node IDs for graph deletion
@@ -2245,6 +2385,27 @@ impl DeleteService {
             .chain(orphan_types.iter())
             .map(|(id, _)| id.clone())
             .collect();
+
+        // The texts of the edges that go with the orphans, read while they
+        // are still in the graph, and those of them no ledger row claims;
+        // none when the store holds no legacy collection (SDK-2041).
+        let (edge_types_stored, sw) =
+            edge_type_points::edge_type_points_stored(self.vector_db.as_ref()).await;
+        warnings.extend(sw);
+        let (cascaded, cw) = if edge_types_stored {
+            edge_type_points::incident_edge_texts(Some(graph_db), &all_orphan_ids).await
+        } else {
+            (Vec::new(), None)
+        };
+        warnings.extend(cw);
+        let unclaimed = self.unclaimed_sweep_points(dataset_id, &cascaded).await;
+        let unclaimed = match unclaimed {
+            Ok(points) => points,
+            Err(message) => {
+                warnings.push(message);
+                BTreeSet::new()
+            }
+        };
 
         // Delete from vector DB (if configured)
         if let Some(vector_db) = &self.vector_db {
@@ -2300,76 +2461,95 @@ impl DeleteService {
             DeleteError::GraphCleanup(format!("Failed to delete orphan graph nodes: {e}"))
         })?;
 
-        Ok((entity_count, type_count, warnings))
+        let (edge_type_count, ew) = self.sweep_edge_type_points(&cascaded, unclaimed).await;
+        warnings.extend(ew);
+
+        Ok((entity_count, type_count, edge_type_count, warnings))
     }
 
-    /// Hard-mode orphan sweep for EdgeType nodes: find EdgeType graph nodes
-    /// whose relationship name no longer appears in any graph edge, and delete
-    /// them from both the graph and vector DBs.
+    /// The `EdgeType` points of the texts `cascaded` that no ledger row claims
+    /// (in `dataset_id` when given): the Hard sweep's ledger half of the
+    /// check. The sweep runs after the delete removed its own rows, so every
+    /// row left is a survivor. A failed lookup is returned as a warning: the
+    /// sweep then keeps every point.
+    async fn unclaimed_sweep_points(
+        &self,
+        dataset_id: Option<Uuid>,
+        cascaded: &[String],
+    ) -> Result<BTreeSet<Uuid>, String> {
+        if cascaded.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let claimed = self
+            .database
+            .get_edge_retrieval_texts_claimed(dataset_id, cascaded)
+            .await
+            .map_err(|e| {
+                let message = format!(
+                    "Failed to read the ledger claims on the EdgeType texts of the edges of \
+                     degree-one nodes: {e}; their EdgeType points were kept"
+                );
+                warn!("{message}");
+                message
+            })?;
+        Ok(edge_type_points::unclaimed_points(cascaded, claimed))
+    }
+
+    /// Free the `EdgeType` points among `unclaimed` (the points of `cascaded`
+    /// no ledger row claims) that no edge left in the graph uses, after the
+    /// Hard sweep deleted its nodes. Returns how many points went, and the
+    /// warnings: the graph delete is done, so nothing here fails the delete
+    /// (as in Python's `_cleanup_orphaned_edge_types`).
     ///
-    /// Returns `(deleted_count, warnings)`.
-    async fn sweep_orphan_edge_types(&self) -> Result<(usize, Vec<String>), DeleteError> {
-        let mut warnings = Vec::new();
-
-        let graph_db = match &self.graph_db {
-            Some(db) => db,
-            None => {
-                warnings
-                    .push("Graph DB not configured; orphan EdgeType sweep skipped.".to_string());
-                return Ok((0, warnings));
-            }
+    /// Only points known to exist are counted. When the existence probe
+    /// failed, the points no edge uses are still deleted (a delete of an
+    /// absent id is a no-op) but not counted, and a warning says so: some may
+    /// never have been stored.
+    async fn sweep_edge_type_points(
+        &self,
+        cascaded: &[String],
+        unclaimed: BTreeSet<Uuid>,
+    ) -> (usize, Vec<String>) {
+        let unused = edge_type_points::points_no_edge_uses(
+            self.graph_db.as_ref(),
+            self.vector_db.as_ref(),
+            cascaded,
+            unclaimed,
+        )
+        .await;
+        let mut warnings = unused.warnings;
+        let points = unused.ids;
+        let Some(vector_db) = &self.vector_db else {
+            return (0, warnings);
         };
-
-        let orphan_edge_types = match graph_db.get_zero_degree_edge_type_nodes().await {
-            Ok(nodes) => nodes,
+        if points.is_empty() {
+            return (0, warnings);
+        }
+        match vector_db
+            .delete_points(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, &points)
+            .await
+        {
+            Ok(_) if unused.known_to_exist => (points.len(), warnings),
+            Ok(_) => {
+                let message = format!(
+                    "Deleted up to {} orphan EdgeType vector points whose existence could not \
+                     be checked; they are not counted in deleted_orphan_edge_types",
+                    points.len()
+                );
+                warn!("{message}");
+                warnings.push(message);
+                (0, warnings)
+            }
             Err(e) => {
-                warnings.push(format!(
-                    "Failed to query orphan EdgeType nodes (non-fatal): {e}"
-                ));
-                return Ok((0, warnings));
-            }
-        };
-
-        let count = orphan_edge_types.len();
-        if count == 0 {
-            return Ok((0, warnings));
-        }
-
-        // Delete from vector DB (if configured) — non-fatal
-        if let Some(vector_db) = &self.vector_db {
-            let uuids: Vec<Uuid> = orphan_edge_types
-                .iter()
-                .filter_map(|(id, _)| Uuid::parse_str(id).ok())
-                .collect();
-
-            if !uuids.is_empty() {
-                let has_collection = vector_db
-                    .has_collection("EdgeType", "relationship_name")
-                    .await
-                    .unwrap_or(false);
-                if has_collection
-                    && let Err(e) = vector_db
-                        .delete_points("EdgeType", "relationship_name", &uuids)
-                        .await
-                {
-                    warnings.push(format!(
-                        "Failed to delete orphan EdgeType vector points (non-fatal): {e}"
-                    ));
-                }
+                let message = format!(
+                    "Failed to delete {} orphan EdgeType vector points: {e}",
+                    points.len()
+                );
+                warn!("{message}");
+                warnings.push(message);
+                (0, warnings)
             }
         }
-
-        // Delete from graph DB
-        let orphan_ids: Vec<String> = orphan_edge_types.iter().map(|(id, _)| id.clone()).collect();
-
-        if let Err(e) = graph_db.delete_nodes(&orphan_ids).await {
-            warnings.push(format!(
-                "Failed to delete orphan EdgeType graph nodes (non-fatal): {e}"
-            ));
-            return Ok((0, warnings));
-        }
-
-        Ok((count, warnings))
     }
 
     /// Count graph nodes and edges, vector points, and provenance rows the
@@ -2409,7 +2589,7 @@ impl DeleteService {
                 // `cleanup_dataset`).
                 let nodes = self.dataset_node_rows(dataset.id).await?;
                 prov_nodes += nodes.len();
-                let (gn, vp) = ledger_artifact_counts(&nodes, &edges);
+                let (gn, vp) = ledger_artifact_counts(&nodes);
                 graph_nodes += gn;
                 graph_edges += graph_edge_count(&edges);
                 vector_points += vp;
@@ -2439,11 +2619,8 @@ impl DeleteService {
             let (gn, vp) = ledger_node_counts(&unique_nodes);
             graph_nodes += gn;
             vector_points += vp;
-            let edge_type_ids = self
-                .edge_type_ids_unclaimed_outside(&dataset_ids, &shared_edges)
-                .await?;
-            // The edges that leave the graph, as `cleanup_dataset` selects
-            // them.
+            // The edges that leave the graph, and the `EdgeType` points they
+            // free, as `cleanup_dataset` selects them.
             let leaving = triplet_edges(
                 &shared_edges,
                 &removed_edges(
@@ -2453,6 +2630,18 @@ impl DeleteService {
                 ),
                 &unique_nodes,
             );
+            // No ledger claim query without the legacy collection (SDK-2041).
+            let (edge_types_stored, _) =
+                edge_type_points::edge_type_points_stored(self.vector_db.as_ref()).await;
+            let edge_type_ids: Vec<Uuid> = if edge_types_stored {
+                self.edge_type_ids_unclaimed_outside(&dataset_ids, &leaving, &[])
+                    .await?
+                    .0
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if self.graph_db.is_some() {
                 graph_edges += self
                     .count_dataset_graph_edges(&targets.datasets_to_delete)
@@ -3004,6 +3193,17 @@ impl DeleteService {
 // Artifact deletion, shared by the dataset/data delete paths and the run sweep
 // ---------------------------------------------------------------------------
 
+/// The distinct graph node ids of the provenance node rows `nodes`: what
+/// [`delete_graph_artifacts`] deletes.
+pub(crate) fn graph_node_ids(nodes: &[GraphNode]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|node| node.slug.to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Delete nodes from the graph DB based on provenance node slugs.
 /// Returns `(count, warnings)`.
 pub(crate) async fn delete_graph_artifacts(
@@ -3055,7 +3255,8 @@ pub(crate) fn ledger_tenants<'a>(
 }
 
 /// Whether `edge` is a row cognify writes per producing document: a real
-/// `data_id`, folded into the row's id (`provenance_ids::provenance_edge_id`).
+/// `data_id`, folded into the row's id (`provenance_ids::provenance_edge_id`),
+/// on an edge that is not an ontology edge ([`is_ontology_edge_row`]).
 ///
 /// Only such a row says *who* still holds an edge: every document that
 /// produced the edge has one, so when the last of them goes, nothing else
@@ -3065,8 +3266,47 @@ pub(crate) fn ledger_tenants<'a>(
 /// document. A delete removes such an edge only with an endpoint, never
 /// directly, and so never takes an edge another document still declares
 /// without a row of its own (SDK-1694 O6 review).
+///
+/// The price, a deliberate difference from Python's graph-provenance delete
+/// (SDK-1565): on a store holding such rows — nil-`data_id` rows,
+/// Python-written rows, Rust rows from before per-document ids — an edge only
+/// the deleted owner produced stays while both its endpoints do, until a later
+/// delete takes one of them. Removing it would risk an edge another document
+/// still states; leaving it is what every delete did before O6.
+///
+/// # Ontology edges are never per-document here (SDK-1565 S4)
+///
+/// A row of an ontology edge (`ontology_valid` true in its attributes) is
+/// left to its endpoints, although cognify has written it per looking-up
+/// document since SDK-1694 O5a: its shape cannot tell it from the one row a
+/// store written before O5a holds. Before O5a no producer set covered an
+/// ontology edge, so its first write took the both-endpoints-agree heuristic
+/// (`entity_data_map`): a real `data_id` — keyed per document, like the rows
+/// above — whenever both endpoints were stamped by one document, and every
+/// later document whose ontology lookup produced the edge again got *no* row
+/// (`split_existing_edges` dropped an existing edge no chunk produced). On
+/// such a store, deleting that first document would match its row here and
+/// remove an edge the later documents still produce. So an ontology edge
+/// stays until an endpoint goes, on every store: on one written since O5a,
+/// an edge only the deleted document's lookup produced outlives it while both
+/// endpoints stay — over-retention, never the loss of another document's edge.
+/// (Python attaches a source ref per looking-up document and removes the edge
+/// with the last.)
+///
+/// One shape stays out of reach: before O5a, an edge a document *extracted*
+/// and a later document only produced through its ontology lookup has the
+/// extracting document's row alone, and that row does not say ontology. A
+/// delete of the extracting document removes it.
+///
+/// # Tenants
+///
+/// A row's tenant is folded into its id but not stored, so the candidate
+/// `tenants` ([`ledger_tenants`]) are tried in turn. A row written under any
+/// other tenant does not match and its edge stays;
+/// [`foreign_tenant_edges_warning`] reports it.
 pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
     !edge.data_id.is_nil()
+        && !is_ontology_edge_row(edge)
         && tenants.iter().any(|tenant| {
             cognee_database::provenance_ids::provenance_edge_id(
                 *tenant,
@@ -3078,6 +3318,85 @@ pub(crate) fn written_per_document(edge: &GraphEdge, tenants: &[Option<Uuid>]) -
                 edge.destination_node_id,
             ) == edge.id
         })
+}
+
+/// Whether `edge` is the row of an ontology edge: `ontology_valid` true in
+/// its attributes. Cognify records `"true"` in the ledger row of an edge an
+/// ontology lookup brought in, and nothing on an extracted one; the graph
+/// edge itself carries no such key, as in Python (SDK-1046). Rows written
+/// before SDK-1046 copied the edge's properties, which then held
+/// `ontology_valid` `"true"` or `"false"`, so they read the same. See
+/// [`written_per_document`].
+fn is_ontology_edge_row(edge: &GraphEdge) -> bool {
+    edge.attributes
+        .as_ref()
+        .and_then(|attributes| attributes.get("ontology_valid"))
+        .is_some_and(|valid| match valid {
+            serde_json::Value::Bool(valid) => *valid,
+            serde_json::Value::String(valid) => valid.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+}
+
+/// Whether `edge` is keyed on the edge alone, under one of `tenants`: Python's
+/// `upsert_edges` id (`provenance_ids::per_edge_provenance_edge_id`), which
+/// Rust wrote too before per-document ids. Such a row is expected not to be
+/// per-document ([`written_per_document`]).
+fn written_per_edge(edge: &GraphEdge, tenants: &[Option<Uuid>]) -> bool {
+    tenants.iter().any(|tenant| {
+        cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            *tenant,
+            edge.user_id,
+            edge.dataset_id,
+            edge.source_node_id,
+            &edge.relationship_name,
+            edge.destination_node_id,
+        ) == edge.id
+    })
+}
+
+/// The warning for the edges among `edges` (rows no surviving owner claims)
+/// that stay in the graph because their rows match no candidate tenant, or
+/// `None` when there are none (SDK-1565 S4).
+///
+/// Such a row names a document (a real `data_id`) but its id is neither the
+/// per-document key nor the per-edge key under any of `tenants` — none, or a
+/// dataset's own ([`ledger_tenants`]): it was written under another tenant,
+/// which the row does not store. [`removed_edges`] cannot treat it as
+/// per-document, so its edge stays until a delete takes an endpoint. Counted
+/// once per graph edge, and only for an edge nothing else removes: one with
+/// an endpoint among `deleted_nodes`, or with another per-document row, goes
+/// anyway. Ontology rows are left out: their edges stay by design.
+pub(crate) fn foreign_tenant_edges_warning(
+    edges: &[GraphEdge],
+    deleted_nodes: &[GraphNode],
+    tenants: &[Option<Uuid>],
+) -> Option<String> {
+    let removed: BTreeSet<cognee_graph::EdgeKey> = removed_edges(edges, deleted_nodes, tenants)
+        .iter()
+        .map(graph_edge_key)
+        .collect();
+    let kept: BTreeSet<cognee_graph::EdgeKey> = edges
+        .iter()
+        .filter(|edge| {
+            !edge.data_id.is_nil()
+                && !is_ontology_edge_row(edge)
+                && !written_per_document(edge, tenants)
+                && !written_per_edge(edge, tenants)
+        })
+        .map(graph_edge_key)
+        .filter(|key| !removed.contains(key))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} graph edge(s) no remaining document holds were kept: their ledger rows were \
+         written under a tenant other than the dataset's (a row does not record its tenant), \
+         so their ids match neither the per-document nor the per-edge key the delete removes \
+         an edge by. Each stays until a delete removes one of its endpoints.",
+        kept.len()
+    ))
 }
 
 /// The rows among `edges` (rows no surviving owner claims) whose edge leaves
@@ -3115,6 +3434,12 @@ pub(crate) fn removed_edges(
 /// semantic edge between two entities other documents keep goes with the last
 /// document that produced it. An edge with a deleted endpoint is gone with
 /// it already.
+///
+/// Only per-document rows ([`written_per_document`]) remove an edge here; an
+/// edge known only from older rows (nil `data_id`, Python-written, pre-O6)
+/// stays until an endpoint goes (SDK-1565). It relies on the trait's working
+/// default when a backend has no `delete_edge_triples` of its own, where
+/// Python's default raises.
 pub(crate) async fn delete_unowned_edges(
     graph_db: Option<&Arc<dyn GraphDBTrait>>,
     removed: &[GraphEdge],
@@ -3190,6 +3515,8 @@ struct DataItemSelection {
     selected_edges: usize,
     /// The legacy nil-`data_id` structural rows attributed to the item.
     structural_edges: Vec<GraphEdge>,
+    /// [`foreign_tenant_edges_warning`] for the item's unclaimed rows.
+    foreign_tenant_warning: Option<String>,
 }
 
 impl DataItemSelection {
@@ -3209,16 +3536,6 @@ fn retrieval_text_candidates<'a>(edges: impl IntoIterator<Item = &'a GraphEdge>)
         .filter(|text| !text.is_empty())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect()
-}
-
-/// The `EdgeType` point ids of the `candidates` no surviving row `claimed`.
-fn unclaimed_edge_type_ids(candidates: &[String], claimed: Vec<String>) -> Vec<Uuid> {
-    let claimed: HashSet<String> = claimed.into_iter().collect();
-    candidates
-        .iter()
-        .filter(|text| !claimed.contains(*text))
-        .map(|text| EdgeType::deterministic_id(text))
         .collect()
 }
 
@@ -3256,16 +3573,12 @@ fn triplet_edges(
 /// The graph nodes and vector points the ledger rows of a dataset under
 /// per-dataset storage account for: what its delete reports, previewed or
 /// executed. Its own databases are dropped whole and cannot be probed from
-/// here, so every distinct `EdgeType` id of a text-bearing edge counts and no
-/// legacy `Triplet_text` point does.
-fn ledger_artifact_counts(nodes: &[GraphNode], edges: &[GraphEdge]) -> (usize, usize) {
-    let (graph_nodes, node_points) = ledger_node_counts(nodes);
-    let edge_type_points = edges
-        .iter()
-        .filter_map(edge_type_vector_id)
-        .collect::<BTreeSet<Uuid>>()
-        .len();
-    (graph_nodes, node_points + edge_type_points)
+/// here, so only the ledger's node points count: edges are no longer embedded
+/// (SDK-2041), so no `EdgeType` point of an edge counts, and no legacy
+/// `Triplet_text` point does (a store written before then may hold some; they
+/// go with the store, uncounted).
+fn ledger_artifact_counts(nodes: &[GraphNode]) -> (usize, usize) {
+    ledger_node_counts(nodes)
 }
 
 /// The graph nodes (unique slugs) and the node vector points (one per
@@ -3387,12 +3700,16 @@ async fn existing_vector_ids(
 /// `EdgeType_relationship_name` points are passed in separately as
 /// `edge_type_ids`, because their id is *many*-to-one over edges: deciding
 /// which of them a caller may delete needs an exclusivity check over the
-/// retrieval text, which is the caller's to make.
+/// retrieval text, which is the caller's to make. `edge_type_ids_exist`
+/// says the caller already found every one of them stored (see
+/// `UnusedPoints::known_to_exist`), so they are deleted without probing the
+/// store again; otherwise only the ones a probe finds are.
 pub(crate) async fn delete_vector_artifacts(
     vector_db: Option<&Arc<dyn VectorDB>>,
     nodes: &[GraphNode],
     edges: &[GraphEdge],
     edge_type_ids: &[Uuid],
+    edge_type_ids_exist: bool,
 ) -> Result<(usize, Vec<String>), DeleteError> {
     let mut warnings = Vec::new();
     let mut total_deleted = 0usize;
@@ -3414,16 +3731,23 @@ pub(crate) async fn delete_vector_artifacts(
 
         // Edges contribute to EdgeType_relationship_name and, for legacy
         // stores, Triplet_text.
-        // Only the points that exist are deleted and counted, once each.
+        // Only the points that exist are deleted and counted, once each. The
+        // caller already probed them when `edge_type_ids_exist` is set
+        // (`points_no_edge_uses` answered), so they are not probed twice
+        // (SDK-2041).
         let edge_type_candidates: BTreeSet<Uuid> = edge_type_ids.iter().copied().collect();
-        let existing_edge_type_ids = existing_vector_ids(
-            vector_db,
-            EDGE_TYPE_DATA_TYPE,
-            EDGE_TYPE_FIELD,
-            edge_type_candidates,
-        )
-        .await
-        .map_err(DeleteError::VectorCleanup)?;
+        let existing_edge_type_ids: Vec<Uuid> = if edge_type_ids_exist {
+            edge_type_candidates.into_iter().collect()
+        } else {
+            existing_vector_ids(
+                vector_db,
+                EDGE_TYPE_DATA_TYPE,
+                EDGE_TYPE_FIELD,
+                edge_type_candidates,
+            )
+            .await
+            .map_err(DeleteError::VectorCleanup)?
+        };
         if !existing_edge_type_ids.is_empty() {
             by_collection
                 .entry((EDGE_TYPE_DATA_TYPE.to_string(), EDGE_TYPE_FIELD.to_string()))
@@ -3514,29 +3838,67 @@ fn parse_indexed_fields(value: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// The `EdgeType` vector point id cognify actually wrote for this edge.
+/// The `EdgeType` retrieval texts the graph edges of `rows` carry, for the
+/// rows that record no `edge_text` of their own (SDK-1565 review).
 ///
-/// Cognify keys `EdgeType` DataPoints on the edge's *retrieval text* — the
-/// nonblank `edge_text` attribute, falling back to the nonblank relationship
-/// name (`cognee_cognify::tasks::edge_retrieval_text`). The ledger row's
-/// `relationship_name` column holds that text only for `"contains"` edges, so
-/// recomputing the id from the column alone misses every edge whose extraction
-/// produced a description: the delete issues a point id that was never written
-/// and the real point survives forever.
+/// Cognify stamps the default `edge_text` only on an edge it creates: a
+/// document that finds the edge already in the graph writes a row without
+/// one, which names the bare relationship text while the edge and its
+/// `EdgeType` point carry the creator's sentence. When such a row is the
+/// edge's last, the row's text alone would leave the point behind. Python
+/// takes the text from the edge itself (`_cleanup_orphaned_edge_types` reads
+/// the edge snapshot's `edge_text`), so the delete reads the graph edge here,
+/// before it goes: one `get_edges` per distinct source node.
 ///
-/// Mirrors Python's `_get_deleted_edge_retrieval_text`
-/// (`delete_from_graph_and_vector.py:18-20`). `None` when the text is empty,
-/// which is Python's `if edge_text:` guard at `:96` — cognify writes no
-/// `EdgeType` for such an edge either.
-///
-/// Note the id is many-to-one over edges: every edge sharing a retrieval text
-/// (every `is_a`, say) resolves to one point. Whoever deletes it is
-/// responsible for establishing that no surviving edge still needs it —
-/// per-edge exclusivity does not establish that, because it is computed over
-/// the edge's slug.
-pub(crate) fn edge_type_vector_id(edge: &GraphEdge) -> Option<Uuid> {
-    let text = edge_retrieval_text(edge);
-    (!text.is_empty()).then(|| EdgeType::deterministic_id(&text))
+/// Best-effort, like Python's cleanup: a failed read logs a warning and adds
+/// nothing, so the point is kept rather than the delete failed.
+pub(crate) async fn graph_retrieval_texts(
+    graph_db: Option<&Arc<dyn GraphDBTrait>>,
+    rows: &[GraphEdge],
+) -> Vec<String> {
+    let Some(graph_db) = graph_db else {
+        return Vec::new();
+    };
+    let mut wanted: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    for row in rows.iter().filter(|row| !records_edge_text(row)) {
+        let (source, target, relationship) = graph_edge_key(row);
+        wanted
+            .entry(source)
+            .or_default()
+            .insert((target, relationship));
+    }
+    let mut texts = BTreeSet::new();
+    for (source, targets) in wanted {
+        let edges = match graph_db.get_edges(&source).await {
+            Ok(edges) => edges,
+            Err(error) => {
+                warn!(
+                    source = %source,
+                    "Failed to read the graph edges of a deleted row for their EdgeType text: {error}"
+                );
+                continue;
+            }
+        };
+        for (edge_source, target, relationship, properties) in edges {
+            if edge_source != source || !targets.contains(&(target, relationship.clone())) {
+                continue;
+            }
+            let text = cognee_graph::stored_edge_retrieval_text(&relationship, &properties);
+            if !text.is_empty() {
+                texts.insert(text);
+            }
+        }
+    }
+    texts.into_iter().collect()
+}
+
+/// Whether the ledger row `edge` records a nonblank `edge_text` attribute.
+fn records_edge_text(edge: &GraphEdge) -> bool {
+    edge.attributes
+        .as_ref()
+        .and_then(|attributes| attributes.get("edge_text"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
 }
 
 /// The text cognify keyed this edge's `EdgeType` DataPoint on: the nonblank
@@ -4326,7 +4688,14 @@ mod tests {
         let is_a = row(apple, "is_a", None, per_document(apple, "is_a"));
         let likes = row(apple, "likes", Some("likes"), per_document(apple, "likes"));
         // A Python-shaped row: no `data_id` in its id.
-        let python = row(pear, "is_a", Some("is_a"), Uuid::new_v4());
+        let python = row(
+            pear,
+            "is_a",
+            Some("is_a"),
+            cognee_database::provenance_ids::per_edge_provenance_edge_id(
+                None, owner, dataset_id, pear, "is_a", fruit,
+            ),
+        );
         ops::graph_storage::upsert_edges(&db, &[is_a, likes, python])
             .await
             .unwrap();
@@ -4337,18 +4706,24 @@ mod tests {
                 .unwrap();
         }
 
-        svc.execute(&DeleteRequest {
-            scope: DeleteScope::Dataset {
-                owner_id: owner,
-                dataset_name: "edges_ds".to_string(),
-                tenant_id: None,
-            },
-            mode: DeleteMode::Soft,
-            memory_only: false,
-        })
-        .await
-        .expect("execute should succeed");
+        let result = svc
+            .execute(&DeleteRequest {
+                scope: DeleteScope::Dataset {
+                    owner_id: owner,
+                    dataset_name: "edges_ds".to_string(),
+                    tenant_id: None,
+                },
+                mode: DeleteMode::Soft,
+                memory_only: false,
+            })
+            .await
+            .expect("execute should succeed");
 
+        assert!(
+            result.warnings.is_empty(),
+            "a Python-shaped row is expected to stay: {:?}",
+            result.warnings
+        );
         assert_eq!(
             graph_db.node_count(),
             3,
@@ -4364,6 +4739,292 @@ mod tests {
             BTreeSet::from([(pear.to_string(), "is_a".to_string())]),
             "the dataset's own edges go; the one a Python-shaped row names stays"
         );
+    }
+
+    /// A ledger row of `source -relationship-> target` for `data` in `dataset`,
+    /// keyed per document under `tenant`.
+    fn tenant_row(
+        tenant: Option<Uuid>,
+        owner: Uuid,
+        dataset: Uuid,
+        data: Uuid,
+        (source, relationship, target): (Uuid, &str, Uuid),
+    ) -> GraphEdge {
+        GraphEdge {
+            id: cognee_database::provenance_ids::provenance_edge_id(
+                tenant,
+                owner,
+                dataset,
+                data,
+                source,
+                relationship,
+                target,
+            ),
+            slug: Uuid::new_v4(),
+            user_id: owner,
+            data_id: data,
+            dataset_id: dataset,
+            pipeline_run_id: None,
+            source_node_id: source,
+            destination_node_id: target,
+            relationship_name: relationship.to_string(),
+            label: Some(relationship.to_string()),
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn graph_node_row(slug: Uuid) -> GraphNode {
+        GraphNode {
+            id: Uuid::new_v4(),
+            slug,
+            user_id: Uuid::nil(),
+            data_id: Uuid::nil(),
+            dataset_id: Uuid::nil(),
+            pipeline_run_id: None,
+            label: None,
+            node_type: "Entity".to_string(),
+            indexed_fields: serde_json::json!([]),
+            attributes: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// SDK-1565 S4: a row written under a tenant the delete does not try
+    /// matches neither key, so its edge stays — reported once per graph edge,
+    /// not per row. Rows it can place say nothing: per-document rows (whose
+    /// edge goes), Python-shaped rows, nil rows, ontology rows, and a foreign
+    /// row whose edge goes anyway (an endpoint is deleted, or another row of
+    /// the edge is per-document).
+    #[test]
+    fn a_row_of_another_tenant_is_reported_once_per_edge() {
+        let (owner, dataset, data) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (other_data, foreign) = (Uuid::new_v4(), Some(Uuid::new_v4()));
+        let (alice, acme, bob) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let tenants = [None];
+        let works_at = (alice, "works_at", acme);
+
+        let row = |tenant, data, edge| tenant_row(tenant, owner, dataset, data, edge);
+        let mut python = row(None, data, (alice, "likes", acme));
+        python.id = cognee_database::provenance_ids::per_edge_provenance_edge_id(
+            None, owner, dataset, alice, "likes", acme,
+        );
+        let mut nil = row(None, Uuid::nil(), (acme, "owns", alice));
+        nil.id = Uuid::new_v4();
+        let mut ontology = row(foreign, data, (acme, "is_a", alice));
+        ontology.attributes = Some(serde_json::json!({ "ontology_valid": "true" }));
+        let quiet = [
+            row(None, data, works_at),
+            python,
+            nil,
+            ontology,
+            // Its edge goes with `bob`.
+            row(foreign, data, (bob, "knows", alice)),
+        ];
+        let bob_node = [graph_node_row(bob)];
+        assert_eq!(
+            foreign_tenant_edges_warning(&quiet, &bob_node, &tenants),
+            None
+        );
+        // Another document's per-document row takes the edge anyway.
+        let taken = [
+            row(foreign, data, works_at),
+            row(None, other_data, works_at),
+        ];
+        assert_eq!(foreign_tenant_edges_warning(&taken, &[], &tenants), None);
+
+        let kept = [
+            row(foreign, data, works_at),
+            row(foreign, other_data, works_at),
+            row(foreign, data, (alice, "founded", acme)),
+        ];
+        let warning = foreign_tenant_edges_warning(&kept, &[], &tenants)
+            .expect("the foreign rows' edges stay");
+        assert!(warning.starts_with("2 graph edge(s)"), "{warning}");
+        // Under the right tenant they are per-document and go.
+        assert_eq!(
+            foreign_tenant_edges_warning(&kept, &[], &[None, foreign]),
+            None
+        );
+        assert_eq!(removed_edges(&kept, &[], &[None, foreign]).len(), 3);
+    }
+
+    /// SDK-1565 S4: an ontology edge's row is never per-document, although
+    /// its id is the per-document key: a store from before SDK-1694 O5a holds
+    /// one such row for an edge later documents also produced without a row.
+    #[test]
+    fn an_ontology_edge_row_is_not_per_document() {
+        let (owner, dataset, data) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let edge = (Uuid::new_v4(), "subclass_of", Uuid::new_v4());
+        for (valid, per_document) in [
+            (serde_json::json!("true"), false),
+            (serde_json::json!(true), false),
+            (serde_json::json!("True"), false),
+            (serde_json::json!("false"), true),
+        ] {
+            let mut row = tenant_row(None, owner, dataset, data, edge);
+            row.attributes = Some(serde_json::json!({ "ontology_valid": valid }));
+            assert_eq!(written_per_document(&row, &[None]), per_document, "{valid}");
+        }
+    }
+
+    /// SDK-1565 S4, the ontology hazard end to end on hand-built rows shaped
+    /// as a store from before SDK-1694 O5a holds them: dataset A's document
+    /// wrote an ontology edge's only row (the both-endpoints-agree heuristic
+    /// gave it a real `data_id`, keyed per document); dataset B's document
+    /// produced the same edge through its own ontology lookup but, the edge
+    /// being in the graph already, got no row. Deleting A keeps the edge B
+    /// still produces, and keeps quiet about it.
+    #[tokio::test]
+    async fn a_dataset_delete_keeps_an_ontology_edge_another_lookup_produced() {
+        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+        let owner = Uuid::new_v4();
+        let (dataset_id, data_id) = seed_dataset_with_data(&db, &storage, owner, "a_ds").await;
+        let (other_dataset, other_data) =
+            seed_dataset_with_data(&db, &storage, owner, "b_ds").await;
+        let (fruit, food) = (Uuid::new_v4(), Uuid::new_v4());
+        for (dataset, data) in [(dataset_id, data_id), (other_dataset, other_data)] {
+            seed_provenance_nodes(
+                &db,
+                dataset,
+                data,
+                owner,
+                &[fruit, food],
+                "EntityType",
+                serde_json::json!([]),
+            )
+            .await;
+        }
+        for id in [fruit, food] {
+            graph_db
+                .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                .await
+                .unwrap();
+        }
+        let mut row = tenant_row(None, owner, dataset_id, data_id, (fruit, "is_a", food));
+        row.attributes = Some(serde_json::json!({
+            "ontology_valid": "true",
+            "relationship_name": "is_a",
+        }));
+        ops::graph_storage::upsert_edges(&db, &[row]).await.unwrap();
+        graph_db
+            .add_edge(&fruit.to_string(), &food.to_string(), "is_a", None)
+            .await
+            .unwrap();
+
+        let request = DeleteRequest {
+            scope: DeleteScope::Dataset {
+                owner_id: owner,
+                dataset_name: "a_ds".to_string(),
+                tenant_id: None,
+            },
+            mode: DeleteMode::Soft,
+            memory_only: false,
+        };
+        let preview = svc.preview(&request).await.expect("preview");
+        let result = svc.execute(&request).await.expect("execute");
+
+        let (_, edges) = graph_db.get_graph_data().await.unwrap();
+        assert_eq!(edges.len(), 1, "B's ontology edge stays: {edges:?}");
+        assert_eq!(result.deleted_graph_edges, 0);
+        assert_eq!(preview.graph_edges_to_delete, 0);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    /// SDK-1565 S4: a row a document of a tenant-less dataset wrote under a
+    /// tenant (the writer's, which the row does not record) matches no
+    /// candidate key; its edge stays, and both the dataset and the data
+    /// delete say so instead of leaving it silently.
+    #[tokio::test]
+    async fn a_delete_reports_the_edges_of_rows_from_another_tenant() {
+        for data_scope in [false, true] {
+            let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
+            let owner = Uuid::new_v4();
+            let (dataset_id, data_id) =
+                seed_dataset_with_data(&db, &storage, owner, "edges_ds").await;
+            let (other_dataset, other_data) =
+                seed_dataset_with_data(&db, &storage, owner, "keeps_ds").await;
+            let (alice, acme) = (Uuid::new_v4(), Uuid::new_v4());
+            for (dataset, data) in [(dataset_id, data_id), (other_dataset, other_data)] {
+                seed_provenance_nodes(
+                    &db,
+                    dataset,
+                    data,
+                    owner,
+                    &[alice, acme],
+                    "Entity",
+                    serde_json::json!([]),
+                )
+                .await;
+            }
+            for id in [alice, acme] {
+                graph_db
+                    .add_node_raw(serde_json::json!({"id": id.to_string(), "name": "n"}))
+                    .await
+                    .unwrap();
+            }
+            let writer_tenant = Some(Uuid::new_v4());
+            let rows = [
+                tenant_row(
+                    writer_tenant,
+                    owner,
+                    dataset_id,
+                    data_id,
+                    (alice, "works_at", acme),
+                ),
+                tenant_row(None, owner, dataset_id, data_id, (alice, "likes", acme)),
+            ];
+            ops::graph_storage::upsert_edges(&db, &rows).await.unwrap();
+            for relationship in ["works_at", "likes"] {
+                graph_db
+                    .add_edge(&alice.to_string(), &acme.to_string(), relationship, None)
+                    .await
+                    .unwrap();
+            }
+
+            let scope = if data_scope {
+                DeleteScope::DataInDataset {
+                    dataset_id,
+                    data_id,
+                    delete_dataset_if_empty: false,
+                }
+            } else {
+                DeleteScope::Dataset {
+                    owner_id: owner,
+                    dataset_name: "edges_ds".to_string(),
+                    tenant_id: None,
+                }
+            };
+            let result = svc
+                .execute(&DeleteRequest {
+                    scope,
+                    mode: DeleteMode::Soft,
+                    memory_only: false,
+                })
+                .await
+                .expect("execute should succeed");
+
+            let (_, edges) = graph_db.get_graph_data().await.unwrap();
+            let left: Vec<String> = edges.into_iter().map(|(_, _, rel, _)| rel).collect();
+            assert_eq!(left, ["works_at"], "data scope {data_scope}");
+            assert_eq!(result.deleted_graph_edges, 1, "data scope {data_scope}");
+            let reported: Vec<&String> = result
+                .warnings
+                .iter()
+                .filter(|w| w.contains("under a tenant other than the dataset's"))
+                .collect();
+            assert_eq!(
+                reported.len(),
+                1,
+                "data scope {data_scope}: {:?}",
+                result.warnings
+            );
+            assert!(
+                reported[0].starts_with("1 graph edge(s)"),
+                "{}",
+                reported[0]
+            );
+        }
     }
 
     /// The graph of the edge-count tests (SDK-1565), seeded into a shared
@@ -5553,11 +6214,12 @@ mod tests {
         }
     }
 
-    /// Per-dataset storage: each dataset's store is dropped whole, unprobed,
-    /// so each counts its distinct `EdgeType` ids: three edges sharing a text
-    /// are one point per dataset, and two datasets are two stores (2 == 2).
+    /// Per-dataset storage: each dataset's store is dropped whole, unprobed.
+    /// Edges are no longer embedded (SDK-2041), so their rows count no
+    /// `EdgeType` point, in the preview or the run: it used to count one per
+    /// distinct text and dataset (2 here) for points cognify no longer writes.
     #[tokio::test]
-    async fn per_dataset_storage_counts_distinct_edge_type_ids_per_dataset() {
+    async fn per_dataset_storage_counts_no_edge_type_points() {
         let (svc, storage, db, _graph_db, _vector_db) = make_service_with_graph_vector().await;
         let svc = svc.with_dataset_storage(Arc::new(DroppingStorage));
         let owner = Uuid::new_v4();
@@ -5580,7 +6242,7 @@ mod tests {
                 preview.vector_points_to_delete,
                 result.deleted_vector_points
             ),
-            (2, 2)
+            (0, 0)
         );
     }
 
@@ -5870,6 +6532,7 @@ mod tests {
                 &[],
                 std::slice::from_ref(&edge),
                 &[edge_type_id],
+                false,
             )
             .await
             .expect("a Triplet_text failure must not fail the delete");
@@ -5910,8 +6573,8 @@ mod tests {
     /// `edge_text` property — while the delete path used to derive it from the
     /// bare relationship name. For any described edge those are different UUIDs,
     /// so the delete targeted a point that was never written and the real one
-    /// survived. It could never be collected later either: the orphan sweep looks
-    /// for zero-degree `EdgeType` graph nodes, and cognify writes none.
+    /// survived. Nothing collects it later either: no delete sweeps the
+    /// `EdgeType` collection as a whole.
     #[tokio::test]
     async fn delete_dataset_cleans_edge_vector_points_for_described_edges() {
         let (svc, storage, db, _graph_db, vector_db) = make_service_with_graph_vector().await;
@@ -8659,138 +9322,75 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Orphaned EdgeType cleanup tests (Gap 09)
+    // No EdgeType graph-node sweep (SDK-709)
     // ------------------------------------------------------------------
 
+    /// A Hard delete leaves alone a graph node that merely has the type
+    /// `EdgeType`, with its vector point.
+    ///
+    /// Cognify never writes `EdgeType` graph nodes (it only vector-indexes
+    /// them), so such a node can only be a user's own custom model named
+    /// `EdgeType`. The former Hard sweep deleted every zero-degree `EdgeType`
+    /// node whose `relationship_name` no edge used, with the
+    /// `EdgeType_relationship_name` point of the same id, though no ledger row
+    /// of the deleted dataset named either.
     #[tokio::test]
-    async fn hard_delete_removes_orphaned_edge_type_nodes() {
-        let (_svc, storage, db, graph_db, vector_db) = make_service_with_graph_vector().await;
+    async fn hard_delete_keeps_an_unowned_node_typed_edge_type() {
+        let (svc, storage, db, graph_db, vector_db) = make_service_with_graph_vector().await;
         let owner = Uuid::new_v4();
         let (dataset_id, data_id) =
             seed_dataset_with_data(&db, &storage, owner, "edge_type_ds").await;
 
-        // Seed provenance so graph/vector cleanup can find something
-        let node_slug = Uuid::new_v4();
-        let edge_slug = Uuid::new_v4();
+        // What the deleted dataset owns: one entity.
+        let entity_slug = Uuid::new_v4();
         seed_provenance_nodes(
             &db,
             dataset_id,
             data_id,
             owner,
-            &[node_slug],
+            &[entity_slug],
             "Entity",
             serde_json::json!(["name"]),
         )
         .await;
-        seed_provenance_edges(&db, dataset_id, data_id, owner, &[edge_slug], "works_at").await;
-
-        // Add entity node + EdgeType node to the graph
-        let edge_type_id = cognee_models::EdgeType::deterministic_id("works_at");
         graph_db
             .add_node_raw(serde_json::json!({
-                "id": node_slug.to_string(),
-                "type": "Entity",
-                "name": "Alice"
-            }))
-            .await
-            .unwrap();
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "works_at"
-            }))
-            .await
-            .unwrap();
-
-        // Add an edge between the entity and something (so the EdgeType is "in use")
-        graph_db
-            .add_edge(&node_slug.to_string(), "some_target", "works_at", None)
-            .await
-            .unwrap();
-
-        assert_eq!(graph_db.node_count(), 2);
-        assert_eq!(graph_db.edge_count(), 1);
-
-        // Add EdgeType vector point
-        vector_db
-            .create_collection("EdgeType", "relationship_name", 3)
-            .await
-            .unwrap();
-        let et_point = cognee_vector::VectorPoint::new(edge_type_id, vec![1.0, 0.0, 0.0]);
-        vector_db
-            .index_points("EdgeType", "relationship_name", &[et_point])
-            .await
-            .unwrap();
-
-        // Execute hard delete - this should:
-        // 1. Delete the entity node from graph (via provenance)
-        // 2. After entity deletion, the edge "works_at" is gone (MockGraphDB doesn't
-        //    cascade edges on node delete, so we simulate that). Actually MockGraphDB
-        //    delete_nodes only removes nodes, not edges. For this test, let's manually
-        //    remove the edge to simulate what Ladybug would do.
-        //
-        // Actually, let's restructure: make the EdgeType orphaned from the start
-        // by NOT having any edges with that relationship name in the graph.
-        graph_db.clear();
-
-        // Re-add just the orphaned EdgeType node (no edges at all)
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "works_at"
-            }))
-            .await
-            .unwrap();
-        assert_eq!(graph_db.node_count(), 1);
-        assert_eq!(graph_db.edge_count(), 0);
-
-        // Re-seed provenance with no nodes (graph was cleared)
-        // We need the dataset to still exist for the delete to work.
-        // Re-create it fresh.
-        let db2 = connect("sqlite::memory:").await.unwrap();
-        initialize(&db2).await.unwrap();
-        let db2 = Arc::new(db2);
-        let storage2 = Arc::new(MockStorage::new());
-        let svc2 = DeleteService::new(
-            storage2.clone() as Arc<dyn StorageTrait>,
-            db2.clone() as Arc<dyn DeleteDb>,
-        )
-        .with_graph_db(graph_db.clone() as Arc<dyn GraphDBTrait>)
-        .with_vector_db(vector_db.clone() as Arc<dyn VectorDB>);
-
-        let (dataset_id2, _data_id2) =
-            seed_dataset_with_data(&db2, &storage2, owner, "edge_type_ds").await;
-
-        // Seed a provenance node so there's something to cleanup in phase 1
-        let node_slug2 = Uuid::new_v4();
-        seed_provenance_nodes(
-            &db2,
-            dataset_id2,
-            _data_id2,
-            owner,
-            &[node_slug2],
-            "Entity",
-            serde_json::json!(["name"]),
-        )
-        .await;
-
-        // Add the provenance node to the graph too
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": node_slug2.to_string(),
+                "id": entity_slug.to_string(),
                 "type": "Entity",
                 "name": "Bob"
             }))
             .await
             .unwrap();
 
-        // Now: graph has 2 nodes (Entity "Bob" + orphaned EdgeType "works_at"), 0 edges
-        assert_eq!(graph_db.node_count(), 2);
+        // Not the dataset's: a zero-degree node of a custom `EdgeType` model,
+        // whose `relationship_name` no edge uses, and a point of the same id.
+        let edge_type_id = cognee_models::EdgeType::deterministic_id("works_at");
+        graph_db
+            .add_node_raw(serde_json::json!({
+                "id": edge_type_id.to_string(),
+                "type": "EdgeType",
+                "relationship_name": "works_at"
+            }))
+            .await
+            .unwrap();
+        vector_db
+            .create_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, 3)
+            .await
+            .unwrap();
+        vector_db
+            .index_points(
+                EDGE_TYPE_DATA_TYPE,
+                EDGE_TYPE_FIELD,
+                &[cognee_vector::VectorPoint::new(
+                    edge_type_id,
+                    vec![1.0, 0.0, 0.0],
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_db.edge_count(), 0);
 
-        // Execute hard delete
-        let result = svc2
+        let result = svc
             .execute(&DeleteRequest {
                 scope: DeleteScope::Dataset {
                     owner_id: owner,
@@ -8803,193 +9403,25 @@ mod tests {
             .await
             .expect("execute should succeed");
 
-        // The entity node was deleted via provenance. The EdgeType node should
-        // be swept as an orphan because it has degree 0 and its relationship_name
-        // is not in any edge.
-        assert_eq!(
-            result.deleted_orphan_edge_types, 1,
-            "orphaned EdgeType should be cleaned up"
-        );
-        assert_eq!(
-            graph_db.node_count(),
-            0,
-            "all nodes should be gone (entity via provenance, EdgeType via orphan sweep)"
-        );
-
-        // Vector point should also be deleted
-        assert_eq!(
-            vector_db
-                .collection_size("EdgeType", "relationship_name")
-                .await
-                .unwrap(),
-            0,
-            "EdgeType vector point should be removed by orphan sweep"
-        );
-    }
-
-    #[tokio::test]
-    async fn shared_edge_type_survives_when_edges_remain() {
-        let (_svc, _storage, _db, graph_db, vector_db) = make_service_with_graph_vector().await;
-
-        // Setup: EdgeType "works_at" with edges still present in the graph
-        let edge_type_id = cognee_models::EdgeType::deterministic_id("works_at");
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "works_at"
-            }))
-            .await
-            .unwrap();
-        graph_db
-            .add_node_raw(serde_json::json!({"id": "e1", "type": "Entity", "name": "Alice"}))
-            .await
-            .unwrap();
-        graph_db
-            .add_node_raw(serde_json::json!({"id": "e2", "type": "Entity", "name": "Bob"}))
-            .await
-            .unwrap();
-        // An edge of type "works_at" still exists
-        graph_db
-            .add_edge("e1", "e2", "works_at", None)
-            .await
-            .unwrap();
-
-        // Create vector collection
-        vector_db
-            .create_collection("EdgeType", "relationship_name", 3)
-            .await
-            .unwrap();
-        let et_point = cognee_vector::VectorPoint::new(edge_type_id, vec![1.0, 0.0, 0.0]);
-        vector_db
-            .index_points("EdgeType", "relationship_name", &[et_point])
-            .await
-            .unwrap();
-
-        // The zero-degree check should NOT find this EdgeType as orphaned
-        let orphans = graph_db.get_zero_degree_edge_type_nodes().await.unwrap();
         assert!(
-            orphans.is_empty(),
-            "EdgeType with active edges should not be considered orphaned"
+            !graph_db.has_node(&entity_slug.to_string()).await.unwrap(),
+            "the dataset's own entity is deleted"
         );
-
-        // The EdgeType node should still exist
-        assert!(
-            graph_db.has_node(&edge_type_id.to_string()).await.unwrap(),
-            "EdgeType node should survive"
-        );
-        assert_eq!(
-            vector_db
-                .collection_size("EdgeType", "relationship_name")
-                .await
-                .unwrap(),
-            1,
-            "EdgeType vector point should survive"
-        );
-    }
-
-    #[tokio::test]
-    async fn orphan_edge_type_detected_when_no_edges_exist() {
-        let (_svc, _storage, _db, graph_db, _vector_db) = make_service_with_graph_vector().await;
-
-        // Add an EdgeType node with NO corresponding edges
-        let edge_type_id = cognee_models::EdgeType::deterministic_id("obsolete_rel");
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "obsolete_rel"
-            }))
-            .await
-            .unwrap();
-
-        // Add a non-EdgeType node (should be ignored by the sweep)
-        graph_db
-            .add_node_raw(serde_json::json!({"id": "e1", "type": "Entity", "name": "Alice"}))
-            .await
-            .unwrap();
-
-        let orphans = graph_db.get_zero_degree_edge_type_nodes().await.unwrap();
-        assert_eq!(
-            orphans.len(),
-            1,
-            "should detect exactly one orphaned EdgeType"
-        );
-        assert_eq!(orphans[0].0, edge_type_id.to_string());
-    }
-
-    #[tokio::test]
-    async fn edge_type_with_matching_rel_name_in_edges_not_orphaned() {
-        let (_svc, _storage, _db, graph_db, _vector_db) = make_service_with_graph_vector().await;
-
-        // Add an EdgeType node
-        let edge_type_id = cognee_models::EdgeType::deterministic_id("knows");
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "knows"
-            }))
-            .await
-            .unwrap();
-
-        // The EdgeType node itself has no edges (degree 0), but there are
-        // other edges in the graph with relationship_name "knows"
-        graph_db
-            .add_node_raw(serde_json::json!({"id": "a", "type": "Entity", "name": "A"}))
-            .await
-            .unwrap();
-        graph_db
-            .add_node_raw(serde_json::json!({"id": "b", "type": "Entity", "name": "B"}))
-            .await
-            .unwrap();
-        graph_db.add_edge("a", "b", "knows", None).await.unwrap();
-
-        let orphans = graph_db.get_zero_degree_edge_type_nodes().await.unwrap();
-        assert!(
-            orphans.is_empty(),
-            "EdgeType should not be orphaned when edges with its relationship_name exist"
-        );
-    }
-
-    #[tokio::test]
-    async fn soft_delete_does_not_sweep_orphan_edge_types() {
-        let (svc, storage, db, graph_db, _vector_db) = make_service_with_graph_vector().await;
-        let owner = Uuid::new_v4();
-        let (_dataset_id, _data_id) = seed_dataset_with_data(&db, &storage, owner, "soft_ds").await;
-
-        // Add an orphaned EdgeType node
-        let edge_type_id = cognee_models::EdgeType::deterministic_id("stale_rel");
-        graph_db
-            .add_node_raw(serde_json::json!({
-                "id": edge_type_id.to_string(),
-                "type": "EdgeType",
-                "relationship_name": "stale_rel"
-            }))
-            .await
-            .unwrap();
-
-        // Soft delete should NOT trigger orphan sweep
-        let result = svc
-            .execute(&DeleteRequest {
-                scope: DeleteScope::Dataset {
-                    owner_id: owner,
-                    dataset_name: "soft_ds".to_string(),
-                    tenant_id: None,
-                },
-                mode: DeleteMode::Soft,
-                memory_only: false,
-            })
-            .await
-            .expect("execute should succeed");
-
         assert_eq!(
             result.deleted_orphan_edge_types, 0,
-            "soft delete should not sweep orphan EdgeTypes"
+            "no delete sweeps EdgeType graph nodes"
         );
         assert!(
             graph_db.has_node(&edge_type_id.to_string()).await.unwrap(),
-            "orphaned EdgeType should still exist after soft delete"
+            "a node no row of the deleted dataset names survives a Hard delete"
+        );
+        assert_eq!(
+            vector_db
+                .collection_size(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD)
+                .await
+                .unwrap(),
+            1,
+            "and so does the point of its id"
         );
     }
 
@@ -10061,6 +10493,975 @@ mod tests {
             vec![triplet_vector_id(&structural[1])]
         );
         assert_eq!(result.deleted_vector_points, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // SDK-709 / SDK-1879: the `EdgeType` points of edges that cascade with
+    // a deleted node
+    // ------------------------------------------------------------------
+
+    /// Index one `EdgeType_relationship_name` point per text, creating the
+    /// collection when it is missing, and return the point ids.
+    async fn seed_edge_type_points(vector_db: &MockVectorDB, texts: &[&str]) -> Vec<Uuid> {
+        if !vector_db
+            .has_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD)
+            .await
+            .unwrap()
+        {
+            vector_db
+                .create_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, 3)
+                .await
+                .unwrap();
+        }
+        let ids: Vec<Uuid> = texts
+            .iter()
+            .map(|text| EdgeType::deterministic_id(text))
+            .collect();
+        let points: Vec<cognee_vector::VectorPoint> = ids
+            .iter()
+            .map(|id| cognee_vector::VectorPoint::new(*id, vec![1.0, 0.0, 0.0]))
+            .collect();
+        vector_db
+            .index_points(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, &points)
+            .await
+            .unwrap();
+        ids
+    }
+
+    async fn edge_type_point_exists(vector_db: &MockVectorDB, point: Uuid) -> bool {
+        !vector_db
+            .retrieve(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, &[point])
+            .await
+            .unwrap()
+            .is_empty()
+    }
+
+    async fn add_graph_node(graph_db: &dyn GraphDBTrait, id: Uuid, node_type: &str) {
+        graph_db
+            .add_node_raw(serde_json::json!({
+                "id": id.to_string(),
+                "type": node_type,
+                "name": format!("n-{id}"),
+            }))
+            .await
+            .unwrap();
+    }
+
+    fn edge_text(text: &str) -> Option<HashMap<std::borrow::Cow<'static, str>, serde_json::Value>> {
+        Some(HashMap::from([(
+            std::borrow::Cow::Borrowed("edge_text"),
+            serde_json::json!(text),
+        )]))
+    }
+
+    fn dataset_request(owner: Uuid, name: &str, mode: DeleteMode) -> DeleteRequest {
+        DeleteRequest {
+            scope: DeleteScope::Dataset {
+                owner_id: owner,
+                dataset_name: name.to_string(),
+                tenant_id: None,
+            },
+            mode,
+            memory_only: false,
+        }
+    }
+
+    /// The graph store a cascade test runs on: the in-memory mock, whose
+    /// `find_edge_type_points_in_use` is its own in-memory override, or a
+    /// real embedded Ladybug store in a temp directory, which answers both
+    /// reads the delete asks (`get_incident_edges`,
+    /// `find_edge_type_points_in_use`) with its native queries.
+    #[derive(Clone, Copy, Debug)]
+    enum Backend {
+        Mock,
+        Ladybug,
+    }
+
+    const BACKENDS: [Backend; 2] = [Backend::Mock, Backend::Ladybug];
+
+    struct CascadeStore {
+        svc: DeleteService,
+        storage: Arc<MockStorage>,
+        db: Arc<cognee_database::DatabaseConnection>,
+        graph: Arc<dyn GraphDBTrait>,
+        vector: Arc<MockVectorDB>,
+        mock: Option<Arc<MockGraphDB>>,
+        _dir: Option<tempfile::TempDir>,
+    }
+
+    impl CascadeStore {
+        async fn new(backend: Backend) -> Self {
+            Self::with_vector(backend, None).await
+        }
+
+        /// With `vector_override`, the service talks to that store instead of
+        /// `self.vector` (which then only seeds and inspects points through
+        /// the override's inner store, when it wraps it).
+        async fn with_vector(backend: Backend, vector_override: Option<Arc<dyn VectorDB>>) -> Self {
+            let db = connect("sqlite::memory:").await.unwrap();
+            initialize(&db).await.unwrap();
+            let db = Arc::new(db);
+            let storage = Arc::new(MockStorage::new());
+            let (graph, mock, dir): (Arc<dyn GraphDBTrait>, _, _) = match backend {
+                Backend::Mock => {
+                    let mock = Arc::new(MockGraphDB::new());
+                    (mock.clone(), Some(mock), None)
+                }
+                Backend::Ladybug => {
+                    let dir = tempfile::TempDir::new().unwrap();
+                    let path = dir.path().join("graph.db");
+                    let adapter = cognee_graph::LadybugAdapter::new(path.to_str().unwrap())
+                        .await
+                        .unwrap();
+                    adapter.initialize().await.unwrap();
+                    (Arc::new(adapter), None, Some(dir))
+                }
+            };
+            let vector = Arc::new(MockVectorDB::new());
+            let service_vector =
+                vector_override.unwrap_or_else(|| vector.clone() as Arc<dyn VectorDB>);
+            let svc = DeleteService::new(
+                storage.clone() as Arc<dyn StorageTrait>,
+                db.clone() as Arc<dyn DeleteDb>,
+            )
+            .with_graph_db(graph.clone())
+            .with_vector_db(service_vector);
+            Self {
+                svc,
+                storage,
+                db,
+                graph,
+                vector,
+                mock,
+                _dir: dir,
+            }
+        }
+
+        /// On the mock: the delete read the incident edges with the batched
+        /// `get_incident_edges`, and, when `asked_in_use`, weighed the points
+        /// with `find_edge_type_points_in_use`. (Neither call loads the
+        /// graph: the mock answers both from memory. That `find_..._in_use`
+        /// reads no node on a real store is the Ladybug case's to show, and
+        /// `ladybug::tests::edge_type_points_in_use_reads_no_node_payload`.)
+        fn assert_batched_reads(&self, asked_in_use: bool) {
+            let Some(mock) = &self.mock else {
+                return;
+            };
+            let calls = mock.get_call_log();
+            assert!(calls.iter().any(|c| c == "get_incident_edges"), "{calls:?}");
+            assert_eq!(
+                calls.iter().any(|c| c == "find_edge_type_points_in_use"),
+                asked_in_use,
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// SDK-1879: an ontology edge outlives its only row (dataset A's, not
+    /// per-document), and later goes with its endpoints when dataset B, the
+    /// last to name them, is deleted. No row names the edge by then, yet its
+    /// `EdgeType` point goes with it. A legacy edge with no row that maps to
+    /// the same point, its text differing only by case and spaces vs `_`,
+    /// keeps the point instead: the graph, not only the ledger, is asked.
+    #[tokio::test]
+    async fn a_retained_ontology_edge_frees_its_point_when_an_endpoint_goes() {
+        for backend in BACKENDS {
+            for survivor in [None, Some("is_a"), Some("Is A")] {
+                let s = CascadeStore::new(backend).await;
+                let owner = Uuid::new_v4();
+                let (dataset_a, data_a) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, "a_ds").await;
+                let (dataset_b, data_b) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, "b_ds").await;
+                let (fruit, food) = (Uuid::new_v4(), Uuid::new_v4());
+                for (dataset, data) in [(dataset_a, data_a), (dataset_b, data_b)] {
+                    seed_provenance_nodes(
+                        &s.db,
+                        dataset,
+                        data,
+                        owner,
+                        &[fruit, food],
+                        "EntityType",
+                        serde_json::json!([]),
+                    )
+                    .await;
+                }
+                for id in [fruit, food] {
+                    add_graph_node(&*s.graph, id, "EntityType").await;
+                }
+                let mut row = tenant_row(None, owner, dataset_a, data_a, (fruit, "is_a", food));
+                row.attributes = Some(serde_json::json!({
+                    "ontology_valid": "true",
+                    "relationship_name": "is_a",
+                }));
+                ops::graph_storage::upsert_edges(&s.db, &[row])
+                    .await
+                    .unwrap();
+                s.graph
+                    .add_edge(&fruit.to_string(), &food.to_string(), "is_a", None)
+                    .await
+                    .unwrap();
+                // A legacy edge between two nodes no row names.
+                let (p, q) = (Uuid::new_v4(), Uuid::new_v4());
+                if let Some(relationship) = survivor {
+                    add_graph_node(&*s.graph, p, "Entity").await;
+                    add_graph_node(&*s.graph, q, "EntityType").await;
+                    s.graph
+                        .add_edge(&p.to_string(), &q.to_string(), relationship, None)
+                        .await
+                        .unwrap();
+                }
+                let point = seed_edge_type_points(&s.vector, &["is_a"]).await[0];
+
+                let first = s
+                    .svc
+                    .execute(&dataset_request(owner, "a_ds", DeleteMode::Soft))
+                    .await
+                    .unwrap();
+                assert_eq!(first.deleted_vector_points, 0, "{backend:?}");
+                assert!(
+                    s.graph
+                        .has_edge(&fruit.to_string(), &food.to_string(), "is_a")
+                        .await
+                        .unwrap(),
+                    "B still names both endpoints: the ontology edge stays ({backend:?})"
+                );
+                assert!(edge_type_point_exists(&s.vector, point).await);
+
+                let second = s
+                    .svc
+                    .execute(&dataset_request(owner, "b_ds", DeleteMode::Soft))
+                    .await
+                    .unwrap();
+                assert!(!s.graph.has_node(&fruit.to_string()).await.unwrap());
+                assert!(
+                    !second.warnings.iter().any(|w| w.contains("EdgeType")),
+                    "{backend:?}: {:?}",
+                    second.warnings
+                );
+                assert_eq!(
+                    edge_type_point_exists(&s.vector, point).await,
+                    survivor.is_some(),
+                    "{backend:?}, survivor: {survivor:?}"
+                );
+                assert_eq!(
+                    second.deleted_vector_points,
+                    usize::from(survivor.is_none()),
+                    "{backend:?}, survivor: {survivor:?}"
+                );
+                s.assert_batched_reads(true);
+            }
+        }
+    }
+
+    /// A data-item delete weighs the edges that go with the item's nodes
+    /// too: a legacy edge no row names, from the item's entity to a node that
+    /// stays, takes its `EdgeType` point with it, unless an edge left in the
+    /// graph (no row names it either) maps to the same point.
+    #[tokio::test]
+    async fn a_data_delete_frees_the_point_of_a_cascaded_legacy_edge() {
+        for backend in BACKENDS {
+            for survivor in [false, true] {
+                let s = CascadeStore::new(backend).await;
+                let owner = Uuid::new_v4();
+                let (dataset_id, data_id) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, "item_ds").await;
+                let (alice, bob, carol) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                seed_provenance_nodes(
+                    &s.db,
+                    dataset_id,
+                    data_id,
+                    owner,
+                    &[alice],
+                    "Entity",
+                    serde_json::json!([]),
+                )
+                .await;
+                for id in [alice, bob, carol] {
+                    add_graph_node(&*s.graph, id, "Entity").await;
+                }
+                s.graph
+                    .add_edge(
+                        &alice.to_string(),
+                        &bob.to_string(),
+                        "likes",
+                        edge_text("Alice likes Bob."),
+                    )
+                    .await
+                    .unwrap();
+                if survivor {
+                    s.graph
+                        .add_edge(
+                            &carol.to_string(),
+                            &bob.to_string(),
+                            "likes",
+                            edge_text("alice likes bob."),
+                        )
+                        .await
+                        .unwrap();
+                }
+                let point = seed_edge_type_points(&s.vector, &["Alice likes Bob."]).await[0];
+
+                let result = s
+                    .svc
+                    .execute(&DeleteRequest {
+                        scope: DeleteScope::DataInDataset {
+                            dataset_id,
+                            data_id,
+                            delete_dataset_if_empty: false,
+                        },
+                        mode: DeleteMode::Soft,
+                        memory_only: false,
+                    })
+                    .await
+                    .unwrap();
+
+                assert!(!s.graph.has_node(&alice.to_string()).await.unwrap());
+                assert!(s.graph.has_node(&bob.to_string()).await.unwrap());
+                assert_eq!(
+                    edge_type_point_exists(&s.vector, point).await,
+                    survivor,
+                    "{backend:?}, survivor: {survivor}"
+                );
+                assert_eq!(
+                    result.deleted_vector_points,
+                    usize::from(!survivor),
+                    "{backend:?}, survivor: {survivor}"
+                );
+                assert!(
+                    !result.warnings.iter().any(|w| w.contains("EdgeType")),
+                    "{backend:?}: {:?}",
+                    result.warnings
+                );
+                s.assert_batched_reads(true);
+            }
+        }
+    }
+
+    /// Two edges whose texts differ only by case share one `EdgeType` point.
+    /// Deleting the dataset of one keeps the point while the other's edge is
+    /// still in the graph (and while its row is in the ledger, which matches
+    /// on point ids too, SDK-2001), and the second delete frees it.
+    #[tokio::test]
+    async fn a_point_shared_by_texts_differing_only_by_case_stays_while_one_survives() {
+        for backend in BACKENDS {
+            let s = CascadeStore::new(backend).await;
+            let owner = Uuid::new_v4();
+            let mut items = Vec::new();
+            for (name, text) in [
+                ("x_ds", "Alice uses SQLite."),
+                ("y_ds", "alice uses sqlite."),
+            ] {
+                let (dataset_id, data_id) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, name).await;
+                let (alice, sqlite) = (Uuid::new_v4(), Uuid::new_v4());
+                seed_provenance_nodes(
+                    &s.db,
+                    dataset_id,
+                    data_id,
+                    owner,
+                    &[alice, sqlite],
+                    "Entity",
+                    serde_json::json!([]),
+                )
+                .await;
+                let mut row = tenant_row(None, owner, dataset_id, data_id, (alice, "uses", sqlite));
+                row.attributes = Some(serde_json::json!({ "edge_text": text }));
+                ops::graph_storage::upsert_edges(&s.db, &[row])
+                    .await
+                    .unwrap();
+                add_graph_node(&*s.graph, alice, "Entity").await;
+                add_graph_node(&*s.graph, sqlite, "Entity").await;
+                s.graph
+                    .add_edge(
+                        &alice.to_string(),
+                        &sqlite.to_string(),
+                        "uses",
+                        edge_text(text),
+                    )
+                    .await
+                    .unwrap();
+                items.push(alice);
+            }
+            let point = seed_edge_type_points(&s.vector, &["Alice uses SQLite."]).await[0];
+            assert_eq!(point, EdgeType::deterministic_id("alice uses sqlite."));
+
+            let first = s
+                .svc
+                .execute(&dataset_request(owner, "x_ds", DeleteMode::Soft))
+                .await
+                .unwrap();
+            assert!(!s.graph.has_node(&items[0].to_string()).await.unwrap());
+            assert!(
+                edge_type_point_exists(&s.vector, point).await,
+                "y's edge still maps to the point ({backend:?})"
+            );
+            assert_eq!(first.deleted_vector_points, 0, "{backend:?}");
+
+            let second = s
+                .svc
+                .execute(&dataset_request(owner, "y_ds", DeleteMode::Soft))
+                .await
+                .unwrap();
+            assert!(!edge_type_point_exists(&s.vector, point).await);
+            assert_eq!(second.deleted_vector_points, 1, "{backend:?}");
+        }
+    }
+
+    /// What keeps the `EdgeType` point of the edge the Hard sweep removes.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum SweepKeeper {
+        /// Nothing: the point goes.
+        Nothing,
+        /// A ledger row of another dataset (in the same store) claims the
+        /// text; its edge is not in the graph.
+        LedgerRow,
+        /// An edge left in the graph, named by no row, maps to the point (its
+        /// text differs only by case).
+        GraphEdge,
+    }
+
+    /// Seed the Hard sweep case: dataset `gone_ds` (no rows), dataset
+    /// `kept_ds`, and in the graph a chunk with two edges and an entity whose
+    /// only edge is the chunk's `contains` ("Alice likes tea."). No row names
+    /// any of them, so the sweep removes the entity and that edge with it.
+    /// Returns the owner, `kept_ds`'s ids, the entity and the two points
+    /// (the `contains` text's, `is_part_of`'s).
+    async fn seed_hard_sweep_case(
+        s: &CascadeStore,
+        keeper: SweepKeeper,
+    ) -> (Uuid, (Uuid, Uuid), Uuid, Vec<Uuid>) {
+        let owner = Uuid::new_v4();
+        seed_dataset_with_data(&s.db, &s.storage, owner, "gone_ds").await;
+        let (kept_dataset, kept_data) =
+            seed_dataset_with_data(&s.db, &s.storage, owner, "kept_ds").await;
+        let (chunk, doc, tea) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        add_graph_node(&*s.graph, chunk, "DocumentChunk").await;
+        add_graph_node(&*s.graph, doc, "Document").await;
+        add_graph_node(&*s.graph, tea, "Entity").await;
+        s.graph
+            .add_edge(&chunk.to_string(), &doc.to_string(), "is_part_of", None)
+            .await
+            .unwrap();
+        s.graph
+            .add_edge(
+                &chunk.to_string(),
+                &tea.to_string(),
+                "contains",
+                edge_text("Alice likes tea."),
+            )
+            .await
+            .unwrap();
+        match keeper {
+            SweepKeeper::Nothing => {}
+            SweepKeeper::LedgerRow => {
+                let (src, dst) = (Uuid::new_v4(), Uuid::new_v4());
+                seed_provenance_nodes(
+                    &s.db,
+                    kept_dataset,
+                    kept_data,
+                    owner,
+                    &[src],
+                    "Entity",
+                    serde_json::json!([]),
+                )
+                .await;
+                let mut row = tenant_row(None, owner, kept_dataset, kept_data, (src, "likes", dst));
+                row.attributes = Some(serde_json::json!({ "edge_text": "Alice likes tea." }));
+                ops::graph_storage::upsert_edges(&s.db, &[row])
+                    .await
+                    .unwrap();
+            }
+            SweepKeeper::GraphEdge => {
+                // The doc's own edge, so neither endpoint is degree-one
+                // after the sweep and both stay.
+                s.graph
+                    .add_edge(
+                        &doc.to_string(),
+                        &chunk.to_string(),
+                        "mentions",
+                        edge_text("alice likes tea."),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let points = seed_edge_type_points(&s.vector, &["Alice likes tea.", "is_part_of"]).await;
+        (owner, (kept_dataset, kept_data), tea, points)
+    }
+
+    /// The Hard sweep removes a degree-one entity no row names, and its one
+    /// edge with it. The edge's `EdgeType` point goes too (SDK-709), counted
+    /// in `deleted_orphan_edge_types`, unless a ledger row still claims its
+    /// text or an edge left in the graph maps to it.
+    #[tokio::test]
+    async fn the_hard_sweep_frees_the_point_of_a_degree_one_nodes_edge() {
+        for backend in BACKENDS {
+            for keeper in [
+                SweepKeeper::Nothing,
+                SweepKeeper::LedgerRow,
+                SweepKeeper::GraphEdge,
+            ] {
+                let s = CascadeStore::new(backend).await;
+                let (owner, _, tea, points) = seed_hard_sweep_case(&s, keeper).await;
+
+                let result = s
+                    .svc
+                    .execute(&dataset_request(owner, "gone_ds", DeleteMode::Hard))
+                    .await
+                    .unwrap();
+
+                let kept = keeper != SweepKeeper::Nothing;
+                assert!(!s.graph.has_node(&tea.to_string()).await.unwrap());
+                assert_eq!(result.deleted_orphan_entities, 1, "{backend:?}, {keeper:?}");
+                assert!(
+                    !result.warnings.iter().any(|w| w.contains("EdgeType")),
+                    "{backend:?}, {keeper:?}: {:?}",
+                    result.warnings
+                );
+                assert_eq!(
+                    edge_type_point_exists(&s.vector, points[0]).await,
+                    kept,
+                    "{backend:?}, {keeper:?}"
+                );
+                assert_eq!(
+                    result.deleted_orphan_edge_types,
+                    usize::from(!kept),
+                    "{backend:?}, {keeper:?}"
+                );
+                assert!(
+                    edge_type_point_exists(&s.vector, points[1]).await,
+                    "the chunk's is_part_of edge stays ({backend:?}, {keeper:?})"
+                );
+                // A ledger claim settles it before the graph is asked.
+                s.assert_batched_reads(keeper != SweepKeeper::LedgerRow);
+            }
+        }
+    }
+
+    /// Under per-dataset storage the Hard sweep of a data delete reaches one
+    /// dataset's store, and only that dataset's ledger rows claim a text
+    /// there: a row of another dataset (another store) does not keep the
+    /// point of the edge the sweep removes; a row of the same dataset does.
+    #[tokio::test]
+    async fn per_dataset_storage_scopes_the_hard_sweeps_ledger_claims() {
+        for backend in BACKENDS {
+            for claim_in_same_dataset in [false, true] {
+                let s = CascadeStore::new(backend).await;
+                let svc = DeleteService::new(
+                    s.storage.clone() as Arc<dyn StorageTrait>,
+                    s.db.clone() as Arc<dyn DeleteDb>,
+                )
+                .with_graph_db(s.graph.clone())
+                .with_vector_db(s.vector.clone() as Arc<dyn VectorDB>)
+                .with_dataset_storage(Arc::new(DroppingStorage));
+                let owner = Uuid::new_v4();
+                let (swept_dataset, swept_data) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, "swept_ds").await;
+                let (_, keep_data) = {
+                    // A second item of the swept dataset keeps it alive.
+                    let data_id = Uuid::new_v4();
+                    let location = s.storage.store(b"other", "other.txt").await.unwrap();
+                    let data = Data::builder(
+                        data_id,
+                        "other.txt",
+                        location,
+                        "file://other.txt",
+                        "txt",
+                        "text/plain",
+                        "hash_other",
+                        owner,
+                    )
+                    .build();
+                    ops::data::create_data(&s.db, data).await.unwrap();
+                    ops::datasets::attach_data_to_dataset(&s.db, swept_dataset, data_id)
+                        .await
+                        .unwrap();
+                    (swept_dataset, data_id)
+                };
+                let (other_dataset, other_data) =
+                    seed_dataset_with_data(&s.db, &s.storage, owner, "other_ds").await;
+                let (chunk, tea) = (Uuid::new_v4(), Uuid::new_v4());
+                add_graph_node(&*s.graph, chunk, "DocumentChunk").await;
+                add_graph_node(&*s.graph, tea, "Entity").await;
+                // The chunk is named by the kept item, so only `tea` sweeps.
+                seed_provenance_nodes(
+                    &s.db,
+                    swept_dataset,
+                    keep_data,
+                    owner,
+                    &[chunk],
+                    "DocumentChunk",
+                    serde_json::json!([]),
+                )
+                .await;
+                s.graph
+                    .add_edge(
+                        &chunk.to_string(),
+                        &tea.to_string(),
+                        "contains",
+                        edge_text("Alice likes tea."),
+                    )
+                    .await
+                    .unwrap();
+                let (claim_dataset, claim_data) = if claim_in_same_dataset {
+                    (swept_dataset, keep_data)
+                } else {
+                    (other_dataset, other_data)
+                };
+                let (src, dst) = (Uuid::new_v4(), Uuid::new_v4());
+                let mut row =
+                    tenant_row(None, owner, claim_dataset, claim_data, (src, "likes", dst));
+                row.attributes = Some(serde_json::json!({ "edge_text": "Alice likes tea." }));
+                ops::graph_storage::upsert_edges(&s.db, &[row])
+                    .await
+                    .unwrap();
+                let point = seed_edge_type_points(&s.vector, &["Alice likes tea."]).await[0];
+
+                let result = svc
+                    .execute(&DeleteRequest {
+                        scope: DeleteScope::DataInDataset {
+                            dataset_id: swept_dataset,
+                            data_id: swept_data,
+                            delete_dataset_if_empty: false,
+                        },
+                        mode: DeleteMode::Hard,
+                        memory_only: false,
+                    })
+                    .await
+                    .unwrap();
+
+                assert!(!s.graph.has_node(&tea.to_string()).await.unwrap());
+                assert!(s.graph.has_node(&chunk.to_string()).await.unwrap());
+                assert_eq!(
+                    edge_type_point_exists(&s.vector, point).await,
+                    claim_in_same_dataset,
+                    "{backend:?}, same dataset: {claim_in_same_dataset}"
+                );
+                assert_eq!(
+                    result.deleted_orphan_edge_types,
+                    usize::from(!claim_in_same_dataset),
+                    "{backend:?}, same dataset: {claim_in_same_dataset}"
+                );
+            }
+        }
+    }
+
+    /// A store whose `EdgeType` existence probes (`retrieve` on
+    /// `EdgeType_relationship_name`) are counted and, with `fail`, fail;
+    /// everything else, other collections' probes included, is the wrapped
+    /// mock's.
+    pub(crate) struct EdgeTypeProbes {
+        pub(crate) inner: Arc<MockVectorDB>,
+        pub(crate) fail: bool,
+        /// `has_collection` on `EdgeType_relationship_name` fails too.
+        pub(crate) fail_collection_check: bool,
+        pub(crate) probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EdgeTypeProbes {
+        /// Every `EdgeType` probe fails.
+        pub(crate) fn failing(inner: Arc<MockVectorDB>) -> Self {
+            Self {
+                inner,
+                fail: true,
+                fail_collection_check: false,
+                probes: Default::default(),
+            }
+        }
+
+        /// Every `EdgeType` probe is counted and answered.
+        pub(crate) fn counting(inner: Arc<MockVectorDB>) -> Self {
+            Self {
+                inner,
+                fail: false,
+                fail_collection_check: false,
+                probes: Default::default(),
+            }
+        }
+
+        /// Asking whether the `EdgeType` collection exists fails.
+        pub(crate) fn unchecked(inner: Arc<MockVectorDB>) -> Self {
+            Self {
+                inner,
+                fail: false,
+                fail_collection_check: true,
+                probes: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorDB for EdgeTypeProbes {
+        async fn create_collection(
+            &self,
+            data_type: &str,
+            field_name: &str,
+            dimension: usize,
+        ) -> cognee_vector::VectorDBResult<()> {
+            self.inner
+                .create_collection(data_type, field_name, dimension)
+                .await
+        }
+        async fn has_collection(
+            &self,
+            data_type: &str,
+            field_name: &str,
+        ) -> cognee_vector::VectorDBResult<bool> {
+            if self.fail_collection_check
+                && data_type == EDGE_TYPE_DATA_TYPE
+                && field_name == EDGE_TYPE_FIELD
+            {
+                return Err(cognee_vector::VectorDBError::StorageError(
+                    "injected has_collection failure".to_string(),
+                ));
+            }
+            self.inner.has_collection(data_type, field_name).await
+        }
+        async fn index_points(
+            &self,
+            data_type: &str,
+            field_name: &str,
+            points: &[cognee_vector::VectorPoint],
+        ) -> cognee_vector::VectorDBResult<()> {
+            self.inner.index_points(data_type, field_name, points).await
+        }
+        async fn search_similar(
+            &self,
+            data_type: &str,
+            field_name: &str,
+            query: &[f32],
+            limit: usize,
+        ) -> cognee_vector::VectorDBResult<Vec<cognee_vector::SearchResult>> {
+            self.inner
+                .search_similar(data_type, field_name, query, limit)
+                .await
+        }
+        async fn delete_collection(
+            &self,
+            data_type: &str,
+            field_name: &str,
+        ) -> cognee_vector::VectorDBResult<()> {
+            self.inner.delete_collection(data_type, field_name).await
+        }
+        async fn delete_points(
+            &self,
+            data_type: &str,
+            field_name: &str,
+            point_ids: &[Uuid],
+        ) -> cognee_vector::VectorDBResult<()> {
+            self.inner
+                .delete_points(data_type, field_name, point_ids)
+                .await
+        }
+        async fn retrieve(
+            &self,
+            data_type: &str,
+            field_name: &str,
+            ids: &[Uuid],
+        ) -> cognee_vector::VectorDBResult<Vec<cognee_vector::SearchResult>> {
+            if data_type == EDGE_TYPE_DATA_TYPE && field_name == EDGE_TYPE_FIELD {
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail {
+                    return Err(cognee_vector::VectorDBError::StorageError(
+                        "injected retrieve failure".to_string(),
+                    ));
+                }
+            }
+            self.inner.retrieve(data_type, field_name, ids).await
+        }
+        async fn collection_size(
+            &self,
+            data_type: &str,
+            field_name: &str,
+        ) -> cognee_vector::VectorDBResult<usize> {
+            self.inner.collection_size(data_type, field_name).await
+        }
+    }
+
+    /// One dataset, `x_ds`, of one document whose ledger row and graph edge
+    /// `alice -uses-> sqlite` carry the text "Alice uses SQLite.". Returns the
+    /// owner and alice's id. Seeds no `EdgeType` point.
+    async fn seed_alice_uses_sqlite(s: &CascadeStore) -> (Uuid, Uuid) {
+        let owner = Uuid::new_v4();
+        let (dataset_id, data_id) = seed_dataset_with_data(&s.db, &s.storage, owner, "x_ds").await;
+        let (alice, sqlite) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_provenance_nodes(
+            &s.db,
+            dataset_id,
+            data_id,
+            owner,
+            &[alice, sqlite],
+            "Entity",
+            serde_json::json!([]),
+        )
+        .await;
+        let mut row = tenant_row(None, owner, dataset_id, data_id, (alice, "uses", sqlite));
+        row.attributes = Some(serde_json::json!({ "edge_text": "Alice uses SQLite." }));
+        ops::graph_storage::upsert_edges(&s.db, &[row])
+            .await
+            .unwrap();
+        add_graph_node(&*s.graph, alice, "Entity").await;
+        add_graph_node(&*s.graph, sqlite, "Entity").await;
+        s.graph
+            .add_edge(
+                &alice.to_string(),
+                &sqlite.to_string(),
+                "uses",
+                edge_text("Alice uses SQLite."),
+            )
+            .await
+            .unwrap();
+        (owner, alice)
+    }
+
+    /// Without the legacy `EdgeType_relationship_name` collection a delete
+    /// has no point to free and asks the graph nothing about them (SDK-2041,
+    /// Python's `_cleanup_orphaned_edge_types` early return): no incident-edge
+    /// read, no in-use lookup. The data itself still goes.
+    #[tokio::test]
+    async fn a_delete_without_the_edge_type_collection_asks_the_graph_nothing() {
+        let s = CascadeStore::new(Backend::Mock).await;
+        let (owner, alice) = seed_alice_uses_sqlite(&s).await;
+
+        let result = s
+            .svc
+            .execute(&dataset_request(owner, "x_ds", DeleteMode::Soft))
+            .await
+            .unwrap();
+
+        assert!(!s.graph.has_node(&alice.to_string()).await.unwrap());
+        assert_eq!(result.deleted_vector_points, 0, "{result:?}");
+        assert!(
+            !result.warnings.iter().any(|w| w.contains("EdgeType")),
+            "{:?}",
+            result.warnings
+        );
+        let calls = s.mock.as_ref().expect("mock backend").get_call_log();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "get_incident_edges" || c == "find_edge_type_points_in_use"),
+            "{calls:?}"
+        );
+    }
+
+    /// A failed check for the `EdgeType` collection does not fail the delete
+    /// (Python `5a9599d27`): the data goes, the point is kept, and a warning
+    /// says so.
+    #[tokio::test]
+    async fn a_failed_edge_type_collection_check_keeps_the_point_and_warns() {
+        let vector = Arc::new(MockVectorDB::new());
+        let s = CascadeStore::with_vector(
+            Backend::Mock,
+            Some(Arc::new(EdgeTypeProbes::unchecked(vector.clone())) as Arc<dyn VectorDB>),
+        )
+        .await;
+        let (owner, alice) = seed_alice_uses_sqlite(&s).await;
+        let point = seed_edge_type_points(&vector, &["Alice uses SQLite."]).await[0];
+
+        let result = s
+            .svc
+            .execute(&dataset_request(owner, "x_ds", DeleteMode::Soft))
+            .await
+            .unwrap();
+
+        assert!(!s.graph.has_node(&alice.to_string()).await.unwrap());
+        assert!(edge_type_point_exists(&vector, point).await);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("Failed to check for the EdgeType_relationship_name")),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    /// A Soft dataset delete that frees a stored `EdgeType` point asks the
+    /// vector store once whether it exists (SDK-2041): `points_no_edge_uses`
+    /// probes it, and the vector cleanup deletes it on that answer instead of
+    /// probing again. The point is deleted and counted all the same.
+    #[tokio::test]
+    async fn a_freed_edge_type_point_is_probed_once() {
+        let vector = Arc::new(MockVectorDB::new());
+        let probes = Arc::new(EdgeTypeProbes::counting(vector.clone()));
+        let s = CascadeStore::with_vector(Backend::Mock, Some(probes.clone() as Arc<dyn VectorDB>))
+            .await;
+        let (owner, _) = seed_alice_uses_sqlite(&s).await;
+        // The store the service uses, not `s.vector`.
+        let point = seed_edge_type_points(&vector, &["Alice uses SQLite."]).await[0];
+
+        let result = s
+            .svc
+            .execute(&dataset_request(owner, "x_ds", DeleteMode::Soft))
+            .await
+            .unwrap();
+
+        assert!(!edge_type_point_exists(&vector, point).await);
+        assert_eq!(result.deleted_vector_points, 1, "{result:?}");
+        assert_eq!(
+            probes.probes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one EdgeType existence probe per delete"
+        );
+    }
+
+    /// When the `EdgeType` existence probe fails, the Hard sweep still
+    /// deletes the point no edge uses, but it cannot know the point was ever
+    /// stored: `deleted_orphan_edge_types` counts only points known to exist
+    /// (here 0, whether or not the point was there), and warnings say why.
+    #[tokio::test]
+    async fn the_hard_sweep_counts_no_point_its_probe_could_not_see() {
+        for stored in [false, true] {
+            let vector = Arc::new(MockVectorDB::new());
+            let s = CascadeStore::with_vector(
+                Backend::Mock,
+                Some(Arc::new(EdgeTypeProbes::failing(vector.clone())) as Arc<dyn VectorDB>),
+            )
+            .await;
+            let (owner, _, tea, _) = seed_hard_sweep_case(&s, SweepKeeper::Nothing).await;
+            // `seed_hard_sweep_case` seeded `s.vector`, which the service does
+            // not use: seed the store it does, or leave it without the point.
+            let point = EdgeType::deterministic_id("Alice likes tea.");
+            vector
+                .create_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, 3)
+                .await
+                .unwrap();
+            if stored {
+                seed_edge_type_points(&vector, &["Alice likes tea."]).await;
+            }
+
+            let result = s
+                .svc
+                .execute(&dataset_request(owner, "gone_ds", DeleteMode::Hard))
+                .await
+                .unwrap();
+
+            assert!(!s.graph.has_node(&tea.to_string()).await.unwrap());
+            assert!(
+                !edge_type_point_exists(&vector, point).await,
+                "the point no edge uses is deleted all the same (stored: {stored})"
+            );
+            assert_eq!(result.deleted_orphan_edge_types, 0, "stored: {stored}");
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("injected retrieve failure")),
+                "{:?}",
+                result.warnings
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("not counted in deleted_orphan_edge_types")),
+                "{:?}",
+                result.warnings
+            );
+        }
     }
 }
 

@@ -84,10 +84,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::Utc;
 use cognee_database::provenance_ids::{provenance_edge_id, provenance_node_id, triplet_slug};
 use cognee_database::{GraphEdge as LedgerEdge, GraphNode as LedgerNode, ProvenanceDb};
-use cognee_graph::{EdgeData, EdgeKey, GraphDBTrait, GraphNode, NodeData};
+use cognee_graph::{
+    EdgeData, EdgeKey, GraphDBTrait, GraphNode, NodeData, edge_updated_at_now,
+    ensure_default_edge_property_map,
+};
 use cognee_models::DataPoint;
 use cognee_utils::generate_node_id;
-use cognee_utils::id_generation::generate_edge_object_id;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -267,23 +269,15 @@ fn structural_edge(
         label(source, &source_text),
         label(target, &target_text)
     );
-    let properties: HashMap<Cow<'static, str>, Value> = HashMap::from([
-        (Cow::Borrowed("source_node_id"), json!(source_text)),
-        (Cow::Borrowed("target_node_id"), json!(target_text)),
-        (Cow::Borrowed("relationship_name"), json!(relationship_name)),
-        (
-            Cow::Borrowed("updated_at"),
-            json!(Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()),
-        ),
-        (
-            Cow::Borrowed("edge_object_id"),
-            json!(
-                generate_edge_object_id(&source_text, &target_text, relationship_name).to_string()
-            ),
-        ),
-        (Cow::Borrowed("feedback_weight"), json!(0.5)),
-        (Cow::Borrowed("edge_text"), json!(edge_text)),
-    ]);
+    let mut properties: HashMap<Cow<'static, str>, Value> =
+        HashMap::from([(Cow::Borrowed("edge_text"), json!(edge_text))]);
+    ensure_default_edge_property_map(
+        &source_text,
+        &target_text,
+        relationship_name,
+        &mut properties,
+        &edge_updated_at_now(),
+    );
     (
         source_text,
         target_text,
@@ -556,14 +550,13 @@ pub async fn stored_repository_state(
 /// repository nodes are always written and not counted.
 ///
 /// With `vectors` (`index_vectors=True`, Python's `graph_only=False`), the
-/// nodes written and the structural edges of their storage walk are then
-/// embedded ([`crate::index_code_graph_vectors`]): the `name` of each code
-/// node into `{type}_name` and the edges' retrieval texts into
-/// `EdgeType_relationship_name`. Only what this call writes is embedded, as
+/// nodes written are then embedded ([`crate::index_code_graph_vectors`]):
+/// the `name` of each code node into `{type}_name`. Edges are not embedded
+/// (SDK-2041, Python SDK-1613). Only what this call writes is embedded, as
 /// in Python: an unchanged node keeps whatever vector it had, including none
 /// (a node an earlier graph-only load wrote, or one a failed embed left in
 /// place). A node whose structural edge this call restores (an earlier load
-/// failed after writing it) is embedded again, with the restored edges. To
+/// failed after writing it) is embedded again. To
 /// embed every node of a repository, forget it and remember it again with
 /// `index_vectors=true`.
 ///
@@ -745,8 +738,7 @@ async fn write_code_graph_data_points(
     }
     // Graph before vectors: a vector never exists without its graph row.
     // A node whose structural edge was restored was left by a load that
-    // failed before its vectors were written: it is indexed again, with the
-    // restored edges. A node that load only updated kept its edges, so a
+    // failed before its vectors were written: it is indexed again. A node that load only updated kept its edges, so a
     // retry sees it unchanged and does not embed it (see `add_code_graph_data_points`).
     if let Some(vectors) = vectors {
         let restored_sources: HashSet<&str> = missing_edges
@@ -761,8 +753,8 @@ async fn write_code_graph_data_points(
                     && restored_sources.contains(point.id().to_string().as_str())
             }))
             .collect();
-        if !to_index.is_empty() || !stored_edges.is_empty() {
-            index_code_graph_vectors(vectors, &to_index, &stored_edges).await?;
+        if !to_index.is_empty() {
+            index_code_graph_vectors(vectors, &to_index).await?;
         }
     }
 
@@ -1499,6 +1491,7 @@ async fn write_edges_sweep_and_stamp(
 )]
 mod tests {
     use cognee_graph::MockGraphDB;
+    use cognee_utils::id_generation::generate_edge_object_id;
 
     use super::*;
 
@@ -1545,6 +1538,8 @@ mod tests {
         assert_eq!(relationship, "part_of");
         assert_eq!(properties["edge_text"], json!("OrderID part of acme/shop."));
         assert_eq!(properties["feedback_weight"], json!(0.5));
+        // Python's `Edge.to_properties` keeps `relationship_type`.
+        assert_eq!(properties["relationship_type"], json!("part_of"));
         assert_eq!(
             properties["edge_object_id"],
             json!(

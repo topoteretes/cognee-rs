@@ -147,7 +147,22 @@ pub struct GraphEdgePair {
 
     /// Additional edge properties (flexible key-value storage)
     pub properties: HashMap<String, String>,
+
+    /// Whether an ontology lookup brought the edge in, rather than the LLM.
+    ///
+    /// Not a graph property: Python stores no such key on an edge, so the
+    /// graph copy never carries it. Only the edge's ownership-ledger row
+    /// records it, as `ontology_valid: "true"` in its `attributes`
+    /// (`ONTOLOGY_EDGE_LEDGER_MARKER`), which is what keeps the delete from
+    /// treating that row as per-document (SDK-1565 S4). Rows written before
+    /// SDK-1046 carry the same key, copied from the edge's properties then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ontology: bool,
 }
+
+/// The key, in a semantic edge's ledger row `attributes`, that marks an
+/// ontology edge (value `"true"`). See [`GraphEdgePair::ontology`].
+pub(crate) const ONTOLOGY_EDGE_LEDGER_MARKER: &str = "ontology_valid";
 
 impl GraphEdgePair {
     /// Create a new GraphEdgePair.
@@ -161,6 +176,7 @@ impl GraphEdgePair {
             target_entity_id,
             relationship_name: relationship_name.into(),
             properties: HashMap::new(),
+            ontology: false,
         }
     }
 
@@ -176,6 +192,7 @@ impl GraphEdgePair {
             target_entity_id,
             relationship_name: relationship_name.into(),
             properties,
+            ontology: false,
         }
     }
 

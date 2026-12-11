@@ -336,9 +336,11 @@ pub async fn update_user_preferences(
     }
 
     // Step 6: prune whenever the clock moved — an edge can decay out of
-    // existence through unrated turns. Edges already at exactly neutral (the
-    // rewrite a retired edge becomes) are skipped, so they are not
-    // rewritten on every later run.
+    // existence through unrated turns. A pruned edge is deleted. Edges at
+    // exactly neutral are skipped, as Python skips them (`update.py`) even
+    // when its adapter deletes: the neutral rows an older build wrote
+    // instead of deleting carry no ranking signal and stay, rather than
+    // being collected (and counted in `edges_pruned`) here.
     let mut edges_pruned = 0;
     if counter_moved {
         let state_for_prune = if write_ok { &weights_state } else { &stored };
@@ -715,12 +717,15 @@ mod tests {
         assert_eq!(f.state().await, before);
     }
 
-    // Python `test_unrated_turns_advance_clock_and_prune_neutral_edges` and
-    // `test_neutralized_edge_is_not_re_pruned_on_the_next_run`.
+    // Python `test_unrated_turns_advance_clock_and_prune_neutral_edges`; the
+    // second run is Rust's answer to Python's
+    // `test_neutralized_edge_is_not_re_pruned_on_the_next_run`: the edge is
+    // deleted, so there is nothing to re-prune.
     #[tokio::test]
     async fn unrated_turns_advance_the_clock_and_prune_a_faded_edge_once() {
         let f = fixture().await;
-        f.seed_node(5, &[("n-old", 0.505, 0)]).await;
+        f.seed_node(5, &[("n-old", 0.505, 0), ("n-strong", 0.9, 5)])
+            .await;
         for _ in 0..10 {
             f.qa("s1", None, None).await;
         }
@@ -728,20 +733,56 @@ mod tests {
         assert_eq!((first.edges_pruned, first.edges_written), (1, 0));
         let (turn_counter, _, weights) = f.state().await.unwrap();
         assert_eq!(turn_counter, 15);
-        // The edge is retired as exactly neutral.
+        // The faded edge is deleted, not rewritten as neutral; the strong
+        // edge and both content nodes survive.
         assert_eq!(
-            weights["n-old"],
-            StoredPreferenceWeight {
-                weight: NEUTRAL_WEIGHT,
-                updated_at_turn: 0
-            }
+            weights,
+            HashMap::from([(
+                "n-strong".to_string(),
+                StoredPreferenceWeight {
+                    weight: 0.9,
+                    updated_at_turn: 5
+                }
+            )])
         );
+        for id in ["n-old", "n-strong"] {
+            assert!(f.graph.get_node(id).await.unwrap().is_some());
+        }
         assert_eq!(f.metadata("s1").await.len(), 10);
 
         f.qa("s2", None, None).await;
         let second = f.run(&["s2"]).await;
         assert_eq!((second.edges_pruned, second.edges_written), (0, 0));
         assert_eq!(f.state().await.unwrap().0, 16);
+    }
+
+    // Python `test_neutralized_edge_is_not_re_pruned_on_the_next_run`: an
+    // edge at exactly neutral (the row an older build wrote instead of
+    // deleting) is not pruned, as Python's prune skips it even when its
+    // adapter deletes; an edge just off neutral is.
+    #[tokio::test]
+    async fn an_edge_at_exactly_neutral_is_not_pruned() {
+        let f = fixture().await;
+        f.seed_node(5, &[("n-neutral", NEUTRAL_WEIGHT, 0), ("n-old", 0.505, 0)])
+            .await;
+        f.qa("s1", None, None).await;
+        let first = f.run(&["s1"]).await;
+        assert_eq!((first.edges_pruned, first.edges_written), (1, 0));
+        let weights = f.state().await.unwrap().2;
+        assert_eq!(
+            weights,
+            HashMap::from([(
+                "n-neutral".to_string(),
+                StoredPreferenceWeight {
+                    weight: NEUTRAL_WEIGHT,
+                    updated_at_turn: 0
+                }
+            )])
+        );
+
+        f.qa("s2", None, None).await;
+        assert_eq!(f.run(&["s2"]).await.edges_pruned, 0);
+        assert_eq!(f.state().await.unwrap().2, weights);
     }
 
     // Python `test_strong_edge_survives_the_prune_pass`.

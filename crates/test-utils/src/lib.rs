@@ -140,8 +140,12 @@ pub fn require_env(var_name: &str) -> String {
 ///   entry (`ReplayLlm` returns `LlmError::InvalidResponse`). Re-record.
 /// - Record mode (`COGNEE_RECORD_LLM`): the live LLM call failed, so the cassette
 ///   would be silently left empty/partial (`RecordingLlm` only records successful
-///   calls) and pass recording but fail the next replay. Fail now instead. Note
-///   Baseten 501 "Error making prediction" is transient — just re-run.
+///   calls) and pass recording but fail the next replay. Fail now instead. A
+///   501 is not one thing here: on a constrained (schema-bound) request it is a
+///   terminal "feature not supported" refusal, which re-running cannot fix; any
+///   other 501 is already retried like a 5xx before it reaches this point. A
+///   repeated 501 on the same chunk (Baseten's "Error making prediction") can
+///   persist for minutes, so if a re-run fails the same way, record locally.
 ///
 /// Outside both modes (a legacy live run with no cassette) it is a no-op and the
 /// legitimate "no LLM configured" skip proceeds. Single source of truth: the
@@ -155,7 +159,7 @@ pub fn fail_loudly_in_cassette_mode(what: &str, err: &impl std::fmt::Display) {
     }
     if std::env::var("COGNEE_RECORD_LLM").is_ok_and(|v| !v.is_empty()) {
         panic!(
-            "{what} failed while recording — the cassette would be left empty/partial; fix the LLM error and re-record (Baseten 501s are transient — retry). Error: {err}"
+            "{what} failed while recording — the cassette would be left empty/partial; fix the LLM error and re-record. A 501 on a constrained request means the backend does not support it (switch backends); any other 501 was already retried, and one that persists on the same chunk can last for minutes, so re-record locally if a re-run fails the same way. Error: {err}"
         );
     }
 }

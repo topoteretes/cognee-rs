@@ -3,7 +3,8 @@
 //! Port of `cognee/modules/retrieval/hybrid/candidates.py` (and of
 //! `FactCandidates` / `select_facts_from_candidates` from `hybrid/facts.py`).
 //! A hybrid fetch produces more than it shows: ranked chunks, ranked entities
-//! with their edge bullets, and the raw fact hits. [`HybridCandidates`] carries
+//! with their edge bullets, and the ranked fact candidates read from their
+//! neighbourhoods. [`HybridCandidates`] carries
 //! that as a value, so a retriever can reorder the lists before showing them
 //! (the TEMPORAL rerank) without the fetch having decided anything.
 //!
@@ -15,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::entities::EntityResult;
-use super::facts::{FactResult, resolve_facts_top_k, select_facts_for_entities};
+use super::facts::{FactResult, select_facts_for_entities};
 use super::results::result_id;
 use super::{entity_to_item, fact_to_item, tag_chunk_item};
 use crate::types::{SearchContext, SearchItem};
@@ -28,35 +29,20 @@ use crate::types::{SearchContext, SearchItem};
 /// dropped as "already under entity X" must not vanish with X.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FactCandidates {
-    /// The `EdgeType_relationship_name` hits, in rank order.
-    pub edge_hits: Vec<SearchItem>,
-    /// `EdgeType` ids expressed by an edge on a scoped entity (only consulted
-    /// for a node-scoped search).
-    pub reachable_edge_type_ids: HashSet<String>,
-    pub node_scoped: bool,
+    /// The edges of the neighbourhood read for the matched entities (their
+    /// own edges and those between their neighbours), nearest to the query
+    /// first ([`super::entities::build_entities`]).
+    pub facts: Vec<SearchItem>,
     pub facts_top_k: usize,
-    /// The fact budget spent when no entity is shown
-    /// ([`resolve_facts_top_k`]): the entity lane's edge budget.
-    pub entity_edge_budget: usize,
 }
 
-/// The one assembly step: the facts for the final `entities`.
+/// The one assembly step: the facts for the final `entities`, minus the edges
+/// they show.
 pub(crate) fn select_facts_from_candidates(
     candidates: &FactCandidates,
     entities: &[EntityResult],
 ) -> Vec<FactResult> {
-    select_facts_for_entities(
-        &candidates.edge_hits,
-        entities,
-        &candidates.reachable_edge_type_ids,
-        resolve_facts_top_k(
-            entities,
-            candidates.node_scoped,
-            candidates.facts_top_k,
-            candidates.entity_edge_budget,
-        ),
-        candidates.node_scoped,
-    )
+    select_facts_for_entities(&candidates.facts, entities, candidates.facts_top_k)
 }
 
 /// Everything one hybrid fetch found, in rank order, before any cut.
@@ -172,31 +158,12 @@ impl HybridCandidates {
     }
 
     /// Cut to the limits and select facts against the entities kept.
-    ///
-    /// `entity_edge_budget` is the fact budget spent when no entity is kept
-    /// ([`resolve_facts_top_k`]). The fetch sizes it for its own entity limit;
-    /// a caller that cuts to a smaller limit passes the budget that matches
-    /// what it shows, so facts cannot outgrow the entity lane they replace.
     /// Port of `HybridCandidates.finalize`.
-    pub fn finalize(
-        &self,
-        chunks_limit: usize,
-        entities_limit: usize,
-        entity_edge_budget: Option<usize>,
-    ) -> HybridView {
+    pub fn finalize(&self, chunks_limit: usize, entities_limit: usize) -> HybridView {
         let chunks: Vec<SearchItem> = self.chunks.iter().take(chunks_limit).cloned().collect();
         let entities: Vec<EntityResult> =
             self.entities.iter().take(entities_limit).cloned().collect();
-        let facts = match entity_edge_budget {
-            Some(budget) => select_facts_from_candidates(
-                &FactCandidates {
-                    entity_edge_budget: budget,
-                    ..self.fact_candidates.clone()
-                },
-                &entities,
-            ),
-            None => select_facts_from_candidates(&self.fact_candidates, &entities),
-        };
+        let facts = select_facts_from_candidates(&self.fact_candidates, &entities);
         let shown: HashSet<String> = chunks.iter().filter_map(result_id).collect();
         let chunk_summaries = self
             .chunk_summaries
@@ -252,6 +219,7 @@ mod tests {
                     relationship: None,
                     target_id: None,
                     edge_type_id: Some((*edge_type_id).to_string()),
+                    edge_object_id: None,
                 })
                 .collect(),
             covered_edge_type_ids: vec![],
@@ -283,9 +251,8 @@ mod tests {
                 .collect(),
             entities: vec![entity("e1", "other", &[]), entity("e2", "keep me", &[])],
             fact_candidates: FactCandidates {
-                edge_hits: hits(),
+                facts: hits(),
                 facts_top_k: 2,
-                ..FactCandidates::default()
             },
         }
     }
@@ -306,7 +273,7 @@ mod tests {
     fn prioritize_puts_anchored_candidates_first_and_keeps_the_rest() {
         let view = candidates()
             .prioritize(&set(&["c3", "c2"]), &set(&["e2"]), None)
-            .finalize(2, 2, None);
+            .finalize(2, 2);
         assert_eq!(chunk_ids(&view.chunks), ["c2", "c3"]);
         assert_eq!(
             view.chunk_summaries,
@@ -343,8 +310,8 @@ mod tests {
     fn prioritize_with_no_anchored_candidate_is_the_plain_slice() {
         let reordered = candidates()
             .prioritize(&set(&["elsewhere"]), &set(&[]), None)
-            .finalize(2, 2, None);
-        let plain = candidates().finalize(2, 2, None);
+            .finalize(2, 2);
+        let plain = candidates().finalize(2, 2);
         assert_eq!(reordered.chunk_ids(), plain.chunk_ids());
         assert_eq!(reordered.entity_ids(), plain.entity_ids());
         assert_eq!(reordered.facts, plain.facts);
@@ -354,7 +321,7 @@ mod tests {
     fn prioritize_fills_up_with_unanchored_candidates_and_drops_nothing() {
         let view = candidates()
             .prioritize(&set(&["c3"]), &set(&[]), None)
-            .finalize(2, 2, None);
+            .finalize(2, 2);
         assert_eq!(chunk_ids(&view.chunks), ["c3", "c1"]);
 
         let reordered = candidates().prioritize(&set(&["c3"]), &set(&["e2"]), None);
@@ -363,8 +330,8 @@ mod tests {
         assert_eq!(entities, ["e2", "e1"]);
         assert_eq!(reordered.chunk_summaries, candidates().chunk_summaries);
         assert_eq!(
-            chunk_ids(&reordered.fact_candidates.edge_hits),
-            chunk_ids(&candidates().fact_candidates.edge_hits)
+            chunk_ids(&reordered.fact_candidates.facts),
+            chunk_ids(&candidates().fact_candidates.facts)
         );
     }
 
@@ -384,35 +351,16 @@ mod tests {
                 entity("helios", "h", &["f_helios"]),
             ],
             fact_candidates: FactCandidates {
-                edge_hits: hits(),
+                facts: hits(),
                 facts_top_k: 2,
-                ..FactCandidates::default()
             },
             ..HybridCandidates::default()
         };
         // Both shown: both facts are bullets already.
-        assert_eq!(fact_ids(&candidates.finalize(2, 2, None)), ["f_other"]);
+        assert_eq!(fact_ids(&candidates.finalize(2, 2)), ["f_other"]);
         // Helios cut: its fact comes back standalone; Atlas' stays deduplicated.
-        let one = candidates.finalize(1, 1, None);
+        let one = candidates.finalize(1, 1);
         assert_eq!(one.entity_ids(), ["atlas"]);
         assert_eq!(fact_ids(&one), ["f_helios", "f_other"]);
-    }
-
-    #[test]
-    fn finalize_can_size_the_fallback_fact_budget_for_the_entities_it_shows() {
-        let candidates = HybridCandidates {
-            chunks: vec![chunk("c1", "x")],
-            fact_candidates: FactCandidates {
-                edge_hits: (0..100)
-                    .map(|i| chunk(&format!("f{i}"), &format!("fact number {i} happened")))
-                    .collect(),
-                facts_top_k: 2,
-                entity_edge_budget: 60,
-                ..FactCandidates::default()
-            },
-            ..HybridCandidates::default()
-        };
-        assert_eq!(candidates.finalize(2, 2, None).facts.len(), 60);
-        assert_eq!(candidates.finalize(2, 2, Some(6)).facts.len(), 6);
     }
 }

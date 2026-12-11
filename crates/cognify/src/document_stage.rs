@@ -103,7 +103,8 @@ pub(crate) struct StageStamp {
     pub(crate) user_label: Option<String>,
     /// The run every ownership row is attributed to.
     pub(crate) pipeline_run_id: Option<Uuid>,
-    /// `topological_rank` of the extracted entities, types and summaries.
+    /// `topological_rank` of the summaries and custom-schema nodes. The
+    /// extracted entities, types and Timestamps get none, as in Python.
     pub(crate) extract_rank: i32,
 }
 
@@ -272,7 +273,8 @@ pub(crate) async fn run_document_stage(
         entities,
         edges,
         summaries: written.summaries,
-        edge_types: outputs.edge_types,
+        // Edges are no longer embedded (SDK-2041, Python SDK-1613).
+        edge_types: Vec::new(),
         embeddings: outputs.embeddings,
         embedding_count: outputs.embedding_count,
         indexed_fields: outputs.indexed_fields,
@@ -799,10 +801,12 @@ fn backend_summary(
         return None;
     }
     // `TextSummary::new` derives uuid5(chunk_id, b"TextSummary"), as the LLM
-    // path does; the chunk's NodeSets and weight carry over (summarize_text.py:79,81).
+    // path does; the chunk's NodeSets and weight carry over (summarize_text.py:79,81),
+    // and so does its content hash (Python's provenance stamp copies it).
     let mut summary = TextSummary::new(chunk.base.id, text, None, backend.name().to_string());
     summary.base.importance_weight = chunk.base.importance_weight;
     summary.base.belongs_to_set = chunk.base.belongs_to_set.clone();
+    summary.base.source_content_hash = chunk.base.source_content_hash.clone();
     Some(summary)
 }
 
@@ -917,8 +921,11 @@ fn unit_expander(
         weights,
         Arc::clone(&stores.ontology),
         user_label.as_deref(),
-        (stamp.extract_rank > 0).then_some(stamp.extract_rank),
+        // No rank for the extracted nodes, as in Python (see
+        // `stamp_entity_provenance`).
+        None,
         config.endpoint_scope,
+        config.ontology_mode,
         config.cpu_pool.as_ref().map(|pool| Arc::clone(&pool.0)),
     )
 }
@@ -1289,7 +1296,6 @@ async fn write_document(
             std::slice::from_mut(pair),
             EXTRACT_GRAPH_TASK_NAME,
             user_label,
-            rank,
         );
     });
 
@@ -1409,10 +1415,8 @@ async fn write_document(
         db: stores.db.as_ref(),
         ledger,
         evidence: (config.edge_evidence_enabled && input.user_id.is_some()).then_some(evidence),
-        user_id: input.user_id,
         config,
         run_chunk_documents: Some(&written.chunk_documents),
-        index_edge_types: true,
     };
     let group = PersistGroup {
         chunks: &chunks,
@@ -2393,7 +2397,7 @@ mod tests {
             Arc::new(NoOpOntologyResolver::new()),
             &config,
             None,
-            Some(3),
+            None,
         )
         .await
         .unwrap();
@@ -2416,7 +2420,7 @@ mod tests {
             tenant_id: None,
             failures: FailureReport::default(),
         };
-        crate::tasks::stamp_entity_provenance(&mut data.entities, EXTRACT_GRAPH_TASK_NAME, None, 3);
+        crate::tasks::stamp_entity_provenance(&mut data.entities, EXTRACT_GRAPH_TASK_NAME, None);
         for summary in &mut data.summaries {
             stamp_point(
                 &mut summary.base,
@@ -2547,7 +2551,7 @@ mod tests {
             Arc::clone(&ontology),
             config,
             None,
-            Some(3),
+            None,
         )
         .await
         .unwrap();
@@ -2570,7 +2574,7 @@ mod tests {
             tenant_id: None,
             failures: FailureReport::default(),
         };
-        crate::tasks::stamp_entity_provenance(&mut data.entities, EXTRACT_GRAPH_TASK_NAME, None, 3);
+        crate::tasks::stamp_entity_provenance(&mut data.entities, EXTRACT_GRAPH_TASK_NAME, None);
         for summary in &mut data.summaries {
             stamp_point(
                 &mut summary.base,

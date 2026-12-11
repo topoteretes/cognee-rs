@@ -414,7 +414,7 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
 
         let mut edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
         if !per_document {
-            edge.id = Uuid::new_v4();
+            edge.id = per_edge_id(None, &edge);
         }
         edge.attributes = Some(json!({ "edge_text": "Alice knows Bob" }));
         f.seed_edges(&[edge.clone()]).await;
@@ -454,6 +454,11 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
             .expect("sweep");
 
         assert_eq!(outcome.provenance_edges_deleted, 1);
+        assert!(
+            outcome.warnings.is_empty(),
+            "a legacy row is expected to stay: {:?}",
+            outcome.warnings
+        );
         assert_eq!(
             outcome.graph_edges_deleted,
             usize::from(per_document),
@@ -479,6 +484,136 @@ async fn an_edge_leaves_the_graph_with_its_last_per_document_row() {
             "an edge-only sweep must not issue a node delete",
         );
     }
+}
+
+/// A run's row that records no `edge_text` (its document found the edge
+/// already in the graph) still frees the `EdgeType` point the graph edge's
+/// own text keys, when the sweep takes the edge's last row (SDK-1565
+/// review): the text is read from the graph edge, as Python takes it from
+/// the edge itself.
+#[tokio::test]
+async fn a_row_without_edge_text_frees_the_point_its_graph_edge_carries() {
+    let f = Fixture::new().await;
+    let dataset = f.dataset("ds").await;
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+    let edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+    f.seed_edges(std::slice::from_ref(&edge)).await;
+    let mut graph_edge = edge.clone();
+    graph_edge.attributes = Some(json!({ "edge_text": "Alice is a person" }));
+    f.seed_edge_artifacts(&graph_edge).await;
+    f.graph
+        .add_edge(
+            &edge.source_node_id.to_string(),
+            &edge.destination_node_id.to_string(),
+            &edge.relationship_name,
+            Some(std::collections::HashMap::from([(
+                std::borrow::Cow::Borrowed("edge_text"),
+                json!("Alice is a person"),
+            )])),
+        )
+        .await
+        .expect("graph edge");
+
+    let outcome = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect("sweep");
+
+    assert_eq!(outcome.graph_edges_deleted, 1);
+    assert_eq!(f.graph.edge_count(), 0);
+    assert_eq!(
+        f.vector
+            .collection_size("EdgeType", "relationship_name")
+            .await
+            .unwrap(),
+        0,
+        "the point the graph edge's text keys goes with the edge"
+    );
+}
+
+/// The id Python's `upsert_edges` (and Rust before per-document ids) gives
+/// `edge`'s row: keyed on the edge alone, without its `data_id`.
+fn per_edge_id(tenant: Option<Uuid>, edge: &GraphEdge) -> Uuid {
+    cognee_database::provenance_ids::per_edge_provenance_edge_id(
+        tenant,
+        edge.user_id,
+        edge.dataset_id,
+        edge.source_node_id,
+        &edge.relationship_name,
+        edge.destination_node_id,
+    )
+}
+
+/// SDK-1565 S4: the sweep tries the dataset's own tenant for its rows' ids,
+/// so a tenant dataset's per-document row takes its edge; a row written under
+/// any other tenant matches no key, and the edge it leaves behind is reported
+/// in the outcome's notices rather than kept silently: a notice, not a
+/// failure warning, since the sweep did what it could.
+#[tokio::test]
+async fn a_sweep_reports_the_edges_of_rows_from_another_tenant() {
+    let f = Fixture::new().await;
+    let tenant = Uuid::new_v4();
+    let dataset = Dataset::new("ds".to_string(), f.owner, Some(tenant), Uuid::new_v4());
+    let dataset = {
+        let id = dataset.id;
+        ops::datasets::create_dataset(&f.db, dataset)
+            .await
+            .expect("dataset");
+        id
+    };
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+
+    let rekeyed = |tenant: Option<Uuid>| {
+        let mut edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+        edge.id = cognee_database::provenance_ids::provenance_edge_id(
+            tenant,
+            edge.user_id,
+            edge.dataset_id,
+            edge.data_id,
+            edge.source_node_id,
+            &edge.relationship_name,
+            edge.destination_node_id,
+        );
+        edge
+    };
+    let own = rekeyed(Some(tenant));
+    let foreign = rekeyed(Some(Uuid::new_v4()));
+    f.seed_edges(&[own.clone(), foreign.clone()]).await;
+    for edge in [&own, &foreign] {
+        f.graph
+            .add_edge(
+                &edge.source_node_id.to_string(),
+                &edge.destination_node_id.to_string(),
+                &edge.relationship_name,
+                None,
+            )
+            .await
+            .expect("graph edge");
+    }
+
+    let outcome = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect("sweep");
+
+    assert_eq!(outcome.graph_edges_deleted, 1, "the dataset tenant's row");
+    assert_eq!(f.graph.edge_count(), 1, "the foreign row's edge stays");
+    assert!(
+        outcome.warnings.is_empty(),
+        "not a failure: {:?}",
+        outcome.warnings
+    );
+    assert_eq!(outcome.notices.len(), 1, "{:?}", outcome.notices);
+    assert!(
+        outcome.notices[0].starts_with("1 graph edge(s)")
+            && outcome.notices[0].contains("under a tenant other than the dataset's"),
+        "{:?}",
+        outcome.notices
+    );
 }
 
 /// The other half of that claim: cascading is how a swept node's edges *do*
@@ -1166,4 +1301,144 @@ async fn a_failing_marker_clear_does_not_abandon_the_remaining_items() {
         .await
         .expect_err("still an error");
     assert!(matches!(err, DeleteError::Runtime(_)), "{err:?}");
+}
+
+/// SDK-1565 S4: the sweep reads the dataset for its ledger tenant before it
+/// removes anything. When that read fails, the sweep fails rather than
+/// falling back to no tenant (which would leave a tenant dataset's edges
+/// behind silently), and the run's rows stay for a retry.
+#[tokio::test]
+async fn a_failed_tenant_lookup_fails_the_sweep_before_anything_goes() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let f = Fixture::new().await;
+    let dataset = f.dataset("ds").await;
+    let data = f.data(dataset, "a.txt").await;
+    let run = Uuid::new_v4();
+    let edge = f.edge(dataset, data, Some(run), Uuid::new_v4());
+    f.seed_edges(std::slice::from_ref(&edge)).await;
+    f.graph
+        .add_edge(
+            &edge.source_node_id.to_string(),
+            &edge.destination_node_id.to_string(),
+            &edge.relationship_name,
+            None,
+        )
+        .await
+        .expect("graph edge");
+
+    // Break every read of `datasets`: the sweep's selection reads the
+    // provenance tables alone, so the tenant lookup is the first to fail.
+    f.db.execute(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "ALTER TABLE datasets RENAME COLUMN name TO name_gone",
+    ))
+    .await
+    .expect("break the datasets table");
+
+    let err = f
+        .sweeper
+        .sweep(&SweepScope::whole_run(run, dataset))
+        .await
+        .expect_err("the sweep fails");
+
+    assert!(err.to_string().contains("ledger tenant"), "{err}");
+    assert_eq!(f.graph.edge_count(), 1, "the edge stays");
+    assert_eq!(
+        get_edges_for_run(&f.db, &RunScope::whole_run(run, dataset))
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "the run's row stays for a retry"
+    );
+}
+
+/// SDK-709 / SDK-1879: an edge no row names goes with the run's node it is
+/// incident to, and its `EdgeType` point goes with it once no edge left in
+/// the graph uses it. A surviving edge whose text differs only by case keeps
+/// the shared point.
+#[tokio::test]
+async fn an_edge_that_goes_with_a_swept_node_frees_its_edge_type_point() {
+    for survivor in [false, true] {
+        let f = Fixture::new().await;
+        let dataset = f.dataset("ds").await;
+        let data = f.data(dataset, "a.txt").await;
+        let run = Uuid::new_v4();
+        let mine = Uuid::new_v4();
+        f.seed_nodes(&[f.node(dataset, data, Some(run), mine)])
+            .await;
+        f.seed_artifacts(&[mine]).await;
+        let (bystander, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [bystander, other] {
+            f.graph
+                .add_node_raw(json!({ "id": id.to_string(), "name": "n" }))
+                .await
+                .expect("graph node");
+        }
+        let text = |text: &str| {
+            Some(std::collections::HashMap::from([(
+                std::borrow::Cow::Borrowed("edge_text"),
+                json!(text),
+            )]))
+        };
+        // No row names this edge: an earlier run's, or a legacy one.
+        f.graph
+            .add_edge(
+                &mine.to_string(),
+                &bystander.to_string(),
+                "knows",
+                text("Mine knows Bystander."),
+            )
+            .await
+            .expect("edge");
+        if survivor {
+            f.graph
+                .add_edge(
+                    &bystander.to_string(),
+                    &other.to_string(),
+                    "knows",
+                    text("mine knows bystander."),
+                )
+                .await
+                .expect("edge");
+        }
+        f.ensure_collection("EdgeType", "relationship_name").await;
+        let point = EdgeType::deterministic_id("Mine knows Bystander.");
+        f.vector
+            .index_points(
+                "EdgeType",
+                "relationship_name",
+                &[VectorPoint::new(point, vec![1.0, 0.0, 0.0])],
+            )
+            .await
+            .expect("index");
+
+        let outcome = f
+            .sweeper
+            .sweep(&SweepScope::whole_run(run, dataset))
+            .await
+            .expect("sweep");
+
+        assert!(!f.graph_has(mine).await);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let left = f
+            .vector
+            .retrieve("EdgeType", "relationship_name", &[point])
+            .await
+            .expect("retrieve");
+        assert_eq!(left.len(), usize::from(survivor), "survivor: {survivor}");
+        // The entity point, and the EdgeType point when it went.
+        assert_eq!(outcome.vector_points_deleted, 1 + usize::from(!survivor));
+        // The sweep read the cascaded edges with the batched read and asked
+        // the graph which points are still in use. (The mock answers both in
+        // memory; that the native reads load no node payload is shown on a
+        // real Ladybug store in cognee-graph and in the lib's cascade tests.)
+        let calls = f.graph.get_call_log();
+        assert!(calls.iter().any(|c| c == "get_incident_edges"), "{calls:?}");
+        assert!(
+            calls.iter().any(|c| c == "find_edge_type_points_in_use"),
+            "{calls:?}"
+        );
+    }
 }

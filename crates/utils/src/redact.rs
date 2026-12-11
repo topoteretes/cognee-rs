@@ -8,6 +8,15 @@
 //! `***REDACTED***` so the original prefix remains visible for
 //! debugging.
 //!
+//! One deliberate divergence (Rust-only hardening): Python's OpenAI-key
+//! pattern is `sk-[A-Za-z0-9]{20,}` (topoteretes/cognee@351fc3274
+//! `cognee/modules/observability/tracing.py:85`), which misses project and
+//! service-account keys (`sk-proj-…`, `sk-svcacct-…`) because they hold `-`
+//! and `_`. Ours also accepts `-` and `_` (`sk-[A-Za-z0-9_-]{20,}`). Like
+//! Python's, the match stays unanchored, so everything Python redacts is
+//! still redacted; the only difference is that such keys now come out masked
+//! instead of in clear text (a trailing `-word` glued to a key is masked too).
+//!
 //! The JSON-walking variant `redact_attributes` lives in
 //! `cognee-http-server` because it is specific to the observability
 //! HTTP API; that crate is not part of this repository.
@@ -28,7 +37,7 @@ fn patterns() -> &'static [Regex] {
     SECRET_PATTERNS
         .get_or_init(|| {
             vec![
-                Regex::new(r"sk-[A-Za-z0-9]{20,}")
+                Regex::new(r"sk-[A-Za-z0-9_-]{20,}")
                     .expect("openai-key pattern compiles (build-time guarantee)"),
                 Regex::new(r#"(?i)(api[_-]?key\s*[=:]\s*)['"]?[A-Za-z0-9\-_]{16,}['"]?"#)
                     .expect("api-key pattern compiles (build-time guarantee)"),
@@ -84,6 +93,42 @@ mod tests {
         assert!(out.contains("***REDACTED***"));
         assert!(!out.contains("ABCDEFGHIJKL"));
         assert!(out.contains("sk-ABC"));
+    }
+
+    /// Project and service-account keys hold `-` and `_`; Python's
+    /// `sk-[A-Za-z0-9]{20,}` lets them through, ours must not.
+    #[test]
+    fn redacts_project_and_service_account_keys() {
+        for (input, tail, shown) in [
+            (
+                "key sk-proj-AbCdEf_GhIjKlMnOpQrStUvWx-yz12",
+                "AbCdEf_GhIjKlMnOpQrStUvWx-yz12",
+                "key sk-pro***REDACTED***",
+            ),
+            (
+                "key sk-svcacct-AbCdEfGhIjKlMnOpQrStUvWx_yz",
+                "AbCdEfGhIjKlMnOpQrStUvWx_yz",
+                "key sk-svc***REDACTED***",
+            ),
+            // The shape the Ladybug query span records: a key in a Cypher literal.
+            (
+                "MATCH (n) WHERE n.name = 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWx' RETURN n",
+                "AbCdEfGhIjKlMnOpQrStUvWx",
+                "n.name = 'sk-pro***REDACTED***' RETURN n",
+            ),
+        ] {
+            let out = redact(input);
+            assert!(out.contains(shown), "{out}");
+            assert!(!out.contains(tail), "{out}");
+        }
+    }
+
+    /// The match stays unanchored, as in Python: a key glued to a word
+    /// character before it is still redacted.
+    #[test]
+    fn redacts_key_after_word_character_like_python() {
+        let out = redact("MY_sk-ABCDEFGHIJKLMNOPQRSTUVWX");
+        assert!(out.contains("MY_sk-ABC***REDACTED***"), "{out}");
     }
 
     #[test]

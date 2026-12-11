@@ -17,9 +17,12 @@
 //! come from.
 //!
 //! `index_vectors=true` also embeds the code nodes the call writes (their
-//! `name`, and the retrieval texts of their structural edges), for the
-//! semantic and completion retrievers; it needs an embedding engine. The
+//! `name`; edges are not embedded since SDK-2041, as in Python SDK-1613), for
+//! the semantic and completion retrievers; it needs an embedding engine. The
 //! default makes no embedding call: `SearchType.CODE` reads the graph only.
+//! Each run also drops a legacy `EdgeType_relationship_name` collection
+//! from the dataset's vector store
+//! ([`cognee_cognify::drop_edge_text_vectors`]), as cognify does.
 //!
 //! With `index_vectors=true` the embedding engine is probed with one tiny
 //! embed (Python's `test_embedding_connection`) once per call, before any
@@ -35,8 +38,8 @@
 //! Only the nodes a run rewrites are embedded, and a repository whose
 //! snapshot is unchanged is skipped entirely, as in Python. Turning
 //! `index_vectors` on after a graph-only load, or retrying after a failed
-//! embed, therefore leaves the unchanged nodes without `{Type}_name` vectors
-//! (`edge-reindex` repairs edge vectors only). To get every vector, forget the
+//! embed, therefore leaves the unchanged nodes without `{Type}_name` vectors.
+//! To get every vector, forget the
 //! repository and remember it again with `index_vectors=true`.
 
 use std::path::PathBuf;
@@ -304,7 +307,28 @@ fn repo_spec(input: &DataInput) -> Option<String> {
 /// ([`ApiError::CodeRepository`], [`ApiError::CodeRepositoryForbidden`],
 /// [`ApiError::Ingestion`] — also a failed embedding connection test — or
 /// [`ApiError::Cognify`]).
+///
+/// The runs' provenance label is the owner's id; a caller that knows the
+/// owner's email passes it through [`remember_code_with_user_email`].
 pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult, ApiError> {
+    remember_code_with_user_email(params, None).await
+}
+
+/// [`remember_code`] for an owner whose email is known.
+///
+/// `user_email` goes into each `code_graph_pipeline` run's context, whose
+/// provenance label is the email, or the owner's id when it is `None`, as
+/// Python's is `user.email or str(user.id)` (`run_tasks_base.py`,
+/// `handle_task`). The code nodes carry no `source_user` either way: the code
+/// route writes them unstamped, and Python's hold `null`.
+///
+/// # Errors
+///
+/// As [`remember_code`].
+pub async fn remember_code_with_user_email(
+    params: RememberCodeParams,
+    user_email: Option<String>,
+) -> Result<RememberResult, ApiError> {
     let start = Instant::now();
     let RememberCodeParams {
         data,
@@ -455,7 +479,7 @@ pub async fn remember_code(params: RememberCodeParams) -> Result<RememberResult,
     let target = CodeGraphRunTarget {
         dataset_id,
         user_id: Some(owner_id),
-        user_email: None,
+        user_email,
         tenant_id,
         storage: Arc::clone(&storage),
         graph_db: Arc::clone(&graph_db),

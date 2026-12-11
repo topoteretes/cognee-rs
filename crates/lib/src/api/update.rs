@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use cognee_cognify::{CognifyConfig, CognifyResult, cognify};
-use cognee_database::{AclDb, DeleteDb, PipelineRunRepository, RelationalDb};
+use cognee_database::{AclDb, DeleteDb, IngestDb, PipelineRunRepository, RelationalDb};
 use cognee_delete::{DeleteMode, DeleteRequest, DeleteResult, DeleteScope, DeleteService};
 use cognee_embedding::EmbeddingEngine;
 use cognee_graph::GraphDBTrait;
@@ -78,23 +78,30 @@ pub struct UpdateResult {
 /// * `incremental_loading` - Applied to the cognify phase (`false` re-cognifies
 ///   every item of the dataset, as in Python).
 /// * `acl_db` - Optional ACL backend; when provided, a `write` permission check
-///   is performed before any mutation.
+///   is performed before any mutation. Without one, the dataset must exist and
+///   be owned by `owner_id` in `tenant_id` (strict: `None` admits only a
+///   tenant-less dataset); a shared dataset therefore needs an ACL backend.
 /// * `delete_service` - Pre-configured [`DeleteService`].
 /// * `add_pipeline` - Ingestion pipeline.
 /// * `llm` .. `cognify_config` - Components for the cognify phase.
 ///
 /// # Errors
 /// Returns `ApiError::PermissionDenied` when `acl_db` is set and the caller
-/// lacks `write` on the dataset **in `tenant_id`** — no grant and a grant only
-/// on another tenant's dataset answer the same, like Python's single
+/// lacks `write` on the dataset **in `tenant_id`**, or, with no `acl_db`, when
+/// the dataset is not the caller's own in `tenant_id` (unknown, another
+/// owner's, or in another tenant) — no grant and a grant only on another
+/// tenant's dataset answer the same, like Python's single
 /// `PermissionDeniedError` (403,
 /// `cognee/modules/users/exceptions/exceptions.py:42-51@37f788bd2`). A failing
-/// ACL backend is `ApiError::InvalidArgument`. A `node_set` (the call's, or
+/// ACL backend, or no relational database (`db` is `None`), is
+/// `ApiError::InvalidArgument`. A `node_set` (the call's, or
 /// one in an item's `external_metadata`) that is not a list of non-empty
 /// names, or a replacement that is not exactly one item, is
 /// `ApiError::Ingestion` (Python's `InvalidNodeSetError` / `IngestionError`).
 /// A `data_id` unknown in the dataset is `ApiError::UpdateTargetNotFound`
-/// (404). A dataset that does not exist is the delete service's error. All of
+/// (404). A dataset that does not exist is `ApiError::PermissionDenied`, the
+/// same answer as a foreign one (Python's `get_authorized_dataset` returns
+/// `None` for both, `update.py:266-270@351fc3274`: no existence oracle). All of
 /// these are raised **before** anything is touched. Propagates errors from the
 /// forget, add and cognify phases.
 #[allow(clippy::too_many_arguments)]
@@ -121,8 +128,20 @@ pub async fn update(
     cognify_config: &CognifyConfig,
 ) -> Result<UpdateResult, ApiError> {
     // ── Permission gate ───────────────────────────────────────────────────────
-    if let Some(acl) = acl_db {
-        require_write_permission(acl, owner_id, tenant_id, dataset_id).await?;
+    // Python authorizes unconditionally, before the id is resolved or anything
+    // is dropped (topoteretes/cognee@351fc3274
+    // cognee/api/v1/update/update.py:266-270, `get_authorized_dataset(user,
+    // dataset_id, "write")`). With no ACL backend the gate is ownership: the
+    // caller's own dataset in `tenant_id`, the only thing Python's default
+    // user holds `write` on.
+    match acl_db {
+        Some(acl) => require_write_permission(acl, owner_id, tenant_id, dataset_id).await?,
+        None => {
+            let database = db.as_deref().ok_or_else(|| {
+                ApiError::InvalidArgument("update requires a relational database".to_string())
+            })?;
+            require_owned_dataset(database, owner_id, tenant_id, dataset_id).await?;
+        }
     }
 
     // ── Refuse what the add would refuse, before anything is touched ────────
@@ -135,9 +154,9 @@ pub async fn update(
     }
     // The document is resolved, and cognify run, through the relational
     // database; refuse now rather than after the memory is dropped.
-    let database = db
-        .clone()
-        .ok_or_else(|| ApiError::Cognify("update requires a relational database".to_string()))?;
+    let database = db.clone().ok_or_else(|| {
+        ApiError::InvalidArgument("update requires a relational database".to_string())
+    })?;
 
     // `add_with_params` validates the call's `node_set` and every item's
     // `external_metadata["node_set"]` itself; checking here as well refuses a
@@ -301,6 +320,31 @@ async fn require_write_permission(
         Err(ApiError::PermissionDenied(
             "write permission denied on dataset".to_string(),
         ))
+    }
+}
+
+/// The no-ACL gate: deny the update unless `dataset_id` exists, is owned by
+/// `owner_id` and is in `tenant_id` (strict, `None` matches only a tenant-less
+/// dataset) — the ownership rule `DatasetRef::resolve` applies to a by-id
+/// forget target. Unknown, foreign and other-tenant ids get the same
+/// `PermissionDenied`, as Python's `get_authorized_dataset` returns `None` for
+/// all three (topoteretes/cognee@351fc3274
+/// cognee/modules/data/methods/get_authorized_dataset.py:11-29, through the
+/// tenant-filtered `get_authorized_existing_datasets`).
+async fn require_owned_dataset(
+    db: &dyn RelationalDb,
+    owner_id: Uuid,
+    tenant_id: Option<Uuid>,
+    dataset_id: Uuid,
+) -> Result<(), ApiError> {
+    let dataset = IngestDb::get_dataset(db, dataset_id).await.map_err(|e| {
+        ApiError::InvalidArgument(format!("failed to load dataset {dataset_id}: {e}"))
+    })?;
+    match dataset {
+        Some(d) if d.owner_id == owner_id && d.tenant_id == tenant_id => Ok(()),
+        _ => Err(ApiError::PermissionDenied(
+            "write permission denied on dataset".to_string(),
+        )),
     }
 }
 
@@ -749,6 +793,41 @@ mod tests {
             .await
         }
 
+        /// [`update`] with no ACL, acting as `owner` in `tenant` on
+        /// `dataset_id`.
+        async fn update_as(
+            &self,
+            owner: Uuid,
+            tenant: Option<Uuid>,
+            dataset_id: Uuid,
+            data_id: Uuid,
+            text: &str,
+        ) -> Result<UpdateResult, ApiError> {
+            update(
+                data_id,
+                vec![DataInput::Text(text.into())],
+                dataset_id,
+                "x",
+                owner,
+                tenant,
+                None,
+                None,
+                true,
+                None,
+                &self.delete_service,
+                &self.add_pipeline,
+                Arc::clone(&self.llm),
+                Arc::clone(&self.storage),
+                Arc::clone(&self.graph_db),
+                Arc::clone(&self.vector_db),
+                Arc::clone(&self.embedding),
+                Some(self.db.clone() as Arc<dyn RelationalDb>),
+                Arc::clone(&self.ontology),
+                &self.cognify_config,
+            )
+            .await
+        }
+
         /// The ids the dataset holds.
         async fn linked(&self) -> Vec<Uuid> {
             use cognee_database::DeleteDb;
@@ -1107,5 +1186,94 @@ mod tests {
             !text.contains("ALPHAOLD"),
             "the old version's memory was dropped: {text}"
         );
+    }
+
+    /// SDK-2010 (M34). With no ACL backend, `update()` admits only the
+    /// caller's own dataset in the caller's tenant. Another owner, the same
+    /// owner acting in a tenant the dataset is not in, and an unknown dataset
+    /// id all get the same `PermissionDenied` (Python's
+    /// `get_authorized_dataset(user, dataset_id, "write") is None` →
+    /// `PermissionDeniedError`, topoteretes/cognee@351fc3274
+    /// cognee/api/v1/update/update.py:266-270), and nothing is touched: the
+    /// row keeps its content and the document's memory stays in the graph.
+    #[tokio::test]
+    async fn without_an_acl_only_the_owners_dataset_in_its_tenant_is_updated() {
+        let fx = Fixture::new().await;
+        let content = "ALPHAOLD the owner's content.";
+        let old = fx.add(content).await;
+        // Cognify the document (an update with the same content), so a
+        // dropped memory would show in the graph.
+        fx.update_as(fx.owner, None, fx.dataset_id, old.id, content)
+            .await
+            .expect("the owner updates its own dataset");
+        let graph_before = format!("{:?}", fx.graph_db.get_graph_data().await.unwrap().0);
+        assert!(graph_before.contains("ALPHAOLD"));
+        let hash_before = fx.row(old.id).await.unwrap().content_hash;
+
+        let other_owner = Uuid::new_v4();
+        let other_tenant = Uuid::new_v4();
+        for (case, owner, tenant, dataset_id) in [
+            ("another owner", other_owner, None, fx.dataset_id),
+            (
+                "another tenant",
+                fx.owner,
+                Some(other_tenant),
+                fx.dataset_id,
+            ),
+            ("unknown dataset", fx.owner, None, Uuid::new_v4()),
+        ] {
+            let err = fx
+                .update_as(owner, tenant, dataset_id, old.id, "BETANEW hijacked")
+                .await
+                .expect_err(case);
+            assert!(
+                matches!(&err, ApiError::PermissionDenied(_)),
+                "{case}: got {err:?}"
+            );
+            assert_eq!(fx.linked().await, vec![old.id], "{case}: still linked");
+            let row = fx.row(old.id).await.expect("the row is kept");
+            assert_eq!(row.content_hash, hash_before, "{case}: content unchanged");
+            let graph = format!("{:?}", fx.graph_db.get_graph_data().await.unwrap().0);
+            assert_eq!(graph, graph_before, "{case}: memory untouched");
+        }
+    }
+
+    /// Without an ACL the ownership gate needs the relational database; with
+    /// none the call is a caller error (`InvalidArgument`, as
+    /// `improve_in_background` answers the same missing database), raised
+    /// before anything is touched.
+    #[tokio::test]
+    async fn without_an_acl_or_a_database_update_is_an_invalid_argument() {
+        let fx = Fixture::new().await;
+        let old = fx.add("the old content").await;
+        let err = update(
+            old.id,
+            vec![DataInput::Text("BETANEW".into())],
+            fx.dataset_id,
+            "x",
+            fx.owner,
+            None,
+            None,
+            None,
+            true,
+            None,
+            &fx.delete_service,
+            &fx.add_pipeline,
+            Arc::clone(&fx.llm),
+            Arc::clone(&fx.storage),
+            Arc::clone(&fx.graph_db),
+            Arc::clone(&fx.vector_db),
+            Arc::clone(&fx.embedding),
+            None,
+            Arc::clone(&fx.ontology),
+            &fx.cognify_config,
+        )
+        .await
+        .expect_err("no database");
+        assert!(
+            matches!(&err, ApiError::InvalidArgument(m) if m.contains("relational database")),
+            "got {err:?}"
+        );
+        assert_eq!(fx.linked().await, vec![old.id], "nothing is touched");
     }
 }

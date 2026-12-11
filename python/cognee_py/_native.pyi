@@ -354,7 +354,13 @@ class CogneeConfig:
         """Return the current configuration as a ``dict``.
 
         Secret fields (``llm_api_key``, ``embedding_api_key``, etc.) are
-        replaced with ``"***REDACTED***"`` before being returned.
+        replaced with ``"***REDACTED***"`` before being returned, and so is
+        the password embedded in any other value (a connection URL such as
+        ``postgres://u:pw@h/db`` comes back as
+        ``postgres://u:***REDACTED***@h/db``).
+
+        The result is for display only: passing a masked value back to
+        :meth:`set` stores the marker, which for a URL breaks the connection.
         """
         ...
 
@@ -464,7 +470,8 @@ class CogneeDatasets:
         Both IDs must be valid UUID strings.  Accepted *opts* keys
         (``snake_case`` and ``camelCase`` both accepted):
 
-        - ``soft_delete`` / ``softDelete`` — bool (default ``False``)
+        - ``soft_delete`` / ``softDelete`` — bool (default ``True``, as Python;
+          ``False`` requests a hard delete with the degree-one orphan sweep)
         - ``delete_dataset_if_empty`` / ``deleteDatasetIfEmpty`` — bool (default ``False``)
 
         Raises :exc:`CogneeValidationError` for invalid UUIDs or bad opts.
@@ -646,10 +653,14 @@ class Cognee:
         model's JSON Schema, as a dict or a JSON string; alias ``graphModel``),
         ``graphSpec`` (the same model in the spec DSL, as a dict or a JSON
         string; see :func:`graph_spec_to_json_schema`),
-        ``chunkAttachment`` (``"direct"`` or ``"all"``) and
+        ``chunkAttachment`` (``"direct"`` or ``"all"``),
         ``earlyChunkIndexing`` (a boolean overriding the
         ``cognify.early_chunk_indexing`` setting for this call, as Python's
-        ``cognify(early_chunk_indexing=...)``). A wrongly-typed or
+        ``cognify(early_chunk_indexing=...)``) and ``ontologyMode``
+        (``"annotate"`` or ``"strict"``, overriding the ``ontology.mode``
+        setting for this call, as Python's
+        ``config["ontology_config"]["ontology_mode"]``; an unknown value runs
+        as ``"annotate"``). A wrongly-typed or
         invalid value raises ``CogneeValidationError``; an unknown key is
         logged as a warning.
         """
@@ -768,8 +779,13 @@ class Cognee:
         Both ``snake_case`` and ``camelCase`` top-level keys are accepted
         (e.g. both ``data_id`` and ``dataId`` work).
 
+        *opts* may carry ``tenant`` (UUID string), the tenant the call acts
+        in: dataset references resolve, and ``all`` deletes, only within it
+        (omitted: the tenant-less datasets only).
+
         Returns a dict with keys ``target`` (string) and ``deleteResult`` (dict).
-        Raises :exc:`CogneeValidationError` for an unknown ``kind`` value.
+        Raises :exc:`CogneeValidationError` for an unknown ``kind`` value or a
+        malformed ``tenant``.
         """
         ...
 

@@ -29,8 +29,8 @@ fn test_url() -> Option<String> {
 }
 
 /// Mirrors `shared_db_migration_tests::with_temp_db` — see the rationale for the
-/// spawned task and the re-raised panic there.
-async fn with_temp_db<F, Fut>(what: &str, body: F)
+/// spawned task and the re-raised panic there. Shared with `pinned_schema_tests`.
+pub(super) async fn with_temp_db<F, Fut>(what: &str, body: F)
 where
     F: FnOnce(String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -2899,7 +2899,7 @@ async fn a_3072_d_collection_is_indexed_and_its_searches_use_the_index() {
             let literal = format!("'{}'", PgVectorAdapter::format_vector(&query));
             let order = PgVectorAdapter::candidate_order_expr(&literal, 3072, 10, true, false);
             let candidates = PgVectorAdapter::candidate_select_sql(
-                "Wide_f",
+                "\"Wide_f\"",
                 &format!("{literal}::vector"),
                 &order,
                 10,

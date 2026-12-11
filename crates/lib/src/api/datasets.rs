@@ -206,7 +206,13 @@ impl DatasetManager {
 
     /// Delete all data in a dataset (and the dataset record itself).
     ///
-    /// Delegates to `DeleteService` with `DeleteScope::DatasetById`.
+    /// Delegates to `DeleteService` with `DeleteScope::DatasetById` in
+    /// [`DeleteMode::Soft`]: the dataset's own graph nodes, edges and vector
+    /// points go, and no degree-one orphan sweep runs afterwards. Python's
+    /// `empty_dataset` calls only `delete_dataset_nodes_and_edges`
+    /// (`cognee/api/v1/datasets/datasets.py`, dev); before SDK-1566 this ran
+    /// [`DeleteMode::Hard`], whose store-wide sweep could remove another
+    /// dataset's degree-one nodes that no ledger row names.
     ///
     /// Under an ACL, `delete` in `tenant_id` is checked **before** the dataset
     /// is looked up, so an unknown id is `PermissionDenied`, not `NotFound`
@@ -227,7 +233,8 @@ impl DatasetManager {
             .await?;
         let request = DeleteRequest {
             scope: DeleteScope::DatasetById { dataset_id },
-            mode: DeleteMode::Hard,
+            // Soft, as Python (SDK-1566 D2): no orphan sweep.
+            mode: DeleteMode::Soft,
             memory_only: false,
         };
         Ok(delete_service.execute(&request).await?)
@@ -284,6 +291,10 @@ impl DatasetManager {
     /// Each listed dataset is deleted **by id** (`DeleteScope::DatasetById`):
     /// under an ACL the listed datasets may belong to other owners, whose
     /// names the caller's own by-name lookup would not resolve.
+    ///
+    /// Each delete runs in [`DeleteMode::Soft`], as [`Self::empty_dataset`]
+    /// does and as Python's loop over `empty_dataset` does: no degree-one
+    /// orphan sweep (SDK-1566; it was [`DeleteMode::Hard`] before).
     pub async fn delete_all(
         &self,
         owner_id: Uuid,
@@ -303,7 +314,7 @@ impl DatasetManager {
         for ds in datasets {
             let request = DeleteRequest {
                 scope: DeleteScope::DatasetById { dataset_id: ds.id },
-                mode: DeleteMode::Hard,
+                mode: DeleteMode::Soft,
                 memory_only: false,
             };
             match delete_service.execute(&request).await {

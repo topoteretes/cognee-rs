@@ -3,13 +3,14 @@
 `python_lancedb_payloads.json` and `python_pgvector_payloads.json` hold the
 vector payload Python cognee **stores** for each collection cognify writes
 (`DocumentChunk_text`, `Entity_name`, `EntityType_name`, `TextSummary_text`,
-`EdgeType_relationship_name`, `TextDocument_name`), one row each. They were
+`EdgeType_relationship_name`, `TextDocument_name`), one row each. Cognify no
+longer writes `EdgeType_relationship_name` (SDK-2041, Python SDK-1613); its row
+stays as the shape of the legacy collection the adapter tests read. They were
 dumped from a real run, not read from the code. The Rust payload tests compare
 what `cognee_models::index_schema_payload` writes with them (SDK-1039, part B):
 
 - `crates/cognify/src/tasks.rs`: `every_index_site_writes_python_index_schema_rows`
   (every cognify index site against the pgvector dump);
-- `crates/cognify/tests/edge_reindex_backfill.rs`: the `edge-reindex` site;
 - `crates/vector/src/lancedb_adapter.rs`:
   `stored_index_schema_rows_match_python_lancedb_rows` (no `metadata` key);
 - `crates/vector/src/pgvector_index_tests.rs`:

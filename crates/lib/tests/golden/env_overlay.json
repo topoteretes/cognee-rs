@@ -3,28 +3,30 @@
   "ALLOW_CYPHER_QUERY=\"  \"": {},
   "ALLOW_CYPHER_QUERY=\"\"": {},
   "ALLOW_CYPHER_QUERY=\"-1\"": {},
-  "ALLOW_CYPHER_QUERY=\"0\"": {
-    "search.allow_cypher_query": false
+  "ALLOW_CYPHER_QUERY=\"0\"": {},
+  "ALLOW_CYPHER_QUERY=\"1\"": {
+    "search.allow_cypher_query": true
   },
-  "ALLOW_CYPHER_QUERY=\"1\"": {},
   "ALLOW_CYPHER_QUERY=\"1.5\"": {},
   "ALLOW_CYPHER_QUERY=\"42\"": {},
   "ALLOW_CYPHER_QUERY=\"5000000000\"": {},
   "ALLOW_CYPHER_QUERY=\"70000\"": {},
-  "ALLOW_CYPHER_QUERY=\"TRUE\"": {},
+  "ALLOW_CYPHER_QUERY=\"TRUE\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"[1]\"": {},
   "ALLOW_CYPHER_QUERY=\"abc\"": {},
-  "ALLOW_CYPHER_QUERY=\"false\"": {
-    "search.allow_cypher_query": false
-  },
-  "ALLOW_CYPHER_QUERY=\"no\"": {
-    "search.allow_cypher_query": false
-  },
+  "ALLOW_CYPHER_QUERY=\"false\"": {},
+  "ALLOW_CYPHER_QUERY=\"no\"": {},
   "ALLOW_CYPHER_QUERY=\"on\"": {},
   "ALLOW_CYPHER_QUERY=\"require\"": {},
-  "ALLOW_CYPHER_QUERY=\"true\"": {},
+  "ALLOW_CYPHER_QUERY=\"true\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"v\"": {},
-  "ALLOW_CYPHER_QUERY=\"yes\"": {},
+  "ALLOW_CYPHER_QUERY=\"yes\"": {
+    "search.allow_cypher_query": true
+  },
   "ALLOW_CYPHER_QUERY=\"{\\\"a\\\":1}\"": {},
   "ALLOW_CYPHER_QUERY=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
   "ALLOW_CYPHER_QUERY=\"{\\\"ssl\\\":true}\"": {},
@@ -2577,6 +2579,36 @@
   "COGNEE_LOG_SEARCH_HISTORY=\"{\\\"ssl\\\":true}\"": {
     "log_search_history": false
   },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"  \"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"-1\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"0\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"1\"": {
+    "ingestion.max_extracted_bytes": 1
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"1.5\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"42\"": {
+    "ingestion.max_extracted_bytes": 42
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"5000000000\"": {
+    "ingestion.max_extracted_bytes": 5000000000
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"70000\"": {
+    "ingestion.max_extracted_bytes": 70000
+  },
+  "COGNEE_MAX_EXTRACTED_BYTES=\"TRUE\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"[1]\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"abc\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"false\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"no\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"on\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"require\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"true\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"v\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"yes\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"a\\\":1}\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {},
+  "COGNEE_MAX_EXTRACTED_BYTES=\"{\\\"ssl\\\":true}\"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"  \"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"\"": {},
   "COGNEE_PGVECTOR_HNSW_EF_CONSTRUCTION=\"-1\"": {},
@@ -7642,6 +7674,70 @@
   },
   "ONTOLOGY_MATCHING_STRATEGY=\"{\\\"ssl\\\":true}\"": {
     "ontology.matching_strategy": "{\"ssl\":true}"
+  },
+  "ONTOLOGY_MODE=\"  \"": {
+    "ontology.mode": "  "
+  },
+  "ONTOLOGY_MODE=\"\"": {},
+  "ONTOLOGY_MODE=\"-1\"": {
+    "ontology.mode": "-1"
+  },
+  "ONTOLOGY_MODE=\"0\"": {
+    "ontology.mode": "0"
+  },
+  "ONTOLOGY_MODE=\"1\"": {
+    "ontology.mode": "1"
+  },
+  "ONTOLOGY_MODE=\"1.5\"": {
+    "ontology.mode": "1.5"
+  },
+  "ONTOLOGY_MODE=\"42\"": {
+    "ontology.mode": "42"
+  },
+  "ONTOLOGY_MODE=\"5000000000\"": {
+    "ontology.mode": "5000000000"
+  },
+  "ONTOLOGY_MODE=\"70000\"": {
+    "ontology.mode": "70000"
+  },
+  "ONTOLOGY_MODE=\"TRUE\"": {
+    "ontology.mode": "TRUE"
+  },
+  "ONTOLOGY_MODE=\"[1]\"": {
+    "ontology.mode": "[1]"
+  },
+  "ONTOLOGY_MODE=\"abc\"": {
+    "ontology.mode": "abc"
+  },
+  "ONTOLOGY_MODE=\"false\"": {
+    "ontology.mode": "false"
+  },
+  "ONTOLOGY_MODE=\"no\"": {
+    "ontology.mode": "no"
+  },
+  "ONTOLOGY_MODE=\"on\"": {
+    "ontology.mode": "on"
+  },
+  "ONTOLOGY_MODE=\"require\"": {
+    "ontology.mode": "require"
+  },
+  "ONTOLOGY_MODE=\"true\"": {
+    "ontology.mode": "true"
+  },
+  "ONTOLOGY_MODE=\"v\"": {
+    "ontology.mode": "v"
+  },
+  "ONTOLOGY_MODE=\"yes\"": {
+    "ontology.mode": "yes"
+  },
+  "ONTOLOGY_MODE=\"{\\\"a\\\":1}\"": {
+    "ontology.mode": "{\"a\":1}"
+  },
+  "ONTOLOGY_MODE=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {
+    "ontology.mode": "{\"ssl\":\"verify-full\"}"
+  },
+  "ONTOLOGY_MODE=\"{\\\"ssl\\\":true}\"": {
+    "ontology.mode": "{\"ssl\":true}"
   },
   "ONTOLOGY_RESOLVER=\"  \"": {
     "ontology.resolver": "  "

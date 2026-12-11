@@ -182,7 +182,8 @@ pub fn cognee_empty_dataset(mut cx: FunctionContext) -> JsResult<JsPromise> {
 
 /// `cogneeDeleteData(handle, datasetId, dataId, opts?) -> Promise<DeleteResult>`
 ///
-/// opts: `{ softDelete?: boolean, deleteDatasetIfEmpty?: boolean }`
+/// opts: `{ softDelete?: boolean, deleteDatasetIfEmpty?: boolean }`. `softDelete`
+/// defaults to `true` (as Python); `false` requests a hard delete.
 pub fn cognee_delete_data(mut cx: FunctionContext) -> JsResult<JsPromise> {
     let handle = cx.argument::<JsBox<CogneeHandle>>(0)?;
     let state = Arc::clone(&handle.state);

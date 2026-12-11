@@ -143,7 +143,33 @@ fn report_dataset_outcome(dataset_name: &str, result: &CognifyResult) -> Dataset
     DatasetOutcome::Ran
 }
 
+/// Refuse an `--ontology-file` list naming a file that does not exist,
+/// before any work starts. Python's `cognee-cli cognify` does the same:
+/// `Ontology file not found: <paths>`, exit code 1.
+pub(crate) fn ensure_ontology_files_exist(ontology_file: Option<&str>) -> Result<(), CliError> {
+    let Some(ontology_file) = ontology_file else {
+        return Ok(());
+    };
+    if ontology_file.is_empty() {
+        return Ok(());
+    }
+    let missing: Vec<String> = cognee::ontology_file_paths(ontology_file)
+        .into_iter()
+        .filter(|path| !path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::Runtime(format!(
+            "Ontology file not found: {}",
+            missing.join(", ")
+        )))
+    }
+}
+
 pub fn run(args: CognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> {
+    ensure_ontology_files_exist(args.ontology_file.as_deref())?;
     let settings = cm.settings();
     // `None` all the way down selects the auto-calculation (Python `chunk_size=None`).
     let effective_chunk_size = args.chunk_size.or(settings.chunk_size);
@@ -168,12 +194,15 @@ pub fn run(args: CognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError>
     let requested_datasets = args.datasets.clone();
 
     // Every flag-derived setting, validated before any component is built.
-    let flag_config = super::apply_graph_schema_args(
-        super::apply_chunker_arg(settings.cognify_config(), args.chunker)
-            .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
-            .with_max_parallel_extractions(effective_max_parallel),
-        &args.graph_schema,
-    )?;
+    let flag_config = super::apply_ontology_mode_arg(
+        super::apply_graph_schema_args(
+            super::apply_chunker_arg(settings.cognify_config(), args.chunker)
+                .with_chunk_size_opt(effective_chunk_size.map(|n| n as usize))
+                .with_max_parallel_extractions(effective_max_parallel),
+            &args.graph_schema,
+        )?,
+        &args.ontology_mode,
+    );
 
     // `--extractor` is built only for a dataset with a standard item to
     // extract, so check it now: a typo fails even on a code-only run.

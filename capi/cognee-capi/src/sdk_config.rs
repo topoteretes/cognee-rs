@@ -347,7 +347,10 @@ pub unsafe extern "C" fn cg_sdk_config_set_graph_db_config(
 ///
 /// Secret fields (`llm_api_key`, `embedding_api_key`, `vector_db_key`, and
 /// every setting the configuration schema marks as a secret) are replaced
-/// with `"***REDACTED***"` before the JSON is serialized to the output string.
+/// with `"***REDACTED***"` before the JSON is serialized to the output string,
+/// and so is the password embedded in any other value (a connection URL's
+/// userinfo). Display only: writing a masked value back with
+/// `cg_sdk_config_set` stores the marker, which for a URL breaks the connection.
 ///
 /// On success `*out_json` is set to a heap-allocated UTF-8 JSON string. The
 /// caller must free it with `cg_string_destroy`.

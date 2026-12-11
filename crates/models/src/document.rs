@@ -29,6 +29,22 @@ pub struct Document {
     pub external_metadata: Option<String>,
 }
 
+impl Document {
+    /// The document's display name, as Python's chunkers stamp it on
+    /// `DocumentChunk.document_name`: `name or basename(raw_data_location)`
+    /// (`TextChunker.py:19`). The location is split on `\` as well as `/`,
+    /// so a Windows path also yields its file name.
+    pub fn display_name(&self) -> &str {
+        if !self.name.is_empty() {
+            return &self.name;
+        }
+        self.raw_data_location
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(self.raw_data_location.as_str())
+    }
+}
+
 /// Map a file extension to a document type string, returning `None` for
 /// an extension the table does not list.
 ///
@@ -205,6 +221,15 @@ pub fn classify_documents(data_items: &[Data]) -> Vec<Document> {
             // Port of classify_documents.py:144-146 — coalesce None to 0.5.
             base.importance_weight = Some(data.importance_weight.unwrap_or(0.5));
             base.set_metadata("index_fields", json!(["name"]));
+            // The data item's content hash, Python's `source_content_hash` on
+            // the document node: `run_tasks_base._extract_content_hash` reads
+            // `Data.content_hash` off the classify task's input and the
+            // provenance stamp writes it on every Document it yields
+            // (`run_tasks_base.py:132-147,203`). Chunks and summaries copy it
+            // from here, as Python's stamp propagates it down the pipeline.
+            if !data.content_hash.is_empty() {
+                base.source_content_hash = Some(data.content_hash.clone());
+            }
 
             // Python: `json.dumps(data_item.external_metadata, indent=4)`
             // (`classify_documents.py:171`). A row without metadata reads as
@@ -370,17 +395,7 @@ fn python_json_dumps_indent4(value: &serde_json::Value) -> String {
             w: &mut W,
             fragment: &str,
         ) -> std::io::Result<()> {
-            let mut buf = [0u16; 2];
-            for ch in fragment.chars() {
-                if ch.is_ascii() {
-                    w.write_all(&[ch as u8])?;
-                } else {
-                    for unit in ch.encode_utf16(&mut buf) {
-                        write!(w, "\\u{unit:04x}")?;
-                    }
-                }
-            }
-            Ok(())
+            write_ascii_fragment(w, fragment)
         }
     }
 
@@ -393,6 +408,97 @@ fn python_json_dumps_indent4(value: &serde_json::Value) -> String {
         return value.to_string();
     }
     String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
+/// A string fragment as Python's `ensure_ascii=True` writes it: characters
+/// outside printable ASCII escaped as `\uXXXX` UTF-16 units. Python's
+/// `ESCAPE_ASCII` (`[^\ -~]`) also escapes DEL (`\u007f`); serde_json escapes
+/// the other control characters before a fragment reaches here.
+fn write_ascii_fragment<W: ?Sized + std::io::Write>(
+    w: &mut W,
+    fragment: &str,
+) -> std::io::Result<()> {
+    let mut buf = [0u16; 2];
+    for ch in fragment.chars() {
+        if ch.is_ascii() && ch != '\u{7f}' {
+            w.write_all(&[ch as u8])?;
+        } else {
+            for unit in ch.encode_utf16(&mut buf) {
+                write!(w, "\\u{unit:04x}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `json.dumps(value)` as Python writes it: one line, `", "` item and `": "`
+/// key separators, non-ASCII escaped as `\uXXXX` (`ensure_ascii=True`), key
+/// order as inserted.
+fn python_json_dumps(value: &serde_json::Value) -> String {
+    use serde::Serialize;
+    use serde_json::ser::Formatter;
+
+    struct PythonCompact;
+
+    impl Formatter for PythonCompact {
+        fn begin_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+        ) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+        fn write_string_fragment<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            fragment: &str,
+        ) -> std::io::Result<()> {
+            write_ascii_fragment(w, fragment)
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PythonCompact);
+    if value.serialize(&mut serializer).is_err() {
+        return value.to_string();
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
+/// A document's `external_metadata` as its chunks carry it: the compact JSON
+/// text of a non-empty object, `None` for anything else (empty, not an
+/// object, not JSON).
+///
+/// Port of Python's `normalize_external_metadata`
+/// (`cognee/modules/chunking/external_metadata.py`), which
+/// `DocumentChunk._inherit_document_external_metadata` applies to the parent
+/// document's `external_metadata` on every chunk: `json.loads` the text, then
+/// `json.dumps` it back, so the chunk carries Python's one-line rendering, not
+/// the document's `indent=4` one.
+pub fn normalize_external_metadata(value: Option<&str>) -> Option<String> {
+    let text = value?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(text).ok()? {
+        serde_json::Value::Object(map) if !map.is_empty() => {
+            Some(python_json_dumps(&serde_json::Value::Object(map)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -796,6 +902,32 @@ mod tests {
     // ----- External metadata formatting -----
 
     #[test]
+    fn normalizes_external_metadata_as_python() {
+        // Python: `json.dumps(json.loads(json.dumps(value, indent=4)))`.
+        let document_text = python_json_dumps_indent4(&serde_json::json!({
+            "source": "manual",
+            "tags": ["a", "\u{e9}"],
+            "n": {"x": 1.5, "y": null, "z": true}
+        }));
+        assert_eq!(
+            normalize_external_metadata(Some(&document_text)).as_deref(),
+            Some(
+                r#"{"source": "manual", "tags": ["a", "\u00e9"], "n": {"x": 1.5, "y": null, "z": true}}"#
+            )
+        );
+        // Python: `json.dumps({"a": "\x7f\U0001F600\n\x01"})`.
+        assert_eq!(
+            normalize_external_metadata(Some("{\"a\": \"\u{7f}\u{1F600}\\n\\u0001\"}")).as_deref(),
+            Some(r#"{"a": "\u007f\ud83d\ude00\n\u0001"}"#)
+        );
+        // Empty, non-object and invalid inputs are `None`.
+        for text in ["", "  ", "{}", "[1]", "\"text\"", "not json", "null"] {
+            assert_eq!(normalize_external_metadata(Some(text)), None, "{text:?}");
+        }
+        assert_eq!(normalize_external_metadata(None), None);
+    }
+
+    #[test]
     fn formats_external_metadata_as_python_indent_4() {
         let data = vec![make_data_with_metadata(
             "text/plain",
@@ -1060,6 +1192,21 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert!(docs[0].base.belongs_to_set.is_none());
         assert!(docs[0].base.source_node_set.is_none());
+    }
+
+    /// The document carries its data item's content hash as
+    /// `source_content_hash`, Python's provenance stamp from `Data.content_hash`
+    /// (`run_tasks_base.py:132-147,203`); a row without a hash gets none.
+    #[test]
+    fn classify_documents_stamps_the_data_content_hash() {
+        let data = vec![make_data("text/plain", "txt")];
+        let docs = classify_documents(&data);
+        assert_eq!(docs[0].base.source_content_hash.as_deref(), Some("hash123"));
+
+        let mut unhashed = make_data("text/plain", "txt");
+        unhashed.content_hash = String::new();
+        let docs = classify_documents(std::slice::from_ref(&unhashed));
+        assert_eq!(docs[0].base.source_content_hash, None);
     }
 
     #[test]

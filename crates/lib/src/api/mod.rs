@@ -15,6 +15,7 @@
 
 pub mod auto_improve_debounce;
 pub mod cleanup;
+pub(crate) mod dataset_access;
 pub mod datasets;
 pub mod error;
 pub mod forget;
@@ -48,13 +49,14 @@ pub use recall::{
 };
 pub use remember::{
     AutoImproveAdmission, AutoImproveContext, CODE_REPOSITORY_ITEM_KIND, RememberItemInfo,
-    RememberResult, RememberStatus, SessionAutoImprove, SessionAutoImproveLaunch,
-    auto_improve_skip_reason, clear_auto_improve_admission, launch_session_auto_improve,
-    register_auto_improve_admission, remember, remember_entry, remember_with_params,
+    RememberResult, RememberStatus, SessionAutoImprove, SessionAutoImproveLaunch, SessionDataset,
+    auto_improve_skip_reason, bind_session_dataset, clear_auto_improve_admission,
+    launch_session_auto_improve, register_auto_improve_admission, remember, remember_entry,
+    remember_entry_with_parent, remember_with_params, resolve_session_dataset,
 };
 pub use remember_code::{
     RememberCodeParams, RememberContentType, RememberOptionCheck, remember_code,
-    validate_remember_options,
+    remember_code_with_user_email, validate_remember_options,
 };
 pub use update::{UpdateResult, update};
 pub use user::get_or_create_default_user;

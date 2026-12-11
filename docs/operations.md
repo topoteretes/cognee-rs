@@ -59,7 +59,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   and `node_set` is ignored, as in Python.
   `index_vectors = true` (CLI `--index-vectors`, bindings `indexVectors`)
   also embeds the code nodes the call writes (each node's `name` into
-  `{type}_name`, its structural edges' texts into `EdgeType_relationship_name`)
+  `{type}_name`; edges are not embedded since SDK-2041, as in Python)
   for the semantic and completion retrievers; it needs an embedding provider,
   and applies to the call's own repositories only: the dataset's other
   repositories, rebuilt with them, stay graph-only. Before any repository
@@ -71,7 +71,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   not. The LLM is never probed, unlike Python. Only the nodes a run rewrites are embedded, and an
   unchanged repository is skipped, so turning `index_vectors` on after a
   graph-only load, or retrying after a failed embed, leaves the unchanged
-  nodes without vectors (`edge-reindex` repairs edge vectors only): forget
+  nodes without vectors: forget
   the repository and remember it again with `index_vectors = true` to embed
   all of it.
   `session_id`, `branch`, an unknown content type, and `index_vectors` or
@@ -115,8 +115,8 @@ LLM API key, recall still routes: `CHUNKS_LEXICAL` and `CODING_RULES` run as
 they are, and any other routed type falls back to `HYBRID_COMPLETION`; it and an
 explicit `HYBRID_COMPLETION`, `GRAPH_COMPLETION` or `RAG_COMPLETION` return
 their context instead of an answer (`only_context`). No rule routes to
-`CYPHER` or `NATURAL_LANGUAGE`; requested explicitly with
-`ALLOW_CYPHER_QUERY=false`, they are refused. When no graph was ever built for
+`CYPHER` or `NATURAL_LANGUAGE`; requested explicitly, they are refused unless
+`ALLOW_CYPHER_QUERY=true`, and when allowed their query runs read-only. When no graph was ever built for
 the datasets, or the last build failed, a graph-only recall returns a `system`
 note saying so instead of searching
 ([configuration](configuration.md#recall--warm-up-short-circuit)). It is session-aware (reads
@@ -307,6 +307,20 @@ being enforced by validation retries, the session's pinned node set is not
 added (Rust has no session node-set pin), and nothing is published while
 the dataset does not exist yet (Python's scope resolution raises).
 
+`feedback_weights` moves the `feedback_weight` of the graph elements a rated
+answer used (`w + alpha * (r - w)`, at half `alpha` for an implicit rating):
+the nodes in its `used_graph_element_ids.node_ids` and the edges in its
+`edge_ids`. Edges are addressed by `edge_object_id`, which the graph-completion
+retrievers and hybrid entity edges record as Python's do. An edge that stores
+no `feedback_weight` reads as 0.5; an edge written before cognify stored
+`edge_object_id` is found by the id its triple generates (and gets it stored
+on the first weight write); and a legacy `src|||tgt|||rel` id an earlier
+release recorded is mapped to that triple's object id. A run resolves the edge
+ids of all its rows in one lookup. The weights it moves, and the truth state
+`build_truth_subspace` writes, survive a later cognify that writes the same
+nodes and edges again: the graph upserts keep a stored `feedback_weight`,
+`truth_alignment` and `truth_epoch` over the defaults a re-add carries.
+
 Each memify-backed stage (`feedback_weights`, `persist_session_qa`,
 `persist_agent_traces`, `global_context_index`) records one
 `memify_pipeline` run in `pipeline_runs`, as Python's `run_memify_tasks`
@@ -406,9 +420,9 @@ it; a rating `r` pulls each node's weight toward `(r - 1) / 4` by
 `preference_alpha`, from its decayed value
 `0.5 + (w - 0.5) * (1 - preference_beta)^(idle turns)`. Every turn advances
 the node's turn counter once; an edge that decayed to within 0.01 of neutral
-is retired. The node's text collects the usable `preferences`-section
-session-context entries newer than its watermark, newest first, capped at
-2000 characters on line boundaries. Turns are marked in `memify_metadata`
+is deleted (only the edge: the node and its targets stay). The node's text
+collects the usable `preferences`-section session-context entries newer than
+its watermark, newest first, capped at 2000 characters on line boundaries. Turns are marked in `memify_metadata`
 (`preference_turn_counted`, `preference_weights_applied`), so a re-run
 counts and applies each once. Counts: `turns_applied`, `edges_written`,
 `edges_pruned`, `text_lines_added`; nothing to fold is `completed` with the
@@ -502,7 +516,11 @@ ontology lookup). An edge is counted by its `(source, target, relationship)`
 triple and goes with the last document that produced it even when both its
 endpoints stay — an `is_a` edge with the last document that declared that
 entity with that type, a semantic edge with the last document that extracted
-it — and its `EdgeType` point goes once no surviving edge produces its text.
+it — and its `EdgeType` point goes once no surviving ledger row claims its
+text and no edge left in the graph maps to its point. Edges that go with a
+deleted node free their points the same way, whether or not a ledger row names
+them (SDK-709; see `crates/delete/README.md` for the rule and for the repair of
+points leaked before).
 Only a per-document ledger row says no other document holds an edge: an edge
 only an older or Python-written row names (one row per edge, its first
 writer's) leaves the graph only with an endpoint. Ledger rows with a nil
@@ -520,7 +538,30 @@ claims is not an orphan: an ontology class such as `organization`, whose only
 edge is its `is_a`, or a type one surviving entity still has. Python never
 removes a node another ledger row names and runs its degree sweep only for
 data its ledger does not know, so what the sweep still removes is a node no
-row names. A soft delete runs no sweep.
+row names. The edge of each removed node goes with it, and its `EdgeType`
+point too under the same rule, counted in `deleted_orphan_edge_types`. A soft
+delete runs no sweep. The sweep makes one `get_degree_one_nodes` read per
+type. Ladybug and pgGraph answer it from the edges of that type's nodes, so
+it no longer loads the whole graph (SDK-2018). A backend with no override
+still does, once per type.
+
+Which entry points run hard:
+
+- `cleanup_unused_data` (`api::cleanup_unused_data`) always deletes hard. This
+  is a Rust-only difference: Python's `cleanup_unused_data` passes
+  `mode="hard"`, which its `delete_data` ignores. Collecting what the unused
+  documents leave behind is what cleanup is for, and the sweep keeps every
+  node a ledger row names.
+- An explicit request: `DeleteMode::Hard` passed to `DeleteService` or
+  `DatasetManager::delete_data`, the CLI's `delete --mode hard`, and a binding
+  `delete_data` called with `softDelete: false`.
+
+Everything else deletes soft, as Python does: `forget`,
+`DatasetManager::empty_dataset` and `DatasetManager::delete_all` (whose
+datasets Python's `empty_dataset` removes with
+`delete_dataset_nodes_and_edges` and no sweep; both were hard before
+SDK-1566), a binding `delete_data` without `softDelete` (hard before
+SDK-1566 S3), and the deletes `update` runs.
 
 ## Lower-level pipeline
 
@@ -564,6 +605,22 @@ leave the storage root is refused. While an `add` runs, the files it stored are
 claimed, so a concurrent delete in another dataset keeps them until the add's
 rows are saved (within one process, as in Python). Rows from builds before this
 change point at random `ab/cd/` folders; they keep working as they are.
+
+**PDF text matches Python structurally, not byte for byte.** Every PDF
+backend (`pdf-pdfium`, the default SDK and CLI build; `pdf-pure-rust`, the
+Python, TS and Java bindings and `android-default`) produces Python
+`pypdf_loader`'s structure: one `Page N:` block per page with text, in page
+order, pages without text left out. The whitespace inside a page is not
+normalised and differs by design: PDFium separates lines with `\r\n`,
+`pdf-extract` with `\n` after two leading blank lines per page, pypdf with
+`\n` and no leading blank lines. So the same PDF can chunk slightly differently
+depending on the build and the SDK. Deduplication is unaffected: the content
+hash is taken over the original PDF bytes, so the same file dedups to one row
+and keeps its `text_<hash>.txt` name whichever backend extracted it. Only
+`raw_content_hash` (the hash of the extracted text) can differ, and only for
+newly extracted text: once `text_<hash>.txt` is stored, later adds reuse it
+(Python's `overwrite=False`) and inherit its hash. See the
+`loaders::pdf` module docs in [`cognee-ingestion`](../crates/ingestion/src/loaders/pdf/mod.rs).
 
 A directory path is resolved first (Python's `resolve_data_directories`). A
 directory whose root carries a project marker (`pyproject.toml`, `go.mod`,

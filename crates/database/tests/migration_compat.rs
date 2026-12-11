@@ -327,6 +327,10 @@ async fn baseline_creates_full_table_set_sqlite() {
 /// Bumped to 18 for `m20261201_000001_pipeline_runs_parent_operation_id`: the
 /// nullable `pipeline_runs.parent_operation_id` and its index (Python alembic
 /// `a7f3c9e1b5d2`, SDK-1694 F6), added only if missing.
+/// Bumped to 19 for `m20261208_000001_session_records_agent_and_embedding`:
+/// `session_records.agent_id` (+ index) and the embedding usage counters
+/// (Python alembic `a7c2e9f4b8d1` / `d4a8e2f6b1c9`, SDK-1884), added only if
+/// missing.
 #[test]
 fn relational_chain_is_baseline_plus_additive_migrations() {
     use sea_orm_migration::MigratorTrait;
@@ -336,7 +340,7 @@ fn relational_chain_is_baseline_plus_additive_migrations() {
         .collect();
     assert_eq!(
         names.len(),
-        18,
+        19,
         "unexpected migration-chain length — chain: {names:?}"
     );
     assert!(

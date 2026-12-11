@@ -12,7 +12,6 @@ pub mod bench_telemetry;
 pub mod cognify;
 pub mod config;
 pub mod delete;
-pub mod edge_reindex;
 pub mod export;
 pub mod forget;
 pub mod improve;
@@ -57,6 +56,17 @@ pub(crate) fn apply_chunker_arg(
 ) -> cognee::cognify::CognifyConfig {
     match chunker {
         Some(arg) => cfg.with_chunk_strategy(arg.into()),
+        None => cfg,
+    }
+}
+
+/// `cfg` with `--ontology-mode`, when given, overriding `ontology.mode`.
+pub(crate) fn apply_ontology_mode_arg(
+    cfg: cognee::cognify::CognifyConfig,
+    args: &crate::cli::OntologyModeArgs,
+) -> cognee::cognify::CognifyConfig {
+    match args.ontology_mode {
+        Some(mode) => cfg.with_ontology_mode(mode.into()),
         None => cfg,
     }
 }
@@ -172,4 +182,44 @@ pub(crate) async fn build_delete_service(
             None => service,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_ontology_mode_arg;
+    use crate::cli::{OntologyModeArg, OntologyModeArgs};
+    use cognee::cognify::{CognifyConfig, OntologyMode};
+
+    /// No `--ontology-mode` keeps the configured `ontology.mode`; a given one
+    /// replaces it (SDK-1064 O6).
+    #[test]
+    fn ontology_mode_arg_overrides_only_when_given() {
+        let configured = CognifyConfig::default().with_ontology_mode(OntologyMode::Strict);
+        let absent = OntologyModeArgs::default();
+        assert_eq!(
+            apply_ontology_mode_arg(configured.clone(), &absent).ontology_mode,
+            OntologyMode::Strict
+        );
+        assert_eq!(
+            apply_ontology_mode_arg(CognifyConfig::default(), &absent).ontology_mode,
+            OntologyMode::Annotate
+        );
+
+        for (arg, mode) in [
+            (OntologyModeArg::Strict, OntologyMode::Strict),
+            (OntologyModeArg::Annotate, OntologyMode::Annotate),
+        ] {
+            let given = OntologyModeArgs {
+                ontology_mode: Some(arg),
+            };
+            assert_eq!(
+                apply_ontology_mode_arg(CognifyConfig::default(), &given).ontology_mode,
+                mode
+            );
+            assert_eq!(
+                apply_ontology_mode_arg(configured.clone(), &given).ontology_mode,
+                mode
+            );
+        }
+    }
 }

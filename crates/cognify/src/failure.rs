@@ -142,21 +142,19 @@ pub enum RollbackScope {
     ///
     /// A library-level escape hatch, and deliberately **not selectable from
     /// configuration** — the config parser has no spelling for it — because
-    /// what it leaves behind is not repaired by a retry. A run that wrote
-    /// graph edges and died before the vector stage leaves those edges with
-    /// no `EdgeType_relationship_name` point. The completion marker is unset,
-    /// so a retry processes the item again, but
+    /// what it leaves behind is not cleaned up by a retry. A run that wrote
+    /// graph edges and died before the vector stage keeps those edges. The
+    /// completion marker is unset, so a retry processes the item again, but
     /// [`crate::graph_integration::retrieve_existing_edges`] finds the
     /// orphaned edges and [`crate::graph_integration::Expansion::split_existing_edges`]
     /// turns them into claims: the retry records its ownership of them and
-    /// writes neither the edge nor its vector again. Setting
-    /// `incremental_loading = false` does not help either — that dedup filter
-    /// is not the incremental one. Only the whole-graph repair,
-    /// [`crate::reindex_edge_types`] (`cognee-cli edge-reindex`), writes the
-    /// missing points, or a later run that writes a new edge with the same
-    /// text. [`Self::WholeRun`] and [`Self::FailedItems`] both converge on a
-    /// retry, because both remove the half-written artifacts first; this is
-    /// the only scope that cannot.
+    /// does not write them again. Setting `incremental_loading = false` does
+    /// not help either — that dedup filter is not the incremental one. Since
+    /// edges are no longer embedded (SDK-2041, Python SDK-1613) a claimed edge
+    /// misses no vector of its own: search ranks it by its endpoints' vectors.
+    /// [`Self::WholeRun`] and [`Self::FailedItems`] both converge on a retry,
+    /// because both remove the half-written artifacts first; this is the only
+    /// scope that does not.
     Nothing,
 }
 

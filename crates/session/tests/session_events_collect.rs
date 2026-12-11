@@ -39,7 +39,7 @@ async fn session(
     dataset_id: Option<Uuid>,
     user: Uuid,
 ) -> String {
-    db.ensure_and_touch_session(session_id, user, dataset_id)
+    db.ensure_and_touch_session(session_id, user, dataset_id, None)
         .await
         .unwrap();
     manager

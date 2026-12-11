@@ -254,6 +254,14 @@ pub trait DeleteDb: Send + Sync {
 
     /// The subset of `candidates` (`EdgeType` retrieval texts) still claimed
     /// by edge rows that survive the deletion of `(data_id, dataset_id)`.
+    ///
+    /// A row claims a candidate when its retrieval text maps to the same
+    /// `EdgeType` point (`EdgeType::point_id_for`), not only when the texts
+    /// are equal: the id hashes the normalised text, so a surviving
+    /// `"Alice Uses SQLite."` claims `"alice uses sqlite."` (SDK-2001). This
+    /// holds for all three claim lookups here. Without a graph database the
+    /// delete has no other check, so an implementation that compares raw text
+    /// frees a point a survivor still uses.
     async fn get_edge_retrieval_texts_claimed_outside_data(
         &self,
         data_id: Uuid,
@@ -263,10 +271,27 @@ pub trait DeleteDb: Send + Sync {
     ) -> Result<Vec<String>, DatabaseError>;
 
     /// The subset of `candidates` still claimed by edge rows outside
-    /// `dataset_ids`, which survive the deletion of those datasets.
+    /// `dataset_ids`, which survive the deletion of those datasets. Claims
+    /// match on the point id, as in
+    /// [`Self::get_edge_retrieval_texts_claimed_outside_data`].
     async fn get_edge_retrieval_texts_claimed_outside_datasets(
         &self,
         dataset_ids: &[Uuid],
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError>;
+
+    /// The subset of `candidates` still claimed by any edge row, in
+    /// `dataset_id` when given and in any dataset otherwise: what the hard
+    /// delete's degree-one sweep keeps the `EdgeType` point of (SDK-709).
+    /// Claims match on the point id, as in
+    /// [`Self::get_edge_retrieval_texts_claimed_outside_data`].
+    ///
+    /// Required, with no default, for the reason
+    /// [`Self::get_claimed_node_slugs`] is: one without a provenance ledger
+    /// has no claim and may return an empty list on purpose.
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
         candidates: &[String],
     ) -> Result<Vec<String>, DatabaseError>;
 
@@ -564,6 +589,14 @@ impl DeleteDb for DatabaseConnection {
             self, data_id, dataset_id, scope, candidates,
         )
         .await
+    }
+
+    async fn get_edge_retrieval_texts_claimed(
+        &self,
+        dataset_id: Option<Uuid>,
+        candidates: &[String],
+    ) -> Result<Vec<String>, DatabaseError> {
+        graph_storage::get_edge_retrieval_texts_claimed(self, dataset_id, candidates).await
     }
 
     async fn get_edge_retrieval_texts_claimed_outside_datasets(

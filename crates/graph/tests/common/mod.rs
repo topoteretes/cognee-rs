@@ -9,7 +9,8 @@
 //! with *any* backend (Ladybug, PostgreSQL, Mock, …). Backend-specific
 //! integration tests construct their adapter and call these helpers.
 
-use cognee_graph::{EdgeData, GraphDBTrait, GraphDBTraitExt, NodeTruthState};
+use cognee_graph::{EdgeData, EdgeObjectMatch, GraphDBTrait, GraphDBTraitExt, NodeTruthState};
+use cognee_utils::id_generation::generate_edge_object_id;
 use serde::Serialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -1292,9 +1293,9 @@ pub async fn test_node_feedback_weight_preserves_edges_and_siblings(db: &dyn Gra
     assert_eq!(node.get("feedback_weight").unwrap().as_f64().unwrap(), 0.75);
 }
 
-/// Round-trip for the batched edge feedback-weight accessors, and the
-/// property-merge guarantee: writing a weight keeps the edge's other
-/// properties.
+/// Round-trip for the batched edge feedback-weight accessors, addressed by
+/// `edge_object_id` as Python's are, and the property-merge guarantee:
+/// writing a weight keeps the edge's other properties.
 pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
     db.delete_graph().await.unwrap();
 
@@ -1304,29 +1305,36 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
             .unwrap();
     }
 
+    // A cognify edge: Python's default properties, the id and 0.5 among them.
     let mut props: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
     props.insert(Cow::Borrowed("edge_text"), json!("keep this"));
+    cognee_graph::ensure_default_edge_property_map(
+        "efw_a",
+        "efw_b",
+        "knows",
+        &mut props,
+        "2026-12-03 10:00:00",
+    );
     db.add_edge("efw_a", "efw_b", "knows", Some(props))
         .await
         .unwrap();
 
-    let key = (
-        "efw_a".to_string(),
-        "efw_b".to_string(),
-        "knows".to_string(),
-    );
-    let ghost = (
-        "efw_a".to_string(),
-        "efw_b".to_string(),
-        "never_stored".to_string(),
+    let id = generate_edge_object_id("efw_a", "efw_b", "knows").to_string();
+    let ghost = generate_edge_object_id("efw_a", "efw_b", "never_stored").to_string();
+
+    let got = db
+        .get_edge_feedback_weights(&[id.clone(), ghost.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        HashMap::from([(id.clone(), 0.5)]),
+        "the stamped default"
     );
 
-    let mut updates = HashMap::new();
-    updates.insert(key.clone(), 0.5);
-    updates.insert(ghost.clone(), 0.9);
-
+    let updates = HashMap::from([(id.clone(), 0.75), (ghost.clone(), 0.9)]);
     let set_result = db.set_edge_feedback_weights(&updates).await.unwrap();
-    assert_eq!(set_result.get(&key), Some(&true));
+    assert_eq!(set_result.get(&id), Some(&true));
     assert_eq!(
         set_result.get(&ghost),
         Some(&false),
@@ -1334,13 +1342,13 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
     );
 
     let got = db
-        .get_edge_feedback_weights(&[key.clone(), ghost.clone()])
+        .get_edge_feedback_weights(&[id.clone(), ghost.clone()])
         .await
         .unwrap();
-    assert_eq!(got.get(&key), Some(&0.5));
+    assert_eq!(got.get(&id), Some(&0.75));
     assert!(!got.contains_key(&ghost));
 
-    // The pre-existing edge property survived the weight write.
+    // The pre-existing edge properties survived the weight write.
     let edges = db.get_edges("efw_a").await.unwrap();
     let stored = edges
         .iter()
@@ -1351,10 +1359,305 @@ pub async fn test_edge_feedback_weight_round_trip(db: &dyn GraphDBTrait) {
         Some("keep this"),
         "writing feedback_weight must merge, not replace, edge properties"
     );
+    assert_eq!(stored.3.get("edge_object_id"), Some(&json!(id)));
 
     assert!(
         db.get_edge_feedback_weights(&[]).await.unwrap().is_empty(),
         "empty input yields an empty map"
+    );
+    assert!(
+        db.set_edge_feedback_weights(&HashMap::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Edges written before cognify stamped `edge_object_id` (SDK-1046 PR 1) are
+/// found by the id their triple generates, and a missing weight reads as
+/// Python's 0.5. The first weight write stores the id on the edge. An edge
+/// that stores an id is found by that id only, as in Python.
+pub async fn test_edge_feedback_weight_finds_unstamped_edges(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+
+    for id in ["old_a", "old_b"] {
+        db.add_node_raw(json!({"id": id, "name": id, "type": "Person", "value": 0}))
+            .await
+            .unwrap();
+    }
+    let mut legacy: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    legacy.insert(Cow::Borrowed("relationship_name"), json!("knows"));
+    legacy.insert(Cow::Borrowed("ontology_valid"), json!("false"));
+    db.add_edge("old_a", "old_b", "knows", Some(legacy))
+        .await
+        .unwrap();
+    let mut custom: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    custom.insert(Cow::Borrowed("edge_object_id"), json!("custom-edge-id"));
+    custom.insert(Cow::Borrowed("feedback_weight"), json!(0.25));
+    db.add_edge("old_a", "old_b", "likes", Some(custom))
+        .await
+        .unwrap();
+
+    let legacy_id = generate_edge_object_id("old_a", "old_b", "knows").to_string();
+    let custom_generated = generate_edge_object_id("old_a", "old_b", "likes").to_string();
+
+    let found = db
+        .find_edges_by_object_id(&[
+            legacy_id.clone(),
+            "custom-edge-id".to_string(),
+            custom_generated.clone(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(
+        found[&legacy_id],
+        EdgeObjectMatch {
+            key: ("old_a".into(), "old_b".into(), "knows".into()),
+            feedback_weight: 0.5,
+            stored_object_id: false,
+        }
+    );
+    assert_eq!(found["custom-edge-id"].feedback_weight, 0.25);
+    assert!(found["custom-edge-id"].stored_object_id);
+    assert!(
+        !found.contains_key(&custom_generated),
+        "a stored id hides the generated one"
+    );
+
+    let written = db
+        .set_edge_feedback_weights(&HashMap::from([(legacy_id.clone(), 0.55)]))
+        .await
+        .unwrap();
+    assert_eq!(written, HashMap::from([(legacy_id.clone(), true)]));
+    assert_eq!(
+        db.get_edge_feedback_weights(std::slice::from_ref(&legacy_id))
+            .await
+            .unwrap(),
+        HashMap::from([(legacy_id.clone(), 0.55)])
+    );
+    let edges = db.get_edges("old_a").await.unwrap();
+    let stored = edges
+        .iter()
+        .find(|e| e.2 == "knows")
+        .expect("edge still present");
+    assert_eq!(
+        stored.3.get("edge_object_id"),
+        Some(&json!(legacy_id)),
+        "the weight write stores the generated id"
+    );
+    assert_eq!(stored.3.get("ontology_valid"), Some(&json!("false")));
+    let again = db
+        .find_edges_by_object_id(std::slice::from_ref(&legacy_id))
+        .await
+        .unwrap();
+    assert!(again[&legacy_id].stored_object_id);
+}
+
+/// Re-adding an existing node or edge keeps what `improve()` learned about
+/// it (Python `test_learned_properties_survive_upsert.py`, commit
+/// `07c010856`): the stored `feedback_weight` and, on nodes, the truth state
+/// win over the defaults a re-add carries, through every write path, while
+/// every other property is rewritten. A new element keeps what it was
+/// written with.
+pub async fn test_learned_properties_survive_upsert(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+    let node = |id: &str, description: &str| {
+        json!({
+            "id": id, "name": id, "type": "Thing",
+            "description": description, "feedback_weight": 0.5,
+        })
+    };
+    let weight = |id: &str| {
+        let id = id.to_string();
+        async move {
+            db.get_node_feedback_weights(std::slice::from_ref(&id))
+                .await
+                .unwrap()[&id]
+        }
+    };
+    let description = |id: &'static str| async move {
+        db.get_node(id).await.unwrap().unwrap()["description"].clone()
+    };
+
+    db.add_nodes_raw(vec![node("lp_a", "a company"), node("lp_b", "b")])
+        .await
+        .unwrap();
+    db.set_node_feedback_weights(&HashMap::from([("lp_a".to_string(), 0.9)]))
+        .await
+        .unwrap();
+    let truth = NodeTruthState {
+        truth_alignment: vec![1.0, 0.0],
+        truth_epoch: 3,
+    };
+    db.set_node_truth_state(&HashMap::from([("lp_a".to_string(), truth.clone())]))
+        .await
+        .unwrap();
+
+    db.add_nodes_raw(vec![node("lp_a", "a company that focuses on AI")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9, "the batch write kept the weight");
+    assert_eq!(
+        db.get_node_truth_state(&["lp_a".to_string()])
+            .await
+            .unwrap()["lp_a"],
+        truth,
+        "the batch write kept the truth state"
+    );
+    assert_eq!(
+        description("lp_a").await,
+        json!("a company that focuses on AI"),
+        "every other property is rewritten"
+    );
+
+    db.add_node_raw(node("lp_a", "third")).await.unwrap();
+    assert_eq!(
+        weight("lp_a").await,
+        0.9,
+        "the single write kept the weight"
+    );
+    assert_eq!(description("lp_a").await, json!("third"));
+
+    db.replace_nodes_raw(vec![node("lp_a", "fourth")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9, "the replacing write kept it");
+    assert_eq!(description("lp_a").await, json!("fourth"));
+
+    // Differing from the stored node only in the default weight.
+    db.add_nodes_raw(vec![node("lp_a", "fourth")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_a").await, 0.9);
+    assert_eq!(
+        db.get_node_truth_state(&["lp_a".to_string()])
+            .await
+            .unwrap()["lp_a"],
+        truth
+    );
+
+    db.add_nodes_raw(vec![node("lp_new", "fresh")])
+        .await
+        .unwrap();
+    assert_eq!(weight("lp_new").await, 0.5, "a new node keeps its default");
+    assert_eq!(weight("lp_b").await, 0.5, "an unrated node is untouched");
+
+    let edge = |text: &str| {
+        let mut props: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+        props.insert(Cow::Borrowed("edge_text"), json!(text));
+        cognee_graph::ensure_default_edge_property_map(
+            "lp_a",
+            "lp_b",
+            "helps",
+            &mut props,
+            "2026-12-04 10:00:00",
+        );
+        props
+    };
+    db.add_edges(&[(
+        "lp_a".to_string(),
+        "lp_b".to_string(),
+        "helps".to_string(),
+        edge("first"),
+    )])
+    .await
+    .unwrap();
+    let id = generate_edge_object_id("lp_a", "lp_b", "helps").to_string();
+    db.set_edge_feedback_weights(&HashMap::from([(id.clone(), 0.8)]))
+        .await
+        .unwrap();
+    let edge_state = || async {
+        let edges = db.get_edges("lp_a").await.unwrap();
+        let stored = edges
+            .iter()
+            .find(|e| e.0 == "lp_a" && e.1 == "lp_b" && e.2 == "helps")
+            .expect("edge present")
+            .3
+            .clone();
+        (
+            stored["feedback_weight"].clone(),
+            stored["edge_text"].clone(),
+        )
+    };
+
+    db.add_edges(&[(
+        "lp_a".to_string(),
+        "lp_b".to_string(),
+        "helps".to_string(),
+        edge("second"),
+    )])
+    .await
+    .unwrap();
+    assert_eq!(edge_state().await, (json!(0.8), json!("second")));
+
+    db.add_edge("lp_a", "lp_b", "helps", Some(edge("third")))
+        .await
+        .unwrap();
+    assert_eq!(edge_state().await, (json!(0.8), json!("third")));
+    assert_eq!(
+        db.get_edge_feedback_weights(std::slice::from_ref(&id))
+            .await
+            .unwrap()[&id],
+        0.8
+    );
+
+    db.add_edge("lp_b", "lp_a", "helps", Some(edge("fresh")))
+        .await
+        .unwrap();
+    let edges = db.get_edges("lp_b").await.unwrap();
+    let fresh = edges
+        .iter()
+        .find(|e| e.0 == "lp_b" && e.1 == "lp_a")
+        .expect("new edge present");
+    assert_eq!(
+        fresh.3["feedback_weight"],
+        json!(0.5),
+        "a new edge keeps its default"
+    );
+}
+
+/// [`GraphDBTrait::get_edge_feedback_weights_by_key`]: the weight of every
+/// stored key (0.5 when an edge stores none), nothing for a missing key, and
+/// a key matches its direction only.
+pub async fn test_edge_feedback_weights_by_key(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+    for id in ["bk_a", "bk_b", "bk_c"] {
+        db.add_node_raw(json!({"id": id, "name": id, "type": "Person", "value": 0}))
+            .await
+            .unwrap();
+    }
+    let mut weighted: HashMap<Cow<'static, str>, serde_json::Value> = HashMap::new();
+    weighted.insert(Cow::Borrowed("feedback_weight"), json!(0.25));
+    db.add_edge("bk_a", "bk_b", "knows", Some(weighted))
+        .await
+        .unwrap();
+    db.add_edge("bk_b", "bk_c", "knows", Some(HashMap::new()))
+        .await
+        .unwrap();
+    let key = |s: &str, t: &str, r: &str| (s.to_string(), t.to_string(), r.to_string());
+
+    let got = db
+        .get_edge_feedback_weights_by_key(&[
+            key("bk_a", "bk_b", "knows"),
+            key("bk_b", "bk_c", "knows"),
+            key("bk_b", "bk_a", "knows"),
+            key("bk_a", "bk_c", "knows"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        HashMap::from([
+            (key("bk_a", "bk_b", "knows"), 0.25),
+            (key("bk_b", "bk_c", "knows"), 0.5),
+        ])
+    );
+    assert!(
+        db.get_edge_feedback_weights_by_key(&[])
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1437,21 +1740,24 @@ pub async fn test_edge_feedback_weight_rejects_non_finite(db: &dyn GraphDBTrait)
     updates.insert(good.clone(), 0.3);
     updates.insert(bad.clone(), f64::INFINITY);
 
-    let result = db.set_edge_feedback_weights(&updates).await.unwrap();
+    let result = db.set_edge_feedback_weights_by_key(&updates).await.unwrap();
     assert_eq!(
         result.get(&good),
         Some(&true),
         "the finite weight must still be written — one bad key must not fail the batch"
     );
 
+    let good_id = generate_edge_object_id(&good.0, &good.1, &good.2).to_string();
+    let bad_id = generate_edge_object_id(&bad.0, &bad.1, &bad.2).to_string();
     let got = db
-        .get_edge_feedback_weights(&[good.clone(), bad.clone()])
+        .get_edge_feedback_weights(&[good_id.clone(), bad_id.clone()])
         .await
         .unwrap();
-    assert_eq!(got.get(&good), Some(&0.3));
-    assert!(
-        !got.contains_key(&bad),
-        "a non-finite weight must not read back as a usable weight"
+    assert_eq!(got.get(&good_id), Some(&0.3));
+    assert_eq!(
+        got.get(&bad_id),
+        Some(&0.5),
+        "a non-finite weight must not read back as a usable weight: it reads as the default"
     );
 }
 
@@ -2349,4 +2655,485 @@ pub async fn test_entity_with_several_is_a_edges(db: &dyn GraphDBTrait) {
         .await
         .unwrap();
     assert_eq!(names.get("apple").map(String::as_str), Some("company"));
+}
+
+/// `find_edge_type_points_in_use` (SDK-709) answers on `EdgeType` point ids,
+/// so texts that normalise to one point keep each other in use (SDK-2001):
+/// case, spaces vs `_`, apostrophes, and the edge_text vs relationship-name
+/// fallback all follow `EdgeType::point_id_for`. Checked against the expected
+/// set and against the full-scan default, with a small ask (which pgGraph
+/// narrows in SQL) and with an ask of more texts than edges remain (which it
+/// reads unnarrowed). Non-ASCII texts cover the part of the narrowing that
+/// Postgres's own case folding must not decide.
+pub async fn test_find_edge_type_points_in_use_matches_default(db: &dyn GraphDBTrait) {
+    use cognee_models::EdgeType;
+    use std::collections::HashSet;
+
+    db.delete_graph().await.unwrap();
+    let ids = ["pa", "pb", "pc", "pd"];
+    db.add_nodes_raw(ids.iter().map(|id| view_node(id, "Entity")).collect())
+        .await
+        .unwrap();
+    let text = |value: serde_json::Value| HashMap::from([(Cow::Borrowed("edge_text"), value)]);
+    let mut edges: Vec<EdgeData> = vec![
+        // No edge_text: the relationship name is the retrieval text.
+        ("pa".into(), "pb".into(), "works_at".into(), HashMap::new()),
+        ("pb".into(), "pc".into(), "Lives In".into(), HashMap::new()),
+        // edge_text wins over the relationship name.
+        (
+            "pa".into(),
+            "pc".into(),
+            "knows".into(),
+            text(json!("Alice knows Carol.")),
+        ),
+        // Non-ASCII edge_text, padded with spaces.
+        (
+            "pc".into(),
+            "pd".into(),
+            "studied_at".into(),
+            text(json!("  École Normale  ")),
+        ),
+        // A non-string edge_text does not count: the name decides.
+        ("pd".into(), "pa".into(), "mentions".into(), text(json!(7))),
+        // A blank edge_text falls back to the name.
+        (
+            "pa".into(),
+            "pd".into(),
+            "blank_text".into(),
+            text(json!("   ")),
+        ),
+        // A non-ASCII name that lowercases to ASCII (KELVIN SIGN -> k).
+        (
+            "pd".into(),
+            "pb".into(),
+            "\u{212A}elvin".into(),
+            HashMap::new(),
+        ),
+        // Unicode whitespace that Rust's trim strips.
+        (
+            "pb".into(),
+            "pa".into(),
+            "padded".into(),
+            text(json!("\u{00A0}Padded Text\u{00A0}")),
+        ),
+        // ASCII control whitespace Rust's trim strips (and the SQL key must
+        // strip too: `btrim`'s default trims spaces only).
+        (
+            "pd".into(),
+            "pa".into(),
+            "tabbed".into(),
+            text(json!("\tTabbed Text\r\n")),
+        ),
+        // An apostrophe the point id drops.
+        ("pc".into(), "pa".into(), "Bob's".into(), HashMap::new()),
+    ];
+    for i in 0..12 {
+        edges.push((
+            "pd".into(),
+            "pc".into(),
+            format!("filler_{i}"),
+            HashMap::new(),
+        ));
+    }
+    db.add_edges(&edges).await.unwrap();
+
+    let in_use = [
+        "WORKS AT",
+        "lives_in",
+        "alice knows carol.",
+        "école normale",
+        "mentions",
+        "blank_text",
+        "kelvin",
+        "padded text",
+        "tabbed text",
+        "bobs",
+    ];
+    let unused = ["knows", "7", "ghost", "studied_at"];
+    let mut asked = strings(&in_use);
+    asked.extend(strings(&unused));
+    asked.extend(strings(&["", "   "]));
+    let expected: HashSet<uuid::Uuid> = in_use
+        .iter()
+        .map(|t| EdgeType::deterministic_id(t))
+        .collect();
+
+    let got = db.find_edge_type_points_in_use(&asked).await.unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(
+        got,
+        cognee_graph::default_edge_type_points_in_use(db, &asked)
+            .await
+            .unwrap()
+    );
+
+    // More texts than edges: pgGraph reads every edge instead of narrowing.
+    let mut many = asked.clone();
+    many.extend((0..40).map(|i| format!("ghost_{i}")));
+    let got_many = db.find_edge_type_points_in_use(&many).await.unwrap();
+    assert_eq!(got_many, expected);
+
+    // Only non-ASCII texts: no key is sent, and the non-ASCII edges still are.
+    let only_unicode = strings(&["ÉCOLE NORMALE"]);
+    assert_eq!(
+        db.find_edge_type_points_in_use(&only_unicode)
+            .await
+            .unwrap(),
+        HashSet::from([EdgeType::deterministic_id("école normale")])
+    );
+
+    assert!(
+        db.find_edge_type_points_in_use(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.find_edge_type_points_in_use(&strings(&["", " \t"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.delete_graph().await.unwrap();
+    assert!(
+        db.find_edge_type_points_in_use(&asked)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `find_edge_type_points_in_use` follows every change to an edge's point
+/// (SDK-2041): an upsert or `update_edge_property` that changes the
+/// `edge_text` moves the edge to the new point, an unrelated property update
+/// keeps it, and the edge's point goes with the edge. After each step the
+/// answer must equal the full-graph default's.
+pub async fn test_find_edge_type_points_follows_edge_changes(db: &dyn GraphDBTrait) {
+    use cognee_models::EdgeType;
+    use std::collections::HashSet;
+
+    let point = |text: &str| EdgeType::deterministic_id(text);
+    let asked = strings(&[
+        "First text.",
+        "Second text.",
+        "Third text.",
+        "knows",
+        "likes",
+    ]);
+    async fn check(db: &dyn GraphDBTrait, asked: &[String], expected: HashSet<uuid::Uuid>) {
+        let got = db.find_edge_type_points_in_use(asked).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(
+            got,
+            cognee_graph::default_edge_type_points_in_use(db, asked)
+                .await
+                .unwrap()
+        );
+    }
+
+    db.delete_graph().await.unwrap();
+    db.add_nodes_raw(
+        ["ca", "cb", "cc"]
+            .iter()
+            .map(|id| view_node(id, "Entity"))
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let text = |value: &str| HashMap::from([(Cow::Borrowed("edge_text"), json!(value))]);
+    db.add_edges(&[
+        (
+            "ca".into(),
+            "cb".into(),
+            "knows".into(),
+            text("First text."),
+        ),
+        ("cb".into(), "cc".into(), "likes".into(), HashMap::new()),
+    ])
+    .await
+    .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("first text."), point("likes")]),
+    )
+    .await;
+
+    // An upsert of the same edge with another text moves it to that point.
+    db.add_edges(&[(
+        "ca".into(),
+        "cb".into(),
+        "knows".into(),
+        text("Second text."),
+    )])
+    .await
+    .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("second text."), point("likes")]),
+    )
+    .await;
+
+    // So does an `edge_text` update in place.
+    db.update_edge_property("ca", "cb", "knows", "edge_text", json!("Third text."))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("likes")]),
+    )
+    .await;
+
+    // Setting `edge_text` on an edge that had none moves it off its name.
+    db.update_edge_property("cb", "cc", "likes", "edge_text", json!("First text."))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("first text.")]),
+    )
+    .await;
+
+    // Another property leaves the point where it is.
+    db.update_edge_property("ca", "cb", "knows", "feedback_weight", json!(0.9))
+        .await
+        .unwrap();
+    check(
+        db,
+        &asked,
+        HashSet::from([point("third text."), point("first text.")]),
+    )
+    .await;
+
+    // A deleted edge, and an edge that goes with its endpoint, use nothing.
+    db.delete_edge_triples(&[("ca".into(), "cb".into(), "knows".into())])
+        .await
+        .unwrap();
+    check(db, &asked, HashSet::from([point("first text.")])).await;
+    db.delete_node("cc").await.unwrap();
+    check(db, &asked, HashSet::new()).await;
+    db.delete_graph().await.unwrap();
+}
+
+/// `get_incident_edges` (SDK-709) returns every stored edge with an endpoint
+/// among the ids, once each, in its stored direction, with its properties:
+/// what a `delete_nodes` of those ids takes with it. Unknown and repeated ids
+/// add nothing, and an edge between two asked ids is not repeated.
+pub async fn test_get_incident_edges(db: &dyn GraphDBTrait) {
+    use std::collections::BTreeSet;
+
+    db.delete_graph().await.unwrap();
+    let ids = ["ia", "ib", "ic", "id", "ie"];
+    db.add_nodes_raw(ids.iter().map(|id| view_node(id, "Entity")).collect())
+        .await
+        .unwrap();
+    let text = |value: &str| HashMap::from([(Cow::Borrowed("edge_text"), json!(value))]);
+    let edges: Vec<EdgeData> = vec![
+        ("ia".into(), "ib".into(), "knows".into(), text("A knows B.")),
+        ("ib".into(), "ia".into(), "knows".into(), HashMap::new()),
+        ("ic".into(), "ia".into(), "likes".into(), HashMap::new()),
+        ("ia".into(), "ia".into(), "self".into(), text("A is A.")),
+        ("ic".into(), "id".into(), "far".into(), HashMap::new()),
+        ("id".into(), "ie".into(), "farther".into(), HashMap::new()),
+    ];
+    db.add_edges(&edges).await.unwrap();
+
+    let keys_and_texts =
+        |edges: Vec<EdgeData>| -> BTreeSet<(String, String, String, Option<String>)> {
+            edges
+                .into_iter()
+                .map(|(s, t, r, p)| {
+                    let edge_text = p
+                        .get("edge_text")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    (s, t, r, edge_text)
+                })
+                .collect()
+        };
+    // Both endpoints asked (`ia`-`ib` both ways) and a self-loop on `ia`:
+    // each still comes back once, in its stored direction.
+    let asked = strings(&["ia", "ib", "ia", "ghost"]);
+    let got = db.get_incident_edges(&asked).await.unwrap();
+    assert_eq!(got.len(), 4, "each edge once: {got:?}");
+    assert_eq!(
+        keys_and_texts(got),
+        BTreeSet::from([
+            (
+                "ia".into(),
+                "ib".into(),
+                "knows".into(),
+                Some("A knows B.".into())
+            ),
+            ("ib".into(), "ia".into(), "knows".into(), None),
+            ("ic".into(), "ia".into(), "likes".into(), None),
+            (
+                "ia".into(),
+                "ia".into(),
+                "self".into(),
+                Some("A is A.".into())
+            ),
+        ])
+    );
+
+    let target_only = db.get_incident_edges(&strings(&["ie"])).await.unwrap();
+    assert_eq!(
+        keys_and_texts(target_only),
+        BTreeSet::from([("id".into(), "ie".into(), "farther".into(), None)])
+    );
+    assert!(db.get_incident_edges(&[]).await.unwrap().is_empty());
+    assert!(
+        db.get_incident_edges(&strings(&["ghost"]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // `get_incident_edge_retrieval_texts` (SDK-2041): the distinct non-blank
+    // retrieval texts of the same edges, sorted, as a fold of
+    // `get_incident_edges` gives them. More edges on two new nodes cover a
+    // non-string and a blank `edge_text`, a padded one, an edge with no
+    // point, and one text two edges share.
+    db.add_nodes_raw(vec![view_node("ig", "Entity"), view_node("ih", "Entity")])
+        .await
+        .unwrap();
+    db.add_edges(&[
+        (
+            "ig".into(),
+            "ih".into(),
+            "mentions".into(),
+            HashMap::from([(Cow::Borrowed("edge_text"), json!(7))]),
+        ),
+        ("ih".into(), "ig".into(), "blank".into(), text("   ")),
+        (
+            "ig".into(),
+            "ia".into(),
+            "padded".into(),
+            text("  A knows B.  "),
+        ),
+        ("ih".into(), "ih".into(), " ".into(), HashMap::new()),
+    ])
+    .await
+    .unwrap();
+    for asked in [
+        strings(&["ia", "ib", "ia", "ghost"]),
+        strings(&["ig", "ih"]),
+        strings(&["ie"]),
+        strings(&["ghost"]),
+        Vec::new(),
+    ] {
+        let folded: BTreeSet<String> = db
+            .get_incident_edges(&asked)
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, _, r, p)| cognee_graph::stored_edge_retrieval_text(r, p))
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert_eq!(
+            db.get_incident_edge_retrieval_texts(&asked).await.unwrap(),
+            folded.into_iter().collect::<Vec<_>>(),
+            "{asked:?}"
+        );
+    }
+    assert_eq!(
+        db.get_incident_edge_retrieval_texts(&strings(&["ig", "ih"]))
+            .await
+            .unwrap(),
+        strings(&["A knows B.", "blank", "mentions"])
+    );
+    db.delete_graph().await.unwrap();
+}
+
+/// `get_degree_one_nodes` keeps the nodes of the asked type that are an
+/// endpoint of exactly one edge, in either direction, and agrees with the
+/// full-graph trait default (SDK-2018). Covers out-only and in-only leaves,
+/// two parallel edges, a self-loop (degree two), an edgeless node, a hub, a
+/// degree-one node of another type, a type that needs escaping, and a node
+/// whose degree drops to one when a neighbour is deleted.
+pub async fn test_get_degree_one_nodes_matches_default(db: &dyn GraphDBTrait) {
+    async fn check(db: &dyn GraphDBTrait, node_type: &str, expected: &[&str]) {
+        let by_id = |mut nodes: Vec<cognee_graph::GraphNode>| {
+            nodes.sort_by(|a, b| a.0.cmp(&b.0));
+            nodes
+        };
+        let native = by_id(db.get_degree_one_nodes(node_type).await.unwrap());
+        let default = by_id(
+            cognee_graph::default_degree_one_nodes(db, node_type)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(native, default, "type {node_type:?}");
+        let ids: Vec<&str> = native.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, expected, "type {node_type:?}");
+    }
+
+    db.delete_graph().await.unwrap();
+    let nodes = [
+        ("chunk", "DocumentChunk"),
+        ("e_leaf", "Entity"),
+        ("e_in", "Entity"),
+        ("e_two", "Entity"),
+        ("e_inout", "Entity"),
+        ("e_loop", "Entity"),
+        ("e_lonely", "Entity"),
+        ("e_hub", "Entity"),
+        ("t1", "EntityType"),
+        ("t_leaf", "EntityType"),
+        ("t_alone", "EntityType"),
+        ("h1", "Other"),
+        ("h2", "Other"),
+        ("h3", "Other"),
+        ("x_leaf", "Other"),
+        ("quoted", "O'Brien \\ type"),
+    ];
+    db.add_nodes_raw(nodes.iter().map(|(id, t)| view_node(id, t)).collect())
+        .await
+        .unwrap();
+    let edge =
+        |s: &str, t: &str, r: &str| -> EdgeData { (s.into(), t.into(), r.into(), HashMap::new()) };
+    db.add_edges(&[
+        // Out-only leaf.
+        edge("e_leaf", "t1", "is_a"),
+        // In-only leaf.
+        edge("chunk", "e_in", "contains"),
+        // Two parallel edges: degree two.
+        edge("e_two", "t1", "is_a"),
+        edge("e_two", "t1", "also_a"),
+        // One in, one out: degree two; its type has degree one.
+        edge("chunk", "e_inout", "contains"),
+        edge("e_inout", "t_leaf", "is_a"),
+        // A self-loop alone: degree two.
+        edge("e_loop", "e_loop", "self"),
+        // A hub.
+        edge("chunk", "e_hub", "contains"),
+        edge("e_hub", "h1", "r"),
+        edge("e_hub", "h2", "r"),
+        edge("h3", "e_hub", "r"),
+        edge("e_hub", "t1", "is_a"),
+        // A degree-one node of another type, and one whose type needs
+        // escaping.
+        edge("x_leaf", "chunk", "r"),
+        edge("chunk", "quoted", "r"),
+    ])
+    .await
+    .unwrap();
+
+    check(db, "Entity", &["e_in", "e_leaf"]).await;
+    check(db, "EntityType", &["t_leaf"]).await;
+    check(db, "Other", &["h1", "h2", "h3", "x_leaf"]).await;
+    check(db, "O'Brien \\ type", &["quoted"]).await;
+    check(db, "DocumentChunk", &[]).await;
+    check(db, "Missing", &[]).await;
+
+    // Deleting `t_leaf` drops `e_inout` to degree one.
+    db.delete_node("t_leaf").await.unwrap();
+    check(db, "Entity", &["e_in", "e_inout", "e_leaf"]).await;
+    check(db, "EntityType", &[]).await;
+
+    db.delete_graph().await.unwrap();
+    check(db, "Entity", &[]).await;
 }

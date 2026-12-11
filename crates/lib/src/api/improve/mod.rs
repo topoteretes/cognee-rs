@@ -41,7 +41,7 @@ use std::time::Instant;
 
 use cognee_cognify::CognifyConfig;
 use cognee_core::DatasetLocks;
-use cognee_database::RelationalDb;
+use cognee_database::{AclDb, RelationalDb};
 use cognee_embedding::EmbeddingEngine;
 use cognee_graph::GraphDBTrait;
 use cognee_ingestion::AddPipeline;
@@ -336,6 +336,19 @@ async fn execute_stages<E: StageExecutor>(
 /// stage runs), and an error when the dataset lookup itself fails. Every
 /// other stage failure is reported on the result.
 pub async fn improve(params: ImproveParams<'_>) -> Result<ImproveResult, ApiError> {
+    improve_with_acl(params, None).await
+}
+
+/// [`improve`] with the ACL store the run's dataset was authorized through
+/// ([`OwnedImproveParams::acl_db`], else the add pipeline's): the session
+/// summary's in-place update re-checks `write` through it, so a store the
+/// caller authorized with but did not wire on its add pipeline still admits
+/// the replacement. `None` uses the add pipeline's
+/// ([`AddPipeline::acl_db`]).
+pub(crate) async fn improve_with_acl(
+    params: ImproveParams<'_>,
+    acl_db: Option<Arc<dyn AclDb>>,
+) -> Result<ImproveResult, ApiError> {
     let session_ids: Vec<String> = params
         .session_ids
         .iter()
@@ -350,12 +363,15 @@ pub async fn improve(params: ImproveParams<'_>) -> Result<ImproveResult, ApiErro
         session_count = session_ids.len(),
         run_in_background = params.run_in_background,
     );
-    run_improve(params, session_ids).instrument(span).await
+    run_improve(params, session_ids, acl_db)
+        .instrument(span)
+        .await
 }
 
 async fn run_improve(
     params: ImproveParams<'_>,
     session_ids: Vec<String>,
+    acl_db: Option<Arc<dyn AclDb>>,
 ) -> Result<ImproveResult, ApiError> {
     let ImproveParams {
         mut dataset_name,
@@ -488,6 +504,7 @@ async fn run_improve(
                 db,
                 session_store,
                 session_manager,
+                acl_db: acl_db.or_else(|| add_pipeline.and_then(|p| p.acl_db().cloned())),
                 add_pipeline,
                 dataset_locks: Arc::clone(&dataset_locks),
                 cognify_config,

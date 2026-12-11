@@ -32,15 +32,19 @@ from helpers import vector_rows
 # plus the adapter-maintained dataset union).
 RUST_ONLY_KEYS = {"dataset_id", "dataset_ids"}
 
-# The collections default cognify writes in both SDKs.
+# The collections default cognify writes in both SDKs. Not the edge-text
+# collection: Python (SDK-1613) and Rust (SDK-2041) no longer embed edges.
 CORE_COLLECTIONS = {
     "DocumentChunk_text",
     "Entity_name",
     "EntityType_name",
     "TextSummary_text",
-    "EdgeType_relationship_name",
     "TextDocument_name",
 }
+
+# The edge-text collection Rust no longer writes. A Python pin from before
+# SDK-1613 still writes it, so only the Rust side is held to its absence.
+EDGE_TEXT_COLLECTION = "EdgeType_relationship_name"
 
 # IndexSchema defaults: every stored row has exactly these values, whatever the
 # source point carried.
@@ -60,10 +64,7 @@ INDEX_SCHEMA_DEFAULTS = {
 
 # Known value gaps, not shape gaps: the key is present on both sides, but Rust
 # has no value yet. Each entry names the ticket that closes it.
-KNOWN_TYPE_GAPS = {
-    # Rust chunks do not carry their document's external_metadata (SDK-1057).
-    ("DocumentChunk_text", "external_metadata"),
-}
+KNOWN_TYPE_GAPS: set[tuple[str, str]] = set()
 
 def lancedb_payloads(workspace: Path) -> dict[str, list[dict]]:
     """Stored payloads per collection (see ``helpers.vector_rows``)."""
@@ -97,6 +98,13 @@ def _common(py: dict, rust: dict) -> list[str]:
     }
     assert not missing["python"] and not missing["rust"], f"collections missing: {missing}"
     return sorted(set(py) & set(rust))
+
+
+@requires_openai
+def test_rust_writes_no_edge_text_collection(both_payloads):
+    """Rust cognify embeds no edges (SDK-2041), as Python no longer does."""
+    _, rust = both_payloads
+    assert EDGE_TEXT_COLLECTION not in rust, sorted(rust)
 
 
 @requires_openai

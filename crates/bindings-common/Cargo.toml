@@ -82,3 +82,13 @@ required-features = ["ladybug"]
 name = "store_in_use"
 path = "tests/store_in_use.rs"
 required-features = ["ladybug"]
+
+[[test]]
+name = "delete_data_soft"
+path = "tests/delete_data_soft.rs"
+required-features = ["ladybug", "lancedb"]
+
+[[test]]
+name = "forget_update_tenant"
+path = "tests/forget_update_tenant.rs"
+required-features = ["ladybug", "lancedb"]

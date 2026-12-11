@@ -435,7 +435,7 @@ async fn unscoped_hybrid_completion_populates_used_graph_element_ids() {
     );
     assert!(
         ids.edge_ids.is_empty(),
-        "hybrid path never emits edge_ids; got: {:?}",
+        "these hand-built entity edges carry no edge_object_id, so no edge id; got: {:?}",
         ids.edge_ids
     );
 }

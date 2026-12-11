@@ -280,6 +280,8 @@ class PruneSystemOpts(TypedDict, total=False):
 class DeleteDataOpts(TypedDict, total=False):
     """Options accepted by :meth:`CogneeDatasets.delete_data`."""
 
+    #: Default ``True`` (soft, as Python). ``False`` requests a hard delete,
+    #: which also sweeps degree-one entity nodes no ledger row names.
     soft_delete: bool
     delete_dataset_if_empty: bool
 

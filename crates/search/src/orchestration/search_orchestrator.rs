@@ -116,20 +116,6 @@ fn emit_search_completed(request: &SearchRequest) {
 #[inline]
 fn emit_search_completed(_request: &SearchRequest) {}
 
-/// Extract node/edge IDs from retrieved context items for the session cache.
-///
-/// Two orthogonal item shapes are folded in:
-/// - **Graph-traversal items** (NaturalLanguage / GraphCompletion) carry
-///   top-level `source_id`/`target_id` (→ `node_ids`) and an optional `edge_id`
-///   (→ `edge_ids`) in their JSON payload. Pure-RAG items carry none, so they
-///   contribute nothing.
-/// - **Hybrid items** are `"kind"`-tagged (chunk/entity/fact); their graph node
-///   ids are derived by [`extract_used_ids`] — chunk ids, entity ids, and entity
-///   edge endpoints — and folded into `node_ids` ONLY (never `edge_ids`).
-///   Facts are excluded. This mirrors Python's `extract_context_object_ids`
-///   (`hybrid/context.py:33-58`), which returns `node_ids` alone.
-///
-/// The result shape matches Python's `UsedGraphElementIds` dict.
 /// The `(user_prompt, system_prompt)` pair out of a completion's messages —
 /// the two fields an `only_context` response carries.
 fn split_prompt_messages(messages: Option<Vec<Message>>) -> (Option<String>, Option<String>) {
@@ -146,6 +132,24 @@ fn split_prompt_messages(messages: Option<Vec<Message>>) -> (Option<String>, Opt
     (pick(MessageRole::User), pick(MessageRole::System))
 }
 
+/// Extract node/edge IDs from retrieved context items for the session cache.
+///
+/// Two orthogonal item shapes are folded in:
+/// - **Graph-traversal items** (the graph-completion family, from
+///   `ranked_edge_to_item`) carry top-level `source_id`/`target_id`
+///   (→ `node_ids`) and the edge's `edge_object_id` (→ `edge_ids`), as
+///   Python's `extract_from_edges` (`used_graph_elements.py:18-45`) records
+///   node1/node2 and `attributes["edge_object_id"]`. Pure-RAG items carry
+///   none, so they contribute nothing.
+/// - **Hybrid items** are `"kind"`-tagged (chunk/entity/fact); their ids are
+///   derived by [`extract_used_ids`] — chunk ids, entity ids and entity edge
+///   endpoints as nodes, entity edges' `edge_object_id`s as edges. Facts are
+///   excluded. This mirrors Python's hybrid `extract_context_object_ids`
+///   (`hybrid/context.py:42-75`).
+///
+/// The result shape matches Python's `UsedGraphElementIds` dict.
+///
+/// [`extract_used_ids`]: crate::retrievers::extract_used_ids
 fn build_used_graph_element_ids(
     search_type: SearchType,
     context: Option<&[crate::types::SearchItem]>,
@@ -175,16 +179,22 @@ fn build_used_graph_element_ids(
         if let Some(tgt) = item.payload.get("target_id").and_then(|v| v.as_str()) {
             node_ids.insert(tgt.to_string());
         }
-        // Items may also carry an explicit edge id.
-        if let Some(eid) = item.payload.get("edge_id").and_then(|v| v.as_str()) {
+        if let Some(eid) = item
+            .payload
+            .get("edge_object_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
             edge_ids.insert(eid.to_string());
         }
     }
 
-    // Fold hybrid (kind-tagged) node ids into `node_ids` only — never `edge_ids`.
-    // Safe on a mixed batch: graph-traversal items carry no `"kind"`, so
-    // `extract_used_ids` skips them.
-    node_ids.extend(crate::retrievers::extract_used_ids(items));
+    // Fold in the hybrid (kind-tagged) ids. Safe on a mixed batch:
+    // graph-traversal items carry no `"kind"`, so `extract_used_ids` skips
+    // them, and a hybrid entity item has no top-level `edge_object_id`.
+    let (hybrid_nodes, hybrid_edges) = crate::retrievers::extract_used_ids(items);
+    node_ids.extend(hybrid_nodes);
+    edge_ids.extend(hybrid_edges);
 
     if node_ids.is_empty() && edge_ids.is_empty() {
         None
@@ -333,20 +343,45 @@ impl SearchOrchestrator {
     /// ownership check when a `dataset_resolver` is wired, and passes the ids
     /// through unchecked when neither is.
     ///
-    /// With one wired, a search that names no dataset is no longer unscoped:
-    /// it is scoped to every dataset the caller may read, and returns an empty
-    /// result when that set is empty. That is Python's ACL mode, where
-    /// `authorized_search(dataset_ids=None)` fans out over
-    /// `get_all_user_permission_datasets(user, "read")`. Every search then
-    /// needs `SearchRequest.user_id`.
+    /// What the ACL does after authorizing depends on the storage mode:
+    ///
+    /// - **Per-dataset storage** ([`Self::with_per_dataset_storage`], on with
+    ///   `ENABLE_BACKEND_ACCESS_CONTROL=true`): results are scoped to the
+    ///   authorized datasets. A search that names no dataset is scoped to
+    ///   every dataset the caller may read, and returns an empty result when
+    ///   that set is empty. That is Python's ACL mode, where
+    ///   `authorized_search(dataset_ids=None)` fans out over
+    ///   `get_all_user_permission_datasets(user, "read")`. Such a search needs
+    ///   `SearchRequest.user_id`.
+    /// - **The shared store** (per-dataset storage off, the default): the ACL
+    ///   is a gate, not a filter. The named datasets are authorized
+    ///   (`PermissionDenied` if any is not readable), then **one unscoped
+    ///   search** runs over the shared graph and vector stores, so results
+    ///   are **not** narrowed to the authorized datasets and may come from
+    ///   datasets the caller cannot read. A search that names no dataset runs
+    ///   that same unscoped search. This is Python parity: Python authorizes
+    ///   the requested datasets and, with `ENABLE_BACKEND_ACCESS_CONTROL` off,
+    ///   runs one search with no dataset context (topoteretes/cognee@351fc327
+    ///   `cognee/modules/search/methods/search.py:249-251`, `:566`,
+    ///   `:592-638`; "Scoping to specific datasets requires
+    ///   `ENABLE_BACKEND_ACCESS_CONTROL`", `:88-91`, `:152-156`).
+    ///
+    /// An embedder that needs results limited to the caller's datasets must
+    /// therefore also turn on per-dataset storage
+    /// (`ENABLE_BACKEND_ACCESS_CONTROL=true`); storage that cannot isolate
+    /// datasets is then a hard error, never a silent fall-back to the shared
+    /// store, as in Python (`cognee/context_global_variables.py:19-23`,
+    /// `:81-169`). See `docs/configuration.md` § Per-dataset storage.
     pub fn with_acl_db(mut self, acl_db: Arc<dyn AclDb>) -> Self {
         self.acl_db = Some(acl_db);
         self
     }
 
     /// Whether an ACL backend is wired ([`Self::with_acl_db`]), i.e. whether
-    /// every search is authorized and scoped to the caller's readable
-    /// datasets and so needs `SearchRequest.user_id`.
+    /// the datasets a search names are authorized against the caller's
+    /// grants. Results are scoped to the caller's readable datasets only
+    /// under per-dataset storage; over the shared store one unscoped search
+    /// runs after the check (Python parity, see [`Self::with_acl_db`]).
     pub fn has_acl_db(&self) -> bool {
         self.acl_db.is_some()
     }
@@ -389,7 +424,11 @@ impl SearchOrchestrator {
     ///
     /// Off (the default): one unscoped search over the shared store, whatever
     /// datasets the request names — after the same permission check (Python's
-    /// non-ACL branch, `search.py:455-505`).
+    /// non-ACL branch, topoteretes/cognee@351fc327 `search.py:592-638`).
+    /// This holds with an ACL attached too ([`Self::with_acl_db`]): it
+    /// authorizes the named datasets but does not narrow the results to them,
+    /// as in Python with `ENABLE_BACKEND_ACCESS_CONTROL` off. Results are limited to the
+    /// caller's datasets only with this on.
     pub fn with_per_dataset_storage(mut self, enabled: bool) -> Self {
         self.per_dataset_storage = enabled;
         self
@@ -798,8 +837,9 @@ impl SearchOrchestrator {
         // embedders that never wired one working as before.
         // `Some(vec![])` names no dataset, like `None` (Python passes
         // `dataset_ids or None` down). What "no dataset named" means depends on
-        // the mode — every dataset the caller may read with an ACL wired,
-        // unscoped without one — and is settled after name resolution below.
+        // the mode — every dataset the caller may read under per-dataset
+        // storage, one unscoped search over the shared store (with or without
+        // an ACL, as in Python) — and is settled after name resolution below.
         if let Some(ids) = dataset_ids.filter(|ids| !ids.is_empty())
             && (self.acl_db.is_some() || self.dataset_resolver.is_some())
         {
@@ -1285,10 +1325,11 @@ impl SearchOrchestrator {
         if !self.per_dataset_storage || scoping == DatasetScoping::NotDatasetData {
             // The shared store: one unscoped search, whatever datasets the
             // request names, after the permission check above. Python's
-            // non-ACL branch (`search.py:455-505`): no dataset context, and the
-            // result names the dataset only when exactly one was searched.
-            // Nothing is filtered by dataset membership — that could not be made
-            // tight (cognee-rs #290) and is what per-dataset storage replaces.
+            // non-ACL branch (351fc327 `search.py:592-638`): no dataset
+            // context, and the result names the dataset only when exactly one
+            // was searched. Nothing is filtered by dataset membership — that
+            // could not be made tight (cognee-rs #290) and is what per-dataset
+            // storage replaces.
             let response = self
                 .run_search(
                     request,
@@ -4714,6 +4755,107 @@ mod tests {
         );
     }
 
+    /// #358 (SDK-1994). An `AclDb` attached over the shared store (per-dataset
+    /// storage off) is a gate, not a filter — Python's non-ACL branch
+    /// (topoteretes/cognee@351fc327 `search.py:249-251`, `:592-638`): the
+    /// named datasets are authorized, then one unscoped search runs. Named
+    /// datasets the caller may read get exactly one search outside any dataset
+    /// scope (results are not narrowed to them); one it may not read is
+    /// `PermissionDenied`. A request naming no dataset gets that same unscoped
+    /// search — not the readable-datasets fan-out of per-dataset storage, and
+    /// not an empty result for a caller with no grants. Scoping results to
+    /// datasets needs per-dataset storage (`ENABLE_BACKEND_ACCESS_CONTROL`).
+    #[tokio::test]
+    async fn an_acl_over_the_shared_store_authorizes_then_searches_once_unscoped() {
+        let caller = Uuid::new_v4();
+        let (readable, readable_too, unreadable) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let acl = Arc::new(cognee_test_utils::MockAclDb::new());
+        for dataset in [readable, readable_too] {
+            acl.grant_permission(caller, dataset, "read")
+                .await
+                .expect("grant");
+        }
+        // The unreadable dataset exists in the ACL, readable by someone else.
+        acl.grant_permission(Uuid::new_v4(), unreadable, "read")
+            .await
+            .expect("grant");
+        let orchestrator = echo_orchestrator(ScopeEchoRetriever::new(SearchType::Chunks))
+            .with_acl_db(acl as Arc<dyn AclDb>);
+        assert!(orchestrator.has_acl_db());
+        assert!(!orchestrator.per_dataset_storage());
+
+        // (a) Authorized: one result, from one search outside any dataset scope.
+        let mut request = echo_request(SearchType::Chunks, &[readable]);
+        request.user_id = Some(caller);
+        request.only_context = Some(true);
+        let results = orchestrator
+            .search_datasets(&request)
+            .await
+            .expect("an authorized dataset is searched");
+        assert_eq!(results.len(), 1, "one search, not one per dataset");
+        assert_eq!(results[0].dataset_id, Some(readable));
+        let context = results[0].response.context.as_ref().expect("context");
+        let items = &context[CONTEXT_LABEL_DEFAULT];
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].payload["text"], "text of shared",
+            "the search ran unscoped over the shared store"
+        );
+
+        // (a') Two authorized datasets: still one search, not one per dataset.
+        let mut request = echo_request(SearchType::Chunks, &[readable, readable_too]);
+        request.user_id = Some(caller);
+        request.only_context = Some(true);
+        let results = orchestrator
+            .search_datasets(&request)
+            .await
+            .expect("authorized datasets are searched");
+        assert_eq!(results.len(), 1, "one search, not one per dataset");
+        assert_eq!(
+            results[0].dataset_id, None,
+            "two datasets named, none recorded"
+        );
+        let context = results[0].response.context.as_ref().expect("context");
+        assert_eq!(
+            context[CONTEXT_LABEL_DEFAULT][0].payload["text"],
+            "text of shared"
+        );
+
+        // (c) No dataset named: the same unscoped search, for a caller with no
+        // grants and for a request with no caller at all.
+        for user_id in [Some(Uuid::new_v4()), None] {
+            let mut request = echo_request(SearchType::Chunks, &[]);
+            request.dataset_ids = None;
+            request.user_id = user_id;
+            request.only_context = Some(true);
+            let results = orchestrator
+                .search_datasets(&request)
+                .await
+                .expect("a search naming no dataset runs unscoped");
+            assert_eq!(results.len(), 1, "{user_id:?}: one unscoped search");
+            assert_eq!(results[0].dataset_id, None);
+            let context = results[0].response.context.as_ref().expect("context");
+            assert_eq!(
+                context[CONTEXT_LABEL_DEFAULT][0].payload["text"], "text of shared",
+                "{user_id:?}: not empty, not narrowed"
+            );
+        }
+
+        // (b) Unauthorized: denied, even alongside an authorized dataset.
+        for datasets in [vec![unreadable], vec![readable, unreadable]] {
+            let mut request = echo_request(SearchType::Chunks, &datasets);
+            request.user_id = Some(caller);
+            let err = orchestrator
+                .search_datasets(&request)
+                .await
+                .expect_err("an unreadable dataset is denied");
+            assert!(
+                matches!(err, SearchError::PermissionDenied(_)),
+                "{datasets:?}: {err:?}"
+            );
+        }
+    }
+
     /// `only_context` over several datasets builds one prompt per dataset,
     /// each from that dataset's own context, keyed like `response.context`;
     /// the top-level prompt is the first dataset's. A dataset with no context
@@ -7030,10 +7172,11 @@ mod tests {
     //
     // These call the private extractor directly with hand-built context
     // fixtures. They pin the Rust port of Python's
-    // `extract_context_object_ids` (hybrid/context.py:33-58): hybrid items
-    // contribute graph node ids ONLY (never edge ids), facts are excluded,
-    // and the pre-existing graph-traversal path (source_id/target_id/edge_id)
-    // is preserved side by side.
+    // `extract_context_object_ids` (hybrid/context.py:42-75): hybrid items
+    // contribute graph node ids and their entity edges' `edge_object_id`s,
+    // facts are excluded, and the graph-traversal path
+    // (source_id/target_id/edge_object_id, Python's `extract_from_edges`) is
+    // folded in side by side.
 
     fn item(payload: serde_json::Value) -> crate::types::SearchItem {
         crate::types::SearchItem {
@@ -7051,7 +7194,7 @@ mod tests {
         let ids = super::build_used_graph_element_ids(SearchType::GraphCompletion, Some(&context))
             .expect("chunk id should yield Some");
         assert_eq!(ids.node_ids, vec!["chunk-1".to_string()]);
-        assert!(ids.edge_ids.is_empty(), "hybrid path never emits edge_ids");
+        assert!(ids.edge_ids.is_empty(), "a chunk is no edge");
     }
 
     #[test]
@@ -7061,8 +7204,12 @@ mod tests {
             "id": "entity-1",
             "name": "Alice",
             "edges": [
-                { "source_id": "entity-1", "target_id": "acme-id" },
-                { "source_id": "entity-1", "target_id": "tennis-id" }
+                { "source_id": "entity-1", "target_id": "acme-id",
+                  "edge_object_id": "edge-acme" },
+                { "source_id": "entity-1", "target_id": "tennis-id",
+                  "edge_object_id": "edge-tennis" },
+                { "source_id": "entity-1", "target_id": "acme-id",
+                  "edge_object_id": "edge-acme" }
             ]
         }))];
         let ids = super::build_used_graph_element_ids(SearchType::GraphCompletion, Some(&context))
@@ -7076,7 +7223,11 @@ mod tests {
                 "tennis-id".to_string()
             ]
         );
-        assert!(ids.edge_ids.is_empty());
+        // Each rendered edge's object id, deduplicated (Python `hybrid/context.py`).
+        assert_eq!(
+            ids.edge_ids,
+            vec!["edge-acme".to_string(), "edge-tennis".to_string()]
+        );
     }
 
     #[test]
@@ -7096,13 +7247,16 @@ mod tests {
     #[test]
     fn used_ids_mixed_graph_traversal_and_hybrid_entity() {
         let context = vec![
-            // Graph-traversal item: source/target -> node_ids, edge_id -> edge_ids.
+            // Graph-traversal item: source/target -> node_ids,
+            // edge_object_id -> edge_ids.
             item(json!({
                 "source_id": "gt-src",
                 "target_id": "gt-tgt",
-                "edge_id": "gt-edge"
+                "edge_object_id": "gt-edge"
             })),
-            // Hybrid entity item: node ids only.
+            // The `edge_id` key nothing sets any more is not read.
+            item(json!({"source_id": "gt-src", "edge_id": "stale"})),
+            // Hybrid entity item without an edge object id: node ids only.
             item(json!({
                 "kind": "entity",
                 "id": "entity-1",
@@ -7121,7 +7275,7 @@ mod tests {
                 "gt-tgt".to_string()
             ]
         );
-        // edge_ids contains ONLY the graph-traversal item's edge_id.
+        // edge_ids contains ONLY the graph-traversal item's edge_object_id.
         assert_eq!(ids.edge_ids, vec!["gt-edge".to_string()]);
     }
 

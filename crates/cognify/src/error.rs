@@ -9,6 +9,12 @@ pub enum CognifyError {
     #[error("Configuration error: {0}")]
     ConfigError(String),
 
+    /// Strict ontology mode over an ontology with no classes or individuals
+    /// (Python's `EmptyOntologyInStrictModeError`): refused before any work,
+    /// because strict mode would drop every extracted entity.
+    #[error("{0}")]
+    EmptyOntologyInStrictMode(String),
+
     #[error("Chunking error: {0}")]
     ChunkingError(String),
 
