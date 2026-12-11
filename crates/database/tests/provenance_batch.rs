@@ -93,6 +93,85 @@ mod postgres {
     use super::*;
     use cognee_database::ops::graph_storage::{get_edges_by_data, get_nodes_by_data};
 
+    /// The provenance-edge rekey guard (`m20260916_000001`) refuses a SQLite
+    /// database whose `edges` table already holds rows. On Postgres those rows
+    /// were never keyed on NUL bytes, so a database that already holds
+    /// provenance edges when the guard first runs (an older cognee-rs build,
+    /// or a cognified Python database) must still migrate.
+    #[tokio::test]
+    async fn the_rekey_guard_passes_a_postgres_database_with_provenance_edges() {
+        let Some(base_url) = cognee_test_utils::test_postgres_url() else {
+            eprintln!(
+                "TEST_POSTGRES_URL not set — skipping the_rekey_guard_passes_a_postgres_database_with_provenance_edges"
+            );
+            return;
+        };
+        let tmp = cognee_test_utils::create_temp_postgres_db(&base_url)
+            .await
+            .expect("create temp Postgres database");
+        let db = connect(tmp.url()).await.expect("connect to temp Postgres");
+        initialize(&db).await.expect("migrate relational schema");
+
+        let user = Uuid::new_v4();
+        let dataset = Uuid::new_v4();
+        let data = Uuid::new_v4();
+        create_dataset(&db, Dataset::new("rekey-guard".into(), user, None, dataset))
+            .await
+            .expect("seed dataset");
+        let node = |label: &str| GraphNode {
+            id: Uuid::new_v4(),
+            slug: Uuid::new_v4(),
+            user_id: user,
+            data_id: data,
+            dataset_id: dataset,
+            pipeline_run_id: None,
+            label: Some(label.into()),
+            node_type: "Entity".into(),
+            indexed_fields: json!({ "index_fields": ["name"] }),
+            attributes: None,
+            created_at: Utc::now(),
+        };
+        let (a, b) = (node("a"), node("b"));
+        upsert_nodes(&db, &[a.clone(), b.clone()])
+            .await
+            .expect("nodes");
+        upsert_edges(
+            &db,
+            &[GraphEdge {
+                id: Uuid::new_v4(),
+                slug: Uuid::new_v4(),
+                user_id: user,
+                data_id: data,
+                dataset_id: dataset,
+                pipeline_run_id: None,
+                source_node_id: a.id,
+                destination_node_id: b.id,
+                relationship_name: "rel".into(),
+                label: Some("e".into()),
+                attributes: None,
+                created_at: Utc::now(),
+            }],
+        )
+        .await
+        .expect("edge");
+
+        // As if the database were opened by a build that has not run the
+        // guard yet, with the edge already there.
+        use sea_orm::{ConnectionTrait, Statement};
+        db.execute(Statement::from_string(
+            db.get_database_backend(),
+            "DELETE FROM seaql_migrations \
+             WHERE version = 'm20260916_000001_provenance_edge_id_rekey_guard'"
+                .to_string(),
+        ))
+        .await
+        .expect("un-apply the guard");
+
+        initialize(&db)
+            .await
+            .expect("Postgres provenance edges are never refused by the rekey guard");
+    }
+
     /// Regression (single-DB Postgres): a provenance upsert batch that contains
     /// the SAME primary key twice must not fail.
     ///
