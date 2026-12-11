@@ -2065,7 +2065,11 @@ impl GraphDBTrait for PgGraphAdapter {
 
     /// One statement: the seeds, the ends of their edges of `edge_types`
     /// (the relationship filtered in SQL), and the induced subgraph over
-    /// them, as [`Self::get_neighborhood`] reads it.
+    /// them. Its edges are read as Python's `postgres_demo`
+    /// `get_neighborhood` reads them, `source_id = ANY(ids) AND target_id =
+    /// ANY(ids)`: probes of the `(source_id, target_id)` primary-key prefix,
+    /// so a hub's read does not grow with its other edges, as it would
+    /// through [`INDUCED_SUBGRAPH`]'s per-id read of every out-edge.
     async fn get_neighborhood_by_edge_types(
         &self,
         node_ids: &[String],
@@ -2077,16 +2081,26 @@ impl GraphDBTrait for PgGraphAdapter {
         if edge_types.is_empty() {
             return self.get_neighborhood(node_ids, 1).await;
         }
-        let sql = format!(
-            "WITH seeds AS (SELECT DISTINCT unnest($1::text[]) AS id), \
+        let sql = "WITH seeds AS (SELECT DISTINCT unnest($1::text[]) AS id), \
              ids AS MATERIALIZED (SELECT id FROM seeds \
                  UNION SELECT e.target_id FROM graph_edge e JOIN seeds s ON e.source_id = s.id \
                      WHERE e.relationship_name = ANY($2::text[]) \
                  UNION SELECT e.source_id FROM graph_edge e JOIN seeds s ON e.target_id = s.id \
-                     WHERE e.relationship_name = ANY($2::text[])) {INDUCED_SUBGRAPH}"
-        );
+                     WHERE e.relationship_name = ANY($2::text[])) \
+             SELECT 'node' AS kind, n.id, n.name, n.type, n.properties, \
+                    NULL::text AS source_id, NULL::text AS target_id, \
+                    NULL::text AS relationship_name, NULL::jsonb AS edge_properties \
+             FROM ids CROSS JOIN LATERAL \
+                  (SELECT x.id, x.name, x.type, x.properties FROM graph_node x \
+                   WHERE x.id = ids.id OFFSET 0) n \
+             UNION ALL \
+             SELECT 'edge', NULL, NULL, NULL, NULL, \
+                    e.source_id, e.target_id, e.relationship_name, e.properties \
+             FROM graph_edge e \
+             WHERE e.source_id = ANY(ARRAY(SELECT id FROM ids)) \
+               AND e.target_id = ANY(ARRAY(SELECT id FROM ids))";
         self.subgraph_query(
-            &sql,
+            sql,
             vec![node_ids.to_vec().into(), edge_types.to_vec().into()],
         )
         .await

@@ -10,14 +10,17 @@
 //! `HYBRID_SEARCH`), which Rust does not have.
 
 use std::borrow::Cow;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use cognee_graph::{GraphDBError, GraphDBResult, MockGraphDB, NodeData};
+use cognee_llm::{GenerationOptions, Llm, Message};
 use cognee_vector::{MockVectorDB, SearchResult, VectorDBResult, VectorPoint};
 use serde_json::json;
 
 use super::*;
+use crate::retrievers::hybrid::HybridRetriever;
+use crate::types::SearchParams;
 
 const HUB: &str = "00000000-0000-4000-8000-000000000001";
 const NEAR: &str = "00000000-0000-4000-8000-000000000002";
@@ -482,6 +485,112 @@ fn the_retriever_reads_a_hub_to_twice_the_answer_it_can_show() {
     for ((facts, entities, edges), nearest) in cases {
         let reach = facts_reach(facts, entities, edges);
         assert_eq!(hub_nearest_nodes(Some(reach)), nearest);
+    }
+}
+
+/// An `Llm` the entity lane never calls.
+struct UnusedLlm;
+
+#[async_trait]
+impl Llm for UnusedLlm {
+    async fn generate(
+        &self,
+        _messages: Vec<Message>,
+        _options: Option<GenerationOptions>,
+    ) -> cognee_llm::LlmResult<cognee_llm::GenerationResponse> {
+        unreachable!("the entity lane does not generate")
+    }
+
+    async fn create_structured_output_with_messages_raw(
+        &self,
+        _messages: Vec<Message>,
+        _json_schema: &Value,
+        _options: Option<GenerationOptions>,
+    ) -> cognee_llm::LlmResult<Value> {
+        unreachable!("the entity lane does not generate")
+    }
+
+    fn model(&self) -> &str {
+        "unused"
+    }
+}
+
+/// Python `test_the_retriever_reads_a_hub_to_twice_the_answer_it_can_show`,
+/// through the retriever: its own `facts_top_k`, `entities_top_k` and
+/// `max_edges_per_entity` set the limit of every nearest-node search a hub
+/// entity makes.
+#[tokio::test]
+async fn the_retriever_passes_its_settings_to_a_hub_read() {
+    // (facts_top_k, entities_top_k, max_edges_per_entity) -> nearest nodes;
+    // `None` is the retriever's defaults.
+    let cases = [
+        (None, HUB_NEAREST_NODES_FLOOR),
+        (Some((30, 40, 20)), 2 * 830),
+        (Some((500, 5, 10)), 2 * 550),
+    ];
+    for (settings, nearest) in cases {
+        let graph = Arc::new(RecordingGraph::new(
+            hub_graph(HUB_RELATIONS + 1, None).await,
+        ));
+        let vector_db = Arc::new(vectors(&[(HUB, 0.8, None), (NEAR, 0.5, None)]).await);
+        let retriever = HybridRetriever::new(
+            Arc::clone(&vector_db) as Arc<dyn VectorDB>,
+            Arc::new(cognee_embedding::MockEmbeddingEngine::new(2)),
+            Arc::clone(&graph) as Arc<dyn GraphDBTrait>,
+            Arc::new(UnusedLlm),
+            None,
+            settings.map(|(_, entities, _)| entities),
+            settings.map(|(facts, _, _)| facts),
+            settings.map(|(_, _, edges)| edges),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let lanes = retriever.resolve_lanes(&SearchParams::default());
+
+        retriever
+            .retrieve_entities_and_facts(
+                QUERY,
+                &[1.0, 0.0],
+                lanes.entities_top_k,
+                lanes.facts_top_k,
+                lanes.max_edges_per_entity,
+                None,
+                &lanes.node_name_filter_operator,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            graph.calls().contains(&GraphCall::NeighborhoodByEdgeTypes(
+                vec![HUB.to_string()],
+                vec!["is_a".to_string()],
+            )),
+            "{settings:?}: the hub was not read as a hub"
+        );
+        // The first search finds the entities; every later one is the hub's.
+        let searches = vector_db.searches();
+        assert_eq!(searches[0].collection, "Entity_name", "{settings:?}");
+        assert_eq!(searches[0].limit, lanes.entities_top_k, "{settings:?}");
+        let hub_searches = &searches[1..];
+        assert_eq!(
+            hub_searches.len(),
+            scored_collections().len(),
+            "{settings:?}"
+        );
+        assert!(
+            hub_searches.iter().all(|search| search.limit == nearest),
+            "{settings:?}: {hub_searches:?}"
+        );
     }
 }
 
