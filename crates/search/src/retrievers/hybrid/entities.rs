@@ -3,10 +3,11 @@
 //! Port of `cognee/modules/retrieval/hybrid/entities.py`. Turns already-fetched
 //! `Entity_name` vector hits plus their one-hop graph neighborhood into the
 //! per-entity edge-bullet blocks the hybrid retriever renders into the LLM
-//! prompt, and the related-fact candidates. Only [`build_entities`]'s
-//! `get_neighborhood` call and its `score_by_ids` calls (the neighbours'
-//! stored vectors, which rank the edges) are I/O; the dedupe / sort /
-//! truncate / formatting logic is pure.
+//! prompt, and the related-fact candidates. Only [`build_entities`]'s graph
+//! reads (the neighbourhood, and for a hub the reads [`hub_neighbourhood`]
+//! makes), its vector searches for a hub's nearest nodes and its
+//! `score_by_ids` calls (the neighbours' stored vectors, which rank the
+//! edges) are I/O; the dedupe / sort / truncate / formatting logic is pure.
 //!
 //! # Known limitation — `belongs_to_set` is not inherited by entities
 //!
@@ -25,11 +26,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use cognee_graph::{EdgeData, GraphDBTrait, GraphNode};
+use cognee_graph::{EdgeData, EdgeKey, GraphDBTrait, GraphNode, IS_A_RELATIONSHIP};
 use cognee_vector::VectorDB;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use super::chunks::search_collection;
 use super::facts::{CONTAINS_FACT_PREFIX, EdgeLite, connection_edge_type_id};
 use super::results::{
     dataset_membership, display_value, first_display_value, payload, payload_matches_node_filter,
@@ -39,7 +41,7 @@ use crate::graph_retrieval::edge_distance::{
     CONTAINS_RELATIONSHIP, edge_distance, relation_text_matches,
 };
 use crate::graph_retrieval::edge_object_id_of;
-use crate::types::SearchItem;
+use crate::types::{SearchError, SearchItem};
 
 /// A node in a rebuilt connection triple: a JSON object carrying at least an
 /// `"id"` (Python's `nodes_by_id.get(id, {"id": id})` dict).
@@ -102,6 +104,55 @@ const NODE_VECTOR_COLLECTIONS: [(&str, (&str, &str)); 6] = [
     ),
 ];
 
+/// An entity with more relations than this is a hub: hybrid search does not
+/// read its whole one-hop neighbourhood, whose cost grows with its relations,
+/// but only its type edges and its relations to the nodes nearest the
+/// question ([`hub_neighbourhood`]). Up to here a full read costs little next
+/// to the rest of a search. What a hub no longer shows: a relation whose
+/// other end is not among those nearest nodes, also when the relation's own
+/// text carries the question's words. Python's `HUB_RELATIONS` (SDK-1819).
+pub(crate) const HUB_RELATIONS: usize = 1_000;
+
+/// The fewest nodes of each scored collection a hub's relations are read to
+/// ([`hub_nearest_nodes`]). Python's `HUB_NEAREST_NODES_FLOOR`.
+///
+/// The nearest nodes of the whole dataset are taken, connected to the hub or
+/// not: of each scored collection ([`NODE_VECTOR_COLLECTIONS`]), twice the
+/// relation candidates the search can show, and never fewer than this floor,
+/// so a hub's edge bullets and the related facts are filled from them. 1,000
+/// is the most a vector search serves through its index, so a default search
+/// reads that many. Python measured it on a simulated graph of 960,000 nodes
+/// and 1.15 million edges (a company with 80,000 relations, roles and cities
+/// with about 3,000 each), 13 questions with known answers: 321 right answers
+/// in the context at 1,000, 299 at 200 and 298 at 500 or without the bound;
+/// median search 1.24 s, 0.73 s, 0.86 s and 34.5 s. A node farther than these
+/// is not reached from a hub; a search that asks for a larger answer reads
+/// more.
+pub(crate) const HUB_NEAREST_NODES_FLOOR: usize = 1_000;
+
+/// The nodes of each scored collection a hub's relations are read to: twice
+/// `facts_reach`, and never fewer than [`HUB_NEAREST_NODES_FLOOR`]. Without
+/// `facts_reach` (a caller that does not say how far fact selection reaches)
+/// it is the floor. Python's `hub_nearest_nodes`.
+pub(crate) fn hub_nearest_nodes(facts_reach: Option<usize>) -> usize {
+    match facts_reach {
+        None => HUB_NEAREST_NODES_FLOOR,
+        Some(reach) => reach.saturating_mul(2).max(HUB_NEAREST_NODES_FLOOR),
+    }
+}
+
+/// How far down the fact candidates fact selection can reach: the fact
+/// budget plus every edge the shown entities can list. What the hybrid
+/// retriever passes as [`EdgeRankingQuery::facts_reach`], Python's
+/// `facts_top_k + entities_top_k * max(0, max_edges_per_entity)`.
+pub(crate) fn facts_reach(
+    facts_top_k: usize,
+    entities_top_k: usize,
+    max_edges_per_entity: usize,
+) -> usize {
+    facts_top_k.saturating_add(entities_top_k.saturating_mul(max_edges_per_entity))
+}
+
 /// What the edges of the entities' neighbourhood are ranked against: the
 /// query, its vector, and the store holding the vectors of the nodes they
 /// join.
@@ -109,6 +160,11 @@ pub(crate) struct EdgeRankingQuery<'a> {
     pub vector_db: &'a dyn VectorDB,
     pub query: &'a str,
     pub query_vector: &'a [f32],
+    /// How far down the fact candidates fact selection can reach: the fact
+    /// budget plus every edge the shown entities can list. A hub's relations
+    /// are read to twice as many nearest nodes ([`hub_nearest_nodes`]).
+    /// `None` reads to the floor. Python's `facts_reach`.
+    pub facts_reach: Option<usize>,
 }
 
 /// Build the entity blocks for the given `Entity_name` hits, and the related
@@ -136,15 +192,16 @@ pub(crate) struct EdgeRankingQuery<'a> {
 /// entities it was read for. Being read from the scoped connections, they
 /// need no further node-set check.
 ///
-/// **Fail-open:** a `get_neighborhood` error is logged and the entities are
-/// returned with empty edges and no facts — the error is never propagated
-/// (mirrors Python's `try/except` returning bare entities). A vector store
-/// that cannot score by id, or a failed scoring call, leaves the neighbours
-/// unscored rather than failing the search.
+/// A hub (more than [`HUB_RELATIONS`] relations, found by
+/// [`GraphDBTrait::count_relations`]) is read with its type edges and its
+/// relations to the nodes nearest the question only ([`hub_neighbourhood`]);
+/// every other hit's neighbourhood is read whole, as one read.
 ///
-/// Not ported: Python reads a hub (an entity with more than 1,000 relations)
-/// with its type edges and its relations to the nodes nearest the query only;
-/// here every hit's neighbourhood is read whole.
+/// **Fail-open:** an error of any of those reads is logged and the entities
+/// are returned with empty edges and no facts — the error is never
+/// propagated (mirrors Python's `try/except` returning bare entities). A
+/// vector store that cannot score by id, or a failed scoring call, leaves the
+/// neighbours unscored rather than failing the search.
 pub(crate) async fn build_entities(
     graph: &dyn GraphDBTrait,
     entity_hits: &[SearchItem],
@@ -167,7 +224,14 @@ pub(crate) async fn build_entities(
         return (entities, vec![]);
     }
 
-    let (nodes, edges) = match graph.get_neighborhood(&entity_ids, 1).await {
+    let read = read_neighbourhood(
+        graph,
+        &entity_ids,
+        node_name,
+        node_name_filter_operator,
+        ranking,
+    );
+    let (nodes, edges) = match read.await {
         Ok(neighborhood) => neighborhood,
         Err(error) => {
             tracing::warn!(
@@ -219,6 +283,184 @@ pub(crate) async fn build_entities(
     }
     let facts = fact_candidates(&every_edge, &ranked, &neighbourhood, &between, &entities);
     (entities, facts)
+}
+
+/// The neighbourhood read for the entity hits: the hubs among them
+/// ([`hub_ids`]) through [`hub_neighbourhood`], every other hit's whole
+/// one-hop neighbourhood as one read, the two concurrently. Python's read in
+/// `build_entities`.
+async fn read_neighbourhood(
+    graph: &dyn GraphDBTrait,
+    entity_ids: &[String],
+    node_name: Option<&[String]>,
+    node_name_filter_operator: &str,
+    ranking: &EdgeRankingQuery<'_>,
+) -> Result<(Vec<GraphNode>, Vec<EdgeData>), SearchError> {
+    let hubs = hub_ids(graph, entity_ids).await?;
+    let plain_ids: Vec<String> = entity_ids
+        .iter()
+        .filter(|id| !hubs.contains(*id))
+        .cloned()
+        .collect();
+    let hub_list: Vec<String> = hubs.iter().cloned().collect();
+    let plain_read = async {
+        if plain_ids.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        graph
+            .get_neighborhood(&plain_ids, 1)
+            .await
+            .map_err(SearchError::from)
+    };
+    let hub_read = async {
+        if hub_list.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        hub_neighbourhood(
+            graph,
+            &hub_list,
+            node_name,
+            node_name_filter_operator,
+            ranking,
+        )
+        .await
+    };
+    let (plain, hub) = futures::join!(plain_read, hub_read);
+    let (mut nodes, mut edges) = plain?;
+    let (hub_nodes, hub_edges) = hub?;
+    nodes.extend(hub_nodes);
+    edges.extend(hub_edges);
+    if !hubs.is_empty() {
+        // A hub's bounded read and a neighbour's full one can return the
+        // same edge: each key once, where it was first read, with the last
+        // read's properties (Python's dict by key).
+        edges = deduplicated_edges(edges);
+    }
+    Ok((nodes, edges))
+}
+
+/// Each `(source, target, relationship)` key of `edges` once, at the place
+/// it first occurs, carrying the properties of its last occurrence.
+fn deduplicated_edges(edges: Vec<EdgeData>) -> Vec<EdgeData> {
+    let mut position: HashMap<EdgeKey, usize> = HashMap::new();
+    let mut unique: Vec<EdgeData> = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let key = (edge.0.clone(), edge.1.clone(), edge.2.clone());
+        match position.get(&key) {
+            Some(&index) => unique[index] = edge,
+            None => {
+                position.insert(key, unique.len());
+                unique.push(edge);
+            }
+        }
+    }
+    unique
+}
+
+/// The entities with more than [`HUB_RELATIONS`] relations, found by a count
+/// that stops just past it. Python's `_hub_ids`.
+async fn hub_ids(
+    graph: &dyn GraphDBTrait,
+    entity_ids: &[String],
+) -> Result<BTreeSet<String>, SearchError> {
+    if entity_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let counts = graph.count_relations(entity_ids, HUB_RELATIONS + 1).await?;
+    Ok(entity_ids
+        .iter()
+        .filter(|id| counts.get(*id).copied().unwrap_or(0) > HUB_RELATIONS)
+        .cloned()
+        .collect())
+}
+
+/// What is read of hubs instead of their whole one-hop neighbourhood. Port of
+/// Python's `_hub_neighborhood`.
+///
+/// Their type edges ([`GraphDBTrait::get_neighborhood_by_edge_types`] over
+/// `is_a`); their relations to the nodes nearest the question
+/// ([`GraphDBTrait::get_edges_between`]); and the edges between the
+/// neighbours that leaves, the fact candidates a full read would have between
+/// them.
+///
+/// The nearest nodes are the [`hub_nearest_nodes`] nodes of each scored
+/// collection ([`NODE_VECTOR_COLLECTIONS`]) nearest the question in the whole
+/// dataset (index searches, so the read does not grow with the hub or the
+/// graph), the hubs themselves left out. A search scoped to a node set takes
+/// the nearest nodes of that node set: a neighbour outside it is dropped
+/// afterwards ([`keep_scoped_connections`]), so it must not take the place of
+/// one inside it. A missing collection is an empty channel.
+///
+/// Not ported: where Python's stores can join the graph's edges to the stored
+/// vectors in one statement (a unified engine with `HYBRID_SEARCH`: a
+/// Postgres graph and pgvector in one database), an unscoped search takes the
+/// hubs' own neighbours nearest the question instead. Rust has no unified
+/// engine, so every backend takes the read above, which Python takes for
+/// every other store and for every scoped search.
+async fn hub_neighbourhood(
+    graph: &dyn GraphDBTrait,
+    hub_ids: &[String],
+    node_name: Option<&[String]>,
+    node_name_filter_operator: &str,
+    ranking: &EdgeRankingQuery<'_>,
+) -> Result<(Vec<GraphNode>, Vec<EdgeData>), SearchError> {
+    let hubs: HashSet<&str> = hub_ids.iter().map(String::as_str).collect();
+    let limit = hub_nearest_nodes(ranking.facts_reach);
+    // Python's `sorted(set(NODE_VECTOR_COLLECTIONS.values()))`.
+    let collections: BTreeMap<String, (&str, &str)> = NODE_VECTOR_COLLECTIONS
+        .iter()
+        .map(|&(_, (data_type, field))| (format!("{data_type}_{field}"), (data_type, field)))
+        .collect();
+    let searches = collections.values().map(|&(data_type, field)| {
+        search_collection(
+            ranking.vector_db,
+            data_type,
+            field,
+            ranking.query_vector,
+            limit,
+            node_name,
+            node_name_filter_operator,
+        )
+    });
+    let mut nearest: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for hits in futures::future::try_join_all(searches).await? {
+        for hit in &hits {
+            if let Some(id) = result_id(hit)
+                && !hubs.contains(id.as_str())
+                && seen.insert(id.clone())
+            {
+                nearest.push(id);
+            }
+        }
+    }
+
+    let type_edges = [IS_A_RELATIONSHIP.to_string()];
+    let (types, relations) = futures::join!(
+        graph.get_neighborhood_by_edge_types(hub_ids, &type_edges),
+        graph.get_edges_between(hub_ids, &nearest),
+    );
+    let (mut nodes, mut edges) = types?;
+    let (relation_nodes, relation_edges) = relations?;
+    let mut neighbours: Vec<String> = Vec::new();
+    let mut listed: HashSet<&str> = HashSet::new();
+    for (source, target, _, _) in &relation_edges {
+        for end in [source, target] {
+            if !hubs.contains(end.as_str()) && listed.insert(end.as_str()) {
+                neighbours.push(end.clone());
+            }
+        }
+    }
+    let (between_nodes, between_edges) = if neighbours.is_empty() {
+        (vec![], vec![])
+    } else {
+        graph.get_edges_between(&neighbours, &neighbours).await?
+    };
+    nodes.extend(relation_nodes);
+    nodes.extend(between_nodes);
+    edges.extend(relation_edges);
+    edges.extend(between_edges);
+    Ok((nodes, edges))
 }
 
 /// A rebuilt `(source, edge, target)` connection triple.
@@ -1252,6 +1494,7 @@ mod tests {
             vector_db,
             query,
             query_vector: &[1.0, 0.0],
+            facts_reach: None,
         };
         build_entities(graph, hits, max_edges, node_name, "OR", &ranking).await
     }
@@ -2360,3 +2603,7 @@ mod tests {
         assert_eq!(format_entities(&[blank]), "");
     }
 }
+
+#[cfg(test)]
+#[path = "entities_hub_tests.rs"]
+mod hub_tests;

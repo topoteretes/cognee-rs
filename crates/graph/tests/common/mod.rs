@@ -3137,3 +3137,216 @@ pub async fn test_get_degree_one_nodes_matches_default(db: &dyn GraphDBTrait) {
     db.delete_graph().await.unwrap();
     check(db, "Entity", &[]).await;
 }
+
+// -- hub reads (SDK-2075) -----------------------------------------------------
+
+/// Python's `_hub_graph` (`test_graph_bounded_reads_contract.py`): a hub with
+/// twelve neighbours (`o0..o11`, edges both ways round), edges among some
+/// neighbours, an edge touching neither (`o12 -> o13`), plus a self-loop and
+/// an `is_a` edge to a type node on the hub and an `is_a` edge on `o0`.
+async fn hub_graph(db: &dyn GraphDBTrait) {
+    db.delete_graph().await.unwrap();
+    let mut nodes = vec![view_node("hub", "Entity"), view_node("kind", "EntityType")];
+    nodes.extend((0..14).map(|index| view_node(&format!("o{index}"), "Entity")));
+    db.add_nodes_raw(nodes).await.unwrap();
+    let text = |value: &str| HashMap::from([(Cow::Borrowed("edge_text"), json!(value))]);
+    let mut edges: Vec<EdgeData> = (0..12)
+        .map(|index| {
+            let other = format!("o{index}");
+            let (source, target) = if index % 2 == 1 {
+                ("hub".to_string(), other)
+            } else {
+                (other, "hub".to_string())
+            };
+            let sentence = format!("{source} knows {target}.");
+            (source, target, "knows".to_string(), text(&sentence))
+        })
+        .collect();
+    edges.extend([
+        (
+            "o0".into(),
+            "o1".into(),
+            "near".into(),
+            text("o0 is near o1."),
+        ),
+        ("o2".into(), "o3".into(), "near".into(), HashMap::new()),
+        ("o12".into(), "o13".into(), "far".into(), HashMap::new()),
+        ("hub".into(), "hub".into(), "self".into(), HashMap::new()),
+        ("hub".into(), "kind".into(), "is_a".into(), HashMap::new()),
+        ("o0".into(), "kind".into(), "is_a".into(), HashMap::new()),
+    ]);
+    db.add_edges(&edges).await.unwrap();
+}
+
+/// Nodes and edges in a canonical order, properties as JSON, so two reads of
+/// the same subgraph compare equal whatever order a backend returns them in.
+fn canonical_subgraph(
+    (nodes, edges): (Vec<cognee_graph::GraphNode>, Vec<EdgeData>),
+) -> (Vec<String>, Vec<String>) {
+    let mut nodes: Vec<String> = nodes
+        .into_iter()
+        .map(|(id, data)| {
+            let data: std::collections::BTreeMap<String, serde_json::Value> = data
+                .into_iter()
+                .map(|(key, value)| (key.into_owned(), value))
+                .collect();
+            json!([id, data]).to_string()
+        })
+        .collect();
+    nodes.sort();
+    let mut edges: Vec<String> = edges
+        .into_iter()
+        .map(|(source, target, relationship, properties)| {
+            let properties: std::collections::BTreeMap<String, serde_json::Value> = properties
+                .into_iter()
+                .map(|(key, value)| (key.into_owned(), value))
+                .collect();
+            json!([source, target, relationship, properties]).to_string()
+        })
+        .collect();
+    edges.sort();
+    (nodes, edges)
+}
+
+fn edge_ends(edges: &[EdgeData]) -> Vec<(String, String, String)> {
+    let mut ends: Vec<_> = edges
+        .iter()
+        .map(|(s, t, r, _)| (s.clone(), t.clone(), r.clone()))
+        .collect();
+    ends.sort();
+    ends
+}
+
+/// `count_relations` stops where it is told and agrees with the default
+/// (Python `test_counting_relations_stops_where_it_is_told_and_agrees_with_the_default`).
+/// The hub has twelve `knows` edges, a self-loop (counted once) and an
+/// `is_a` edge: fourteen.
+pub async fn test_count_relations_matches_default(db: &dyn GraphDBTrait) {
+    hub_graph(db).await;
+    let ids = strings(&["hub", "o0", "o13", "not-in-the-graph", "hub"]);
+
+    for at_most in [0, 5, 12, 14, 100] {
+        let native = db.count_relations(&ids, at_most).await.unwrap();
+        let default = cognee_graph::default_count_relations(db, &ids, at_most)
+            .await
+            .unwrap();
+        assert_eq!(native, default, "at_most {at_most}");
+    }
+    assert_eq!(
+        db.count_relations(&ids, 5).await.unwrap(),
+        HashMap::from([
+            ("hub".to_string(), 5),
+            ("o0".to_string(), 3),
+            ("o13".to_string(), 1),
+            ("not-in-the-graph".to_string(), 0),
+        ])
+    );
+    assert_eq!(
+        db.count_relations(&strings(&["hub"]), 100).await.unwrap(),
+        HashMap::from([("hub".to_string(), 14)])
+    );
+    assert!(db.count_relations(&[], 5).await.unwrap().is_empty());
+    db.delete_graph().await.unwrap();
+}
+
+/// `get_edges_between` agrees with the default on the same graph (Python
+/// `test_edges_between_two_sets_agree_with_the_default`).
+pub async fn test_get_edges_between_matches_default(db: &dyn GraphDBTrait) {
+    hub_graph(db).await;
+    let nearest = strings(&["o0", "o1", "o3", "o13"]);
+    let with_ghost = strings(&["o0", "o1", "o3", "o13", "not-in-the-graph"]);
+
+    let cases: Vec<(Vec<String>, Vec<String>)> = vec![
+        (strings(&["hub"]), with_ghost),
+        (nearest.clone(), nearest.clone()),
+        (strings(&["o0", "o1"]), strings(&["hub", "o1"])),
+        (strings(&["hub"]), strings(&["hub"])),
+        (strings(&["hub"]), strings(&["kind"])),
+        (strings(&["hub"]), vec![]),
+        (vec![], strings(&["hub"])),
+    ];
+    for (first, second) in cases {
+        let native = db.get_edges_between(&first, &second).await.unwrap();
+        let default = cognee_graph::default_edges_between(db, &first, &second)
+            .await
+            .unwrap();
+        assert_eq!(
+            canonical_subgraph(native),
+            canonical_subgraph(default),
+            "{first:?} / {second:?}"
+        );
+    }
+
+    let (nodes, edges) = db
+        .get_edges_between(&strings(&["hub"]), &nearest)
+        .await
+        .unwrap();
+    assert_eq!(
+        edge_ends(&edges),
+        vec![
+            ("hub".into(), "o1".into(), "knows".into()),
+            ("hub".into(), "o3".into(), "knows".into()),
+            ("o0".into(), "hub".into(), "knows".into()),
+        ]
+    );
+    let mut ids: Vec<String> = nodes.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    assert_eq!(ids, strings(&["hub", "o0", "o1", "o3"]));
+    db.delete_graph().await.unwrap();
+}
+
+/// `get_neighborhood_by_edge_types` agrees with the default: the seeds, the
+/// nodes one edge of the asked types away, and every edge among them; no
+/// types is the whole one-hop neighbourhood.
+pub async fn test_get_neighborhood_by_edge_types_matches_default(db: &dyn GraphDBTrait) {
+    hub_graph(db).await;
+    let is_a = strings(&["is_a"]);
+    let cases: Vec<(Vec<String>, Vec<String>)> = vec![
+        (strings(&["hub"]), is_a.clone()),
+        (strings(&["hub", "o0"]), is_a.clone()),
+        (strings(&["o5", "not-in-the-graph"]), is_a.clone()),
+        (strings(&["o0"]), strings(&["near", "is_a"])),
+        (strings(&["o2"]), vec![]),
+        (vec![], is_a.clone()),
+    ];
+    for (seeds, types) in cases {
+        let native = db
+            .get_neighborhood_by_edge_types(&seeds, &types)
+            .await
+            .unwrap();
+        let default = cognee_graph::default_neighborhood_by_edge_types(db, &seeds, &types)
+            .await
+            .unwrap();
+        assert_eq!(
+            canonical_subgraph(native),
+            canonical_subgraph(default),
+            "{seeds:?} / {types:?}"
+        );
+    }
+
+    // The hub's type edge, its self-loop (an edge between two members) and
+    // nothing of its twelve relations.
+    let (nodes, edges) = db
+        .get_neighborhood_by_edge_types(&strings(&["hub"]), &is_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        edge_ends(&edges),
+        vec![
+            ("hub".into(), "hub".into(), "self".into()),
+            ("hub".into(), "kind".into(), "is_a".into()),
+        ]
+    );
+    let mut ids: Vec<String> = nodes.into_iter().map(|(id, _)| id).collect();
+    ids.sort();
+    assert_eq!(ids, strings(&["hub", "kind"]));
+
+    // Without types it is the one-hop neighbourhood.
+    let whole = db
+        .get_neighborhood_by_edge_types(&strings(&["o2"]), &[])
+        .await
+        .unwrap();
+    let one_hop = db.get_neighborhood(&strings(&["o2"]), 1).await.unwrap();
+    assert_eq!(canonical_subgraph(whole), canonical_subgraph(one_hop));
+    db.delete_graph().await.unwrap();
+}

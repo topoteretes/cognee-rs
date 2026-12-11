@@ -109,7 +109,7 @@ pub(crate) fn summary_candidate_limit(
 /// plain `search_similar` + `search_results_to_context` path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_collection(
-    vector_db: &Arc<dyn VectorDB>,
+    vector_db: &dyn VectorDB,
     data_type: &str,
     field: &str,
     query_vector: &[f32],
@@ -129,7 +129,7 @@ pub(crate) async fn search_collection(
     // Server-side filter-then-limit: the adapter drops out-of-set rows before
     // applying `limit`, so in-set rows are never crowded out.
     search_node_filtered(
-        vector_db.as_ref(),
+        vector_db,
         data_type,
         field,
         query_vector,
@@ -172,7 +172,7 @@ pub(crate) async fn search_collections(
             .await?
         } else {
             search_collection(
-                vector_db,
+                vector_db.as_ref(),
                 data_type,
                 field,
                 query_vector,
@@ -416,7 +416,7 @@ pub(crate) async fn retrieve_hybrid_chunks_personalized(
         node_name_filter_operator,
     );
     let summary_future = search_collection(
-        vector_db,
+        vector_db.as_ref(),
         TEXT_SUMMARY_TYPE,
         TEXT_FIELD,
         query_vector,
