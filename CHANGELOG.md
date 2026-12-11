@@ -1022,6 +1022,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Graph reads that bound a hub: `count_relations`, `get_edges_between`
+  and `get_neighborhood_by_edge_types` (SDK-2075, port of Python SDK-1819).**
+  Three `GraphDBTrait` methods with working defaults (exported as
+  `cognee_graph::{default_count_relations, default_edges_between,
+  default_neighborhood_by_edge_types}`), so an external backend keeps
+  compiling and answering: `count_relations(ids, at_most)` counts each node's
+  edges up to `at_most` (a self-loop once, an unknown id 0);
+  `get_edges_between(ids, other_ids)` returns the edges with one end in each
+  set and the nodes at their ends; `get_neighborhood_by_edge_types(ids,
+  edge_types)` is Python's `get_neighborhood(ids, depth=1, edge_types=...)`.
+  `LadybugAdapter` and `PgGraphAdapter` override all three (`LIMIT`ed counts,
+  lookups from the smaller side, the relationship filtered in the query) and
+  `DatasetRoutedGraphDB` forwards them; shared contract cases pin each
+  override to its default on Ladybug, pgGraph and the mock. An adapter that
+  wraps another must forward them too, or it falls back to the defaults,
+  whose cost grows with a hub's edges.
+
 - **Parent-user grant on auto-created datasets (SDK-1883).** Python grants an
   agent/service caller's `parent_user_id` the same four permissions as the
   owner on every dataset it auto-creates (`load_or_create_datasets` →
@@ -1520,6 +1537,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remember's automatic improve — and report `{finished, pending}`.
 
 ### Changed
+
+- **Hybrid search reads a hub entity toward the question only (SDK-2075,
+  port of Python SDK-1819, `HUB_RELATIONS`).** An entity hit with more than
+  1,000 relations (`count_relations`) is no longer read whole: hybrid search
+  reads its `is_a` edges, its relations to the nodes nearest the question —
+  of each scored collection (`Entity_name`, `DocumentChunk_text`, the DLT
+  ones), twice the fact reach (`facts_top_k + entities_top_k *
+  max_edges_per_entity`) and never fewer than 1,000, scoped to the search's
+  node set — and the edges between the neighbours that leaves. Every other
+  hit is read whole, as before. A hub no longer shows a relation whose other
+  end is not among those nearest nodes, also when the relation's own text
+  carries the question's words. Python's other hub read, from the hub's own
+  neighbours where one store joins the graph to the vectors
+  (`HYBRID_SEARCH`), is not ported: Rust has no unified engine.
 
 - **Search ranks edges by the vectors of their endpoints; the edge-text
   collection is dropped (SDK-2041, port of Python SDK-1613, `d414f56c0`,

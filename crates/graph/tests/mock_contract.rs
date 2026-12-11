@@ -44,3 +44,7 @@ mock_test!(test_find_edge_type_points_in_use_matches_default);
 mock_test!(test_get_degree_one_nodes_matches_default);
 // The mock's batched `get_incident_edges` override.
 mock_test!(test_get_incident_edges);
+// The hub reads hybrid search bounds a hub with (SDK-2075).
+mock_test!(test_count_relations_matches_default);
+mock_test!(test_get_edges_between_matches_default);
+mock_test!(test_get_neighborhood_by_edge_types_matches_default);

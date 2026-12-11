@@ -487,6 +487,39 @@ impl GraphDBTrait for DatasetRoutedGraphDB {
     ) -> GraphDBResult<HashMap<String, String>> {
         self.engine().await?.get_entity_type_names(entity_ids).await
     }
+
+    async fn count_relations(
+        &self,
+        node_ids: &[String],
+        at_most: usize,
+    ) -> GraphDBResult<HashMap<String, usize>> {
+        self.engine()
+            .await?
+            .count_relations(node_ids, at_most)
+            .await
+    }
+
+    async fn get_edges_between(
+        &self,
+        node_ids: &[String],
+        other_ids: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        self.engine()
+            .await?
+            .get_edges_between(node_ids, other_ids)
+            .await
+    }
+
+    async fn get_neighborhood_by_edge_types(
+        &self,
+        node_ids: &[String],
+        edge_types: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        self.engine()
+            .await?
+            .get_neighborhood_by_edge_types(node_ids, edge_types)
+            .await
+    }
 }
 
 #[cfg(test)]

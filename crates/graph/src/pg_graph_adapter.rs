@@ -1976,6 +1976,122 @@ impl GraphDBTrait for PgGraphAdapter {
         rows.iter().map(Self::parse_edge_row).collect()
     }
 
+    /// One statement: per distinct id, its out-edges and its in-edges that
+    /// are not self-loops, each read from its endpoint index and stopped at
+    /// `at_most` rows, so a hub costs no more than a node with `at_most`
+    /// edges. Python `postgres_demo` `count_relations`.
+    async fn count_relations(
+        &self,
+        node_ids: &[String],
+        at_most: usize,
+    ) -> GraphDBResult<HashMap<String, usize>> {
+        let ids: Vec<String> = node_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
+        let rows = self
+            .query_all_tuned(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT ids.id, \
+                   (SELECT count(*) FROM (SELECT 1 FROM graph_edge e \
+                      WHERE e.source_id = ids.id LIMIT $2) outgoing) \
+                 + (SELECT count(*) FROM (SELECT 1 FROM graph_edge e \
+                      WHERE e.target_id = ids.id AND e.source_id <> ids.id LIMIT $2) incoming) \
+                   AS edges \
+                 FROM (SELECT DISTINCT unnest($1::text[]) AS id) ids",
+                [ids.clone().into(), limit.into()],
+            ))
+            .await
+            .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+        let mut counts: HashMap<String, usize> = ids.into_iter().map(|id| (id, 0)).collect();
+        for row in &rows {
+            let id: String = row
+                .try_get("", "id")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            let edges: i64 = row
+                .try_get("", "edges")
+                .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
+            let edges = usize::try_from(edges).unwrap_or(0).min(at_most);
+            counts.insert(id, edges);
+        }
+        Ok(counts)
+    }
+
+    /// One statement: each direction one lookup of the `(source_id,
+    /// target_id)` primary-key prefix from both sets, as Python's
+    /// `postgres_demo` `get_edges_between` does, and the node rows of the
+    /// edges' ends, so the read does not grow with a node's other edges.
+    async fn get_edges_between(
+        &self,
+        node_ids: &[String],
+        other_ids: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        if node_ids.is_empty() || other_ids.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        let sql = "\
+            WITH found AS MATERIALIZED ( \
+                     SELECT e.source_id, e.target_id, e.relationship_name, e.properties \
+                     FROM graph_edge e \
+                     WHERE e.source_id = ANY($1::text[]) AND e.target_id = ANY($2::text[]) \
+                     UNION \
+                     SELECT e.source_id, e.target_id, e.relationship_name, e.properties \
+                     FROM graph_edge e \
+                     WHERE e.source_id = ANY($2::text[]) AND e.target_id = ANY($1::text[])), \
+                 ids AS MATERIALIZED (SELECT source_id AS id FROM found \
+                                      UNION SELECT target_id FROM found) \
+            SELECT 'node' AS kind, n.id, n.name, n.type, n.properties, \
+                   NULL::text AS source_id, NULL::text AS target_id, \
+                   NULL::text AS relationship_name, NULL::jsonb AS edge_properties \
+            FROM ids CROSS JOIN LATERAL \
+                 (SELECT x.id, x.name, x.type, x.properties FROM graph_node x \
+                  WHERE x.id = ids.id OFFSET 0) n \
+            UNION ALL \
+            SELECT 'edge', NULL, NULL, NULL, NULL, \
+                   f.source_id, f.target_id, f.relationship_name, f.properties \
+            FROM found f";
+        self.subgraph_query(
+            sql,
+            vec![node_ids.to_vec().into(), other_ids.to_vec().into()],
+        )
+        .await
+    }
+
+    /// One statement: the seeds, the ends of their edges of `edge_types`
+    /// (the relationship filtered in SQL), and the induced subgraph over
+    /// them, as [`Self::get_neighborhood`] reads it.
+    async fn get_neighborhood_by_edge_types(
+        &self,
+        node_ids: &[String],
+        edge_types: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        if node_ids.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        if edge_types.is_empty() {
+            return self.get_neighborhood(node_ids, 1).await;
+        }
+        let sql = format!(
+            "WITH seeds AS (SELECT DISTINCT unnest($1::text[]) AS id), \
+             ids AS MATERIALIZED (SELECT id FROM seeds \
+                 UNION SELECT e.target_id FROM graph_edge e JOIN seeds s ON e.source_id = s.id \
+                     WHERE e.relationship_name = ANY($2::text[]) \
+                 UNION SELECT e.source_id FROM graph_edge e JOIN seeds s ON e.target_id = s.id \
+                     WHERE e.relationship_name = ANY($2::text[])) {INDUCED_SUBGRAPH}"
+        );
+        self.subgraph_query(
+            &sql,
+            vec![node_ids.to_vec().into(), edge_types.to_vec().into()],
+        )
+        .await
+    }
+
     /// One `= ANY($1)` probe of each endpoint index per `ID_BATCH` ids, as in
     /// `delete_nodes`, instead of the default's `get_edges` per id. Each row
     /// is read once per chunk; an edge whose endpoints fall in two chunks is

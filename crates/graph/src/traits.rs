@@ -1464,6 +1464,74 @@ pub trait GraphDBTrait: Send + Sync {
     ) -> GraphDBResult<HashMap<String, String>> {
         crate::bounded::default_entity_type_names(self, entity_ids).await
     }
+
+    /// How many edges touch each of `node_ids`, counted up to `at_most`.
+    /// Port of Python's `GraphDBInterface.count_relations` (SDK-1819): hybrid
+    /// search finds the hubs it does not read whole with it.
+    ///
+    /// Keyed by every distinct id asked; a node with more edges than
+    /// `at_most` reports `at_most`, and a node that is not in the graph
+    /// reports 0. Each edge counts once, in either direction; a self-loop
+    /// counts once.
+    ///
+    /// The default ([`default_count_relations`]) reads each node's incident
+    /// edges. `LadybugAdapter` and `PgGraphAdapter` stop counting at
+    /// `at_most` in the query, so a node with many edges costs no more to
+    /// probe than one with `at_most`.
+    ///
+    /// [`default_count_relations`]: crate::default_count_relations
+    async fn count_relations(
+        &self,
+        node_ids: &[String],
+        at_most: usize,
+    ) -> GraphDBResult<HashMap<String, usize>> {
+        crate::hub_reads::default_count_relations(self, node_ids, at_most).await
+    }
+
+    /// The edges with one end in `node_ids` and the other in `other_ids`,
+    /// either way round, in stored direction and once each, and the nodes at
+    /// their ends, in the form [`get_neighborhood`](Self::get_neighborhood)
+    /// returns. Port of Python's `GraphDBInterface.get_edges_between`
+    /// (SDK-1819): hybrid search reads a hub's relations to the nodes nearest
+    /// a question with it. Either set empty gives nothing.
+    ///
+    /// The default ([`default_edges_between`]) filters the one-hop
+    /// neighbourhood of `node_ids`. `LadybugAdapter` reads the edges of
+    /// `other_ids` and `PgGraphAdapter` looks the edges up from both sets
+    /// through the edge primary key, so the read does not grow with the other
+    /// edges of a node in `node_ids`.
+    ///
+    /// [`default_edges_between`]: crate::default_edges_between
+    async fn get_edges_between(
+        &self,
+        node_ids: &[String],
+        other_ids: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        crate::hub_reads::default_edges_between(self, node_ids, other_ids).await
+    }
+
+    /// The one-hop neighbourhood of `node_ids` through edges of
+    /// `edge_types`: the seeds that exist, the nodes one such edge away from
+    /// a seed (either direction), and every stored edge between two of them,
+    /// of any type, in the form [`get_neighborhood`](Self::get_neighborhood)
+    /// returns. No `edge_types` is no filter, the same as `get_neighborhood`
+    /// at depth 1. Python's `get_neighborhood(node_ids, depth=1,
+    /// edge_types=...)`; hybrid search reads a hub's `is_a` edges with it
+    /// (SDK-1819).
+    ///
+    /// The default ([`default_neighborhood_by_edge_types`]) reads the seeds'
+    /// incident edges. `LadybugAdapter` and `PgGraphAdapter` filter the
+    /// relationship in the query, so edges of other types never leave the
+    /// store.
+    ///
+    /// [`default_neighborhood_by_edge_types`]: crate::default_neighborhood_by_edge_types
+    async fn get_neighborhood_by_edge_types(
+        &self,
+        node_ids: &[String],
+        edge_types: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        crate::hub_reads::default_neighborhood_by_edge_types(self, node_ids, edge_types).await
+    }
 }
 
 /// Narrowing options for [`GraphDBTrait::get_neighborhood_scoped`].
