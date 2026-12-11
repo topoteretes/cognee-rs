@@ -46,7 +46,7 @@ if [ ${#missing_tools[@]} -gt 0 ]; then
     echo "  Debian/Ubuntu: sudo apt-get install -y build-essential cmake protobuf-compiler libssl-dev" >&2
     echo "  Fedora/RHEL:   sudo dnf install -y gcc-c++ cmake protobuf-compiler" >&2
     echo "  macOS:         brew install cmake protobuf" >&2
-    echo "  Windows:       choco install cmake protoc --no-progress" >&2
+    echo "  Windows:       use WSL (the Ladybug engine build below is Linux/macOS only)" >&2
     echo "" >&2
     echo "  See docs/build/prerequisites.md (incl. compiler floors)." >&2
     exit 1

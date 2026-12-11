@@ -684,7 +684,7 @@ fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
         let what = if leftover {
             "the empty graph store left by an interrupted removal"
         } else {
-            "the version-40 graph store with a pending WAL"
+            "the version-40/41 graph store with a pending WAL"
         };
         return Err(GraphDBError::DatabaseError(format!(
             "{what} at {resolved} is a symbolic link; not removing it (its target and .wal \
@@ -741,7 +741,7 @@ fn has_sidecar(resolved: &str) -> bool {
 fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
     tracing::warn!(
         path = %resolved,
-        "not removing a possible version-40 graph store with a pending WAL: only supported \
+        "not removing a possible version-40/41 graph store with a pending WAL: only supported \
          on POSIX; delete it by hand"
     );
     Ok(false)

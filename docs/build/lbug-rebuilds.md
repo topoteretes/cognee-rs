@@ -537,8 +537,8 @@ and later" and that the engine "cannot replay a WAL in that format", names
 the WAL and its size, and offers three ways out:
 
 1. open and close the store once with the build that wrote it (lbug 0.14 for
-   a cognee-rs store; the ladybug 0.15/0.16 that Python cognee v1.0.4-v1.4.x
-   used, or ladybug 0.17 for a version-41 store): a clean close checkpoints the log into the store and deletes it,
+   a cognee-rs store; the ladybug 0.15-0.17 that wrote it otherwise, 0.15/0.16
+   for Python cognee v1.0.4-v1.4.x and 0.17 for a version-41 store): a clean close checkpoints the log into the store and deletes it,
    and the store then opens here;
 2. delete `<graph>.wal` and `<graph>.wal.checkpoint` to accept losing those
    commits;
