@@ -672,7 +672,7 @@ jobs:
       - name: Assert the suites really executed
         run: |
           bash scripts/ci/assert_pg_suite_ran.sh --label "Postgres single-database" \
-            --log pg-provenance.log   --min-tests 3 \
+            --log pg-provenance.log   --min-tests 4 \
             --log pg-nul-bytes.log    --min-tests 5 \
             --log pg-run-listing.log  --min-tests 5 \
             --log pg-structural-edges.log --min-tests 2 \
