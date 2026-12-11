@@ -17,6 +17,10 @@
 //! A database written before O6 holds nil rows instead. They are still
 //! claims: its types stay until their dataset is deleted, as before.
 //!
+//! Cognify no longer writes `EdgeType` points (SDK-2041, Python SDK-1613); the
+//! delete still frees the ones a store an earlier release wrote holds, so
+//! [`cognified`] seeds them (one per retrieval text the ledger claims).
+//!
 //! Offline throughout — see `rollback_harness`.
 
 mod rollback_harness;
@@ -37,7 +41,8 @@ use serde_json::{Value, json};
 use token_graph_llm::TypesLlm;
 use uuid::Uuid;
 
-/// Two documents, cognified in one run.
+/// Two documents, cognified in one run, with the legacy `EdgeType` points a
+/// release before SDK-2041 would have written for their edges.
 async fn cognified(first: &str, second: &str) -> (Harness, Uuid, Uuid) {
     let mut harness = Harness::new().await;
     let a = harness.add_file(first).await;
@@ -46,6 +51,16 @@ async fn cognified(first: &str, second: &str) -> (Harness, Uuid, Uuid) {
         .run_over(&extraction_config(), &[a, b], Arc::new(TypesLlm))
         .await
         .expect("cognify succeeds");
+    assert!(
+        !harness
+            .vector_db
+            .all_points()
+            .contains_key("EdgeType_relationship_name"),
+        "edges are not embedded"
+    );
+    harness
+        .seed_legacy_edge_type_points(harness.claimed_edge_texts().await)
+        .await;
     (harness, a, b)
 }
 
@@ -363,7 +378,8 @@ async fn a_legacy_ledger_keeps_its_types_as_claimed() {
     }
 }
 
-/// Two documents, each cognified in a run of its own: A first, then B.
+/// Two documents, each cognified in a run of its own: A first, then B, with
+/// the legacy `EdgeType` points seeded as in [`cognified`].
 async fn cognified_in_two_runs(first: &str, second: &str) -> (Harness, Uuid, Uuid) {
     let mut harness = Harness::new().await;
     let a = harness.add_file(first).await;
@@ -374,6 +390,9 @@ async fn cognified_in_two_runs(first: &str, second: &str) -> (Harness, Uuid, Uui
             .await
             .expect("cognify succeeds");
     }
+    harness
+        .seed_legacy_edge_type_points(harness.claimed_edge_texts().await)
+        .await;
     (harness, a, b)
 }
 

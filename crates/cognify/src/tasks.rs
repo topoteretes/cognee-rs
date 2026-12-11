@@ -42,7 +42,7 @@ use cognee_ingestion::loaders::image::ImageLoader;
 use cognee_ingestion::loaders::{LoaderOutput, LoaderRegistry};
 use cognee_llm::{GenerationOptions, Llm, Message, MessageRole};
 use cognee_models::{
-    DLT_ROW_TYPE, Data, Document, DocumentChunk, EdgeType, Embedding, IndexRefs,
+    DLT_ROW_TYPE, Data, Document, DocumentChunk, Embedding, IndexRefs,
     classify_documents as model_classify_documents, index_schema_payload,
 };
 use cognee_ontology::OntologyResolver;
@@ -2465,10 +2465,8 @@ pub async fn add_data_points(
         db,
         ledger,
         evidence,
-        user_id: input.user_id,
         config,
         run_chunk_documents: None,
-        index_edge_types: true,
     };
     let group = crate::persist::PersistGroup {
         chunks: &input.chunks,
@@ -2492,7 +2490,8 @@ pub async fn add_data_points(
         entities: input.entities.clone(),
         edges: input.edges.clone(),
         summaries: input.summaries.clone(),
-        edge_types: written.edge_types,
+        // Edges are no longer embedded (SDK-2041, Python SDK-1613).
+        edge_types: Vec::new(),
         embeddings: written.embeddings,
         embedding_count: written.embedding_count,
         indexed_fields: written.indexed_fields,
@@ -2746,66 +2745,6 @@ pub(crate) fn stamp_structural_edge_text(
             "Structural edges left without edge_text: an endpoint is not in this batch"
         );
     }
-}
-
-pub(crate) fn edge_retrieval_text(edge_pair: &GraphEdgePair) -> String {
-    EdgeType::retrieval_text(
-        edge_pair.properties.get("edge_text").map(String::as_str),
-        &edge_pair.relationship_name,
-    )
-}
-
-/// Fold a run's edge retrieval texts into one [`EdgeType`] DataPoint per
-/// **derived point id**, summing the counts of every text that collapses onto
-/// that id (port of Python's `create_edge_type_datapoints`, SDK-778).
-///
-/// Counting by raw text alone is not enough. `EdgeType::deterministic_id` runs
-/// the text through `normalize_identifier` (lower-case, spaces→underscores,
-/// apostrophes stripped), and nothing upstream normalises the LLM's
-/// `relationship_name` before it reaches the graph
-/// (`graph_integration/expansion.rs` stores the raw string). One cognify run
-/// spans many chunks, so `"is a"`, `"Is A"` and `"is_a"` routinely arrive from
-/// different chunks of the same document and produce **three** DataPoints
-/// carrying **one** id, all handed to a single `index_points` batch:
-///
-/// * pgvector writes a batch as one multi-row `INSERT … ON CONFLICT (id) DO
-///   UPDATE`, which Postgres rejects outright when a row repeats (SQLSTATE
-///   21000, "ON CONFLICT DO UPDATE command cannot affect row a second time").
-///   That aborted the whole upsert and, upstream, rolled the run's graph writes
-///   back.
-/// * Since the adapter-side fold landed (#256) nothing errors, but only one
-///   occurrence survives on every backend and `number_of_edges` then holds just
-///   that one spelling's share of the count instead of the total. (The vector
-///   payload no longer stores the count since SDK-1039; the `EdgeType` still
-///   carries it, as Python's does.)
-///
-/// So the fold happens here, at the producer, where the counts are still
-/// available to add up. This mirrors the `first_seen` collapse in
-/// [`crate::edge_reindex`] — the other writer of
-/// `EdgeType_relationship_name` — deliberately: the backfill tool repairs rows
-/// this writer failed to write, so the two must agree on both the surviving
-/// text and the count, or a repair would silently rewrite a row to a different
-/// value than cognify produced.
-///
-/// Determinism: counts accumulate in a `BTreeMap`, so the texts are folded in
-/// lexicographic order and the surviving `relationship_name` is the
-/// lexicographically smallest spelling — never `HashMap` iteration order, which
-/// would let the persisted name and the embedded vector vary from run to run
-/// over identical input.
-///
-/// Divergence from Python, stated deliberately: Python's
-/// `create_edge_type_datapoints` (`index_graph_edges.py`) counts with
-/// `Counter(edge_texts)` keyed on the raw text and has the same collision;
-/// whichever spelling its adapter-side `deduped_by_id` loop happens to overwrite
-/// last is the count that persists. `number_of_edges` is write-only in both
-/// SDKs (no retriever, scorer or search path reads it), so summing costs no
-/// observable parity, while matching Python would put this writer at odds with
-/// `edge_reindex`. See the PR for the full argument.
-pub(crate) fn build_edge_types<I>(texts: I, dataset_id: Uuid) -> Vec<EdgeType>
-where
-    I: IntoIterator<Item = String>,
-{
-    EdgeType::fold_texts(texts, Some(dataset_id))
 }
 
 /// Id of the single `DltRow` chunk a DLT document produces.
@@ -3350,10 +3289,8 @@ pub async fn extract_dlt_fk_edges(
         ledger: id,
         // The DLT step never recorded edge evidence: it stores no chunk.
         evidence: None,
-        user_id: None,
         config,
         run_chunk_documents: None,
-        index_edge_types: true,
     };
     let group = crate::persist::PersistGroup {
         dlt: Some(&artifacts),
@@ -4354,6 +4291,10 @@ async fn run_code_graph_pipeline_in_scope(
     mode: CodeRepoLoadMode,
     vectors: Option<cognee_code_graph::CodeGraphVectors>,
 ) -> Result<Uuid, CognifyError> {
+    // As at the start of a cognify run: a code-graph run is the dataset's
+    // first write after an upgrade just as often, and needs the dataset scope
+    // it runs in for a dataset-routed store.
+    crate::edge_text_vectors::drop_edge_text_vectors(vector_db.as_ref()).await;
     let processed: Vec<Uuid> = data_items.iter().map(|item| item.id).collect();
     // A repository that fails to load fails the run, as the task raises in
     // Python's `run_custom_pipeline`: nothing here judges a failure report
@@ -4568,6 +4509,11 @@ async fn cognify_in_scope(
         cognee_ontology::ensure_ontology_usable_in_strict_mode(ontology_resolver.as_ref())
             .map_err(|e| CognifyError::EmptyOntologyInStrictMode(e.to_string()))?;
     }
+    // The legacy edge-text collection goes before any write (Python's
+    // `remove_edge_text_vectors` migration, which runs before the first
+    // cognify). In the dataset's scope, so a dataset-routed store drops it from
+    // this dataset's own engine. Never fails the run.
+    crate::edge_text_vectors::drop_edge_text_vectors(vector_db.as_ref()).await;
 
     // Auto-calculate chunk size when the caller is using the default value.
     // Matches Python's `get_max_chunk_tokens()` from
@@ -6640,7 +6586,6 @@ async fn index_data_points(
     entities: &[GraphNodePair],
     summaries: &[TextSummary],
     documents: &[Document],
-    edge_types: &[EdgeType],
     dataset_id: Uuid,
     engine: Arc<dyn EmbeddingEngine>,
     vector_db: Arc<dyn VectorDB>,
@@ -6651,7 +6596,6 @@ async fn index_data_points(
         entities,
         summaries,
         documents,
-        edge_types,
         dataset_id,
         engine,
         vector_db,
@@ -6682,7 +6626,6 @@ pub(crate) async fn index_data_points_except(
     entities: &[GraphNodePair],
     summaries: &[TextSummary],
     documents: &[Document],
-    edge_types: &[EdgeType],
     dataset_id: Uuid,
     engine: Arc<dyn EmbeddingEngine>,
     vector_db: Arc<dyn VectorDB>,
@@ -6712,7 +6655,6 @@ pub(crate) async fn index_data_points_except(
         entities,
         summaries,
         documents,
-        edge_types,
         dataset_id,
         engine,
         Arc::clone(&vector_db),
@@ -6753,7 +6695,6 @@ async fn index_data_points_windowed(
     entities: &[GraphNodePair],
     summaries: &[TextSummary],
     documents: &[Document],
-    edge_types: &[EdgeType],
     dataset_id: Uuid,
     engine: Arc<dyn EmbeddingEngine>,
     vector_db: Arc<dyn VectorDB>,
@@ -6765,7 +6706,6 @@ async fn index_data_points_windowed(
         entities,
         summaries,
         documents,
-        edge_types,
         dataset_id,
         engine,
         vector_db,
@@ -6784,7 +6724,6 @@ async fn index_data_points_windowed_except(
     entities: &[GraphNodePair],
     summaries: &[TextSummary],
     documents: &[Document],
-    edge_types: &[EdgeType],
     dataset_id: Uuid,
     engine: Arc<dyn EmbeddingEngine>,
     vector_db: Arc<dyn VectorDB>,
@@ -7051,64 +6990,7 @@ async fn index_data_points_windowed_except(
         info!("Indexed {} summaries", summaries.len());
     }
 
-    // 5. Index EdgeType.relationship_name field
-    if !edge_types.is_empty() {
-        if !vector_db
-            .has_collection("EdgeType", "relationship_name")
-            .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
-        {
-            vector_db
-                .create_collection("EdgeType", "relationship_name", dimension)
-                .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
-        }
-
-        announce_index_write(
-            &vector_db,
-            "EdgeType",
-            "relationship_name",
-            edge_types.len(),
-        )
-        .await?;
-        for edge_type_window in edge_types.chunks(window) {
-            let names: Vec<&str> = edge_type_window
-                .iter()
-                .map(|et| et.relationship_name.as_str())
-                .collect();
-            let vectors = cognee_embedding::embed_in_batches(engine.as_ref(), &names)
-                .await
-                .map_err(|e| CognifyError::EmbeddingError(e.to_string()))?;
-
-            let points: Vec<VectorPoint> = edge_type_window
-                .iter()
-                .zip(vectors)
-                .map(|(et, vector)| {
-                    // Python's `IndexSchema` row: the retrieval text is `text`.
-                    VectorPoint {
-                        id: et.base.id,
-                        vector,
-                        metadata: index_schema_payload(
-                            &et.base,
-                            et.relationship_name.clone(),
-                            &IndexRefs::default(),
-                            Some(dataset_id),
-                        ),
-                    }
-                })
-                .collect();
-
-            vector_db
-                .index_points("EdgeType", "relationship_name", &points)
-                .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
-        }
-
-        stats.record("EdgeType", "relationship_name", edge_types.len());
-        info!("Indexed {} edge types", edge_types.len());
-    }
-
-    // 6. Index Documents by name into `{ConcreteType}_name` collections
+    // 4. Index Documents by name into `{ConcreteType}_name` collections
     //    (e.g. TextDocument_name, PdfDocument_name). Python indexes every
     //    Document subclass via its `index_fields=["name"]`
     //    (index_data_points.py:39-52). We group by the concrete subclass
@@ -7909,8 +7791,8 @@ pub fn make_extract_graph_and_summarize_task_with_rank(
 /// In-body provenance stamping: idempotent re-stamp of every DataPoint
 /// in the produced `CognifyResult`. Upstream tasks have already stamped
 /// them with their specific `source_task`; this loop only fills in any
-/// stragglers (e.g. fresh `EdgeType` entries or DataPoints constructed
-/// inside `add_data_points` itself) — the `is_none` guards inside
+/// stragglers (e.g. DataPoints constructed inside `add_data_points`
+/// itself) — the `is_none` guards inside
 /// [`stamp_provenance`] keep upstream stamps intact.
 pub fn make_add_data_points_task(
     graph_db: Arc<dyn GraphDBTrait>,
@@ -7930,11 +7812,6 @@ pub fn make_add_data_points_task(
 }
 
 /// [`make_add_data_points_task`] with a caller-chosen `topological_rank`.
-///
-/// `rank` never reaches `result.edge_types`: Python's `index_graph_edges`
-/// `EdgeType` objects are never stamped at all, so Rust leaves their rank at
-/// the `0` sentinel regardless of this argument (see the parity note at the
-/// `edge_types` loop below).
 #[allow(clippy::too_many_arguments)]
 pub fn make_add_data_points_task_with_rank(
     graph_db: Arc<dyn GraphDBTrait>,
@@ -8001,21 +7878,6 @@ fn finish_persisted_result(
             rank,
         );
     }
-    // `rank = 0` skips the `topological_rank` write. Python's
-    // `create_edge_type_datapoints` (`index_graph_edges.py:50`) never routes
-    // these `EdgeType` objects through a provenance stamper, so their rank
-    // stays at the `0` sentinel; `add_data_points` already pre-stamped the
-    // `source_*` keys they need for the `EdgeType_relationship_name` vector
-    // payload (gap-05/08 §4.4).
-    for edge_type in &mut result.edge_types {
-        stamp_provenance(
-            &mut edge_type.base,
-            COGNIFY_PIPELINE_STAMP_NAME,
-            ADD_DATA_POINTS_TASK_NAME,
-            user_label,
-            0,
-        );
-    }
     for doc in &mut result.documents_for_dlt {
         stamp_provenance(
             &mut doc.base,
@@ -8050,7 +7912,7 @@ fn finish_persisted_result(
 ///   [`stamp_entity_provenance`]);
 /// - summaries: [`EXTRACT_GRAPH_AND_SUMMARIZE_TASK_NAME`], rank `extract_rank`;
 /// - anything still unstamped on the result: [`ADD_DATA_POINTS_TASK_NAME`],
-///   rank `persist_rank`, and `EdgeType`s with rank 0.
+///   rank `persist_rank`.
 ///
 /// # Retries
 ///
@@ -8767,123 +8629,6 @@ mod tests {
                 .expect("valid repaired answer should be accepted");
         assert_eq!(result.graphs.len(), 1);
         assert!(result.failures.is_empty());
-    }
-
-    /// SDK-778: retrieval texts that differ only in case, spacing or
-    /// apostrophes collapse onto one `EdgeType` point id, and the counts of
-    /// every spelling must be **summed** onto the survivor.
-    ///
-    /// Before the producer-side fold, `edge_type_counts` was a
-    /// `HashMap<String, i32>` keyed on the raw text, so these five spellings
-    /// produced five DataPoints carrying one identical UUID. pgvector aborted
-    /// the batch outright (SQLSTATE 21000) and every other backend kept exactly
-    /// one of them, leaving `number_of_edges` holding that spelling's share —
-    /// `3`, `2`, `4`, `1` or `5` depending on iteration order — instead of the
-    /// true `15`.
-    #[test]
-    fn edge_types_fold_on_derived_id_and_sum_counts() {
-        let dataset = Uuid::new_v4();
-        let mut texts: Vec<String> = Vec::new();
-        for (text, count) in [
-            ("is a", 3),
-            ("Is A", 2),
-            ("is_a", 4),
-            ("IS  A", 1), // two spaces: normalizes to `is__a`, a *different* id
-            ("Is a", 5),
-        ] {
-            for _ in 0..count {
-                texts.push(text.to_string());
-            }
-        }
-
-        let edge_types = build_edge_types(texts, dataset);
-
-        // `is a` / `Is A` / `is_a` / `Is a` all normalize to `is_a`; the
-        // double-spaced spelling normalizes to `is__a` and stays separate.
-        assert_eq!(
-            edge_types.len(),
-            2,
-            "expected one EdgeType per derived id, got {:?}",
-            edge_types
-                .iter()
-                .map(|et| (et.relationship_name.as_str(), et.count()))
-                .collect::<Vec<_>>()
-        );
-
-        let folded = edge_types
-            .iter()
-            .find(|et| et.base.id == EdgeType::deterministic_id("is a"))
-            .expect("the four `is_a` spellings must produce exactly one EdgeType");
-        assert_eq!(
-            folded.count(),
-            3 + 2 + 4 + 5,
-            "number_of_edges must be the sum over every spelling that collapses \
-             onto this id, not one spelling's share"
-        );
-
-        let distinct = edge_types
-            .iter()
-            .find(|et| et.base.id == EdgeType::deterministic_id("IS  A"))
-            .expect("a text that normalizes differently keeps its own EdgeType");
-        assert_eq!(distinct.count(), 1);
-
-        // No id may repeat: the whole vec goes into one `index_points` batch,
-        // and pgvector writes that as a single multi-row upsert.
-        let mut ids: Vec<Uuid> = edge_types.iter().map(|et| et.base.id).collect();
-        ids.sort();
-        let distinct_ids = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), distinct_ids, "an id repeated within one batch");
-    }
-
-    /// The surviving spelling must be picked deterministically, so the
-    /// persisted `relationship_name` — and therefore the embedded vector of the
-    /// `EdgeType_relationship_name` row — is reproducible across runs over
-    /// identical input. `HashMap` iteration order would not be.
-    #[test]
-    fn edge_type_fold_picks_a_deterministic_surviving_text() {
-        let dataset = Uuid::new_v4();
-        let spellings = ["Is A", "is a", "IS_A", "is_A"];
-
-        // Every permutation of arrival order must yield the same survivor.
-        let mut survivors: HashSet<String> = HashSet::new();
-        for rotation in 0..spellings.len() {
-            let texts: Vec<String> = (0..spellings.len())
-                .map(|i| spellings[(i + rotation) % spellings.len()].to_string())
-                .collect();
-            let edge_types = build_edge_types(texts, dataset);
-            assert_eq!(edge_types.len(), 1);
-            survivors.insert(edge_types[0].relationship_name.clone());
-            assert_eq!(edge_types[0].count(), 4);
-        }
-
-        assert_eq!(
-            survivors.len(),
-            1,
-            "arrival order changed the persisted relationship_name: {survivors:?}"
-        );
-        // Lexicographically smallest, mirroring `edge_reindex`'s cursor order.
-        assert_eq!(
-            survivors.iter().next().map(String::as_str),
-            Some("IS_A"),
-            "the survivor must be the lexicographically first spelling"
-        );
-    }
-
-    /// Blank retrieval texts are dropped rather than counted, matching Python's
-    /// `create_edge_type_datapoints` (`if edge_text:`).
-    #[test]
-    fn edge_type_fold_drops_blank_texts() {
-        let dataset = Uuid::new_v4();
-        let texts = vec![
-            String::new(),
-            "knows".to_string(),
-            String::new(),
-            "knows".to_string(),
-        ];
-        let edge_types = build_edge_types(texts, dataset);
-        assert_eq!(edge_types.len(), 1);
-        assert_eq!(edge_types[0].count(), 2);
     }
 
     /// Provenance edge ids must be derived from *sanitized* edge text.
@@ -11018,7 +10763,6 @@ mod tests {
             &entities,
             &summaries,
             &[],
-            &[],
             dataset_id,
             engine_dyn,
             vector,
@@ -11067,7 +10811,6 @@ mod tests {
             &[],
             &[],
             &[row_document],
-            &[],
             dataset_id,
             engine,
             vector.clone(),
@@ -11151,7 +10894,6 @@ mod tests {
 
         index_data_points(
             &[plain.clone(), row.clone()],
-            &[],
             &[],
             &[],
             &[],
@@ -11355,7 +11097,6 @@ mod tests {
             &entities,
             &summaries,
             &documents,
-            &[],
             Uuid::new_v4(),
             engine,
             Arc::new(RecordingVectorDb::new()),
@@ -11394,7 +11135,6 @@ mod tests {
                     entities,
                     summaries,
                     documents,
-                    &[],
                     dataset_id,
                     engine,
                     store.clone(),
@@ -11485,7 +11225,6 @@ mod tests {
             &entities,
             &summaries,
             &documents,
-            &[],
             Uuid::new_v4(),
             Arc::new(MockEmbeddingEngine::new(8)),
             store.clone(),
@@ -11541,7 +11280,6 @@ mod tests {
             &[],
             &summaries,
             &[],
-            &[],
             dataset_id,
             engine_dyn,
             vector,
@@ -11581,7 +11319,6 @@ mod tests {
         index_data_points(
             &[],
             &entities,
-            &[],
             &[],
             &[],
             Uuid::new_v4(),
@@ -11666,14 +11403,12 @@ mod tests {
         let mut document = document;
         document.base.importance_weight = Some(0.7);
         let dataset_id = Uuid::new_v4();
-        let edge_type = EdgeType::new_deterministic("works_at", Some(dataset_id));
 
         index_data_points(
             std::slice::from_ref(&chunk),
             &entities,
             std::slice::from_ref(&summary),
             std::slice::from_ref(&document),
-            std::slice::from_ref(&edge_type),
             dataset_id,
             engine,
             vector,
@@ -11690,10 +11425,12 @@ mod tests {
                 entities[0].entity_type.as_ref().unwrap().base.id,
             ),
             ("TextSummary_text", summary.base.id),
-            ("EdgeType_relationship_name", edge_type.base.id),
             ("TextDocument_name", doc_id),
         ];
-        let python = python_index_schema_rows();
+        let mut python = python_index_schema_rows();
+        // The fixture predates SDK-2041: edges are no longer embedded (Python
+        // SDK-1613), so its edge-text row has no Rust write to compare with.
+        python.remove("EdgeType_relationship_name");
         assert_eq!(python.len(), ids.len(), "a collection is not covered");
 
         for (collection, id) in ids {
@@ -11759,9 +11496,9 @@ mod tests {
         assert_eq!(chunk_row["text"], json!("Alice works at Acme."));
         assert_eq!(chunk_row["document_id"], json!(doc_id.to_string()));
         assert_eq!(chunk_row["document_name"], json!("test.txt"));
-        assert_eq!(
-            row("EdgeType_relationship_name", edge_type.base.id)["text"],
-            json!("works_at")
+        assert!(
+            !mock.all_points().contains_key("EdgeType_relationship_name"),
+            "edges are not embedded"
         );
         assert_eq!(
             row("TextSummary_text", summary.base.id)["source_chunk_id"],
@@ -11887,7 +11624,6 @@ mod tests {
                 chunks,
                 entities,
                 summaries,
-                &[],
                 &[],
                 dataset_id,
                 engine_dyn,
@@ -12257,20 +11993,12 @@ mod tests {
             graph_edge_text("employees", person_id).as_deref(),
             Some(employees_text)
         );
-        for text in [contains_text, employees_text] {
-            assert!(
-                result
-                    .edge_types
-                    .iter()
-                    .any(|edge_type| edge_type.base.id == EdgeType::deterministic_id(text)),
-                "EdgeType keyed on {text:?}"
-            );
-        }
+        // Edges are not embedded (SDK-2041, Python SDK-1613).
+        assert!(result.edge_types.is_empty());
         assert!(
-            !result
-                .edge_types
-                .iter()
-                .any(|edge_type| edge_type.base.id == EdgeType::deterministic_id("employees"))
+            !vector_db
+                .all_points()
+                .contains_key("EdgeType_relationship_name")
         );
 
         // The attributed ledger row for the chunk's `contains` edge is keyed
@@ -14860,7 +14588,7 @@ mod tests {
             .and_then(serde_json::Value::as_str);
         assert_eq!(field_text, Some("Acme employees Alice."));
         assert_eq!(
-            EdgeType::retrieval_text(field_text, &field_row.relationship_name),
+            cognee_models::EdgeType::retrieval_text(field_text, &field_row.relationship_name),
             "Acme employees Alice.",
             "the delete path re-derives the EdgeType point cognify writes"
         );
@@ -14890,10 +14618,10 @@ mod tests {
     /// Structural edges leave `add_data_points` carrying the `edge_text`
     /// Python's `ensure_default_edge_properties` gives them — in the graph and
     /// in the ledger rows alike, since the delete path derives `EdgeType` ids
-    /// from the latter — and each sentence gets an `EdgeType` row. The
-    /// `Entity_name` row carries the entity's description.
+    /// from the latter. No sentence is embedded (SDK-2041). The `Entity_name`
+    /// row carries the entity's description.
     #[tokio::test]
-    async fn add_data_points_stamps_structural_edge_text_and_indexes_it() {
+    async fn add_data_points_stamps_structural_edge_text() {
         use cognee_database::ops::graph_storage::get_edges_by_dataset;
         use cognee_embedding::MockEmbeddingEngine;
         use cognee_vector::MockVectorDB;
@@ -14991,15 +14719,13 @@ mod tests {
                 .and_then(|attributes| attributes.get("edge_text"))
                 .and_then(serde_json::Value::as_str);
             assert_eq!(ledger_text, Some(text.as_str()), "ledger {relationship}");
-
-            assert!(
-                result
-                    .edge_types
-                    .iter()
-                    .any(|edge_type| edge_type.relationship_name == *text),
-                "no EdgeType row for {text:?}"
-            );
         }
+        assert!(result.edge_types.is_empty(), "edges are not embedded");
+        assert!(
+            !vector
+                .all_points()
+                .contains_key("EdgeType_relationship_name")
+        );
 
         // The Entity_name row is Python's `IndexSchema` row: the name as
         // `text`, and no description (SDK-1039, D1).
@@ -17053,7 +16779,12 @@ mod extract_cognify_outputs_tests {
         let mut result = CognifyResult::empty();
         result.pipeline_run_id = Some(Uuid::from_u128(7));
         result.already_completed = true;
-        result.edge_types = vec![EdgeType::new_deterministic("works_at", None)];
+        result.summaries = vec![TextSummary::new(
+            Uuid::from_u128(8),
+            "Alice works at Acme.".to_string(),
+            None,
+            "mock-model".to_string(),
+        )];
         result
     }
 
@@ -17066,16 +16797,16 @@ mod extract_cognify_outputs_tests {
     #[test]
     fn takes_the_result_when_the_arc_is_unique() {
         let result = sample_result();
-        let heap_before = result.edge_types.as_ptr();
+        let heap_before = result.summaries.as_ptr();
         let outputs: Vec<Arc<dyn Value>> = vec![Arc::new(result)];
 
         let extracted = extract_cognify_outputs(outputs).expect("downcast succeeds");
 
         assert_eq!(extracted.pipeline_run_id, Some(Uuid::from_u128(7)));
         assert!(extracted.already_completed);
-        assert_eq!(extracted.edge_types.len(), 1);
+        assert_eq!(extracted.summaries.len(), 1);
         assert!(
-            std::ptr::eq(extracted.edge_types.as_ptr(), heap_before),
+            std::ptr::eq(extracted.summaries.as_ptr(), heap_before),
             "a unique Arc must be moved out, not deep-cloned: the payload's \
              allocation should survive extraction untouched"
         );
@@ -17087,14 +16818,14 @@ mod extract_cognify_outputs_tests {
     #[test]
     fn clones_the_result_when_the_arc_is_shared() {
         let result = sample_result();
-        let heap_before = result.edge_types.as_ptr();
+        let heap_before = result.summaries.as_ptr();
         let shared: Arc<dyn Value> = Arc::new(result);
         let retained = Arc::clone(&shared);
 
         let extracted = extract_cognify_outputs(vec![shared]).expect("downcast succeeds");
         assert_eq!(extracted.pipeline_run_id, Some(Uuid::from_u128(7)));
         assert!(
-            !std::ptr::eq(extracted.edge_types.as_ptr(), heap_before),
+            !std::ptr::eq(extracted.summaries.as_ptr(), heap_before),
             "a shared Arc must be cloned, so the extracted payload owns a \
              fresh allocation"
         );
@@ -17109,7 +16840,7 @@ mod extract_cognify_outputs_tests {
             "the shared path must not empty the value the other handle sees"
         );
         assert_eq!(
-            still_there.edge_types.len(),
+            still_there.summaries.len(),
             1,
             "the retained handle keeps its own payload intact"
         );

@@ -270,15 +270,9 @@ impl TemporalHybridRetriever {
         }
     }
 
-    /// Cut to `top_k`. The fetch sized the no-entity fact budget for
-    /// `candidate_top_k` entities; this view shows `top_k`, so the budget
-    /// follows `top_k` too. Port of `_finalize`.
-    fn finalize(candidates: &HybridCandidates, limits: Limits, lanes: &HybridLanes) -> HybridView {
-        candidates.finalize(
-            limits.top_k,
-            limits.top_k,
-            Some(limits.top_k.saturating_mul(lanes.max_edges_per_entity)),
-        )
+    /// Cut to `top_k`. Port of `_finalize`.
+    fn finalize(candidates: &HybridCandidates, limits: Limits) -> HybridView {
+        candidates.finalize(limits.top_k, limits.top_k)
     }
 
     /// Run one TEMPORAL search and report what it did. Port of
@@ -344,7 +338,7 @@ impl TemporalHybridRetriever {
         include_dlt_rows: bool,
     ) -> Result<TemporalRetrieval, SearchError> {
         let graph = self.hybrid.graph_db();
-        let baseline = Self::finalize(&candidates, limits, lanes);
+        let baseline = Self::finalize(&candidates, limits);
         let mut diagnostics = TemporalDiagnostics {
             baseline: baseline.clone().into_context(),
             ..TemporalDiagnostics::default()
@@ -418,7 +412,6 @@ impl TemporalHybridRetriever {
                 Some(&rank),
             ),
             limits,
-            lanes,
         );
         if reranked.chunk_ids() == baseline.chunk_ids()
             && reranked.entity_ids() == baseline.entity_ids()

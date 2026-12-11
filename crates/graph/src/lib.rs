@@ -26,6 +26,7 @@ mod bounded;
 mod dataset_routed;
 #[cfg(any(feature = "ladybug", feature = "postgres"))]
 mod dedup;
+mod degree_one;
 pub mod edge_feedback;
 pub mod edge_properties;
 mod edge_type_points;
@@ -54,6 +55,7 @@ pub use bounded::{
     validate_top_k,
 };
 pub use dataset_routed::{DatasetGraphResolver, DatasetRoutedGraphDB, NO_DATASET_SCOPE};
+pub use degree_one::default_degree_one_nodes;
 pub use edge_feedback::{EdgeObjectIdMatcher, EdgeObjectMatch, feedback_weight_or_default};
 pub use edge_properties::{
     edge_updated_at_now, ensure_default_edge_properties, ensure_default_edge_property_map,

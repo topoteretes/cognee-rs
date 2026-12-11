@@ -26,7 +26,9 @@ pub mod url_resolver;
 
 pub use content_hasher::{ContentHasher, HashAlgorithm};
 pub use dataset_locks::{DatasetLockGuard, DatasetLocks, lock_dataset_identity};
-pub use id_generation::{generate_dataset_id, generate_unique_data_id};
+pub use id_generation::{
+    InvalidDatasetName, check_dataset_name, generate_dataset_id, generate_unique_data_id,
+};
 pub use loader_registry::get_loader_name;
 pub use loaders::{
     DEFAULT_MAX_EXTRACTED_BYTES, DocumentLoader, LoaderError, LoaderOutput, LoaderRegistry,

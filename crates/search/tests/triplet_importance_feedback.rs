@@ -9,8 +9,10 @@
 //!
 //! Fixture: a hub `H` (no vector, so it takes the 6.5 penalty) with one edge to
 //! each of two entities, `A` and `B`, that are equally similar to the query
-//! (cosine distance 0.4). `B` has the smaller id, so on a tie it would rank
-//! first; every test makes `A` win, which only its weights can do.
+//! (cosine distance 0.4). An edge has no vector of its own: it takes the mean
+//! of its endpoints' real distances, here its entity's 0.4 (the hub has none).
+//! `B` has the smaller id, so on a tie it would rank first; every test makes
+//! `A` win, which only its weights can do.
 //!
 //! Run with:
 //!   cargo test --package cognee-search --test triplet_importance_feedback -- --nocapture
@@ -20,7 +22,6 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use cognee_embedding::{EmbeddingEngine, EmbeddingResult};
 use cognee_graph::{GraphDBTrait, MockGraphDB};
-use cognee_models::EdgeType;
 use cognee_search::graph_retrieval::{
     GraphRetrievalConfig, RankedGraphEdge, brute_force_triplet_search,
 };
@@ -64,9 +65,6 @@ struct Weights {
     b_node: Vec<(&'static str, Value)>,
     to_a: Vec<(&'static str, Value)>,
     to_b: Vec<(&'static str, Value)>,
-    /// Index an `EdgeType` row at distance 0.4 for both relationships, so the
-    /// edges carry a real distance that feedback can blend.
-    edge_vectors: bool,
 }
 
 fn object(id: Uuid, name: &str, extra: &[(&'static str, Value)]) -> Value {
@@ -91,25 +89,6 @@ async fn rank(weights: Weights, feedback_influence: f32) -> Vec<RankedGraphEdge>
         .index_points("Entity", "name", &points)
         .await
         .unwrap();
-    if weights.edge_vectors {
-        vector_db
-            .create_collection("EdgeType", "relationship_name", 2)
-            .await
-            .unwrap();
-        let rows: Vec<VectorPoint> = ["to_a", "to_b"]
-            .iter()
-            .map(|rel| {
-                let id = EdgeType::deterministic_id(rel);
-                VectorPoint::new(id, NEAR.to_vec())
-                    .with_metadata("id", json!(id.to_string()))
-                    .with_metadata("relationship_name", json!(rel))
-            })
-            .collect();
-        vector_db
-            .index_points("EdgeType", "relationship_name", &rows)
-            .await
-            .unwrap();
-    }
 
     let graph = MockGraphDB::new();
     for node in [
@@ -166,12 +145,14 @@ fn assert_ranking(ranked: &[RankedGraphEdge], expected: &[(&str, f32)]) {
 #[tokio::test]
 async fn equal_weights_tie_on_the_id() {
     let ranked = rank(Weights::default(), 0.0).await;
-    let tied = 2.0 * SCALED_PENALTY + 1.5 * 0.4;
+    // The hub's penalty, then the entity's and the edge's 0.4, each scaled.
+    let tied = SCALED_PENALTY + 2.0 * 1.5 * 0.4;
     assert_ranking(&ranked, &[("to_b", tied), ("to_a", tied)]);
 }
 
-/// `importance_weight` scales each distance by `2 - w`: 1.0 keeps A's 0.4,
-/// 0.0 doubles B's to 0.8. A string weight reads like Python's `float()`.
+/// `importance_weight` scales each node distance by `2 - w`: 1.0 keeps A's
+/// 0.4, 0.0 doubles B's to 0.8. The edges keep the default importance (0.6).
+/// A string weight reads like Python's `float()`.
 #[tokio::test]
 async fn the_more_important_entity_ranks_first() {
     let ranked = rank(
@@ -186,15 +167,16 @@ async fn the_more_important_entity_ranks_first() {
     assert_ranking(
         &ranked,
         &[
-            ("to_a", 2.0 * SCALED_PENALTY + 0.4),
-            ("to_b", 2.0 * SCALED_PENALTY + 0.8),
+            ("to_a", SCALED_PENALTY + 0.4 + 0.6),
+            ("to_b", SCALED_PENALTY + 0.8 + 0.6),
         ],
     );
 }
 
 /// Positive feedback lowers a node's distance. With influence 0.5 the scaled
-/// 0.6 blends to `(0.5 * 0.3 + 0.5 * (1 - w)) * 2`: 0.3 for w = 1, 1.3 for
-/// w = 0. The penalized hub and edge are not blended.
+/// 0.6 blends to `0.5 * 0.6 + 0.5 * (1 - w) * 2`: 0.3 for w = 1, 1.3 for
+/// w = 0. The penalized hub is not blended; the edges blend at the default
+/// feedback weight to 0.8.
 #[tokio::test]
 async fn positively_rated_node_ranks_first() {
     let ranked = rank(
@@ -209,21 +191,21 @@ async fn positively_rated_node_ranks_first() {
     assert_ranking(
         &ranked,
         &[
-            ("to_a", 2.0 * SCALED_PENALTY + 0.3),
-            ("to_b", 2.0 * SCALED_PENALTY + 1.3),
+            ("to_a", SCALED_PENALTY + 0.3 + 0.8),
+            ("to_b", SCALED_PENALTY + 1.3 + 0.8),
         ],
     );
 }
 
-/// Edge `feedback_weight` is blended too, once the edge has a real distance.
-/// Both nodes blend at the default 0.5 to 0.8; the edges to 0.3 and 1.3.
+/// Edge `feedback_weight` is blended too: the edge has a real distance, its
+/// entity's. Both nodes blend at the default 0.5 to 0.8; the edges to 0.3 and
+/// 1.3.
 #[tokio::test]
 async fn positively_rated_edge_ranks_first() {
     let ranked = rank(
         Weights {
             to_a: vec![("feedback_weight", json!(1.0))],
             to_b: vec![("feedback_weight", json!(0.0))],
-            edge_vectors: true,
             ..Default::default()
         },
         0.5,
@@ -250,6 +232,6 @@ async fn feedback_is_inert_at_zero_influence() {
         0.0,
     )
     .await;
-    let tied = 2.0 * SCALED_PENALTY + 1.5 * 0.4;
+    let tied = SCALED_PENALTY + 2.0 * 1.5 * 0.4;
     assert_ranking(&ranked, &[("to_b", tied), ("to_a", tied)]);
 }

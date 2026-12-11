@@ -273,7 +273,8 @@ pub(crate) async fn run_document_stage(
         entities,
         edges,
         summaries: written.summaries,
-        edge_types: outputs.edge_types,
+        // Edges are no longer embedded (SDK-2041, Python SDK-1613).
+        edge_types: Vec::new(),
         embeddings: outputs.embeddings,
         embedding_count: outputs.embedding_count,
         indexed_fields: outputs.indexed_fields,
@@ -1414,10 +1415,8 @@ async fn write_document(
         db: stores.db.as_ref(),
         ledger,
         evidence: (config.edge_evidence_enabled && input.user_id.is_some()).then_some(evidence),
-        user_id: input.user_id,
         config,
         run_chunk_documents: Some(&written.chunk_documents),
-        index_edge_types: true,
     };
     let group = PersistGroup {
         chunks: &chunks,

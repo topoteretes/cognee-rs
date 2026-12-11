@@ -64,6 +64,9 @@ pub struct MockAclDb {
     /// When set, only this permission name fails to grant; the others are
     /// recorded normally. See [`MockAclDb::failing_grant_of`].
     grant_failure_only: Option<String>,
+    /// When set, every grant to this principal fails; the others are
+    /// recorded normally. See [`MockAclDb::failing_grants_to`].
+    grant_failure_for: Option<Uuid>,
     /// When true, [`AclDb::revoke_permission`] fails as well — the realistic
     /// shape of an unreachable ACL store, where cleanup cannot succeed either.
     revokes_fail: bool,
@@ -121,6 +124,7 @@ impl MockAclDb {
             dataset_tenants: Mutex::new(HashMap::new()),
             grant_failure: None,
             grant_failure_only: None,
+            grant_failure_for: None,
             revokes_fail: false,
             grant_gate: None,
         }
@@ -148,6 +152,17 @@ impl MockAclDb {
     pub fn failing_grant_of(permission_name: &str) -> Self {
         Self {
             grant_failure_only: Some(permission_name.to_string()),
+            ..Self::new()
+        }
+    }
+
+    /// A mock where every grant to `principal_id` fails — the others land.
+    ///
+    /// Models a second grantee failing after the first was granted (an agent
+    /// caller's parent user after the owner).
+    pub fn failing_grants_to(principal_id: Uuid) -> Self {
+        Self {
+            grant_failure_for: Some(principal_id),
             ..Self::new()
         }
     }
@@ -325,6 +340,11 @@ impl AclDb for MockAclDb {
         }
         if let Some(reason) = &self.grant_failure {
             return Err(DatabaseError::QueryError(reason.clone()));
+        }
+        if self.grant_failure_for == Some(principal_id) {
+            return Err(DatabaseError::QueryError(format!(
+                "simulated failure granting '{permission_name}' to {principal_id}"
+            )));
         }
         if self.grant_failure_only.as_deref() == Some(permission_name) {
             return Err(DatabaseError::QueryError(format!(

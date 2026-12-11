@@ -265,8 +265,8 @@ pub(crate) fn format_hybrid_context(
 /// The graph node and edge ids a hybrid context drew on, **excluding facts**.
 ///
 /// Port of `extract_context_object_ids` (`hybrid/context.py:42-75`). Facts are
-/// intentionally skipped: their ids are `EdgeType` vector rows, not graph
-/// elements. Walks the tagged context by its `"kind"` payload discriminator —
+/// intentionally skipped: their ids are the dedupe ids of their text
+/// (`EdgeType::deterministic_id`), not graph elements. Walks the tagged context by its `"kind"` payload discriminator —
 /// chunk ids via [`result_id`], entity ids plus each entity edge's
 /// `source_id`/`target_id` as nodes, and each entity edge's `edge_object_id`
 /// as an edge — and returns `(node_ids, edge_ids)`, each sorted and

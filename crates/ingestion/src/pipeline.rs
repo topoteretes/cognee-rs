@@ -937,6 +937,57 @@ pub async fn persist_data_with_acl_and_locks(
     target_dataset_id: Option<Uuid>,
     dataset_locks: Option<&DatasetLocks>,
 ) -> Result<Data, Box<dyn std::error::Error>> {
+    persist_data_granting(
+        processed,
+        storage,
+        database,
+        dataset_name,
+        owner_id,
+        tenant_id,
+        DatasetGrants {
+            acl_db,
+            parent_user_id: None,
+        },
+        target_dataset_id,
+        dataset_locks,
+    )
+    .await
+}
+
+/// Who a dataset created by [`persist_data_granting`] is granted to.
+#[derive(Clone, Copy)]
+struct DatasetGrants<'a> {
+    /// The ACL the grants are written through; `None` grants nothing.
+    acl_db: Option<&'a dyn AclDb>,
+    /// [`AddPipeline::with_parent_user`].
+    parent_user_id: Option<Uuid>,
+}
+
+/// [`persist_data_with_acl_and_locks`], with the agent caller's parent user
+/// also granted on a dataset this call creates.
+///
+/// The parent is granted after the owner, under the same dataset guard, and
+/// only when the dataset was just created by name — an existing dataset and
+/// the by-id path keep their ACL untouched, as Python's
+/// `load_or_create_datasets` → `create_authorized_dataset` does. A parent
+/// equal to the owner, or a pipeline with no ACL, grants nothing more.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "`persist_data_with_acl_and_locks`' dimensions, with the ACL and \
+              the parent bundled as the grants"
+)]
+async fn persist_data_granting(
+    processed: &ProcessedInput,
+    storage: &dyn StorageTrait,
+    database: &dyn IngestDb,
+    dataset_name: &str,
+    owner_id: Uuid,
+    tenant_id: Option<Uuid>,
+    grants: DatasetGrants<'_>,
+    target_dataset_id: Option<Uuid>,
+    dataset_locks: Option<&DatasetLocks>,
+) -> Result<Data, Box<dyn std::error::Error>> {
+    let acl_db = grants.acl_db;
     // The node set is written here, where the row is built, rather than by
     // the `AddPipeline` task closure — so every entry point that hands a
     // `ProcessedInput` with a node set to a `persist_data*` function gets the
@@ -1039,6 +1090,23 @@ pub async fn persist_data_with_acl_and_locks(
             owner_id = %owner_id,
             "ACL permissions granted on new dataset"
         );
+        // An agent caller's parent user gets the same four grants, so the
+        // dataset is visible to the human who owns the agent (Python's
+        // `create_authorized_dataset`). Still under the dataset guard: a
+        // concurrent writer must not find the row before both grants exist.
+        if let Some(parent) = grants.parent_user_id
+            && parent != owner_id
+        {
+            cognee_database::ops::acl::grant_all_permissions_on_dataset_via_trait(
+                acl, parent, dataset.id,
+            )
+            .await?;
+            info!(
+                dataset_id = %dataset.id,
+                parent_user_id = %parent,
+                "ACL permissions granted to the parent user on new dataset"
+            );
+        }
     }
 
     // The dataset now exists with its grants committed, so the window is shut
@@ -2420,6 +2488,8 @@ struct AddParamsInjection {
     preferred_loaders: Arc<Vec<String>>,
     /// [`AddPipeline::with_upload_root`].
     upload_root: Option<Arc<PathBuf>>,
+    /// [`AddPipeline::with_parent_user`].
+    parent_user_id: Option<Uuid>,
 }
 
 /// The keys of `preferred_loaders` in the caller's order, which is Python's
@@ -2458,15 +2528,19 @@ fn make_persist_data_task_with_acl_and_params(
         let database = Arc::clone(&database);
         let dataset_name = dataset_name.clone();
         let acl_db = acl_db.clone();
+        let parent_user_id = add_params.parent_user_id;
         Box::pin(async move {
-            persist_data_with_acl_and_locks(
+            persist_data_granting(
                 &processed,
                 &*storage,
                 &*database,
                 &dataset_name,
                 owner_id,
                 tenant_id,
-                acl_db.as_deref(),
+                DatasetGrants {
+                    acl_db: acl_db.as_deref(),
+                    parent_user_id,
+                },
                 override_ds,
                 dataset_locks.as_deref(),
             )
@@ -2627,6 +2701,8 @@ pub struct AddPipeline {
     repo_transport: Arc<dyn crate::resolve_repo::RepoTransport>,
     // ─── Spooled uploads (SDK-1694 C5) ────────────────────────────────────
     upload_root: Option<Arc<PathBuf>>,
+    // ─── Agent callers (SDK-1883) ─────────────────────────────────────────
+    parent_user_id: Option<Uuid>,
 }
 
 impl AddPipeline {
@@ -2657,6 +2733,7 @@ impl AddPipeline {
             repo_sources: crate::resolve_repo::RepoSourceSettings::closed(),
             repo_transport: crate::resolve_repo::system_git(),
             upload_root: None,
+            parent_user_id: None,
         }
     }
 
@@ -2685,6 +2762,7 @@ impl AddPipeline {
             repo_sources: crate::resolve_repo::RepoSourceSettings::closed(),
             repo_transport: crate::resolve_repo::system_git(),
             upload_root: None,
+            parent_user_id: None,
         }
     }
 
@@ -2696,6 +2774,29 @@ impl AddPipeline {
     pub fn with_acl_db(mut self, acl_db: Arc<dyn AclDb>) -> Self {
         self.acl_db = Some(acl_db);
         self
+    }
+
+    /// Grant `parent_user_id` too, beside the owner, on every dataset this
+    /// pipeline creates — the human owner of an agent/service caller, as
+    /// Python's `create_authorized_dataset` grants `user.parent_user_id`.
+    ///
+    /// The same rules as the owner's grant: only a dataset created by this
+    /// pipeline (never an existing one, never the by-id path), only with an
+    /// ACL ([`Self::with_acl_db`]), and nothing more when the parent is the
+    /// owner. OSS has no user store, so the id is granted as given: pass an
+    /// already-resolved parent (Python skips a parent that no longer
+    /// resolves to a user, which the caller has to do here). `None` (the
+    /// default) grants the owner only.
+    pub fn with_parent_user(mut self, parent_user_id: Option<Uuid>) -> Self {
+        self.parent_user_id = parent_user_id;
+        self
+    }
+
+    /// The parent user wired with [`Self::with_parent_user`], if any. An
+    /// operation that creates a dataset outside `add` (a background
+    /// `improve`) grants it through the same rules.
+    pub fn parent_user(&self) -> Option<Uuid> {
+        self.parent_user_id
     }
 
     /// The ACL store wired with [`Self::with_acl_db`], if any. An operation
@@ -3045,6 +3146,7 @@ impl AddPipeline {
             dataset_locks: self.dataset_locks.clone(),
             preferred_loaders: Arc::new(loader_names(params.preferred_loaders.as_deref())),
             upload_root: self.upload_root.clone(),
+            parent_user_id: self.parent_user_id,
         };
 
         // ── Build the typed pipeline ─────────────────────────────────────

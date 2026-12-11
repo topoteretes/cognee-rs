@@ -17,9 +17,12 @@
 //! come from.
 //!
 //! `index_vectors=true` also embeds the code nodes the call writes (their
-//! `name`, and the retrieval texts of their structural edges), for the
-//! semantic and completion retrievers; it needs an embedding engine. The
+//! `name`; edges are not embedded since SDK-2041, as in Python SDK-1613), for
+//! the semantic and completion retrievers; it needs an embedding engine. The
 //! default makes no embedding call: `SearchType.CODE` reads the graph only.
+//! Each run also drops a legacy `EdgeType_relationship_name` collection
+//! from the dataset's vector store
+//! ([`cognee_cognify::drop_edge_text_vectors`]), as cognify does.
 //!
 //! With `index_vectors=true` the embedding engine is probed with one tiny
 //! embed (Python's `test_embedding_connection`) once per call, before any
@@ -35,8 +38,8 @@
 //! Only the nodes a run rewrites are embedded, and a repository whose
 //! snapshot is unchanged is skipped entirely, as in Python. Turning
 //! `index_vectors` on after a graph-only load, or retrying after a failed
-//! embed, therefore leaves the unchanged nodes without `{Type}_name` vectors
-//! (`edge-reindex` repairs edge vectors only). To get every vector, forget the
+//! embed, therefore leaves the unchanged nodes without `{Type}_name` vectors.
+//! To get every vector, forget the
 //! repository and remember it again with `index_vectors=true`.
 
 use std::path::PathBuf;

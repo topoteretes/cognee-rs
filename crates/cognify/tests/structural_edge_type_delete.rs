@@ -10,6 +10,11 @@
 //! delete selects them by triple.) These tests run the real cognify path and
 //! the real delete service and assert on the points themselves.
 //!
+//! Cognify no longer writes `EdgeType` points (SDK-2041, Python SDK-1613), but
+//! a store an earlier release wrote still holds them and the delete still
+//! frees them. So each test seeds the points that release would have written
+//! (one per retrieval text the ledger claims) after cognify, before the delete.
+//!
 //! The `EdgeType` id is many-to-one over edges, so the second half of the
 //! contract matters as much as the first: a point a surviving item's edge
 //! still needs must not go.
@@ -75,20 +80,16 @@ fn has_edge_type_point(harness: &Harness, text: &str) -> bool {
 
 /// The distinct retrieval texts the ledger's edge rows still claim.
 async fn claimed_texts(harness: &Harness) -> BTreeSet<String> {
+    harness.claimed_edge_texts().await
+}
+
+/// After cognify: no edge point was written. Then seed the ones a release
+/// before SDK-2041 wrote, for the delete to free.
+async fn seed_after_cognify(harness: &Harness) {
+    assert_eq!(edge_type_points(harness).await, 0, "edges are not embedded");
     harness
-        .ledger_edges()
-        .await
-        .iter()
-        .map(|row| {
-            EdgeType::retrieval_text(
-                row.attributes
-                    .as_ref()
-                    .and_then(|attributes| attributes.get("edge_text"))
-                    .and_then(serde_json::Value::as_str),
-                &row.relationship_name,
-            )
-        })
-        .collect()
+        .seed_legacy_edge_type_points(claimed_texts(harness).await)
+        .await;
 }
 
 /// The regression: one item's structural `EdgeType` points are removed with it.
@@ -115,6 +116,7 @@ async fn deleting_one_item_removes_its_structural_edge_type_points() {
         rows.iter().all(|row| !row.data_id.is_nil()),
         "and no nil row: {rows:?}"
     );
+    seed_after_cognify(&harness).await;
     assert!(has_edge_type_point(&harness, "alice is a person."));
     assert!(has_edge_type_point(
         &harness,
@@ -145,6 +147,7 @@ async fn a_second_item_sharing_structural_edge_texts_keeps_its_points() {
         .run_over(&extraction_config(), &[first, second], llm(2))
         .await
         .expect("cognify succeeds");
+    seed_after_cognify(&harness).await;
     let before = edge_type_points(&harness).await;
     assert!(before > 0);
 

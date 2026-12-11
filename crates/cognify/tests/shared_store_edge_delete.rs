@@ -22,6 +22,11 @@
 //! keeps a degree-one type another dataset's ledger row still names, and
 //! removes only a degree-one node no row names.
 //!
+//! Cognify no longer writes `EdgeType` points (SDK-2041, Python SDK-1613), but
+//! the delete still frees the ones a store an earlier release wrote holds, so
+//! every cognify here is followed by seeding them: one per graph edge's
+//! retrieval text, as that release wrote them.
+//!
 //! Offline: a scripted LLM, mock embeddings, mock vectors, in-memory SQLite.
 
 mod token_graph_llm;
@@ -165,7 +170,52 @@ impl Store {
         )
         .await
         .expect("cognify succeeds");
+        assert!(
+            !self
+                .vector_db
+                .has_collection("EdgeType", "relationship_name")
+                .await
+                .expect("collection lookup"),
+            "edges are not embedded, and the run drops a legacy collection"
+        );
+        self.seed_legacy_edge_type_points().await;
         Ds { id, name, data_id }
+    }
+
+    /// One `EdgeType_relationship_name` point per retrieval text of the
+    /// graph's edges, as a release before SDK-2041 wrote them.
+    async fn seed_legacy_edge_type_points(&self) {
+        let (_, edges) = self.graph_db.get_graph_data().await.expect("read graph");
+        let points: HashMap<Uuid, VectorPoint> = edges
+            .into_iter()
+            .filter_map(|(_, _, relationship, properties)| {
+                let text = EdgeType::retrieval_text(
+                    properties.get("edge_text").and_then(|v| v.as_str()),
+                    &relationship,
+                );
+                let id = EdgeType::point_id_for(Some(&text), &relationship)?;
+                Some((
+                    id,
+                    VectorPoint {
+                        id,
+                        vector: vec![0.5; 8],
+                        metadata: HashMap::from([
+                            ("id".to_string(), json!(id.to_string())),
+                            ("text".to_string(), json!(text)),
+                        ]),
+                    },
+                ))
+            })
+            .collect();
+        self.vector_db
+            .create_collection("EdgeType", "relationship_name", 8)
+            .await
+            .expect("create the legacy collection");
+        let points: Vec<VectorPoint> = points.into_values().collect();
+        self.vector_db
+            .index_points("EdgeType", "relationship_name", &points)
+            .await
+            .expect("seed the legacy points");
     }
 
     /// Preview and execute `scope`, check the preview predicted the graph

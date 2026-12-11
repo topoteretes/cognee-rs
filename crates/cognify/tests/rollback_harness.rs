@@ -349,6 +349,37 @@ impl Harness {
             .expect("read the edge ledger")
     }
 
+    /// The distinct retrieval texts the dataset's edge ownership rows claim:
+    /// the texts an earlier release keyed its `EdgeType` points on.
+    pub async fn claimed_edge_texts(&self) -> std::collections::BTreeSet<String> {
+        self.ledger_edges()
+            .await
+            .iter()
+            .map(|row| {
+                cognee_models::EdgeType::retrieval_text(
+                    row.attributes
+                        .as_ref()
+                        .and_then(|attributes| attributes.get("edge_text"))
+                        .and_then(serde_json::Value::as_str),
+                    &row.relationship_name,
+                )
+            })
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+
+    /// Put one `EdgeType_relationship_name` point per text into the store, as
+    /// a release before SDK-2041 wrote them. Cognify no longer writes edge
+    /// points, but the delete still frees the ones a store holds, so the
+    /// delete tests seed them.
+    pub async fn seed_legacy_edge_type_points<I, S>(&self, texts: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        seed_legacy_edge_type_points(&self.vector_db, texts).await;
+    }
+
     /// The ids of every node currently in the graph store.
     pub async fn graph_node_ids(&self) -> Vec<String> {
         let (nodes, _edges) = self
@@ -448,4 +479,41 @@ pub fn default_batch_extraction_config() -> CognifyConfig {
         .with_chunk_size(1500)
         .with_summarization(false)
         .with_early_chunk_indexing(false)
+}
+
+/// [`Harness::seed_legacy_edge_type_points`] for any mock store.
+pub async fn seed_legacy_edge_type_points<I, S>(vectors: &MockVectorDB, texts: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !vectors
+        .has_collection("EdgeType", "relationship_name")
+        .await
+        .unwrap()
+    {
+        vectors
+            .create_collection("EdgeType", "relationship_name", 8)
+            .await
+            .unwrap();
+    }
+    let points: Vec<cognee_vector::VectorPoint> = texts
+        .into_iter()
+        .map(|text| {
+            let text = text.as_ref();
+            let id = cognee_models::EdgeType::deterministic_id(text);
+            cognee_vector::VectorPoint {
+                id,
+                vector: vec![0.5; 8],
+                metadata: std::collections::HashMap::from([
+                    ("id".to_string(), json!(id.to_string())),
+                    ("text".to_string(), json!(text)),
+                ]),
+            }
+        })
+        .collect();
+    vectors
+        .index_points("EdgeType", "relationship_name", &points)
+        .await
+        .unwrap();
 }

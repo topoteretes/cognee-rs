@@ -91,10 +91,9 @@ A load is incremental, as Python's is:
   (embedding engine, vector store, dataset), the nodes the write stored are
   then embedded, after their graph rows: each code node's `name` into
   `{type}_name` (`CodeSymbol_name`, `CodeRepository_name`, ...; a `NodeSet`
-  indexes nothing), and the retrieval texts (`edge_text`, else the
-  relationship name) of the structural edges written with them into
-  `EdgeType_relationship_name`, as Python's `add_data_points(...,
-  graph_only=False)` does (`index_code_graph_vectors`). Unchanged nodes are not
+  indexes nothing), as Python's `add_data_points(..., graph_only=False)` does
+  (`index_code_graph_vectors`). Edges are not embedded: Python stopped writing
+  `EdgeType_relationship_name` in SDK-1613, and so did Rust in SDK-2041. Unchanged nodes are not
   re-embedded, and a skipped (unchanged) load embeds nothing, as in Python:
   nodes an earlier load wrote without vectors (a graph-only load, or one whose
   embed failed) stay without them until the repository is forgotten and

@@ -2771,6 +2771,56 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(edges)
     }
 
+    /// The matches of [`Self::get_incident_edges`], returning only the two
+    /// columns a retrieval text depends on and folding them into a set per
+    /// chunk, so no edge is held beyond its row. The text sits inside the
+    /// JSON `properties` string, so each blob is still parsed, as the edge
+    /// readers parse it. An edge both matches find adds its text once.
+    async fn get_incident_edge_retrieval_texts(
+        &self,
+        node_ids: &[String],
+    ) -> GraphDBResult<Vec<String>> {
+        const BATCH_SIZE: usize = 500;
+        let ids: Vec<&str> = node_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut texts = std::collections::BTreeSet::new();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let list = Self::cypher_id_list(chunk.iter().copied());
+            for endpoint in ["a", "b"] {
+                let query = format!(
+                    "MATCH (a:Node)-[r:EDGE]->(b:Node) WHERE {endpoint}.id IN [{list}] \
+                     RETURN r.relationship_name, r.properties"
+                );
+                for row in self.execute_query(&query)? {
+                    if row.len() < 2 {
+                        continue;
+                    }
+                    let properties = row[1]
+                        .as_str()
+                        .map(|raw| {
+                            serde_json::from_str::<HashMap<Cow<'static, str>, serde_json::Value>>(
+                                &sanitize_json_control_chars(raw),
+                            )
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let text = crate::stored_edge_retrieval_text(
+                        row[0].as_str().unwrap_or(""),
+                        &properties,
+                    );
+                    if !text.is_empty() {
+                        texts.insert(text);
+                    }
+                }
+            }
+        }
+        Ok(texts.into_iter().collect())
+    }
+
     async fn get_neighbors(&self, node_id: &str) -> GraphDBResult<Vec<NodeData>> {
         let query = format!(
             "MATCH (n:Node)-[r:EDGE]-(m:Node) WHERE n.id = '{}' RETURN DISTINCT m.id AS id, m.name AS name, m.type AS type, m.properties AS properties",
@@ -2941,6 +2991,55 @@ impl GraphDBTrait for LadybugAdapter {
         }
 
         Ok((nodes, edges))
+    }
+
+    /// Nodes of `node_type` with exactly one incident edge, without loading
+    /// the graph (SDK-2018): the default reads every node and edge through
+    /// [`Self::get_graph_data`], twice per Hard delete sweep.
+    ///
+    /// Only the nodes of `node_type` are matched (the writer keeps `type` in
+    /// its own column, never in the properties blob, so the column is what the
+    /// default's parsed `type` reads), and each one's edges are counted from
+    /// the adjacency lists. Out- and in-edges are counted apart so a self-loop
+    /// counts twice, as in the default; an undirected `-[r]-` pattern would
+    /// leave that to the engine. Only the degree-one rows are parsed, so a
+    /// malformed payload elsewhere in the graph cannot fail the read.
+    async fn get_degree_one_nodes(&self, node_type: &str) -> GraphDBResult<Vec<GraphNode>> {
+        let query = format!(
+            "MATCH (n:Node) WHERE n.type = '{}' \
+             OPTIONAL MATCH (n)-[o:EDGE]->(:Node) \
+             WITH n, count(o) AS out_degree \
+             OPTIONAL MATCH (n)<-[i:EDGE]-(:Node) \
+             WITH n, out_degree, count(i) AS in_degree \
+             WHERE out_degree + in_degree = 1 \
+             RETURN n.id AS id, n.name AS name, n.type AS type, n.properties AS properties",
+            Self::escape_cypher_string(node_type)
+        );
+        let mut nodes = Vec::new();
+        for row in self.execute_query(&query)? {
+            if row.len() < Self::NODE_QUERY_COLUMN_COUNT {
+                continue;
+            }
+            let Some(id) = row[0].as_str() else {
+                continue;
+            };
+            let mut node_data = NodeData::new();
+            node_data.insert(Cow::Borrowed("id"), json!(id));
+            if let Some(name) = row[1].as_str() {
+                node_data.insert(Cow::Borrowed("name"), json!(name));
+            }
+            if let Some(node_type) = row[2].as_str() {
+                node_data.insert(Cow::Borrowed("type"), json!(node_type));
+            }
+            if let Some(props) = row[3].as_str() {
+                node_data.insert(Cow::Borrowed("properties"), json!(props));
+            }
+            let parsed = self.parse_node_data(node_data)?;
+            if let Some(parsed_id) = parsed.get("id").and_then(|v| v.as_str()) {
+                nodes.push((parsed_id.to_string(), parsed));
+            }
+        }
+        Ok(nodes)
     }
 
     async fn get_graph_metrics(

@@ -203,9 +203,8 @@ fn candidates() -> HybridCandidates {
         chunk_summaries: HashMap::new(),
         entities: vec![entity("e1", &[]), entity("e2", &[])],
         fact_candidates: FactCandidates {
-            edge_hits: hits(),
+            facts: hits(),
             facts_top_k: 2,
-            ..FactCandidates::default()
         },
     }
 }
@@ -600,9 +599,8 @@ async fn facts_are_selected_against_the_entities_shown() {
             entity("helios", &["f_helios"]),
         ],
         fact_candidates: FactCandidates {
-            edge_hits: hits(),
+            facts: hits(),
             facts_top_k: 2,
-            ..FactCandidates::default()
         },
         ..HybridCandidates::default()
     };
@@ -617,33 +615,6 @@ async fn facts_are_selected_against_the_entities_shown() {
         kind_ids(&result.diagnostics.baseline, "fact"),
         ["f_helios", "f_other"]
     );
-}
-
-#[tokio::test]
-async fn the_no_entity_fact_budget_follows_top_k_not_the_candidate_fetch() {
-    let h = harness();
-    let ts = add_timestamp(&h.graph, "1950").await;
-    add_node(&h.graph, "c1", "DocumentChunk").await;
-    add_edge(&h.graph, &id("c1"), &ts, "contains").await;
-    let candidates = HybridCandidates {
-        chunks: vec![chunk("c1")],
-        fact_candidates: FactCandidates {
-            edge_hits: (0..100)
-                .map(|i| fact_hit(&format!("f{i}"), &format!("fact number {i} happened")))
-                .collect(),
-            facts_top_k: 2,
-            // What the fetch sets: candidate_top_k (20) x max_edges_per_entity.
-            entity_edge_budget: 200,
-            ..FactCandidates::default()
-        },
-        ..HybridCandidates::default()
-    };
-    let result = h
-        .rerank(candidates, window(utc(1950, 1, 1), utc(1951, 1, 1)))
-        .await;
-    let budget = 2 * h.lanes().max_edges_per_entity;
-    assert_eq!(kind_ids(&result.context, "fact").len(), budget);
-    assert_eq!(kind_ids(&result.diagnostics.baseline, "fact").len(), budget);
 }
 
 #[tokio::test]

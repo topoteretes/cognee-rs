@@ -1345,16 +1345,15 @@ configuration**. `COGNEE_COGNIFY_ROLLBACK_SCOPE=nothing` (or `none`) is
 rejected like any other unknown value and leaves the default in place; the
 variant is reachable only in code, via
 `CognifyConfig::with_rollback_scope(RollbackScope::Nothing)`. It is off the
-configuration surface because a retry does not repair what it leaves behind.
-A run that wrote graph edges and then died before the vector stage leaves
-those edges in the graph with no `EdgeType_relationship_name` point. The
-completion marker is unset, so a retry processes the item again, but
-`retrieve_existing_edges` finds the orphaned edges and the retry only claims
-them: it records its ownership and writes neither the edge nor its vector
-again. Setting `incremental_loading = false` does not help; that dedup filter
-is not the incremental one. Only `cognee-cli edge-reindex`
-(`reindex_edge_types`) writes the missing points, or a later run that writes
-a new edge with the same text. `WholeRun` and
+configuration surface because a retry does not clean up what it leaves
+behind. A run that wrote graph edges and then died before the vector stage
+keeps those edges in the graph. The completion marker is unset, so a retry
+processes the item again, but `retrieve_existing_edges` finds the orphaned
+edges and the retry only claims them: it records its ownership and does not
+write them again. Setting `incremental_loading = false` does not help; that
+dedup filter is not the incremental one. Edges carry no vector of their own
+since SDK-2041 (search ranks an edge by its endpoints' vectors), so a claimed
+edge misses nothing it needs. `WholeRun` and
 `FailedItems` both converge on a retry, because both remove the half-written
 artifacts first; `Nothing` is the only scope that cannot. After a stop — a
 `FailFast` failure, or a failed save — a `Nothing` run saves nothing more: the

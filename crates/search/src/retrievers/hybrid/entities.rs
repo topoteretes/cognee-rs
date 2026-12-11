@@ -3,8 +3,10 @@
 //! Port of `cognee/modules/retrieval/hybrid/entities.py`. Turns already-fetched
 //! `Entity_name` vector hits plus their one-hop graph neighborhood into the
 //! per-entity edge-bullet blocks the hybrid retriever renders into the LLM
-//! prompt. Only [`build_entities`]'s `get_neighborhood` call is I/O; the
-//! dedupe / sort / truncate / formatting logic is pure.
+//! prompt, and the related-fact candidates. Only [`build_entities`]'s
+//! `get_neighborhood` call and its `score_by_ids` calls (the neighbours'
+//! stored vectors, which rank the edges) are I/O; the dedupe / sort /
+//! truncate / formatting logic is pure.
 //!
 //! # Known limitation — `belongs_to_set` is not inherited by entities
 //!
@@ -21,15 +23,20 @@
 //! (only facts are hidden). This is out of scope here and tracked as a
 //! follow-up backfill task, not fixed in this module.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cognee_graph::{EdgeData, GraphDBTrait, GraphNode};
-use serde_json::{Map, Value};
+use cognee_vector::VectorDB;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::facts::{CONTAINS_FACT_PREFIX, EdgeLite, connection_edge_type_id};
 use super::results::{
     dataset_membership, display_value, first_display_value, payload, payload_matches_node_filter,
     result_id,
+};
+use crate::graph_retrieval::edge_distance::{
+    CONTAINS_RELATIONSHIP, edge_distance, relation_text_matches,
 };
 use crate::graph_retrieval::edge_object_id_of;
 use crate::types::SearchItem;
@@ -48,8 +55,8 @@ pub(crate) struct EntityResult {
     pub description: Option<String>,
     pub entity_type: Option<String>,
     pub edges: Vec<EdgeBullet>,
-    /// `EdgeType` ids of connections the block expresses without a bullet of
-    /// their own — a chunk-mention edge repeating the description line. The
+    /// Dedupe ids ([`connection_edge_type_id`]) of connections the block
+    /// expresses without a bullet of their own — a chunk-mention edge repeating the description line. The
     /// facts lane excludes them like the bullets' ids
     /// ([`super::facts::select_facts_for_entities`]). Rust-only.
     pub covered_edge_type_ids: Vec<String>,
@@ -70,6 +77,9 @@ pub(crate) struct EdgeBullet {
     pub source_id: Option<String>,
     pub relationship: Option<String>,
     pub target_id: Option<String>,
+    /// The id of the edge's retrieval text ([`connection_edge_type_id`]):
+    /// the key a fact already shown as a bullet is recognised by. No vector
+    /// row carries it.
     pub edge_type_id: Option<String>,
     /// The edge's `edge_object_id`, which feedback moves its weight by: the
     /// one it stores, else the one its triple generates
@@ -77,32 +87,74 @@ pub(crate) struct EdgeBullet {
     pub edge_object_id: Option<String>,
 }
 
-/// Build the entity blocks for the given `Entity_name` hits.
+/// The vector collection of each node type a neighbourhood edge is scored
+/// from: the types the entity and chunk lanes search. Python's
+/// `NODE_VECTOR_COLLECTIONS`.
+const NODE_VECTOR_COLLECTIONS: [(&str, (&str, &str)); 6] = [
+    ("Entity", ("Entity", "name")),
+    ("DltColumn", ("DltColumn", "properties")),
+    ("SchemaTable", ("SchemaTable", "name")),
+    ("SchemaRelationship", ("SchemaRelationship", "name")),
+    ("DocumentChunk", ("DocumentChunk", "text")),
+    (
+        cognee_models::DLT_ROW_TYPE,
+        (cognee_models::DLT_ROW_TYPE, "text"),
+    ),
+];
+
+/// What the edges of the entities' neighbourhood are ranked against: the
+/// query, its vector, and the store holding the vectors of the nodes they
+/// join.
+pub(crate) struct EdgeRankingQuery<'a> {
+    pub vector_db: &'a dyn VectorDB,
+    pub query: &'a str,
+    pub query_vector: &'a [f32],
+}
+
+/// Build the entity blocks for the given `Entity_name` hits, and the related
+/// fact candidates.
 ///
-/// Port of `build_entities` (`entities.py:43-81`). Returns `([], {})` for no
-/// hits. Builds one entity per hit; if no hit has a nonempty id, returns the
+/// Port of `build_entities` (`entities.py`). Returns `([], [])` for no hits.
+/// Builds one entity per hit; if no hit has a nonempty id, returns the
 /// entities unedited (no neighborhood call). Otherwise fetches the one-hop
 /// neighborhood, drops neighbours outside the requested node set (see
 /// [`keep_scoped_connections`]) and attaches ranked edge bullets.
 ///
-/// The second value is the set of `EdgeType` row ids expressed by the kept
-/// connections — taken before the per-entity `max_edges` cut — which is what a
-/// node-scoped search may draw facts from
-/// ([`super::facts::select_facts_for_entities`]).
+/// Edges come from the graph and are ranked by [`edge_distance`]: from the
+/// vectors already stored for their endpoints ([`score_neighborhood`]) and
+/// from the share of the query's words their own text carries, weighed over
+/// every edge read here. Edges have no vectors of their own (SDK-1613), so no
+/// `EdgeType_relationship_name` collection is searched. Within an entity, type
+/// edges come first, then scored edges nearest first, then edges no stored
+/// vector scores, in graph order.
+///
+/// The second value is the fact candidates: every edge of the neighbourhood
+/// read for the hits, once, nearest first and unscored last — the entities'
+/// own edges and the edges between two of their neighbours, which no entity
+/// lists — as items carrying the edge's dedupe id
+/// ([`connection_edge_type_id`]), its text and the dataset membership of the
+/// entities it was read for. Being read from the scoped connections, they
+/// need no further node-set check.
 ///
 /// **Fail-open:** a `get_neighborhood` error is logged and the entities are
-/// returned with empty edges — the error is never propagated (mirrors Python's
-/// `try/except` returning bare entities).
+/// returned with empty edges and no facts — the error is never propagated
+/// (mirrors Python's `try/except` returning bare entities). A vector store
+/// that cannot score by id, or a failed scoring call, leaves the neighbours
+/// unscored rather than failing the search.
+///
+/// Not ported: Python reads a hub (an entity with more than 1,000 relations)
+/// with its type edges and its relations to the nodes nearest the query only;
+/// here every hit's neighbourhood is read whole.
 pub(crate) async fn build_entities(
     graph: &dyn GraphDBTrait,
     entity_hits: &[SearchItem],
     max_edges_per_entity: usize,
-    edge_ranks: &HashMap<String, usize>,
     node_name: Option<&[String]>,
     node_name_filter_operator: &str,
-) -> (Vec<EntityResult>, HashSet<String>) {
+    ranking: &EdgeRankingQuery<'_>,
+) -> (Vec<EntityResult>, Vec<SearchItem>) {
     if entity_hits.is_empty() {
-        return (vec![], HashSet::new());
+        return (vec![], vec![]);
     }
 
     let mut entities: Vec<EntityResult> = entity_hits.iter().map(entity_from_result).collect();
@@ -112,7 +164,7 @@ pub(crate) async fn build_entities(
         .map(|entity| entity.id.clone())
         .collect();
     if entity_ids.is_empty() {
-        return (entities, HashSet::new());
+        return (entities, vec![]);
     }
 
     let (nodes, edges) = match graph.get_neighborhood(&entity_ids, 1).await {
@@ -122,66 +174,97 @@ pub(crate) async fn build_entities(
                 %error,
                 "Graph neighborhood retrieval failed; returning entities without edges"
             );
-            return (entities, HashSet::new());
+            return (entities, vec![]);
         }
     };
 
-    let connections_by_entity_id = keep_scoped_connections(
-        partition_neighborhood(&entity_ids, nodes, edges),
-        node_name,
-        node_name_filter_operator,
+    let mut neighbourhood = partition_neighborhood(&entity_ids, nodes, edges);
+    keep_scoped_connections(&mut neighbourhood, node_name, node_name_filter_operator);
+    let between = between_kept_neighbours(&neighbourhood);
+    let distances = score_neighborhood(
+        ranking.vector_db,
+        entity_hits,
+        &neighbourhood,
+        ranking.query_vector,
+    )
+    .await;
+    // Every edge read here, once each, in entity order then the edges between
+    // neighbours: the order Python's `every_edge` walks.
+    let every_edge: Vec<usize> = entity_ids
+        .iter()
+        .filter_map(|id| neighbourhood.by_entity.get(id))
+        .flatten()
+        .copied()
+        .chain(between.iter().copied())
+        .collect();
+    let ranked = rank_edges(
+        ranking.query,
+        &neighbourhood.triples,
+        &every_edge,
+        &distances,
     );
-    let reachable_edge_type_ids = reachable_edge_type_ids(&connections_by_entity_id);
+
     for entity in &mut entities {
-        let connections = connections_by_entity_id
+        let connections = neighbourhood
+            .by_entity
             .get(&entity.id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         (entity.edges, entity.covered_edge_type_ids) = edge_bullets_from_connections(
             connections,
+            &ranked,
             max_edges_per_entity,
-            edge_ranks,
             entity.description.as_deref(),
         );
     }
-    (entities, reachable_edge_type_ids)
+    let facts = fact_candidates(&every_edge, &ranked, &neighbourhood, &between, &entities);
+    (entities, facts)
 }
 
-type Connections = HashMap<String, Vec<(NodeLite, EdgeLite, NodeLite)>>;
+/// A rebuilt `(source, edge, target)` connection triple.
+type Triple = (NodeLite, EdgeLite, NodeLite);
+
+/// The one-hop neighbourhood of the entity hits, as connection triples.
+///
+/// Each edge is one triple, referred to by its index: an edge two matched
+/// entities share is one connection in both their lists (Python shares the
+/// tuple object), so it is ranked once and listed once among the facts.
+#[derive(Debug, Default)]
+struct Neighbourhood {
+    triples: Vec<Triple>,
+    /// Entity id -> the indices of its connections.
+    by_entity: HashMap<String, Vec<usize>>,
+    /// The indices of the edges between two neighbours, which touch no entity.
+    between_neighbours: Vec<usize>,
+}
 
 /// Drop 1-hop neighbours that are not in the requested node set.
 ///
-/// Port of `_keep_scoped_connections` (`entities.py:112-131`). `is a` type
-/// edges stay: EntityType nodes usually have no `belongs_to_set`. Unscoped
-/// searches are unchanged.
+/// Port of `_keep_scoped_connections` (`entities.py`). `is a` type edges
+/// stay: EntityType nodes usually have no `belongs_to_set`. Unscoped searches
+/// are unchanged.
 fn keep_scoped_connections(
-    connections_by_entity_id: Connections,
+    neighbourhood: &mut Neighbourhood,
     node_name: Option<&[String]>,
     node_name_filter_operator: &str,
-) -> Connections {
+) {
     let Some(names) = node_name.filter(|names| !names.is_empty()) else {
-        return connections_by_entity_id;
+        return;
     };
-    connections_by_entity_id
-        .into_iter()
-        .map(|(entity_id, triples)| {
-            let kept = triples
-                .into_iter()
-                .filter(|triple| {
-                    connection_in_scope(&entity_id, triple, names, node_name_filter_operator)
-                })
-                .collect();
-            (entity_id, kept)
-        })
-        .collect()
+    let triples = &neighbourhood.triples;
+    for (entity_id, connections) in &mut neighbourhood.by_entity {
+        connections.retain(|&index| {
+            connection_in_scope(entity_id, &triples[index], names, node_name_filter_operator)
+        });
+    }
 }
 
-/// Port of `_connection_in_scope` (`entities.py:134-144`): a type edge is always
-/// in scope; otherwise the neighbour — the endpoint that is not `entity_id` —
+/// Port of `_connection_in_scope` (`entities.py`): a type edge is always in
+/// scope; otherwise the neighbour — the endpoint that is not `entity_id` —
 /// must pass the node filter.
 fn connection_in_scope(
     entity_id: &str,
-    (source, edge, target): &(NodeLite, EdgeLite, NodeLite),
+    (source, edge, target): &Triple,
     node_name: &[String],
     node_name_filter_operator: &str,
 ) -> bool {
@@ -198,13 +281,440 @@ fn connection_in_scope(
     payload_matches_node_filter(neighbor, Some(node_name), node_name_filter_operator)
 }
 
-/// Port of `_reachable_edge_type_ids` (`entities.py:147-155`).
-fn reachable_edge_type_ids(connections_by_entity_id: &Connections) -> HashSet<String> {
-    connections_by_entity_id
+/// The ids of the nodes the entities' kept connections reach (both ends).
+fn kept_node_ids(neighbourhood: &Neighbourhood) -> HashSet<String> {
+    neighbourhood
+        .by_entity
         .values()
         .flatten()
-        .filter_map(|(_, edge, _)| connection_edge_type_id(edge))
+        .flat_map(|&index| {
+            let (source, _, target) = &neighbourhood.triples[index];
+            [source, target]
+        })
+        .filter_map(|node| node.get("id").and_then(display_value))
         .collect()
+}
+
+/// The edges between two neighbours that the entities' kept connections
+/// still reach. Port of `_between_kept_neighbours` (`entities.py`).
+fn between_kept_neighbours(neighbourhood: &Neighbourhood) -> Vec<usize> {
+    let kept = kept_node_ids(neighbourhood);
+    let reached = |node: &NodeLite| {
+        node.get("id")
+            .and_then(display_value)
+            .is_some_and(|id| kept.contains(&id))
+    };
+    neighbourhood
+        .between_neighbours
+        .iter()
+        .copied()
+        .filter(|&index| {
+            let (source, _, target) = &neighbourhood.triples[index];
+            reached(source) && reached(target)
+        })
+        .collect()
+}
+
+/// Query distance of the entities and of every scorable neighbour, by node id.
+///
+/// Port of `score_neighborhood` (`entities.py`). The entity hits bring their
+/// search distance (`1 - similarity`: Rust's vector stores report a
+/// similarity where Python's report a distance). Neighbours of a type in
+/// [`NODE_VECTOR_COLLECTIONS`] are scored by id against the vectors already
+/// stored; nothing is embedded. A neighbour without a stored vector is left
+/// out (its edges rank unscored) and logged. A vector store that cannot score
+/// by id leaves every neighbour out, and so does a failed scoring call, which
+/// is logged.
+async fn score_neighborhood(
+    vector_db: &dyn VectorDB,
+    entity_hits: &[SearchItem],
+    neighbourhood: &Neighbourhood,
+    query_vector: &[f32],
+) -> HashMap<String, f32> {
+    let mut distances: HashMap<String, f32> = entity_hits
+        .iter()
+        .filter_map(|hit| Some((result_id(hit)?, 1.0 - hit.score?)))
+        .collect();
+
+    let mut ids_by_collection: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
+    for &index in neighbourhood.by_entity.values().flatten() {
+        let (source, _, target) = &neighbourhood.triples[index];
+        for node in [source, target] {
+            let Some(node_id) = node.get("id").and_then(display_value) else {
+                continue;
+            };
+            let node_type = node.get("type").and_then(display_value);
+            let collection = NODE_VECTOR_COLLECTIONS
+                .iter()
+                .find(|(name, _)| node_type.as_deref() == Some(*name))
+                .map(|(_, collection)| *collection);
+            if let Some(collection) = collection
+                && !distances.contains_key(&node_id)
+            {
+                ids_by_collection
+                    .entry(collection)
+                    .or_default()
+                    .insert(node_id);
+            }
+        }
+    }
+    if ids_by_collection.is_empty() {
+        return distances;
+    }
+
+    let scorings = ids_by_collection.iter().map(|(&(data_type, field), ids)| {
+        let ids: Vec<Uuid> = ids
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        async move {
+            vector_db
+                .score_by_ids(data_type, field, &ids, query_vector)
+                .await
+        }
+    });
+    let mut scored = Vec::with_capacity(ids_by_collection.len());
+    for result in futures::future::join_all(scorings).await {
+        match result {
+            Ok(Some(hits)) => scored.push(hits),
+            Ok(None) => {
+                tracing::debug!(
+                    "Vector store cannot score by id; neighbourhood edges are ranked unscored"
+                );
+                return distances;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Scoring the neighbourhood failed; its edges are ranked unscored"
+                );
+                return distances;
+            }
+        }
+    }
+
+    for ((&(data_type, field), ids), hits) in ids_by_collection.iter().zip(scored) {
+        let found: HashMap<String, f32> = hits
+            .into_iter()
+            .map(|hit| (hit.id.to_string(), 1.0 - hit.score))
+            .collect();
+        let missing = ids.iter().filter(|id| !found.contains_key(*id)).count();
+        distances.extend(found);
+        if missing > 0 {
+            tracing::warn!(
+                missing,
+                collection = %format!("{data_type}_{field}"),
+                "connected node(s) have no vector; their edges are ranked unscored"
+            );
+        }
+    }
+    distances
+}
+
+/// An edge bullet with the query distance it is ranked by; `None` when no
+/// endpoint has a distance.
+#[derive(Debug, Clone)]
+struct RankedEdge {
+    bullet: EdgeBullet,
+    distance: Option<f32>,
+}
+
+/// The ranked edge of each triple of `every_edge`, by triple index; `None` for
+/// a triple that shows no bullet (no text, see [`edge_bullet`]).
+///
+/// Port of `_rank_edges` (`entities.py`). An edge two matched entities share
+/// is one triple, so it is read once. Its words are weighed over every
+/// distinct relation text among `every_edge` ([`relation_text_matches`]).
+fn rank_edges(
+    query: &str,
+    triples: &[Triple],
+    every_edge: &[usize],
+    distances: &HashMap<String, f32>,
+) -> HashMap<usize, Option<RankedEdge>> {
+    let mut bullets: HashMap<usize, Option<EdgeBullet>> = HashMap::new();
+    for &index in every_edge {
+        bullets.entry(index).or_insert_with(|| {
+            let (source, edge, target) = &triples[index];
+            edge_bullet(source, edge, target)
+        });
+    }
+    let mut distinct: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for index in every_edge {
+        if let Some(Some(bullet)) = bullets.get(index)
+            && seen.insert(bullet.text.as_str())
+        {
+            distinct.push(bullet.text.as_str());
+        }
+    }
+    let text_matches: HashMap<&str, f32> = distinct
+        .iter()
+        .copied()
+        .zip(relation_text_matches(query, &distinct))
+        .collect();
+
+    let distance_of = |node: &NodeLite| {
+        node.get("id")
+            .and_then(display_value)
+            .and_then(|id| distances.get(&id).copied())
+    };
+    bullets
+        .iter()
+        .map(|(&index, bullet)| {
+            let ranked = bullet.as_ref().map(|bullet| {
+                let (source, _, target) = &triples[index];
+                let relationship = bullet.relationship.as_deref();
+                RankedEdge {
+                    distance: edge_distance(
+                        // A chunk's contains edge is ranked like any other edge
+                        // here (the mean of its ends), not by the chunk's
+                        // distance: every chunk about the entity is near a
+                        // question about it, so the chunk's distance would rank
+                        // those mentions above the entity's own relations.
+                        relationship.filter(|name| *name != CONTAINS_RELATIONSHIP),
+                        source.get("type").and_then(display_value).as_deref(),
+                        distance_of(source),
+                        distance_of(target),
+                        text_matches
+                            .get(bullet.text.as_str())
+                            .copied()
+                            .unwrap_or(0.0),
+                    ),
+                    bullet: bullet.clone(),
+                }
+            });
+            (index, ranked)
+        })
+        .collect()
+}
+
+/// One ranked edge per distinct connection of `connections`, in the given
+/// order; connections without a bullet left out.
+///
+/// Port of `_deduplicated_bullets` (`entities.py`). Dedupe runs on two
+/// **independent** tracks: a keyed `(source_id, relationship, target_id)` set
+/// and a text-only set — a keyed bullet is never checked against the text set
+/// or vice versa.
+fn deduplicated<'a>(
+    connections: &[usize],
+    ranked: &'a HashMap<usize, Option<RankedEdge>>,
+) -> Vec<&'a RankedEdge> {
+    let mut edges = Vec::new();
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_texts: HashSet<&str> = HashSet::new();
+    for index in connections {
+        let Some(Some(edge)) = ranked.get(index) else {
+            continue;
+        };
+        let fresh = match edge_dedupe_key(&edge.bullet) {
+            Some(key) => seen_keys.insert(key),
+            None => seen_texts.insert(edge.bullet.text.as_str()),
+        };
+        if fresh {
+            edges.push(edge);
+        }
+    }
+    edges
+}
+
+/// Build ranked, deduped, capped edge bullets for one entity's connections.
+///
+/// Port of `_edge_bullets_from_connections` (`entities.py`). `max_edges == 0`
+/// yields `[]`. The deduped bullets are sorted stably by [`edge_sort_key`]
+/// (type edges, then nearest first, then unscored in graph order); then one
+/// `contains` bullet is kept per text — every chunk that mentions an entity
+/// has a contains edge with the same text, and repeating it would fill the
+/// window with one fact; the nearest is kept — and the list is cut to
+/// `max_edges`.
+///
+/// Diverging from Python, a chunk-mention bullet (see [`is_chunk_mention`])
+/// repeating the entity's `description` — the line the block already prints
+/// under its header — is dropped, its dedupe id returned as the second value
+/// so the facts lane does not print it a third time.
+fn edge_bullets_from_connections(
+    connections: &[usize],
+    ranked: &HashMap<usize, Option<RankedEdge>>,
+    max_edges: usize,
+    description: Option<&str>,
+) -> (Vec<EdgeBullet>, Vec<String>) {
+    if max_edges == 0 {
+        return (vec![], vec![]);
+    }
+
+    let mut candidates = deduplicated(connections, ranked);
+    candidates.sort_by(|left, right| edge_sort_key(left).total_cmp_key(&edge_sort_key(right)));
+
+    let mut edges: Vec<EdgeBullet> = Vec::new();
+    let mut covered_edge_type_ids: Vec<String> = Vec::new();
+    let mut shown_mentions: HashSet<&str> = HashSet::new();
+    for candidate in candidates {
+        let bullet = &candidate.bullet;
+        if is_chunk_mention(bullet)
+            && description.is_some_and(|description| mention_repeats(&bullet.text, description))
+        {
+            covered_edge_type_ids.extend(bullet.edge_type_id.clone());
+            continue;
+        }
+        if edges.len() == max_edges {
+            continue;
+        }
+        if bullet.relationship.as_deref() == Some(CONTAINS_RELATIONSHIP)
+            && !shown_mentions.insert(bullet.text.as_str())
+        {
+            continue;
+        }
+        edges.push(bullet.clone());
+    }
+    (edges, covered_edge_type_ids)
+}
+
+/// The fact candidates: every edge of `every_edge` once, nearest to the query
+/// first, unscored last in their given order, as items fact selection reads
+/// (`{"id": dedupe id, "text", "dataset_ids"}`); an edge without a dedupe id
+/// is left out, as Python's `fact_candidates` leaves it.
+///
+/// Port of `_fact_bullets` + `fact_candidates` (`entities.py`, `facts.py`).
+/// Rust-only: each carries the dataset membership of the entities it was read
+/// for — those that list it, or for an edge between two neighbours those
+/// whose connections reach either end — since the fact has no vector row of
+/// its own to carry one.
+fn fact_candidates(
+    every_edge: &[usize],
+    ranked: &HashMap<usize, Option<RankedEdge>>,
+    neighbourhood: &Neighbourhood,
+    between: &[usize],
+    entities: &[EntityResult],
+) -> Vec<SearchItem> {
+    let membership_of: HashMap<&str, &[String]> = entities
+        .iter()
+        .map(|entity| (entity.id.as_str(), entity.dataset_ids.as_slice()))
+        .collect();
+    let mut readers: HashMap<usize, BTreeSet<&str>> = HashMap::new();
+    let mut readers_of_node: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    for (entity_id, connections) in &neighbourhood.by_entity {
+        for &index in connections {
+            readers.entry(index).or_default().insert(entity_id.as_str());
+            let (source, _, target) = &neighbourhood.triples[index];
+            for node in [source, target] {
+                if let Some(id) = node.get("id").and_then(display_value) {
+                    readers_of_node
+                        .entry(id)
+                        .or_default()
+                        .insert(entity_id.as_str());
+                }
+            }
+        }
+    }
+    for &index in between {
+        let (source, _, target) = &neighbourhood.triples[index];
+        let entry = readers.entry(index).or_default();
+        for node in [source, target] {
+            if let Some(ids) = node
+                .get("id")
+                .and_then(display_value)
+                .and_then(|id| readers_of_node.get(&id))
+            {
+                entry.extend(ids.iter().copied());
+            }
+        }
+    }
+
+    let mut indexed: Vec<(usize, &RankedEdge)> = Vec::new();
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_texts: HashSet<&str> = HashSet::new();
+    for &index in every_edge {
+        let Some(Some(edge)) = ranked.get(&index) else {
+            continue;
+        };
+        let fresh = match edge_dedupe_key(&edge.bullet) {
+            Some(key) => seen_keys.insert(key),
+            None => seen_texts.insert(edge.bullet.text.as_str()),
+        };
+        if fresh {
+            indexed.push((index, edge));
+        }
+    }
+    indexed.sort_by(|(_, left), (_, right)| {
+        distance_key(left.distance).total_cmp_key(&distance_key(right.distance))
+    });
+
+    indexed
+        .into_iter()
+        .filter_map(|(index, edge)| {
+            let id = edge.bullet.edge_type_id.clone()?;
+            let mut dataset_ids: Vec<&str> = readers
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .filter_map(|entity_id| membership_of.get(entity_id))
+                .flat_map(|ids| ids.iter().map(String::as_str))
+                .collect();
+            dataset_ids.sort_unstable();
+            dataset_ids.dedup();
+            Some(SearchItem {
+                id: Uuid::parse_str(&id).ok(),
+                score: None,
+                payload: json!({
+                    "id": id,
+                    "text": edge.bullet.text,
+                    "dataset_ids": dataset_ids,
+                }),
+            })
+        })
+        .collect()
+}
+
+/// A sort key of a group and a distance, compared group first, then distance
+/// with [`f32::total_cmp`] (a NaN distance sorts after every real one).
+#[derive(Debug, Clone, Copy)]
+struct SortKey(u8, f32);
+
+impl SortKey {
+    fn total_cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0).then(self.1.total_cmp(&other.1))
+    }
+}
+
+/// Scored edges first, nearest first; unscored edges after them. Python's
+/// `_distance_key`.
+fn distance_key(distance: Option<f32>) -> SortKey {
+    match distance {
+        Some(distance) => SortKey(0, distance),
+        None => SortKey(1, 0.0),
+    }
+}
+
+/// Type edges first, then edges by query distance, then unscored edges.
+///
+/// Port of `_edge_sort_key` (`entities.py`), minus the pinned-class and
+/// authoritative-source orderings, which Rust has no ontology pinning or
+/// schema alignment for.
+fn edge_sort_key(edge: &RankedEdge) -> SortKey {
+    if is_type_edge(&edge.bullet) {
+        return SortKey(0, 0.0);
+    }
+    let SortKey(group, distance) = distance_key(edge.distance);
+    SortKey(1 + group, distance)
+}
+
+/// Whether a bullet is a chunk→entity `contains` edge carrying the
+/// `"Document chunk mentions {name}: {description}"` text.
+fn is_chunk_mention(bullet: &EdgeBullet) -> bool {
+    bullet
+        .relationship
+        .as_deref()
+        .is_some_and(|relationship| relationship.trim().eq_ignore_ascii_case("contains"))
+        && bullet.text.starts_with(CONTAINS_FACT_PREFIX)
+}
+
+/// Whether a chunk-mention text's description part is `description`.
+fn mention_repeats(text: &str, description: &str) -> bool {
+    let description = description.trim();
+    !description.is_empty()
+        && text
+            .trim_end()
+            .strip_suffix(description)
+            .is_some_and(|head| head.ends_with(": "))
 }
 
 /// Resolve a single entity hit into an [`EntityResult`] with empty edges.
@@ -278,18 +788,18 @@ fn is_structural_type(value: &str) -> bool {
 }
 
 /// Rebuild per-entity `(source, edge, target)` connection triples from the flat
-/// one-hop subgraph.
+/// one-hop subgraph, and the edges between two neighbours apart.
 ///
-/// Port of `_partition_neighborhood` (`entities.py:80-105`). Each seed id gets an
-/// (initially empty) connection list. A triple is pushed onto its `source_id`'s
-/// list (when that id is a seed) and onto its `target_id`'s list (when that id
-/// is a seed **and** differs from `source_id`, deduping self-loops). Edges with
-/// neither endpoint among the seeds (neighbor-to-neighbor) are silently dropped.
+/// Port of `_partition_neighborhood` (`entities.py`). Each seed id gets an
+/// (initially empty) connection list. A triple is listed under its
+/// `source_id` (when that id is a seed) and under its `target_id` (when that
+/// id is a seed **and** differs from `source_id`, deduping self-loops). An
+/// edge with neither endpoint among the seeds goes to `between_neighbours`.
 fn partition_neighborhood(
     entity_ids: &[String],
     nodes: Vec<GraphNode>,
     edges: Vec<EdgeData>,
-) -> HashMap<String, Vec<(NodeLite, EdgeLite, NodeLite)>> {
+) -> Neighbourhood {
     let mut nodes_by_id: HashMap<String, Value> = HashMap::new();
     for (id, data) in nodes {
         let mut object = Map::new();
@@ -300,10 +810,13 @@ fn partition_neighborhood(
         nodes_by_id.insert(id, Value::Object(object));
     }
 
-    let mut connections: HashMap<String, Vec<(NodeLite, EdgeLite, NodeLite)>> = entity_ids
-        .iter()
-        .map(|id| (id.clone(), Vec::new()))
-        .collect();
+    let mut neighbourhood = Neighbourhood {
+        by_entity: entity_ids
+            .iter()
+            .map(|id| (id.clone(), Vec::new()))
+            .collect(),
+        ..Neighbourhood::default()
+    };
 
     for (source_id, target_id, relationship_name, properties) in edges {
         let source = nodes_by_id
@@ -324,33 +837,25 @@ fn partition_neighborhood(
             edge_text: None,
             properties: Some(Value::Object(property_object)),
         };
-        let triple = (source, edge, target);
+        let index = neighbourhood.triples.len();
+        neighbourhood.triples.push((source, edge, target));
 
-        let push_source = connections.contains_key(&source_id);
-        let push_target = connections.contains_key(&target_id) && target_id != source_id;
-        match (push_source, push_target) {
-            (true, true) => {
-                if let Some(list) = connections.get_mut(&source_id) {
-                    list.push(triple.clone());
-                }
-                if let Some(list) = connections.get_mut(&target_id) {
-                    list.push(triple);
-                }
-            }
-            (true, false) => {
-                if let Some(list) = connections.get_mut(&source_id) {
-                    list.push(triple);
-                }
-            }
-            (false, true) => {
-                if let Some(list) = connections.get_mut(&target_id) {
-                    list.push(triple);
-                }
-            }
-            (false, false) => {}
+        let mut listed = false;
+        if let Some(list) = neighbourhood.by_entity.get_mut(&source_id) {
+            list.push(index);
+            listed = true;
+        }
+        if target_id != source_id
+            && let Some(list) = neighbourhood.by_entity.get_mut(&target_id)
+        {
+            list.push(index);
+            listed = true;
+        }
+        if !listed {
+            neighbourhood.between_neighbours.push(index);
         }
     }
-    connections
+    neighbourhood
 }
 
 /// A `{"id": id}` JSON object for a node absent from the neighborhood.
@@ -358,108 +863,6 @@ fn id_only_object(id: &str) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert("id".to_string(), Value::String(id.to_string()));
     object
-}
-
-/// Build ranked, deduped, capped edge bullets for one entity's connections.
-///
-/// Port of `_edge_bullets_from_connections` (`entities.py:209-240`). `max_edges
-/// == 0` yields `[]`. Empty-text bullets are skipped. Dedupe runs on two
-/// **independent** tracks: a keyed `(source_id, relationship, target_id)` set
-/// and a text-only set — a keyed bullet is never checked against the text set
-/// or vice versa. A **stable** sort by [`edge_sort_key`] preserves connection
-/// order among equal keys, then the list is truncated to `max_edges`.
-///
-/// Diverging from Python, chunk-mention bullets (see [`is_chunk_mention`]) are
-/// thinned before the cut: one repeating `description` — the line the block
-/// already prints under its header — is dropped, its `EdgeType` id returned
-/// as the second value so the facts lane does not print it a third time; and
-/// of several with the same text, one is kept. Rust cognify gives every
-/// chunk's edge to an entity the same text, so without this a much-mentioned
-/// entity's block is the same sentence once per chunk, filling the cut.
-fn edge_bullets_from_connections(
-    connections: &[(NodeLite, EdgeLite, NodeLite)],
-    max_edges: usize,
-    edge_ranks: &HashMap<String, usize>,
-    description: Option<&str>,
-) -> (Vec<EdgeBullet>, Vec<String>) {
-    if max_edges == 0 {
-        return (vec![], vec![]);
-    }
-
-    let mut edges: Vec<EdgeBullet> = Vec::new();
-    let mut covered_edge_type_ids: Vec<String> = Vec::new();
-    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
-    let mut seen_texts: HashSet<String> = HashSet::new();
-    let mut seen_mentions: HashSet<String> = HashSet::new();
-
-    for (source, edge, target) in connections {
-        let Some(bullet) = edge_bullet(source, edge, target) else {
-            continue;
-        };
-        if is_chunk_mention(&bullet) {
-            if description.is_some_and(|description| mention_repeats(&bullet.text, description)) {
-                covered_edge_type_ids.extend(bullet.edge_type_id.clone());
-                continue;
-            }
-            if !seen_mentions.insert(bullet.text.clone()) {
-                continue;
-            }
-        }
-
-        let dedupe_key = edge_dedupe_key(&bullet);
-        match &dedupe_key {
-            Some(key) if seen_keys.contains(key) => continue,
-            None if seen_texts.contains(&bullet.text) => continue,
-            _ => {}
-        }
-        match dedupe_key {
-            Some(key) => {
-                seen_keys.insert(key);
-            }
-            None => {
-                seen_texts.insert(bullet.text.clone());
-            }
-        }
-        edges.push(bullet);
-    }
-
-    edges.sort_by_key(|edge| edge_sort_key(edge, edge_ranks));
-    edges.truncate(max_edges);
-    (edges, covered_edge_type_ids)
-}
-
-/// Whether a bullet is a chunk→entity `contains` edge carrying the
-/// `"Document chunk mentions {name}: {description}"` text.
-fn is_chunk_mention(bullet: &EdgeBullet) -> bool {
-    bullet
-        .relationship
-        .as_deref()
-        .is_some_and(|relationship| relationship.trim().eq_ignore_ascii_case("contains"))
-        && bullet.text.starts_with(CONTAINS_FACT_PREFIX)
-}
-
-/// Whether a chunk-mention text's description part is `description`.
-fn mention_repeats(text: &str, description: &str) -> bool {
-    let description = description.trim();
-    !description.is_empty()
-        && text
-            .trim_end()
-            .strip_suffix(description)
-            .is_some_and(|head| head.ends_with(": "))
-}
-
-/// Sort key: type edges first, then query-ranked edges, then legacy order.
-///
-/// Port of `_edge_sort_key` (`entities.py:243-250`): `(0, 0)` for a type edge;
-/// `(1, rank)` when the edge's `edge_type_id` is in `edge_ranks`; else `(2, 0)`.
-fn edge_sort_key(edge: &EdgeBullet, edge_ranks: &HashMap<String, usize>) -> (u8, usize) {
-    if is_type_edge(edge) {
-        return (0, 0);
-    }
-    match edge.edge_type_id.as_ref().and_then(|id| edge_ranks.get(id)) {
-        Some(rank) => (1, *rank),
-        None => (2, 0),
-    }
 }
 
 /// Render a single connection triple into an [`EdgeBullet`], or `None` to drop.
@@ -740,7 +1143,8 @@ mod tests {
     use cognee_graph::{EdgeData, GraphDBError, GraphDBResult, GraphNode, MockGraphDB, NodeData};
     use serde_json::json;
 
-    use super::super::facts::edge_rank_by_id;
+    use cognee_vector::{MockVectorDB, VectorPoint};
+
     use super::*;
 
     fn entity_hit(payload: Value) -> SearchItem {
@@ -823,12 +1227,78 @@ mod tests {
         assert_eq!(entity.entity_type, None);
     }
 
-    fn edge_hit(text: &str) -> SearchItem {
-        SearchItem {
-            id: Some(cognee_models::EdgeType::deterministic_id(text)),
-            score: None,
-            payload: json!({ "text": text }),
+    /// Build the entities with no stored vectors (every neighbour unscored)
+    /// and an empty query.
+    async fn build(
+        graph: &dyn GraphDBTrait,
+        hits: &[SearchItem],
+        max_edges: usize,
+        node_name: Option<&[String]>,
+    ) -> (Vec<EntityResult>, Vec<SearchItem>) {
+        build_ranked(graph, &MockVectorDB::new(), hits, max_edges, node_name, "").await
+    }
+
+    /// Build the entities ranking their edges against `query` and the
+    /// vectors `vector_db` stores, with the query vector `[1, 0]`.
+    async fn build_ranked(
+        graph: &dyn GraphDBTrait,
+        vector_db: &dyn VectorDB,
+        hits: &[SearchItem],
+        max_edges: usize,
+        node_name: Option<&[String]>,
+        query: &str,
+    ) -> (Vec<EntityResult>, Vec<SearchItem>) {
+        let ranking = EdgeRankingQuery {
+            vector_db,
+            query,
+            query_vector: &[1.0, 0.0],
+        };
+        build_entities(graph, hits, max_edges, node_name, "OR", &ranking).await
+    }
+
+    /// A store whose `(type, field)` collection holds a row per id at the
+    /// given cosine distance from the query vector `[1, 0]`.
+    async fn stored_vectors(rows: &[(&str, &str, Uuid, f32)]) -> MockVectorDB {
+        let db = MockVectorDB::new();
+        for &(data_type, field, id, distance) in rows {
+            if !db.has_collection(data_type, field).await.unwrap() {
+                db.create_collection(data_type, field, 2).await.unwrap();
+            }
+            let similarity = 1.0 - distance;
+            let vector = vec![similarity, (1.0 - similarity * similarity).max(0.0).sqrt()];
+            db.index_points(data_type, field, &[VectorPoint::new(id, vector)])
+                .await
+                .unwrap();
         }
+        db
+    }
+
+    /// An entity hit with an id and a similarity score.
+    fn scored_hit(id: Uuid, name: &str, similarity: Option<f32>) -> SearchItem {
+        SearchItem {
+            id: Some(id),
+            score: similarity,
+            payload: json!({"id": id.to_string(), "name": name}),
+        }
+    }
+
+    /// Insert a `{id, name, type}` node into a MockGraphDB.
+    async fn add_typed_node(graph: &MockGraphDB, id: Uuid, name: &str, node_type: &str) {
+        graph
+            .add_node_raw(json!({ "id": id.to_string(), "name": name, "type": node_type }))
+            .await
+            .unwrap();
+    }
+
+    fn bullet_texts(entity: &EntityResult) -> Vec<&str> {
+        entity.edges.iter().map(|edge| edge.text.as_str()).collect()
+    }
+
+    fn fact_texts(facts: &[SearchItem]) -> Vec<&str> {
+        facts
+            .iter()
+            .filter_map(|fact| fact.payload["text"].as_str())
+            .collect()
     }
 
     /// Insert a `{id, name}` node into a MockGraphDB.
@@ -1136,14 +1606,14 @@ mod tests {
         add_node(&graph, "target-1", "Target").await;
         add_edge(&graph, "entity-1", "target-1", "REL", Some("Edge text")).await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].edges[0].text, "Edge text");
 
         let graph2 = MockGraphDB::new();
         add_node(&graph2, "entity-1", "Source").await;
         add_node(&graph2, "target-1", "Target").await;
         add_edge(&graph2, "entity-1", "target-1", "REL", None).await;
-        let (entities, _) = build_entities(&graph2, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph2, &hits, 5, None).await;
         assert_eq!(entities[0].edges[0].text, "Source rel Target.");
     }
 
@@ -1160,7 +1630,7 @@ mod tests {
         add_edge(&graph, "entity-1", "t2", "", Some("same")).await;
         add_edge(&graph, "entity-1", "t3", "", Some("other")).await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity"}))];
-        let (entities, _) = build_entities(&graph, &hits, 1, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 1, None).await;
         let texts: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["same"]);
     }
@@ -1177,7 +1647,7 @@ mod tests {
         add_edge(&graph, "entity-1", "t2", "REL", Some("related")).await;
         add_edge(&graph, "entity-1", "t1", "REL", Some("related")).await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         let target_ids: Vec<&str> = entities[0]
             .edges
             .iter()
@@ -1210,52 +1680,170 @@ mod tests {
         )
         .await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity"}))];
-        let (entities, _) = build_entities(&graph, &hits, 1, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 1, None).await;
         let texts: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["Lisbon office is a Office"]);
     }
 
+    /// Type edges first, then the scored edges nearest first: an edge's
+    /// distance is the mean of its endpoints' stored-vector distances (the
+    /// entity hit brings its own search distance). The Person node has no
+    /// scorable type, so its type edge is pinned, not scored.
     #[tokio::test]
-    async fn edge_hits_rank_entity_bullets_and_fill_facts_section() {
-        let ranked_bullet = "Alice works at Acme.";
-        let unranked_bullet = "Alice plays tennis.";
-        let fact = "Acme acquired Initech.";
+    async fn neighbour_distances_rank_entity_bullets() {
+        let (alice, tennis, acme, person) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+        );
         let graph = MockGraphDB::new();
-        add_node(&graph, "entity-1", "Alice").await;
-        add_node(&graph, "tennis-id", "Tennis").await;
-        add_node(&graph, "acme-id", "Acme").await;
-        add_node(&graph, "person-id", "Person").await;
+        add_typed_node(&graph, alice, "Alice", "Entity").await;
+        add_typed_node(&graph, tennis, "Tennis", "Entity").await;
+        add_typed_node(&graph, acme, "Acme", "Entity").await;
+        add_typed_node(&graph, person, "Person", "EntityType").await;
+        let (alice_id, tennis_id, acme_id, person_id) = (
+            alice.to_string(),
+            tennis.to_string(),
+            acme.to_string(),
+            person.to_string(),
+        );
         add_edge(
             &graph,
-            "entity-1",
-            "tennis-id",
+            &alice_id,
+            &tennis_id,
             "plays",
-            Some(unranked_bullet),
+            Some("Alice plays tennis."),
         )
         .await;
         add_edge(
             &graph,
-            "entity-1",
-            "acme-id",
+            &alice_id,
+            &acme_id,
             "works_at",
-            Some(ranked_bullet),
+            Some("Alice works at Acme."),
         )
         .await;
-        add_edge(&graph, "entity-1", "person-id", "is_a", None).await;
+        add_edge(&graph, &alice_id, &person_id, "is_a", None).await;
+        let vectors = stored_vectors(&[
+            ("Entity", "name", tennis, 0.9),
+            ("Entity", "name", acme, 0.05),
+        ])
+        .await;
+        let hits = vec![scored_hit(alice, "Alice", Some(0.9))];
 
-        let edge_hits = vec![
-            edge_hit(fact),
-            edge_hit(ranked_bullet),
-            edge_hit("works at"),
-        ];
-        let edge_ranks = edge_rank_by_id(&edge_hits);
-        let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &edge_ranks, None, "OR").await;
-
-        let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
+        let (entities, facts) = build_ranked(&graph, &vectors, &hits, 5, None, "").await;
         assert_eq!(
-            bullets,
-            ["Alice is a Person.", ranked_bullet, unranked_bullet]
+            bullet_texts(&entities[0]),
+            [
+                "Alice is a Person.",
+                "Alice works at Acme.",
+                "Alice plays tennis."
+            ]
+        );
+        // The fact candidates, nearest first: the type edge is not pinned
+        // there, and takes Alice's distance alone (0.1), between works_at
+        // (0.075) and plays (0.5).
+        assert_eq!(
+            fact_texts(&facts),
+            [
+                "Alice works at Acme.",
+                "Alice is a Person.",
+                "Alice plays tennis."
+            ]
+        );
+    }
+
+    /// The share of the query's words an edge's text carries brings it closer:
+    /// two edges whose endpoints are equally near rank by their words.
+    #[tokio::test]
+    async fn a_relation_carrying_the_query_s_words_ranks_first() {
+        let (alice, acme, oslo) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let graph = MockGraphDB::new();
+        add_typed_node(&graph, alice, "Alice", "Entity").await;
+        add_typed_node(&graph, acme, "Acme", "Entity").await;
+        add_typed_node(&graph, oslo, "Oslo", "Entity").await;
+        add_edge(
+            &graph,
+            &alice.to_string(),
+            &acme.to_string(),
+            "works_at",
+            Some("Alice works at Acme."),
+        )
+        .await;
+        add_edge(
+            &graph,
+            &alice.to_string(),
+            &oslo.to_string(),
+            "has_office_in",
+            Some("Alice has an office in Oslo."),
+        )
+        .await;
+        let vectors =
+            stored_vectors(&[("Entity", "name", acme, 0.3), ("Entity", "name", oslo, 0.3)]).await;
+        let hits = vec![scored_hit(alice, "Alice", Some(0.7))];
+
+        let (entities, _) =
+            build_ranked(&graph, &vectors, &hits, 5, None, "Where is the office?").await;
+        assert_eq!(
+            bullet_texts(&entities[0]),
+            ["Alice has an office in Oslo.", "Alice works at Acme."]
+        );
+        let (entities, _) =
+            build_ranked(&graph, &vectors, &hits, 5, None, "Who works at Acme?").await;
+        assert_eq!(
+            bullet_texts(&entities[0]),
+            ["Alice works at Acme.", "Alice has an office in Oslo."]
+        );
+    }
+
+    /// A chunk's contains edge is ranked by the mean of its ends here, not by
+    /// the chunk's own distance (Python's hybrid `_edge_bullet`): every chunk
+    /// about the entity is near a question about it.
+    #[tokio::test]
+    async fn a_chunk_mention_is_ranked_by_both_ends_not_the_chunk() {
+        let (alice, acme, chunk) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let graph = MockGraphDB::new();
+        add_typed_node(&graph, alice, "Alice", "Entity").await;
+        add_typed_node(&graph, acme, "Acme", "Entity").await;
+        graph
+            .add_node_raw(
+                json!({ "id": chunk.to_string(), "name": "chunk", "type": "DocumentChunk" }),
+            )
+            .await
+            .unwrap();
+        add_edge(
+            &graph,
+            &chunk.to_string(),
+            &alice.to_string(),
+            "contains",
+            Some("Document chunk mentions Alice: a girl."),
+        )
+        .await;
+        add_edge(
+            &graph,
+            &alice.to_string(),
+            &acme.to_string(),
+            "works_at",
+            Some("Alice works at Acme."),
+        )
+        .await;
+        // works_at: mean(0.5, 0.0) = 0.25; contains: mean(0.05, 0.5) = 0.275,
+        // though the chunk alone (0.05) is nearer than either.
+        let vectors = stored_vectors(&[
+            ("Entity", "name", acme, 0.0),
+            ("DocumentChunk", "text", chunk, 0.05),
+        ])
+        .await;
+        let hits = vec![scored_hit(alice, "Alice", Some(0.5))];
+
+        let (entities, _) = build_ranked(&graph, &vectors, &hits, 5, None, "").await;
+        assert_eq!(
+            bullet_texts(&entities[0]),
+            [
+                "Alice works at Acme.",
+                "Document chunk mentions Alice: a girl."
+            ]
         );
     }
 
@@ -1295,8 +1883,7 @@ mod tests {
         let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
         let keep = vec!["keep".to_string()];
 
-        let (entities, reachable) =
-            build_entities(&graph, &hits, 5, &HashMap::new(), Some(&keep), "OR").await;
+        let (entities, facts) = build(&graph, &hits, 5, Some(&keep)).await;
         let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert!(bullets.contains(&"Alice works at Acme."), "{bullets:?}");
         assert!(bullets.contains(&"Alice is a Person."), "{bullets:?}");
@@ -1304,15 +1891,12 @@ mod tests {
             !bullets.contains(&"Alice works at Umbrella."),
             "{bullets:?}"
         );
-        assert!(reachable.contains(
-            &cognee_models::EdgeType::deterministic_id("Alice works at Acme.").to_string()
-        ));
-        assert!(!reachable.contains(
-            &cognee_models::EdgeType::deterministic_id("Alice works at Umbrella.").to_string()
-        ));
+        // The fact candidates come from the scoped connections only.
+        assert!(fact_texts(&facts).contains(&"Alice works at Acme."));
+        assert!(!fact_texts(&facts).contains(&"Alice works at Umbrella."));
 
         // Unscoped, the out-of-set neighbour is a bullet like any other.
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].edges.len(), 3);
     }
 
@@ -1333,7 +1917,7 @@ mod tests {
             entity_hit(json!({"id": "alice-id", "name": "Alice"})),
             entity_hit(json!({"id": "acme-id", "name": "Acme"})),
         ];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         let bullet_texts: Vec<Vec<&str>> = entities
             .iter()
             .map(|e| e.edges.iter().map(|b| b.text.as_str()).collect())
@@ -1352,7 +1936,7 @@ mod tests {
         add_node(&graph, "entity-1", "Source").await;
         add_edge(&graph, "entity-1", "target-1", "REL", None).await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].name, "Entity");
         assert_eq!(entities[0].edges[0].text, "Source rel target-1.");
     }
@@ -1382,7 +1966,7 @@ mod tests {
         )
         .await;
         let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].name, "Alice");
         assert!(entities[0].edges.is_empty(), "{:?}", entities[0].edges);
     }
@@ -1412,7 +1996,7 @@ mod tests {
         )
         .await;
         let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(bullets, [mentions]);
     }
@@ -1447,7 +2031,7 @@ mod tests {
         let graph = graph_with_repeated_mentions(mention).await;
         let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
 
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(bullets, [mention, "Alice works at Acme."]);
         assert!(entities[0].covered_edge_type_ids.is_empty());
@@ -1467,7 +2051,7 @@ mod tests {
             "description": "A curious girl.",
         }))];
 
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].description, None);
         let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(bullets, [mention, "Alice works at Acme."]);
@@ -1495,7 +2079,7 @@ mod tests {
         add_node(&graph, "box-id", "Toolbox").await;
         add_edge(&graph, "box-id", "alice-id", "contains", None).await;
         let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities[0].edges[0].text, "Toolbox contains Alice.");
     }
 
@@ -1515,7 +2099,7 @@ mod tests {
     async fn build_entities_fails_open_on_neighborhood_error() {
         let graph = FailingGraphDB::new();
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(
             entities,
             vec![EntityResult {
@@ -1533,44 +2117,57 @@ mod tests {
     #[tokio::test]
     async fn build_entities_returns_empty_for_no_hits() {
         let graph = MockGraphDB::new();
-        let (entities, _) = build_entities(&graph, &[], 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &[], 5, None).await;
         assert!(entities.is_empty());
     }
 
     #[tokio::test]
-    async fn ranked_edges_sorted_by_rank_value() {
-        // entity-1 has four edges. Two are query-ranked (tier 1) and their
-        // edge_ranks are the REVERSE of graph insertion order: "works_at" is
-        // inserted first but ranks 1, "knows" is inserted second but ranks 0.
-        // Two are unranked (tier 2). Expected bullet order:
-        //   tier 1 by rank ascending -> knows (0), works_at (1)
-        //   tier 2 in insertion order (stable sort) -> met, saw
-        // A `(1, 0)`-constant sort key would leave the tier-1 pair in insertion
-        // order [works_at, knows]; an unstable sort could swap met/saw.
+    async fn scored_edges_sort_nearest_first_then_unscored_in_graph_order() {
+        // Alice has four edges. Two are scored, nearest first being the
+        // REVERSE of graph insertion order: "works_at" is inserted first but
+        // its end is farther. Two are unscored (their ends have no stored
+        // vector) and keep insertion order (stable sort).
         let works_at = "Alice works at Acme";
         let knows = "Alice knows Bob";
         let met = "Alice met Carol";
         let saw = "Alice saw Dave";
+        let (alice, acme, bob, carol, dave) = (
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+            Uuid::from_u128(5),
+        );
 
         let graph = MockGraphDB::new();
-        add_node(&graph, "entity-1", "Alice").await;
-        add_node(&graph, "acme-id", "Acme").await;
-        add_node(&graph, "bob-id", "Bob").await;
-        add_node(&graph, "carol-id", "Carol").await;
-        add_node(&graph, "dave-id", "Dave").await;
-        add_edge(&graph, "entity-1", "acme-id", "works_at", Some(works_at)).await;
-        add_edge(&graph, "entity-1", "bob-id", "knows", Some(knows)).await;
-        add_edge(&graph, "entity-1", "carol-id", "met", Some(met)).await;
-        add_edge(&graph, "entity-1", "dave-id", "saw", Some(saw)).await;
+        for (id, name) in [
+            (alice, "Alice"),
+            (acme, "Acme"),
+            (bob, "Bob"),
+            (carol, "Carol"),
+            (dave, "Dave"),
+        ] {
+            add_typed_node(&graph, id, name, "Entity").await;
+        }
+        let alice_id = alice.to_string();
+        add_edge(
+            &graph,
+            &alice_id,
+            &acme.to_string(),
+            "works_at",
+            Some(works_at),
+        )
+        .await;
+        add_edge(&graph, &alice_id, &bob.to_string(), "knows", Some(knows)).await;
+        add_edge(&graph, &alice_id, &carol.to_string(), "met", Some(met)).await;
+        add_edge(&graph, &alice_id, &dave.to_string(), "saw", Some(saw)).await;
+        let vectors =
+            stored_vectors(&[("Entity", "name", acme, 0.6), ("Entity", "name", bob, 0.2)]).await;
+        // An unscored hit: each scored edge takes its other end's distance.
+        let hits = vec![scored_hit(alice, "Alice", None)];
 
-        // Rank knows(0) ahead of works_at(1) -> reverse of insertion order.
-        let edge_hits = vec![edge_hit(knows), edge_hit(works_at)];
-        let edge_ranks = edge_rank_by_id(&edge_hits);
-        let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Alice"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &edge_ranks, None, "OR").await;
-
-        let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
-        assert_eq!(bullets, [knows, works_at, met, saw]);
+        let (entities, _) = build_ranked(&graph, &vectors, &hits, 5, None, "").await;
+        assert_eq!(bullet_texts(&entities[0]), [knows, works_at, met, saw]);
     }
 
     #[test]
@@ -1599,51 +2196,84 @@ mod tests {
     #[tokio::test]
     async fn an_is_a_member_of_edge_does_not_evict_a_query_ranked_edge() {
         // With no edge_text the fallback renders "Alice is a member of Club.",
-        // which reads " is a ". It must stay unpinned, below the ranked edge.
+        // which reads " is a ". It must stay unpinned, below the scored edge.
         let ranked_bullet = "Alice works at Acme.";
+        let (alice, club, acme) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         let graph = MockGraphDB::new();
-        add_node(&graph, "alice-id", "Alice").await;
-        add_node(&graph, "club-id", "Club").await;
-        add_node(&graph, "acme-id", "Acme").await;
-        add_edge(&graph, "alice-id", "club-id", "is_a_member_of", None).await;
+        add_typed_node(&graph, alice, "Alice", "Entity").await;
+        add_typed_node(&graph, club, "Club", "Entity").await;
+        add_typed_node(&graph, acme, "Acme", "Entity").await;
         add_edge(
             &graph,
-            "alice-id",
-            "acme-id",
+            &alice.to_string(),
+            &club.to_string(),
+            "is_a_member_of",
+            None,
+        )
+        .await;
+        add_edge(
+            &graph,
+            &alice.to_string(),
+            &acme.to_string(),
             "works_at",
             Some(ranked_bullet),
         )
         .await;
-        let edge_ranks = edge_rank_by_id(&[edge_hit(ranked_bullet)]);
-        let hits = vec![entity_hit(json!({"id": "alice-id", "name": "Alice"}))];
+        let vectors = stored_vectors(&[("Entity", "name", acme, 0.2)]).await;
+        let hits = vec![scored_hit(alice, "Alice", None)];
 
-        let (entities, _) = build_entities(&graph, &hits, 1, &edge_ranks, None, "OR").await;
-        let bullets: Vec<&str> = entities[0].edges.iter().map(|e| e.text.as_str()).collect();
-        assert_eq!(bullets, [ranked_bullet]);
+        let (entities, _) = build_ranked(&graph, &vectors, &hits, 1, None, "").await;
+        assert_eq!(bullet_texts(&entities[0]), [ranked_bullet]);
     }
 
     #[tokio::test]
-    async fn neighbor_to_neighbor_edge_is_dropped() {
-        // entity-1 is the only seed. One edge connects two neighbors (n-a -> n-b)
-        // and never touches the seed; only the seed's own edge (entity-1 -> n-a)
-        // may surface as a bullet.
+    async fn neighbor_to_neighbor_edge_is_a_fact_candidate_not_a_bullet() {
+        // entity-1 is the only seed. One edge connects two of its neighbours
+        // (n-a -> n-b) and never touches the seed: no entity lists it, so it
+        // is no bullet, but it is a related-fact candidate (Python's
+        // `between_neighbours`).
         let graph = MockGraphDB::new();
         add_node(&graph, "entity-1", "Entity1").await;
         add_node(&graph, "n-a", "NA").await;
         add_node(&graph, "n-b", "NB").await;
-        add_edge(&graph, "n-a", "n-b", "REL", None).await;
+        add_edge(&graph, "n-a", "n-b", "REL", Some("NA relates to NB.")).await;
         add_edge(&graph, "entity-1", "n-a", "REL2", None).await;
+        add_edge(&graph, "entity-1", "n-b", "REL3", None).await;
         let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity1"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, facts) = build(&graph, &hits, 5, None).await;
 
-        assert_eq!(entities[0].edges.len(), 1);
-        let bullet = &entities[0].edges[0];
-        assert_eq!(bullet.text, "Entity1 rel2 NA.");
-        assert_eq!(bullet.target_id.as_deref(), Some("n-a"));
-        // The n-a -> n-b edge must not have leaked into the seed's bullets.
-        assert!(entities[0].edges.iter().all(|e| {
-            e.source_id.as_deref() != Some("n-b") && e.target_id.as_deref() != Some("n-b")
-        }));
+        assert_eq!(
+            bullet_texts(&entities[0]),
+            ["Entity1 rel2 NA.", "Entity1 rel3 NB."]
+        );
+        assert!(
+            fact_texts(&facts).contains(&"NA relates to NB."),
+            "{facts:?}"
+        );
+    }
+
+    /// An edge between two neighbours the kept connections no longer reach
+    /// (a scoped search dropped one end) is no fact candidate either.
+    #[tokio::test]
+    async fn a_neighbour_edge_outside_the_scope_is_no_fact_candidate() {
+        let graph = MockGraphDB::new();
+        add_node(&graph, "entity-1", "Entity1").await;
+        graph
+            .add_node_raw(json!({"id": "n-a", "name": "NA", "belongs_to_set": ["keep"]}))
+            .await
+            .unwrap();
+        graph
+            .add_node_raw(json!({"id": "n-b", "name": "NB", "belongs_to_set": ["drop"]}))
+            .await
+            .unwrap();
+        add_edge(&graph, "n-a", "n-b", "REL", Some("NA relates to NB.")).await;
+        add_edge(&graph, "entity-1", "n-a", "REL2", Some("Entity1 knows NA.")).await;
+        add_edge(&graph, "entity-1", "n-b", "REL3", Some("Entity1 knows NB.")).await;
+        let hits = vec![entity_hit(json!({"id": "entity-1", "name": "Entity1"}))];
+        let keep = vec!["keep".to_string()];
+
+        let (_, facts) = build(&graph, &hits, 5, Some(&keep)).await;
+        assert_eq!(fact_texts(&facts), ["Entity1 knows NA."]);
     }
 
     #[tokio::test]
@@ -1653,7 +2283,7 @@ mod tests {
         // bare entity WITHOUT ever awaiting get_neighborhood (which panics here).
         let graph = PanicOnNeighborhoodGraphDB::new();
         let hits = vec![entity_hit(json!({"name": "X"}))];
-        let (entities, _) = build_entities(&graph, &hits, 5, &HashMap::new(), None, "OR").await;
+        let (entities, _) = build(&graph, &hits, 5, None).await;
         assert_eq!(entities.len(), 1);
         assert_eq!(entities[0].name, "X");
         assert!(entities[0].edges.is_empty());

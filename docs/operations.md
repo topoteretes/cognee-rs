@@ -59,7 +59,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   and `node_set` is ignored, as in Python.
   `index_vectors = true` (CLI `--index-vectors`, bindings `indexVectors`)
   also embeds the code nodes the call writes (each node's `name` into
-  `{type}_name`, its structural edges' texts into `EdgeType_relationship_name`)
+  `{type}_name`; edges are not embedded since SDK-2041, as in Python)
   for the semantic and completion retrievers; it needs an embedding provider,
   and applies to the call's own repositories only: the dataset's other
   repositories, rebuilt with them, stay graph-only. Before any repository
@@ -71,7 +71,7 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   not. The LLM is never probed, unlike Python. Only the nodes a run rewrites are embedded, and an
   unchanged repository is skipped, so turning `index_vectors` on after a
   graph-only load, or retrying after a failed embed, leaves the unchanged
-  nodes without vectors (`edge-reindex` repairs edge vectors only): forget
+  nodes without vectors: forget
   the repository and remember it again with `index_vectors = true` to embed
   all of it.
   `session_id`, `branch`, an unknown content type, and `index_vectors` or
@@ -540,7 +540,10 @@ removes a node another ledger row names and runs its degree sweep only for
 data its ledger does not know, so what the sweep still removes is a node no
 row names. The edge of each removed node goes with it, and its `EdgeType`
 point too under the same rule, counted in `deleted_orphan_edge_types`. A soft
-delete runs no sweep.
+delete runs no sweep. The sweep makes one `get_degree_one_nodes` read per
+type. Ladybug and pgGraph answer it from the edges of that type's nodes, so
+it no longer loads the whole graph (SDK-2018). A backend with no override
+still does, once per type.
 
 Which entry points run hard:
 

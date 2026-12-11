@@ -10,9 +10,13 @@
 //! custom graph nodes, its `{Model}_{field}` points and the `EdgeType` points
 //! keyed on its field edges' stamped text with them.
 //!
-//! The `EdgeType` assertions are the ones that need the ledger's field-edge
-//! rows to carry that text: a row with only the bare field name resolves to an
-//! `"employees"` point cognify never writes.
+//! Cognify no longer writes `EdgeType` points (SDK-2041, Python SDK-1613), so
+//! the tests seed the field edge's point into a legacy
+//! `EdgeType_relationship_name` collection themselves, as a store an earlier
+//! release wrote holds it, and check the delete still frees it. Those
+//! assertions are the ones that need the ledger's field-edge rows to carry the
+//! stamped text: a row with only the bare field name resolves to an
+//! `"employees"` point no release ever wrote.
 //!
 //! Offline throughout — see `rollback_harness`.
 
@@ -38,8 +42,34 @@ use uuid::Uuid;
 const COMPANY_ID_NAME: &[u8] = b"Company:acme";
 const PERSON_ID_NAME: &[u8] = b"Person:alice";
 /// The text `add_data_points` stamps on the `employees` field edge, which is
-/// what its `EdgeType_relationship_name` point is keyed on.
+/// what its legacy `EdgeType_relationship_name` point is keyed on.
 const FIELD_EDGE_TEXT: &str = "Acme employees Alice.";
+
+/// Put the field edge's `EdgeType` point into `vectors` as an earlier release
+/// wrote it, for the delete to free.
+async fn seed_legacy_field_edge_point(vectors: &MockVectorDB) {
+    rollback_harness::seed_legacy_edge_type_points(vectors, [FIELD_EDGE_TEXT]).await;
+}
+
+/// What cognify leaves: every custom artifact but the edge point, and no
+/// edge-text collection at all.
+fn assert_cognified_without_edge_points(harness: &Harness, artifacts: &CustomArtifacts) {
+    assert_eq!(
+        *artifacts,
+        CustomArtifacts {
+            field_edge_type_point: false,
+            ..CustomArtifacts::ALL
+        },
+        "cognify wrote every custom artifact but an edge point"
+    );
+    assert!(
+        !harness
+            .vector_db
+            .all_points()
+            .contains_key("EdgeType_relationship_name"),
+        "edges are not embedded"
+    );
+}
 
 fn company_id() -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, COMPANY_ID_NAME)
@@ -158,11 +188,9 @@ async fn cognified_single_file() -> (Harness, Uuid) {
         .run_over(&config(), &[data_id], llm(4))
         .await
         .expect("custom cognify succeeds");
-    assert_eq!(
-        CustomArtifacts::of(&harness).await,
-        CustomArtifacts::ALL,
-        "cognify wrote every custom artifact"
-    );
+    assert_cognified_without_edge_points(&harness, &CustomArtifacts::of(&harness).await);
+    seed_legacy_field_edge_point(&harness.vector_db).await;
+    assert_eq!(CustomArtifacts::of(&harness).await, CustomArtifacts::ALL);
     (harness, data_id)
 }
 
@@ -262,6 +290,8 @@ async fn a_custom_node_two_items_share_keeps_both_owners() {
         .run_over(&config(), &[first, second], llm(8))
         .await
         .expect("custom cognify succeeds");
+    assert_cognified_without_edge_points(&harness, &CustomArtifacts::of(&harness).await);
+    seed_legacy_field_edge_point(&harness.vector_db).await;
 
     let owners = |slug: Uuid| {
         let harness = &harness;
@@ -305,9 +335,11 @@ async fn a_custom_node_two_items_share_keeps_both_owners() {
 }
 
 /// Delegates to the harness's store but refuses to index the `Person`
-/// collection — which `add_data_points` writes after the built-in collections,
-/// `EdgeType_relationship_name` included, so the run fails with the field
-/// edge's `EdgeType` point already in the store.
+/// collection — which `add_data_points` writes after the built-in
+/// collections, so the run fails with its `Company` point already in the
+/// store. It also cannot drop the legacy edge-text collection, as an adapter
+/// without collection deletes, so a point seeded there outlives the drop at
+/// the start of the run.
 struct PersonIndexFails(Arc<MockVectorDB>);
 
 #[async_trait::async_trait]
@@ -350,6 +382,11 @@ impl VectorDB for PersonIndexFails {
             .await
     }
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {
+        if data_type == "EdgeType" {
+            return Err(VectorDBError::StorageError(
+                "simulated adapter without collection deletes".to_string(),
+            ));
+        }
         self.0.delete_collection(data_type, field_name).await
     }
     async fn delete_points(
@@ -376,8 +413,8 @@ impl VectorDB for PersonIndexFails {
     }
 }
 
-/// A failed run's sweep takes the custom artifacts it wrote with it, the
-/// field edge's `EdgeType` point included.
+/// A failed run's sweep takes the custom artifacts it wrote with it. The run
+/// writes no `EdgeType` point to take.
 #[tokio::test]
 async fn a_failed_custom_run_is_swept_clean() {
     let mut harness = Harness::new().await;
@@ -407,11 +444,14 @@ async fn a_failed_custom_run_is_swept_clean() {
     assert!(
         harness
             .vector_db
-            .was_create_collection_called("EdgeType", "relationship_name")
-            && harness
-                .vector_db
-                .was_create_collection_called("Company", "name"),
-        "the run wrote its EdgeType and Company points before it failed"
+            .was_create_collection_called("Company", "name"),
+        "the run wrote its Company point before it failed"
+    );
+    assert!(
+        !harness
+            .vector_db
+            .was_create_collection_called("EdgeType", "relationship_name"),
+        "edges are not embedded"
     );
     assert_eq!(CustomArtifacts::of(&harness).await, CustomArtifacts::NONE);
     assert!(harness.ledger_nodes().await.is_empty());
@@ -506,11 +546,14 @@ fn config_without_identity() -> CognifyConfig {
     }))
 }
 
-/// A failed run's sweep keeps an `EdgeType` point a successful run's field
-/// edge still claims. The slug check cannot protect it — without identity
-/// fields the two runs' field edges have different slugs — so this rests on
-/// the sweep reading the surviving row's stamped `edge_text`, not the
-/// `"employees"` name column every field-edge row shares.
+/// A failed run's sweep keeps a legacy `EdgeType` point a successful run's
+/// field edge still claims. The point is seeded (cognify writes none since
+/// SDK-2041) and survives the failed run's drop of the collection because its
+/// store cannot drop collections ([`PersonIndexFails`]), which only warns. The
+/// slug check cannot protect it — without identity fields the two runs' field
+/// edges have different slugs — so this rests on the sweep reading the
+/// surviving row's stamped `edge_text`, not the `"employees"` name column
+/// every field-edge row shares.
 #[tokio::test]
 async fn a_failed_custom_run_keeps_a_field_edge_point_a_successful_run_claims() {
     let mut harness = Harness::new().await;
@@ -530,7 +573,9 @@ async fn a_failed_custom_run_keeps_a_field_edge_point_a_successful_run_claims() 
         .run_over(&config_without_identity(), &[first], llm(4))
         .await
         .expect("the first custom cognify succeeds");
-    assert!(edge_type_point(&harness), "the first run wrote the point");
+    assert!(!edge_type_point(&harness), "cognify writes no edge point");
+    seed_legacy_field_edge_point(&harness.vector_db).await;
+    assert!(edge_type_point(&harness));
 
     let second = harness.add_file("Acme employs Alice.").await;
     let vector_db = Arc::new(PersonIndexFails(Arc::clone(&harness.vector_db)));

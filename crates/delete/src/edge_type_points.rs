@@ -27,7 +27,9 @@
 //! node whether or not a row names them (an ontology or legacy edge that
 //! outlived its rows, the one edge of a degree-one node the Hard sweep
 //! removes; SDK-1879). [`incident_edge_texts`] reads the second kind before
-//! the nodes go, in one batched [`GraphDBTrait::get_incident_edges`] call.
+//! the nodes go, in one batched
+//! [`GraphDBTrait::get_incident_edge_retrieval_texts`] call, which returns
+//! only the edges' distinct texts (SDK-2041).
 //!
 //! Python's provenance delete weighs only the edges its removed source ref
 //! names (`_cleanup_orphaned_edge_types`), so an edge that cascades with an
@@ -43,6 +45,40 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, existing_vector_ids};
+
+/// Whether the vector store still holds the `EdgeType_relationship_name`
+/// collection, so a delete has `EdgeType` points to free at all (SDK-2041).
+///
+/// Edges are no longer embedded (Python SDK-1613, `remove_edge_text_vectors`),
+/// and cognify drops a dataset's legacy collection. Without it there is
+/// nothing to free, and a delete skips the whole cleanup: the incident-edge
+/// read, the ledger's claim query and the graph's in-use lookup, as Python's
+/// `_cleanup_orphaned_edge_types` returns before asking the graph. Without a
+/// vector store there is nothing to free either.
+///
+/// A failed check is a warning, never a failed delete (Python `5a9599d27`):
+/// the points are kept, which a later delete or the repair recovers.
+pub(crate) async fn edge_type_points_stored(
+    vector_db: Option<&Arc<dyn VectorDB>>,
+) -> (bool, Option<String>) {
+    let Some(vector_db) = vector_db else {
+        return (false, None);
+    };
+    match vector_db
+        .has_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD)
+        .await
+    {
+        Ok(stored) => (stored, None),
+        Err(error) => {
+            let message = format!(
+                "Failed to check for the {EDGE_TYPE_DATA_TYPE}_{EDGE_TYPE_FIELD} collection: \
+                 {error}; its points were kept"
+            );
+            warn!("{message}");
+            (false, Some(message))
+        }
+    }
+}
 
 /// The distinct non-blank `EdgeType` retrieval texts of the stored edges
 /// incident to `node_ids`: the edges a delete of those nodes takes with it.
@@ -61,17 +97,8 @@ pub(crate) async fn incident_edge_texts(
     if node_ids.is_empty() {
         return (Vec::new(), None);
     }
-    match graph_db.get_incident_edges(node_ids).await {
-        Ok(edges) => {
-            let texts: BTreeSet<String> = edges
-                .iter()
-                .map(|(_, _, relationship_name, properties)| {
-                    cognee_graph::stored_edge_retrieval_text(relationship_name, properties)
-                })
-                .filter(|text| !text.is_empty())
-                .collect();
-            (texts.into_iter().collect(), None)
-        }
+    match graph_db.get_incident_edge_retrieval_texts(node_ids).await {
+        Ok(texts) => (texts, None),
         Err(error) => {
             let message = format!(
                 "Failed to read the graph edges of {} deleted nodes: {error}; the EdgeType \
@@ -263,7 +290,7 @@ mod tests {
         graph.add_edge("a", "b", "Is A", None).await.unwrap();
         let graph: Arc<dyn GraphDBTrait> = Arc::new(graph);
         let vector =
-            crate::tests::UnprobeableEdgeTypes(Arc::new(cognee_vector::MockVectorDB::new()));
+            crate::tests::EdgeTypeProbes::failing(Arc::new(cognee_vector::MockVectorDB::new()));
         vector
             .create_collection(EDGE_TYPE_DATA_TYPE, EDGE_TYPE_FIELD, 3)
             .await
