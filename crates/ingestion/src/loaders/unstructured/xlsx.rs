@@ -64,7 +64,7 @@ pub(crate) fn extract(bytes: &[u8], max_extracted_bytes: usize) -> Result<String
 ///
 /// **Best effort: declared sizes can lie.** They are the central directory's
 /// `uncompressed_size` fields, written by whoever made the file, and calamine
-/// (on its own `zip` version) does not hold an entry to its declared size. So
+/// does not hold an entry to its declared size. So
 /// this stops an honest bomb — a small file that truthfully declares
 /// gigabytes — but not one that under-declares. Bytes that are not a ZIP at
 /// all (an `.xls`, which is CFB/OLE) are left to calamine unchecked.
