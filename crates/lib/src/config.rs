@@ -4166,9 +4166,10 @@ mod tests {
         assert_eq!(section.max_db_size, 2048);
     }
 
-    /// `graph.ladybug.allow_unsafe_legacy_store` (SDK-1694 O12) is off by
-    /// default, read from its env var, settable by key, typed, and reaches the
-    /// build context the Ladybug factory reads.
+    /// `graph.ladybug.allow_unsafe_legacy_store` (SDK-1694 O12; deprecated and
+    /// without effect since F5) still loads: off by default, read from its env
+    /// var, settable by key, typed, and reaches the build context the Ladybug
+    /// factory reads, so a configuration that sets it keeps working.
     #[cfg(feature = "ladybug")]
     #[test]
     fn the_unsafe_legacy_store_override_round_trips() {

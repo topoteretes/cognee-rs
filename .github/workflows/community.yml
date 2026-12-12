@@ -91,6 +91,11 @@ jobs:
           max-size: 1G
           save: false
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       # Share the keyed CI lint cache key so fork runs restore the warm
       # main-branch cache (forks can read base-repo caches, write to their own).
       - name: Cache cargo/target (lint)
@@ -197,6 +202,11 @@ jobs:
           max-size: 1G
           save: false
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       - name: Cache cargo/target (test)
         uses: Swatinem/rust-cache@v2
         with:
@@ -296,6 +306,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -462,6 +477,11 @@ jobs:
           max-size: 1G
           save: false
 
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
+
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
         with:
@@ -586,6 +606,11 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
+
+      # Temporary (SDK-1694 F5): the Ladybug engine is a pinned LadybugDB
+      # commit built from source until a release has the 0.14-store fixes.
+      - name: Ladybug engine (pinned commit, cached)
+        uses: ./.github/actions/lbug-engine
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2

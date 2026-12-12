@@ -24,18 +24,35 @@ use tracing::{Span, instrument};
 /// graphs.
 pub const DEFAULT_MAX_DB_SIZE: u64 = 1024 * 1024 * 1024;
 
-/// The on-disk storage version the linked engine (lbug 0.23.0) writes into a
-/// store's header. Keep it in step with the `lbug` pin; the
+/// The on-disk storage version the linked Ladybug engine writes into a
+/// store's header: 54, from upstream
+/// <https://github.com/LadybugDB/ladybug/pull/1722> (lbug 0.23 wrote 53).
+/// Keep it in step with the engine pin (`.cargo/config.toml`); the
 /// `ladybug_store_version` test checks it against
 /// `lbug::get_storage_version()`.
-pub const LBUG_STORAGE_VERSION: u64 = 53;
+pub const LBUG_STORAGE_VERSION: u64 = 54;
 
 /// The storage version lbug 0.12 through 0.16 stamp, lbug 0.14.1 included:
-/// the cognee-rs releases before the lbug 0.23.0 upgrade wrote it.
+/// the cognee-rs releases before the lbug 0.23 upgrade wrote it.
 const STORAGE_VERSION_LBUG_0_14: u64 = 40;
 
-/// Where the upgrade notes for stores written by lbug 0.14 live. A web link,
-/// not a repository path, so wheel and npm users can follow it.
+/// The storage version lbug 0.17.0 and 0.17.1 stamp (lbug 0.23.0
+/// `storage_version_info.h`). Like 40, its WAL records carry no length (that
+/// came with lbug 0.18), so the linked engine cannot replay its WAL either.
+const STORAGE_VERSION_LBUG_0_17: u64 = 41;
+
+/// Whether a store at storage `version` was written by an lbug older than
+/// 0.18 (storage version 40 or 41), whose WAL the linked engine drops instead
+/// of replaying (see `refuse_pre_0_18_wal`).
+fn is_pre_0_18_version(version: Option<u64>) -> bool {
+    matches!(
+        version,
+        Some(STORAGE_VERSION_LBUG_0_14 | STORAGE_VERSION_LBUG_0_17)
+    )
+}
+
+/// Where the notes for stores written by lbug 0.14 live. A web link, not a
+/// repository path, so wheel and npm users can follow it.
 const LBUG_014_STORES_DOC: &str = "https://github.com/topoteretes/cognee-rs/blob/main/\
 docs/build/lbug-rebuilds.md#stores-written-by-lbug-014";
 
@@ -73,219 +90,6 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
         ))
     })?;
     Ok(format!("{}{rest}", home.display()))
-}
-
-/// Delete the Ladybug store at `db_path`, and its sidecar files, if and only
-/// if it was written by lbug 0.12-0.14 ([`is_lbug_014_store`]): the store
-/// [`LadybugAdapter::with_options`] refuses to open by default. The override
-/// does not matter here: an lbug 0.14 store nobody has open is removed either
-/// way. Also removes what an interrupted removal left: an empty (0-byte)
-/// store that still has sidecars next to it.
-///
-/// For callers that are about to discard the graph anyway, such as
-/// `prune_system`: a refused store cannot be opened to be wiped, and an
-/// embedded or mobile app may have no other way to reach the file.
-///
-/// The order matters, because lbug locks the store with a POSIX `fcntl`
-/// record lock, and POSIX drops every lock a process holds on a file as soon
-/// as the process closes *any* descriptor to it:
-/// 1. Claim the path ([`StoreClaim`]). If this process holds the store (a live
-///    adapter), return `Ok(false)` without opening the file at all.
-/// 2. Open the file read-write and take a non-blocking whole-file write lock,
-///    the lock lbug itself takes (lbug 0.23.0
-///    `src/common/file_system/local_file_system.cpp`: `F_WRLCK`, `l_start` 0,
-///    `l_len` 0, `F_SETLK`). If another process holds it, fail with "in use by
-///    another process" and delete nothing. Closing this descriptor later is
-///    safe: after step 1 the store is not open anywhere in this process.
-/// 3. Read the header through that locked descriptor. Only an lbug 0.14
-///    store, or an empty file with at least one sidecar
-///    ([`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)) next to
-///    it, goes on; anything else is left alone (`Ok(false)`).
-/// 4. Refuse a symbolic link: removing it would leave the target and its
-///    `.wal`, and the next open would create a fresh file in place of the
-///    link. Delete the target by hand.
-/// 5. Still holding the lock: remove every sidecar, then truncate the store
-///    to 0 bytes through the locked descriptor, then remove the store.
-///
-/// The truncation is for a late locker: a process (an old lbug 0.14 app, or
-/// 0.23 with the override) that opened the file before the unlink and locks
-/// it after our descriptor closes then finds an empty store, not the 0.14
-/// one. The remaining window, a process that opened the file before the
-/// truncation and reads through its own descriptor after it, is accepted.
-///
-/// The removal is not atomic, but a failure partway (a sidecar that cannot be
-/// removed: permissions, `EBUSY`, a directory in its place) can be retried:
-/// the sidecars go first, so until they are all gone the store keeps its 0.14
-/// header; once they are, a failed truncation or unlink leaves either that
-/// store or an empty file with no sidecars, which lbug 0.23 initialises as a
-/// fresh store. Fix the cause and call it again. An empty store with sidecars
-/// (what earlier, unreleased builds of this function left when a sidecar
-/// removal failed after the truncation) is removed too: lbug 0.23 cannot open it, as
-/// it refuses a WAL whose database id is not the (new) store's. Once lbug has
-/// tried, the file is no longer empty (it holds a fresh header) and is left
-/// alone here; lbug's own error then names the `.wal` to delete. Residual,
-/// of the same class as the late locker below: a process that has created
-/// the file (`open(O_CREAT)`) but not yet taken lbug's lock (`F_SETLK`)
-/// while a stale sidecar such as `.shadow` or `.tmp` sits next to it sees
-/// this function remove the file it is creating, and loses that new store.
-///
-/// The claim in step 1 is keyed by the store's canonical path, so it does
-/// not see a hard link to the same file, a second copy of this crate's
-/// statics in one process, or lbug used directly by other code in this
-/// process; a store open in any of those ways is not protected by step 1
-/// (step 2 cannot see it either: POSIX record locks never conflict within one
-/// process).
-///
-/// Cases that leave the store in place: another process holds it (an error,
-/// "in use by another process"); the file cannot be opened read-write, for
-/// example a read-only (0444) store (`Ok(false)`: delete it by hand); a 0.14
-/// store whose uninitialised byte 44 happens to be 0x02 (not matched).
-///
-/// POSIX only: on other platforms it does nothing and returns `Ok(false)`, so
-/// delete such a store by hand there.
-///
-/// # Errors
-/// [`GraphDBError::InitializationError`] for an unexpandable `~` path, and
-/// [`GraphDBError::DatabaseError`] when another process holds the store, the
-/// path is a symbolic link to an lbug 0.14 store (or to an empty one with
-/// sidecars), or a file cannot be removed.
-pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
-    let resolved = resolve_store_path(db_path)?;
-    if is_in_memory(&resolved) {
-        return Ok(false);
-    }
-    let path = std::path::Path::new(&resolved);
-    // 1. Before anything touches the file: a store this process has open must
-    //    not see a descriptor opened and closed on it.
-    let Ok(_claim) = StoreClaim::acquire(path, "ladybug graph") else {
-        return Ok(false);
-    };
-    remove_unclaimed_legacy_store(&resolved)
-}
-
-/// Steps 2-5 of [`remove_legacy_store`], for a path this process has claimed.
-#[cfg(unix)]
-fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
-    let path = std::path::Path::new(resolved);
-    // 2. Open (following a link, so a link to a healthy store is left alone
-    //    below) and lock as lbug does.
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
-        // Absent, a directory, or unreadable: nothing this can decide on.
-        return Ok(false);
-    };
-    if !try_lock_whole_file(&file).map_err(|e| {
-        GraphDBError::DatabaseError(format!("could not lock the graph store {resolved}: {e}"))
-    })? {
-        return Err(GraphDBError::DatabaseError(format!(
-            "the graph store at {resolved} is in use by another process; close it there \
-             before removing the store"
-        )));
-    }
-    // 3. The header, through the locked descriptor: an lbug 0.14 store, or
-    //    the empty leftover of one whose sidecars are still there.
-    let header = read_header_prefix(&mut file).map_err(|e| {
-        GraphDBError::DatabaseError(format!("could not read the graph store {resolved}: {e}"))
-    })?;
-    let leftover = if header_is_lbug_014(&header) {
-        false
-    } else if header.is_empty() && has_sidecar(resolved) {
-        true
-    } else {
-        return Ok(false);
-    };
-    // 4. A link would be removed and its target kept.
-    let is_link = std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if is_link {
-        let what = if leftover {
-            "the empty graph store left by an interrupted lbug 0.14 store removal"
-        } else {
-            "the lbug 0.14 graph store"
-        };
-        return Err(GraphDBError::DatabaseError(format!(
-            "{what} at {resolved} is a symbolic link; not removing it (its target and .wal \
-             would stay). Delete the link target and its sidecars by hand"
-        )));
-    }
-    // 5. Under the lock: sidecars first, so a failure here leaves the 0.14
-    //    store whole and a rerun finds it again; then empty the store for a
-    //    late locker, then remove it.
-    let remove = |p: &str| match std::fs::remove_file(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(GraphDBError::DatabaseError(format!(
-            "could not remove the legacy graph store file {p}: {e}; fix that and run the \
-             removal again"
-        ))),
-    };
-    for suffix in crate::LADYBUG_SIDECAR_SUFFIXES {
-        remove(&format!("{resolved}{suffix}"))?;
-    }
-    file.set_len(0).map_err(|e| {
-        GraphDBError::DatabaseError(format!(
-            "could not truncate the graph store {resolved}: {e}"
-        ))
-    })?;
-    remove(resolved)?;
-    tracing::warn!(
-        path = %resolved,
-        leftover,
-        "removed an lbug 0.14 Ladybug store that this build refuses to open"
-    );
-    // `file` closes here, releasing the lock; the store is not open anywhere
-    // else in this process (step 1), so no lock of ours is lost.
-    drop(file);
-    Ok(true)
-}
-
-/// Whether any of the [`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)
-/// exists next to the store at `resolved` (as anything, a link included).
-#[cfg(unix)]
-fn has_sidecar(resolved: &str) -> bool {
-    crate::LADYBUG_SIDECAR_SUFFIXES
-        .iter()
-        .any(|suffix| std::fs::symlink_metadata(format!("{resolved}{suffix}")).is_ok())
-}
-
-/// Not POSIX: lbug locks a single byte with `LockFileEx` there; this does not
-/// replicate that, so it removes nothing.
-#[cfg(not(unix))]
-fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
-    tracing::warn!(
-        path = %resolved,
-        "not removing a possible lbug 0.14 graph store: only supported on POSIX; delete it by \
-         hand"
-    );
-    Ok(false)
-}
-
-/// Take a non-blocking whole-file `fcntl` write lock on `file`, as lbug
-/// does. `Ok(false)` when another process holds a conflicting lock.
-#[cfg(unix)]
-fn try_lock_whole_file(file: &std::fs::File) -> std::io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as _;
-    lock.l_whence = libc::SEEK_SET as _;
-    lock.l_start = 0;
-    lock.l_len = 0;
-    // SAFETY: the descriptor is open for the duration of the call (borrowed
-    // from `file`) and `lock` is a valid, initialised `flock`.
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(code) if code == libc::EAGAIN || code == libc::EACCES => Ok(false),
-        _ => Err(err),
-    }
 }
 
 /// Offset of the header-format byte in a Ladybug store's header: magic (4),
@@ -360,16 +164,21 @@ pub fn read_store_header_format(path: &std::path::Path) -> Option<u8> {
     header_format(&read_header_prefix_at(path)?)
 }
 
-/// Whether the store at `path` was written by lbug 0.12-0.14: storage
-/// version 40 without the 0.15+ header-format byte. These are the stores lbug
-/// 0.23 cannot always read (see the `refuse_legacy_store` notes). A version-40 store
-/// too short to have byte 44 counts as one. 0.15 and 0.16 also stamp 40 but
-/// write the marker, and the `graphs` catalog set 0.23 needs.
+/// Whether the header of the store at `path` says lbug 0.12-0.14 wrote it:
+/// storage version 40 without the 0.15+ header-format byte. A version-40
+/// store too short to have byte 44 counts as one. 0.15 and 0.16 also stamp
+/// 40 but write the byte, and the `graphs` catalog set.
 ///
-/// Accepted residual risk: the 0.14 byte is uninitialised, so a 0.14 store
-/// can carry 0x02 there by chance (0 of 318 real 0.14 stores measured; 4
-/// carried other junk values). Such a store is passed to the engine, and a
-/// failure is reported by the post-open error (`open_error`).
+/// The linked engine reads exactly this to decide whether a version-40
+/// catalog has a `graphs` set (upstream
+/// <https://github.com/LadybugDB/ladybug/pull/1743>, `hasGraphCatalogSet`),
+/// so such a store opens and is upgraded in place. The adapter no longer
+/// refuses it; this is informational. The header is a best effort in two
+/// cases, both of which then fail in the engine with the residual error of
+/// `open_error`: a 0.14 store whose uninitialised byte 44 happens to be 0x02
+/// (0 of 318 real 0.14 stores measured), and a 0.14 store lbug 0.15/0.16
+/// opened and checkpointed without a catalog change, which rewrote the header
+/// with the byte and kept the old catalog.
 ///
 /// Never call it on a store this process has open: see
 /// [`read_store_storage_version`].
@@ -388,106 +197,578 @@ pub fn is_lbug_014_store(path: &std::path::Path) -> bool {
 /// [`LadybugAdapter`]): it opens and closes a descriptor on the file, and
 /// POSIX then drops every `fcntl` lock this process holds on it, including
 /// lbug's, so another process could open the store next to ours. The adapter
-/// only reads a header while it holds the path's [`StoreClaim`] and before
-/// (or after a failed) `Database::new`, when the store is not open here.
+/// only reads a header while it holds the path's [`StoreClaim`] and after a
+/// failed `Database::new`, when the store is not open here.
 pub fn read_store_storage_version(path: &std::path::Path) -> Option<u64> {
     header_storage_version(&read_header_prefix_at(path)?)
 }
 
+/// Whether an engine error is a failure to read the store's catalog: the
+/// engine's bounded deserializer (`Runtime exception: Corrupted data: read a
+/// length of … at offset …, but only … bytes remain.`) or its catalog-entry
+/// switch (`Runtime exception: Corrupted catalog: unknown catalog entry type
+/// N.`). Only these say something about the store's format; a buffer-manager
+/// limit, an I/O error or a checkpoint in progress says nothing about it.
+fn is_catalog_read_error(engine_error: &str) -> bool {
+    engine_error.contains("Corrupted data:") || engine_error.contains("Corrupted catalog:")
+}
+
 /// Turn an engine error from opening `db_path` into the adapter's error, and
-/// say what to do when the store's storage version explains it.
+/// say what to do when the store's header explains it.
 ///
-/// lbug 0.23 accepts every storage version from 40 up, but it cannot read
-/// every store written by lbug 0.14: 0.14 and 0.15+ both stamp version 40,
-/// yet 0.15+ reads one more catalog section (`graphs`) that 0.14 never wrote,
-/// without gating it on the storage version. It parses whatever bytes follow
-/// the 0.14 catalog in its last page; 0.14 does not zero them, so a store
-/// whose writer left stale memory there fails while its catalog is read,
-/// before anything is written: typically `std::bad_alloc` or
-/// `basic_string::_M_replace_aux`, also "Reading past the end of the file" or
-/// an internal assertion (SDK-1694 O12).
+/// The linked engine opens every storage version from 40 to
+/// [`LBUG_STORAGE_VERSION`] and upgrades it in place, stores lbug 0.12-0.14
+/// wrote included: it skips the `graphs` catalog set 0.14 never wrote when
+/// the header lacks the 0.15+ format byte (upstream
+/// <https://github.com/LadybugDB/ladybug/pull/1743>), bounds every length it
+/// reads by the bytes that are left, so a bad one is an exception and not an
+/// unbounded allocation, and zeroes the pages it writes
+/// (<https://github.com/LadybugDB/ladybug/pull/1744>).
 ///
-/// The guidance is only added when the version can be the cause:
-/// - an engine `IO exception` (the file lock another process holds, a
-///   permission error, ...) is about the file, not its format, so it is
-///   passed through untouched whatever the version;
-/// - version 40 gets the 0.14 explanation and the rebuild advice; any other
-///   failure of such a store is a catalog-read failure, which leaves the store
-///   as it was;
-/// - another version below [`LBUG_STORAGE_VERSION`] gets the rebuild advice,
-///   without claims about the cause or the file;
-/// - a version above it was written by a newer Ladybug, which no rebuild of
-///   this build fixes.
+/// What still fails is a version-40 store whose header carries the format
+/// byte but whose catalog has no `graphs` set (the two cases on
+/// [`is_lbug_014_store`]): the engine parses the bytes after the catalog as
+/// that set and, unless they happen to parse, throws while reading the
+/// catalog (`Corrupted data: …` or `Corrupted catalog: …`, see
+/// [`is_catalog_read_error`]), before writing anything.
+///
+/// The guidance is only added when the header and the engine's text together
+/// can explain the failure:
+/// - a version above [`LBUG_STORAGE_VERSION`] was written by a newer Ladybug,
+///   which no rebuild of this build fixes; said whatever the engine's text
+///   (an `IO exception` aside);
+/// - a catalog-read failure of a version-40 store with the format byte gets
+///   the residual explanation, the statement that the store was not
+///   modified, and the rebuild advice;
+/// - a catalog-read failure of any other version below the current one gets
+///   the rebuild advice, without claims about the cause or the file;
+/// - everything else, an engine `IO exception` (the file lock another process
+///   holds, a permission error, ...), a `Buffer manager exception` (a
+///   `graph.ladybug.max_db_size` too small) or a checkpoint in progress among
+///   them, is about the file or the configuration, not the format, and is
+///   passed through untouched whatever the version.
 fn open_error(db_path: &str, engine_error: impl std::fmt::Display) -> GraphDBError {
     let engine_error = engine_error.to_string();
     let base = format!("Failed to create database: {engine_error}");
     if engine_error.contains("IO exception") {
         return GraphDBError::InitializationError(base);
     }
-    let engine = lbug::VERSION;
     let current = LBUG_STORAGE_VERSION;
+    let catalog_read = is_catalog_read_error(&engine_error);
     let rebuild = format!(
         "Rebuild the graph: delete {db_path} and every {db_path}.* sidecar next to it \
          ({db_path}.wal, .wal.checkpoint, .shadow, ...) and run cognify again on its \
          datasets. See {LBUG_014_STORES_DOC}"
     );
-    let message = match read_store_storage_version(std::path::Path::new(db_path)) {
-        Some(STORAGE_VERSION_LBUG_0_14) => format!(
-            "{base}. The graph store at {db_path} has storage version \
-             {STORAGE_VERSION_LBUG_0_14}: it was written by lbug 0.12-0.16, as cognee-rs \
-             releases before the lbug {engine} upgrade wrote it with lbug 0.14. This \
-             build links lbug {engine} (storage version {current}), which cannot read \
-             some stores written by lbug 0.14. The engine failed while reading the \
-             store's catalog, before writing anything, so the store was not modified. \
-             {rebuild}"
-        ),
-        Some(version) if version < current => format!(
-            "{base}. The graph store at {db_path} has storage version {version}, \
-             written by an older Ladybug than this build's lbug {engine} (storage \
-             version {current}). If cognee wrote it, {}",
-            rebuild.replacen("Rebuild", "rebuild", 1)
-        ),
-        Some(version) if version > current => format!(
-            "{base}. The graph store at {db_path} has storage version {version}, \
-             written by a newer Ladybug than this build's lbug {engine} (storage \
-             version {current}). Upgrade cognee, or open the store with a build that \
-             links a Ladybug that writes storage version {version}."
-        ),
-        _ => base,
+    // The engine's own text often ends in a period; one is enough.
+    let lead = base.trim_end_matches('.');
+    let path = std::path::Path::new(db_path);
+    let message = match read_header_prefix_at(path) {
+        Some(prefix) => match header_storage_version(&prefix) {
+            Some(version) if version > current => format!(
+                "{lead}. The graph store at {db_path} has storage version {version}, \
+                 written by a newer Ladybug than this build's (storage version \
+                 {current}). Upgrade cognee, or open the store with a build that links a \
+                 Ladybug that writes storage version {version}."
+            ),
+            _ if !catalog_read => base,
+            Some(STORAGE_VERSION_LBUG_0_14)
+                if header_format(&prefix) == Some(HEADER_FORMAT_LBUG_0_15) =>
+            {
+                format!(
+                    "{lead}. The graph store at {db_path} has storage version \
+                     {STORAGE_VERSION_LBUG_0_14} with the lbug 0.15+ header marker, but the \
+                     engine could not read its catalog as an lbug 0.15+ catalog. This is what \
+                     an lbug 0.14 store (cognee-rs releases before the Ladybug 0.23 upgrade \
+                     wrote them) looks like when lbug 0.15 or 0.16 opened and checkpointed \
+                     it, which rewrote the header and kept the old catalog, or when lbug \
+                     0.14 left that uninitialised header byte at the marker's value by \
+                     chance. This build (storage version {current}) opens and upgrades \
+                     other lbug 0.14 stores in place, but cannot tell this one from an lbug \
+                     0.15+ store. The engine failed while reading the store's catalog, \
+                     before writing anything, so the store was not modified. {rebuild}"
+                )
+            }
+            Some(version) if version < current => format!(
+                "{lead}. The graph store at {db_path} has storage version {version}, \
+                 written by an older Ladybug than this build's (storage version \
+                 {current}), and the engine could not read its catalog. If cognee wrote \
+                 it, {}",
+                rebuild.replacen("Rebuild", "rebuild", 1)
+            ),
+            _ => base,
+        },
+        None => base,
     };
     GraphDBError::InitializationError(message)
 }
 
-/// The error for an lbug 0.12-0.14 store ([`is_lbug_014_store`]) refused
-/// before opening.
+/// The sidecars that can hold commits not yet checkpointed into the store:
+/// the active WAL and the WAL a checkpoint froze.
+const WAL_SIDECAR_SUFFIXES: [&str; 2] = [".wal", ".wal.checkpoint"];
+
+/// Offset of the checksum flag in a WAL header, after the 16-byte database
+/// id (`WAL::writeHeader`: `FileDBIDUtils::writeDatabaseID`, then
+/// `enableChecksums` as one byte).
+const WAL_CHECKSUM_FLAG_OFFSET: usize = 16;
+
+/// The checksum (`u64`) the engine's `ChecksumWriter` appends to every entry,
+/// the header included, when checksums are on (the default).
+const WAL_CHECKSUM_LEN: usize = 8;
+
+/// WAL record types a WAL file of lbug 0.18+ starts with (lbug
+/// `WALRecordType`): every commit is flushed from a local WAL that begins
+/// with `BEGIN_TRANSACTION_RECORD`, and a checkpoint writes a lone
+/// `CHECKPOINT_RECORD`.
+const WAL_FIRST_RECORD_TYPES: [u8; 2] = [1, 254];
+
+/// A bound on the first record's length in the lbug 0.18+ format (one
+/// transaction's records stay far below 4 GiB). The `u64` a checksummed lbug
+/// 0.12-0.17 WAL has there is above 2^60.
+const WAL_MAX_FIRST_RECORD_LEN: u64 = 1 << 32;
+
+/// How many leading bytes of a WAL [`wal_has_record_lengths`] reads: the
+/// header with its checksum, the first record's length and its type byte.
+const WAL_PREFIX_LEN: usize = WAL_CHECKSUM_FLAG_OFFSET + 1 + WAL_CHECKSUM_LEN + 8 + 1;
+
+/// What the start of a WAL file says about whether the linked engine can
+/// replay it.
+#[derive(Debug, PartialEq, Eq)]
+enum WalRecords {
+    /// No complete record: nothing to replay or to lose.
+    None,
+    /// The first record is length-prefixed, the format lbug 0.18 introduced
+    /// (`WALRecord::serializeWithLength`, upstream commit `21b4ad5cd`, "Store
+    /// WAL record lengths") and the linked engine reads.
+    WithLengths,
+    /// Anything else, in practice the format lbug 0.12-0.17 wrote: each
+    /// record starts with its type byte, so the checksummed first record of
+    /// lbug 0.14.1-0.16.1 begins `01 08 9d e3 02 ...` where a length is
+    /// expected.
+    Other,
+}
+
+/// Classify a WAL file from its first [`WAL_PREFIX_LEN`] bytes (`prefix`) and
+/// its size (`len`). The WAL header carries no writer or format version, so
+/// the first record decides: in the 0.18+ format it is a little-endian `u64`
+/// length below [`WAL_MAX_FIRST_RECORD_LEN`], then a type in
+/// [`WAL_FIRST_RECORD_TYPES`]. A checksummed lbug 0.12-0.17 record reads as
+/// a length above 2^60 there, so it never passes. Such a first record that
+/// the file cuts short holds no commit ([`WalRecords::None`]). A WAL written
+/// without checksums cannot be classified this way and counts as
+/// [`WalRecords::Other`] as soon as it holds anything past its header.
+fn wal_has_record_lengths(prefix: &[u8], len: u64) -> WalRecords {
+    let Some(&flag) = prefix.get(WAL_CHECKSUM_FLAG_OFFSET) else {
+        return WalRecords::None;
+    };
+    let checksum = match flag {
+        // Without checksums nothing tells the formats apart: an lbug
+        // 0.12-0.17 record stream (a type byte, then the next record's type
+        // and payload) can read as a small length followed by a valid type.
+        // Every engine cognee runs writes checksums, so a checksum-off WAL
+        // holding any record next to a pre-0.18 header counts as one the
+        // engine cannot replay; refusing it loses nothing.
+        0 => {
+            let header = (WAL_CHECKSUM_FLAG_OFFSET + 1) as u64;
+            return if len > header {
+                WalRecords::Other
+            } else {
+                WalRecords::None
+            };
+        }
+        1 => WAL_CHECKSUM_LEN,
+        _ => return WalRecords::Other,
+    };
+    let header = WAL_CHECKSUM_FLAG_OFFSET + 1 + checksum;
+    // The smallest record: its length, its type, and the entry's checksum.
+    if len < (header + 8 + 1 + checksum) as u64 {
+        return WalRecords::None;
+    }
+    let (Some(length), Some(record_type)) = (
+        prefix.get(header..header + 8),
+        prefix.get(header + 8).copied(),
+    ) else {
+        return WalRecords::Other;
+    };
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(length);
+    let length = u64::from_le_bytes(bytes);
+    if !(1..WAL_MAX_FIRST_RECORD_LEN).contains(&length)
+        || !WAL_FIRST_RECORD_TYPES.contains(&record_type)
+    {
+        return WalRecords::Other;
+    }
+    if length + ((header + 8 + checksum) as u64) <= len {
+        WalRecords::WithLengths
+    } else {
+        // A torn first record (power loss mid-write): no commit to replay.
+        WalRecords::None
+    }
+}
+
+/// The first WAL sidecar ([`WAL_SIDECAR_SUFFIXES`]) next to the store at
+/// `db_path` whose records the linked engine cannot replay
+/// ([`WalRecords::Other`]), with its size. Follows links, as the engine does.
+/// An empty WAL, one without a complete record, and one in the 0.18+ format
+/// are no reason to refuse: the engine replays the last in full, also next
+/// to a version-40 header. A WAL that cannot be read counts as unreplayable.
+fn unreplayable_wal(db_path: &str) -> Option<(String, u64)> {
+    use std::io::Read;
+    WAL_SIDECAR_SUFFIXES.iter().find_map(|suffix| {
+        let wal = format!("{db_path}{suffix}");
+        let len = std::fs::metadata(&wal).ok().filter(|m| m.is_file())?.len();
+        if len == 0 {
+            return None;
+        }
+        let mut prefix = Vec::with_capacity(WAL_PREFIX_LEN);
+        let read = std::fs::File::open(&wal)
+            .and_then(|file| file.take(WAL_PREFIX_LEN as u64).read_to_end(&mut prefix));
+        let records = match read {
+            Ok(_) => wal_has_record_lengths(&prefix, len),
+            Err(_) => WalRecords::Other,
+        };
+        (records == WalRecords::Other).then_some((wal, len))
+    })
+}
+
+/// Whether another process holds the store at `db_path` open, probed with
+/// the non-blocking whole-file lock lbug itself takes
+/// ([`try_lock_whole_file`]). A store refused for its WAL is checked first:
+/// a live writer's WAL is not one "left by a process that did not close the
+/// store", and advice to delete it would destroy that writer's commits.
 ///
-/// lbug 0.23 parses whatever bytes follow a 0.14 catalog as a catalog set
-/// 0.14 never wrote (see [`open_error`]). Most such stores fail cleanly, but
-/// some open silently with phantom catalog entries that persist after the
-/// upgrade, and some make the engine allocate until the process is killed
-/// for running out of memory. Whether a given store is safe cannot be told
-/// from outside the engine, so every such store is refused unless
-/// [`LadybugConfig::allow_unsafe_legacy_store`] is set. Stores lbug 0.15 and
-/// 0.16 wrote are also version 40, but carry the 0.15+ header-format byte
-/// and the `graphs` set, and open normally: among them Python cognee
-/// v1.0.4-v1.4.x (ladybug 0.16). Current Python cognee (ladybug floor 0.17
-/// since 2026-08-14) writes 41 and up.
-fn refuse_legacy_store(db_path: &str) -> GraphDBError {
-    let engine = lbug::VERSION;
+/// Only for a path this process has claimed and not opened: the probe opens
+/// and closes a descriptor on the file, which drops every POSIX lock this
+/// process holds on it. `false` when the file cannot be opened read-write
+/// (the refusal then stands), and always on non-POSIX platforms.
+fn held_by_another_process(db_path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(db_path)
+        else {
+            return false;
+        };
+        matches!(try_lock_whole_file(&file), Ok(false))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        false
+    }
+}
+
+/// The error for a store another process has open, found while deciding
+/// whether to refuse it for its WAL ([`held_by_another_process`]).
+fn store_in_use_elsewhere(db_path: &str) -> GraphDBError {
     GraphDBError::InitializationError(format!(
-        "The graph store at {db_path} has storage version {STORAGE_VERSION_LBUG_0_14} \
-         without the lbug 0.15+ header marker: it was written by lbug 0.12-0.14, as \
-         cognee-rs releases before the lbug {engine} upgrade wrote it with lbug 0.14. \
-         This build links lbug {engine} (storage version {LBUG_STORAGE_VERSION}), which \
-         cannot read every such store, so it was refused before opening; the store was \
-         not modified. Rebuild the graph: delete {db_path} and every {db_path}.* \
-         sidecar next to it ({db_path}.wal, .wal.checkpoint, .shadow, ...), or run \
-         prune_system with the graph (and the vector, under per-dataset storage), and \
-         run cognify again on its datasets. See {LBUG_014_STORES_DOC}. To try opening it anyway, at your own risk \
-         (it may open with corrupted catalog entries or exhaust memory), set \
-         graph.ladybug.allow_unsafe_legacy_store (env \
-         GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE)."
+        "The graph store at {db_path} is in use by another process (it holds the \
+         store's file lock). Close it there, then open it here"
     ))
+}
+
+/// The error for a storage-version-40 store (lbug 0.12-0.16) next to a WAL
+/// the linked engine cannot replay ([`unreplayable_wal`]): `wal` holds `len`
+/// bytes of commits the engine would drop. [`LadybugAdapter::with_options`]
+/// refuses such a store before opening it.
+///
+/// The WAL header names no writer or format version, so the engine replays a
+/// WAL by reading its records, and records lbug 0.12-0.17 wrote do not read
+/// (0.18 put a length before every record): it opens the store without
+/// error, drops every commit the WAL holds, deletes it, and rewrites the
+/// store as the current version at its first checkpoint
+/// (`throwOnWalReplayFailure` at its default does not stop it). lbug 0.14.1
+/// itself replays the same WAL in full, and a version-47 or -53 store's WAL
+/// replays in full on this engine. Measured with stores the
+/// `real_ladybug==0.14.1` wheel wrote through the adapter's schema and a
+/// killed process: 300 checkpointed nodes plus 50 in the WAL reopened with
+/// 300; a store never checkpointed (everything in the WAL) reopened empty; a
+/// `ladybug==0.16.1` store lost its WAL the same way (as it does under lbug
+/// 0.23).
+///
+/// A WAL is only left behind by a process that did not close the store
+/// (killed, crashed, or an Android app the system stopped in the
+/// background): a clean close checkpoints it and deletes it. A version-40
+/// header can also sit next to a WAL in the 0.18+ format, which is not
+/// refused: lbug 0.18-0.23 (cognee-rs builds on lbug 0.23, Python cognee on
+/// ladybug 0.23) keep an older store's header until their first checkpoint,
+/// and a process killed inside the checkpoint this build runs at the open
+/// ([`upgrade_version_40_header`]) leaves its WAL and `.shadow` before the
+/// header is rewritten. The engine replays both.
+fn refuse_pre_0_18_wal(db_path: &str, version: u64, wal: &str, len: u64) -> GraphDBError {
+    let current = LBUG_STORAGE_VERSION;
+    let writers = if version == STORAGE_VERSION_LBUG_0_17 {
+        "written by lbug 0.17"
+    } else {
+        "written by lbug 0.12-0.16: cognee-rs releases before the Ladybug 0.23 upgrade, \
+         or Python cognee v1.0.4-v1.4.x"
+    };
+    GraphDBError::InitializationError(format!(
+        "The graph store at {db_path} has storage version {version} \
+         ({writers}) and a write-ahead log {wal} ({len} bytes) whose \
+         commits were never checkpointed into it: the process that wrote them did not \
+         close the store. The log is not in the record format of lbug 0.18 and later, so \
+         it was written by lbug 0.12-0.17, and this build's Ladybug engine (storage \
+         version {current}) cannot replay a WAL in that format; it would open the store \
+         without those commits, delete the log and upgrade the store, so the store was \
+         refused before opening and nothing was modified. Either: (1) open and close the \
+         store once with the build that wrote it (lbug 0.14 for a cognee-rs store; the \
+         ladybug 0.15-0.17 that Python cognee used), which checkpoints the log into the \
+         store, then open it here; (2) delete {db_path}.wal and {db_path}.wal.checkpoint \
+         to accept losing those commits; or (3) rebuild the graph: delete {db_path} and \
+         every {db_path}.* sidecar next to it and run cognify again on its datasets \
+         (prune_system with the graph does that for the shared store). See \
+         {LBUG_014_STORES_DOC}"
+    ))
+}
+
+/// Checkpoint a store the engine has just opened at storage version 40, so
+/// its header is rewritten to [`LBUG_STORAGE_VERSION`] before anything is
+/// written, and the store no longer opens in lbug 0.12-0.16 from then on.
+/// The upgrade is one-way either way: the first checkpoint used to do the
+/// same, later. A process killed inside this checkpoint leaves the version-40
+/// header next to the engine's WAL and `.shadow`; that WAL is in the 0.18+
+/// format, so the next open lets it through and the engine completes the
+/// checkpoint (see [`refuse_pre_0_18_wal`]).
+///
+/// # Errors
+/// [`GraphDBError::InitializationError`] if the checkpoint fails.
+fn upgrade_version_40_header(db: &Database, db_path: &str, version: u64) -> GraphDBResult<()> {
+    let checkpoint = Connection::new(db).and_then(|conn| conn.query("CHECKPOINT").map(drop));
+    checkpoint.map_err(|e| {
+        GraphDBError::InitializationError(format!(
+            "Opened the storage-version-{version} graph store at {db_path}, \
+             but could not checkpoint it to upgrade it to storage version \
+             {LBUG_STORAGE_VERSION}: {e}"
+        ))
+    })
+}
+
+/// Delete the Ladybug store at `db_path`, and its sidecar files, if and only
+/// if [`LadybugAdapter::with_options`] refuses to open it: storage version 40
+/// or 41 (lbug 0.12-0.17) next to a WAL in the lbug 0.12-0.17 format, whose
+/// commits the linked engine would drop (see `refuse_pre_0_18_wal`). Also
+/// removes what an interrupted removal left: an empty (0-byte) store that
+/// still has sidecars next to it. Any other store, a version-40 one without
+/// a WAL or with one the engine replays (lbug 0.18+, this engine's own)
+/// included, opens, and is wiped through the engine instead.
+///
+/// For callers that are about to discard the graph anyway, such as
+/// `prune_system`: a refused store cannot be opened to be wiped, and an
+/// embedded or mobile app may have no other way to reach the file.
+///
+/// The order matters, because lbug locks the store with a POSIX `fcntl`
+/// record lock, and POSIX drops every lock a process holds on a file as soon
+/// as the process closes *any* descriptor to it:
+/// 1. Claim the path ([`StoreClaim`]). If this process holds the store (a live
+///    adapter), return `Ok(false)` without opening the file at all.
+/// 2. Open the file read-write and take a non-blocking whole-file write lock,
+///    the lock lbug itself takes (lbug 0.23.0
+///    `src/common/file_system/local_file_system.cpp`: `F_WRLCK`, `l_start` 0,
+///    `l_len` 0, `F_SETLK`). If another process holds it, fail with "in use by
+///    another process" and delete nothing. Closing this descriptor later is
+///    safe: after step 1 the store is not open anywhere in this process.
+/// 3. Read the header through that locked descriptor. Only a version-40 or
+///    -41 store with a `.wal` or `.wal.checkpoint` the engine cannot replay
+///    (`unreplayable_wal`), or an empty file
+///    with at least one sidecar
+///    ([`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)) next to
+///    it, goes on; anything else is left alone (`Ok(false)`).
+/// 4. Refuse a symbolic link: removing it would leave the target and its
+///    `.wal`, and the next open would create a fresh file in place of the
+///    link. Delete the target by hand.
+/// 5. Still holding the lock: remove every sidecar (the WAL ones last), then
+///    truncate the store to 0 bytes through the locked descriptor, then
+///    remove the store.
+///
+/// The truncation is for a late locker: a process (an old lbug 0.14 app, or
+/// a newer engine) that opened the file before the unlink and locks it after
+/// our descriptor closes then finds an empty store, not the version-40 one.
+/// The remaining window, a process that opened the file before the
+/// truncation and reads through its own descriptor after it, is accepted.
+///
+/// The removal is not atomic, but a failure partway (a sidecar that cannot be
+/// removed: permissions, `EBUSY`, a directory in its place) can be retried:
+/// the sidecars go first, the WAL ones last, so until they are all gone the
+/// store still matches; once they are, a failed truncation or unlink leaves
+/// either a version-40 store without a WAL (which the adapter opens, the
+/// WAL's commits discarded as asked) or an empty file with no sidecars,
+/// which the engine initialises as a fresh store. Fix the cause and call it again. An empty store with sidecars
+/// (what earlier, unreleased builds of this function left when a sidecar
+/// removal failed after the truncation) is removed too: the engine cannot
+/// open it, as it refuses a WAL whose database id is not the (new) store's. Once lbug has
+/// tried, the file is no longer empty (it holds a fresh header) and is left
+/// alone here; lbug's own error then names the `.wal` to delete. Residual,
+/// of the same class as the late locker below: a process that has created
+/// the file (`open(O_CREAT)`) but not yet taken lbug's lock (`F_SETLK`)
+/// while a stale sidecar such as `.shadow` or `.tmp` sits next to it sees
+/// this function remove the file it is creating, and loses that new store.
+///
+/// The claim in step 1 is keyed by the store's canonical path, so it does
+/// not see a hard link to the same file, a second copy of this crate's
+/// statics in one process, or lbug used directly by other code in this
+/// process; a store open in any of those ways is not protected by step 1
+/// (step 2 cannot see it either: POSIX record locks never conflict within one
+/// process).
+///
+/// Cases that leave the store in place: another process holds it (an error,
+/// "in use by another process"); the file cannot be opened read-write, for
+/// example a read-only (0444) store (`Ok(false)`: delete it by hand).
+///
+/// POSIX only: on other platforms it does nothing and returns `Ok(false)`, so
+/// delete such a store by hand there.
+///
+/// # Errors
+/// [`GraphDBError::InitializationError`] for an unexpandable `~` path, and
+/// [`GraphDBError::DatabaseError`] when another process holds the store, the
+/// path is a symbolic link to a refused store (or to an empty one with
+/// sidecars), or a file cannot be removed.
+pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
+    let resolved = resolve_store_path(db_path)?;
+    if is_in_memory(&resolved) {
+        return Ok(false);
+    }
+    let path = std::path::Path::new(&resolved);
+    // 1. Before anything touches the file: a store this process has open must
+    //    not see a descriptor opened and closed on it.
+    let Ok(_claim) = StoreClaim::acquire(path, "ladybug graph") else {
+        return Ok(false);
+    };
+    remove_unclaimed_legacy_store(&resolved)
+}
+
+/// Steps 2-5 of [`remove_legacy_store`], for a path this process has claimed.
+#[cfg(unix)]
+fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
+    let path = std::path::Path::new(resolved);
+    // 2. Open (following a link, so a link to a healthy store is left alone
+    //    below) and lock as lbug does.
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    else {
+        // Absent, a directory, or unreadable: nothing this can decide on.
+        return Ok(false);
+    };
+    if !try_lock_whole_file(&file).map_err(|e| {
+        GraphDBError::DatabaseError(format!("could not lock the graph store {resolved}: {e}"))
+    })? {
+        return Err(GraphDBError::DatabaseError(format!(
+            "the graph store at {resolved} is in use by another process; close it there \
+             before removing the store"
+        )));
+    }
+    // 3. The header, through the locked descriptor: a version-40 store with
+    //    a WAL the engine cannot replay, or the empty leftover of one whose
+    //    sidecars are still there.
+    let header = read_header_prefix(&mut file).map_err(|e| {
+        GraphDBError::DatabaseError(format!("could not read the graph store {resolved}: {e}"))
+    })?;
+    let leftover = if is_pre_0_18_version(header_storage_version(&header))
+        && unreplayable_wal(resolved).is_some()
+    {
+        false
+    } else if header.is_empty() && has_sidecar(resolved) {
+        true
+    } else {
+        return Ok(false);
+    };
+    // 4. A link would be removed and its target kept.
+    let is_link = std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link {
+        let what = if leftover {
+            "the empty graph store left by an interrupted removal"
+        } else {
+            "the version-40/41 graph store with a pending WAL"
+        };
+        return Err(GraphDBError::DatabaseError(format!(
+            "{what} at {resolved} is a symbolic link; not removing it (its target and .wal \
+             would stay). Delete the link target and its sidecars by hand"
+        )));
+    }
+    // 5. Under the lock: sidecars first, the WAL ones last, so a failure
+    //    here leaves the store matching and a rerun finds it again; then
+    //    empty the store for a late locker, then remove it.
+    let remove = |p: &str| match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GraphDBError::DatabaseError(format!(
+            "could not remove the legacy graph store file {p}: {e}; fix that and run the \
+             removal again"
+        ))),
+    };
+    let (wals, others): (Vec<&str>, Vec<&str>) = crate::LADYBUG_SIDECAR_SUFFIXES
+        .iter()
+        .partition(|suffix| WAL_SIDECAR_SUFFIXES.contains(suffix));
+    for suffix in others.into_iter().chain(wals) {
+        remove(&format!("{resolved}{suffix}"))?;
+    }
+    file.set_len(0).map_err(|e| {
+        GraphDBError::DatabaseError(format!(
+            "could not truncate the graph store {resolved}: {e}"
+        ))
+    })?;
+    remove(resolved)?;
+    tracing::warn!(
+        path = %resolved,
+        leftover,
+        "removed a pre-0.18 (storage version 40/41) Ladybug store with a pending WAL, which \
+         this build refuses to open"
+    );
+    // `file` closes here, releasing the lock; the store is not open anywhere
+    // else in this process (step 1), so no lock of ours is lost.
+    drop(file);
+    Ok(true)
+}
+
+/// Whether any of the [`LADYBUG_SIDECAR_SUFFIXES`](crate::LADYBUG_SIDECAR_SUFFIXES)
+/// exists next to the store at `resolved` (as anything, a link included).
+#[cfg(unix)]
+fn has_sidecar(resolved: &str) -> bool {
+    crate::LADYBUG_SIDECAR_SUFFIXES
+        .iter()
+        .any(|suffix| std::fs::symlink_metadata(format!("{resolved}{suffix}")).is_ok())
+}
+
+/// Not POSIX: lbug locks a single byte with `LockFileEx` there; this does not
+/// replicate that, so it removes nothing.
+#[cfg(not(unix))]
+fn remove_unclaimed_legacy_store(resolved: &str) -> GraphDBResult<bool> {
+    tracing::warn!(
+        path = %resolved,
+        "not removing a possible version-40/41 graph store with a pending WAL: only supported \
+         on POSIX; delete it by hand"
+    );
+    Ok(false)
+}
+
+/// Take a non-blocking whole-file `fcntl` write lock on `file`, as lbug
+/// does. `Ok(false)` when another process holds a conflicting lock.
+#[cfg(unix)]
+fn try_lock_whole_file(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero `flock` is a valid value of this plain C struct.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = 0;
+    lock.l_len = 0;
+    // SAFETY: the descriptor is open for the duration of the call (borrowed
+    // from `file`) and `lock` is a valid, initialised `flock`.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EACCES => Ok(false),
+        _ => Err(err),
+    }
 }
 
 cognee_config_core::config_section! {
@@ -502,13 +783,12 @@ cognee_config_core::config_section! {
             alias: ["graph_max_db_size"],
             secret: false,
         },
-        /// Open a store written by lbug 0.12-0.14 (storage version 40 without
-        /// the 0.15+ header-format byte; cognee-rs used 0.14) instead of
-        /// refusing it before the engine reads it. lbug 0.23 cannot read every
-        /// such store: it may fail, open with corrupted catalog entries, or
-        /// allocate until the process runs out of memory. Only for stores known
-        /// to be safe; rebuild the others (SDK-1694 O12). Version-40 stores
-        /// from lbug 0.15 and 0.16 need no override.
+        /// Deprecated, no effect (SDK-1694 F5). It used to open a store
+        /// lbug 0.12-0.14 wrote, which earlier builds refused before opening;
+        /// the linked engine opens and upgrades such stores itself, so there
+        /// is nothing left to override. Still accepted, so a configuration
+        /// that sets it keeps loading; setting it to `true` logs a warning.
+        /// To be removed in a later release.
         pub allow_unsafe_legacy_store: bool = false => {
             env: ["GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE"],
             alias: [],
@@ -522,11 +802,19 @@ cognee_config_core::config_section! {
 pub struct LadybugOpenOptions {
     /// Maximum database size in bytes ([`LadybugConfig::max_db_size`]).
     pub max_db_size: u64,
-    /// Open an lbug 0.12-0.14 store anyway
-    /// ([`LadybugConfig::allow_unsafe_legacy_store`]).
+    /// Deprecated, no effect: see [`LadybugConfig::allow_unsafe_legacy_store`].
+    /// `true` only logs a warning at open.
+    #[deprecated(
+        note = "no effect: the linked Ladybug engine opens and upgrades lbug 0.12-0.14 \
+                stores itself (SDK-1694 F5)"
+    )]
     pub allow_unsafe_legacy_store: bool,
 }
 
+#[allow(
+    deprecated,
+    reason = "sets the deprecated field to its default so callers can keep using ..Default"
+)]
 impl Default for LadybugOpenOptions {
     fn default() -> Self {
         Self {
@@ -536,6 +824,10 @@ impl Default for LadybugOpenOptions {
     }
 }
 
+#[allow(
+    deprecated,
+    reason = "carries the deprecated key through, so the open can warn that it is ignored"
+)]
 impl From<&LadybugConfig> for LadybugOpenOptions {
     fn from(config: &LadybugConfig) -> Self {
         Self {
@@ -1022,8 +1314,7 @@ impl LadybugAdapter {
     }
 
     /// [`LadybugAdapter::new`] with an explicit maximum database size in bytes
-    /// (see [`LadybugConfig::max_db_size`]); legacy stores are refused, as
-    /// [`LadybugOpenOptions::default`] does.
+    /// (see [`LadybugConfig::max_db_size`]).
     ///
     /// # Errors
     /// As [`LadybugAdapter::with_options`].
@@ -1040,24 +1331,50 @@ impl LadybugAdapter {
 
     /// Open the store at `db_path` with explicit [`LadybugOpenOptions`].
     ///
-    /// A store written by lbug 0.12-0.14 (storage version 40 without the
-    /// 0.15+ header-format byte, [`is_lbug_014_store`]) is refused before the
-    /// engine opens it, unless `options.allow_unsafe_legacy_store` is set:
-    /// lbug 0.23 cannot read every such store, and some it misreads silently
-    /// or exhausts memory on (see the `refuse_legacy_store` notes). Version-40 stores
-    /// from lbug 0.15 and 0.16 open normally.
+    /// Every store from storage version 40 (lbug 0.12-0.16) up to
+    /// [`LBUG_STORAGE_VERSION`] opens, and the engine rewrites an older one's
+    /// header to the current version at its first checkpoint, after which
+    /// older engines cannot open it. Stores lbug 0.12-0.14 wrote
+    /// ([`is_lbug_014_store`]), which earlier builds refused before opening,
+    /// are among them (SDK-1694 F5). The cases the engine still cannot read
+    /// get an actionable error (see `open_error`).
+    ///
+    /// One exception is refused before the engine sees it: a store at
+    /// storage version 40 or 41 (lbug 0.12-0.17) next to a WAL that lbug
+    /// wrote, whose commits the engine would drop silently (see
+    /// `refuse_pre_0_18_wal`). If another process holds that store open, the
+    /// error says so instead: its WAL is live, not left behind. The store and its
+    /// sidecars are left untouched; [`remove_legacy_store`] (and
+    /// `prune_system` with the graph) removes it. A WAL in the lbug 0.18+
+    /// format, this engine's own included, is replayed. A version-40 or -41
+    /// store that opens is checkpointed at once, which upgrades its header before
+    /// anything is written (see `upgrade_version_40_header`).
     ///
     /// # Errors
     /// [`GraphDBError::StoreInUse`] if this process already has `db_path` open
     /// (an earlier adapter that is not closed yet, or a closed one whose last
     /// in-flight query has not finished); see [`OpenDatabase`].
-    /// [`GraphDBError::InitializationError`] if the store is a refused legacy
-    /// store, or if database creation fails.
+    /// [`GraphDBError::InitializationError`] if the store is a refused
+    /// version-40/41 store with an lbug 0.12-0.17 WAL, another process holds
+    /// such a store, or database creation fails.
     pub async fn with_options(db_path: &str, options: LadybugOpenOptions) -> GraphDBResult<Self> {
         let max_db_size = options.max_db_size;
-        // One resolved path for the claim, the header check and the engine:
-        // lbug expands a leading `~` itself, so the literal path would claim
-        // and check a file the engine never opens.
+        #[allow(deprecated, reason = "read only to warn that it is ignored")]
+        if options.allow_unsafe_legacy_store {
+            // Once per process: per-dataset storage opens one store per
+            // dataset, and each would repeat it.
+            static DEPRECATED_OVERRIDE_WARNED: std::sync::Once = std::sync::Once::new();
+            DEPRECATED_OVERRIDE_WARNED.call_once(|| {
+                tracing::warn!(
+                "graph.ladybug.allow_unsafe_legacy_store (GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE) \
+                 is deprecated and has no effect: the Ladybug engine opens and upgrades lbug \
+                 0.12-0.14 stores itself; remove the setting"
+                );
+            });
+        }
+        // One resolved path for the claim and the engine: lbug expands a
+        // leading `~` itself, so the literal path would claim a file the
+        // engine never opens (and `open_error` would read another header).
         let resolved = resolve_store_path(db_path)?;
         let db_path = resolved.as_str();
         // lbug opens an in-memory database for an empty path or `:memory:`;
@@ -1072,11 +1389,24 @@ impl LadybugAdapter {
         };
         // After the claim (so a second live open is still `StoreInUse`) and
         // before the engine touches the file.
-        if !options.allow_unsafe_legacy_store && is_lbug_014_store(std::path::Path::new(db_path)) {
-            return Err(refuse_legacy_store(db_path));
+        let pre_0_18 = claim
+            .as_ref()
+            .and_then(|_| read_store_storage_version(std::path::Path::new(db_path)))
+            .filter(|version| is_pre_0_18_version(Some(*version)));
+        if let Some(version) = pre_0_18
+            && let Some((wal, len)) = unreplayable_wal(db_path)
+        {
+            // A live writer in another process: not a WAL left behind.
+            if held_by_another_process(db_path) {
+                return Err(store_in_use_elsewhere(db_path));
+            }
+            return Err(refuse_pre_0_18_wal(db_path, version, &wal, len));
         }
         let config = SystemConfig::default().max_db_size(max_db_size);
         let db = Database::new(db_path, config).map_err(|e| open_error(db_path, e))?;
+        if let Some(version) = pre_0_18 {
+            upgrade_version_40_header(&db, db_path, version)?;
+        }
 
         Ok(Self {
             db_path: db_path.to_string(),
@@ -4194,14 +4524,16 @@ mod tests {
     use tokio::task::JoinSet;
 
     /// The message `open_error` builds for a store whose header carries
-    /// `version` (no header when `None`), given the engine's `engine_error`.
-    fn open_error_for(version: Option<u64>, engine_error: &str) -> String {
+    /// `version` (no header when `None`) and `format` at byte 44, given the
+    /// engine's `engine_error`.
+    fn open_error_with(version: Option<u64>, format: u8, engine_error: &str) -> String {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("graph");
         if let Some(version) = version {
             let mut header = b"LBUG".to_vec();
             header.extend_from_slice(&version.to_le_bytes());
             header.resize(4096, 0);
+            header[HEADER_FORMAT_OFFSET] = format;
             std::fs::write(&path, header).unwrap();
         }
         match open_error(path.to_str().unwrap(), engine_error) {
@@ -4210,28 +4542,208 @@ mod tests {
         }
     }
 
-    #[test]
-    fn open_error_explains_a_0_14_store_that_fails_its_catalog_read() {
-        let message = open_error_for(Some(40), "std::bad_alloc");
-        assert!(message.starts_with("Failed to create database: std::bad_alloc. "));
-        for needle in [
-            "has storage version 40",
-            "some stores written by lbug 0.14",
-            "the store was not modified",
-            "run cognify again",
-            LBUG_014_STORES_DOC,
-            lbug::VERSION,
-        ] {
-            assert!(message.contains(needle), "missing {needle:?}: {message}");
+    /// [`open_error_with`] for a header without the 0.15+ format byte.
+    fn open_error_for(version: Option<u64>, engine_error: &str) -> String {
+        open_error_with(version, 0, engine_error)
+    }
+
+    /// A WAL header (database id, checksum `flag`, and a zero checksum when
+    /// the flag is set) followed by `body`.
+    fn wal_bytes(flag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xab; WAL_CHECKSUM_FLAG_OFFSET];
+        bytes.push(flag);
+        if flag == 1 {
+            bytes.extend_from_slice(&[0; WAL_CHECKSUM_LEN]);
         }
-        assert!(!message.contains("this one included"), "{message}");
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// [`wal_has_record_lengths`] on a whole file's bytes.
+    fn classify(bytes: &[u8]) -> WalRecords {
+        let prefix = &bytes[..bytes.len().min(WAL_PREFIX_LEN)];
+        wal_has_record_lengths(prefix, bytes.len() as u64)
+    }
+
+    /// A record in the lbug 0.18+ format: its length, its type and `payload`
+    /// zero bytes, then the entry's checksum when `flag` is set.
+    fn record_with_length(flag: u8, record_type: u8, payload: usize) -> Vec<u8> {
+        let mut record = ((1 + payload) as u64).to_le_bytes().to_vec();
+        record.push(record_type);
+        record.extend(std::iter::repeat_n(0, payload));
+        if flag == 1 {
+            record.extend_from_slice(&[0; WAL_CHECKSUM_LEN]);
+        }
+        record
+    }
+
+    #[test]
+    fn wal_records_tell_the_lbug_0_18_format_from_older_ones() {
+        // The WALs lbug 0.14.1 and ladybug 0.15.3 left (checksummed, each
+        // record led by its type): the engine drops them.
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ladybug");
+        for name in [
+            "lbug-0.14.1-pending-wal.lbug.wal",
+            "lbug-0.15.3-pending-wal.lbug.wal",
+        ] {
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            assert_eq!(classify(&bytes), WalRecords::Other, "{name}");
+        }
+        // The linked engine's own WAL from an interrupted upgrade checkpoint
+        // (a lone CHECKPOINT record), and ladybug 0.23.0's after five commits.
+        for name in [
+            "lbug-0.14.1-clean.lbug.upgrade-killed.wal",
+            "lbug-0.15.3-clean.lbug.upgrade-killed.wal",
+            "lbug-0.15.3-clean.lbug.lbug-0.23.0.wal",
+        ] {
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            assert_eq!(classify(&bytes), WalRecords::WithLengths, "{name}");
+        }
+
+        // With checksums (what every engine cognee runs writes).
+        for record_type in WAL_FIRST_RECORD_TYPES {
+            let wal = wal_bytes(1, &record_with_length(1, record_type, 16));
+            assert_eq!(classify(&wal), WalRecords::WithLengths, "{record_type}");
+            // Cut inside the first record: no commit in it.
+            assert_eq!(
+                classify(&wal[..wal.len() - 1]),
+                WalRecords::None,
+                "{record_type} torn"
+            );
+        }
+        // Another first record type, a zero length, a huge length.
+        let wal = wal_bytes(1, &record_with_length(1, 2, 16));
+        assert_eq!(classify(&wal), WalRecords::Other, "COMMIT first");
+        for length in [0, WAL_MAX_FIRST_RECORD_LEN] {
+            let mut wal = wal_bytes(1, &length.to_le_bytes());
+            wal.extend_from_slice(&[1; 64]);
+            assert_eq!(classify(&wal), WalRecords::Other, "{length}");
+        }
+        // A header and less than a record.
+        assert_eq!(classify(&wal_bytes(1, &[1; 8])), WalRecords::None);
+
+        // Without checksums the formats cannot be told apart, so anything
+        // past the header counts as unreplayable, a well-formed 0.18+ record
+        // included; only a bare header holds nothing.
+        assert_eq!(classify(&wal_bytes(0, &[])), WalRecords::None);
+        for record_type in WAL_FIRST_RECORD_TYPES {
+            let wal = wal_bytes(0, &record_with_length(0, record_type, 16));
+            assert_eq!(classify(&wal), WalRecords::Other, "unchecked {record_type}");
+        }
+        assert_eq!(classify(&wal_bytes(0, &[1])), WalRecords::Other);
+        // An lbug 0.12-0.17 WAL without checksums: BEGIN_TRANSACTION, then
+        // the next record's type and payload, read as a length. Large here,
+        // and small enough to pass for a 0.18+ length in the second case
+        // (`01 03 05 00 00 00 00 00 01`: length 0x050301, then type 1).
+        let mut legacy = wal_bytes(0, &[1, 3]);
+        legacy.extend_from_slice(&[0x40; 64]);
+        assert_eq!(classify(&legacy), WalRecords::Other);
+        let mut small = wal_bytes(0, &[1, 3, 5, 0, 0, 0, 0, 0, 1]);
+        small.extend_from_slice(&[0; 0x0006_0000]);
+        assert_eq!(classify(&small), WalRecords::Other);
+        // Shorter than the header, or an unknown checksum flag.
+        assert_eq!(classify(&[0xab; 10]), WalRecords::None);
+        assert_eq!(
+            classify(&wal_bytes(2, &record_with_length(1, 1, 16))),
+            WalRecords::Other
+        );
+    }
+
+    /// The engine's catalog-read failures, as it words them (upstream
+    /// `src/common/serializer/deserializer.cpp` and
+    /// `src/catalog/catalog_entry/catalog_entry.cpp`).
+    const CORRUPTED_DATA: &str = "Runtime exception: Corrupted data: read a length of \
+                                  7016996765293437281 at offset 3604, but only 812 bytes \
+                                  remain.";
+    const CORRUPTED_CATALOG: &str =
+        "Runtime exception: Corrupted catalog: unknown catalog entry type 115.";
+    /// Errors that say nothing about the store's format: a
+    /// `graph.ladybug.max_db_size` below the engine's minimum, and a
+    /// truncated store.
+    const BUFFER_MANAGER: &str = "Buffer manager exception: The given max db size should be at \
+                                  least 8388608 bytes.";
+    const CHECKPOINTING: &str = "Runtime exception: Cannot read checkpoint: catalog page \
+                                 range starts at 1 and spans 1 pages, outside the database \
+                                 file with 1 pages. The database may be checkpointing; \
+                                 please retry later.";
+
+    #[test]
+    fn open_error_explains_the_residual_0_14_case() {
+        // Version 40 with the 0.15+ marker, and a catalog the engine cannot
+        // read: the residual lbug 0.14 cases, with either engine text.
+        for engine_error in [CORRUPTED_DATA, CORRUPTED_CATALOG] {
+            let message = open_error_with(Some(40), HEADER_FORMAT_LBUG_0_15, engine_error);
+            assert!(
+                message.starts_with("Failed to create database: Runtime exception: Corrupted "),
+                "{message}"
+            );
+            for needle in [
+                "has storage version 40 with the lbug 0.15+ header marker",
+                "opened and checkpointed",
+                "by chance",
+                "the store was not modified",
+                "run cognify again",
+                LBUG_014_STORES_DOC,
+            ] {
+                assert!(message.contains(needle), "missing {needle:?}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_error_passes_errors_that_are_not_about_the_format_through() {
+        // A healthy version-40 store with the marker (a real lbug 0.15/0.16
+        // store), a 0.14 store, older and current stores: a configuration
+        // error or a checkpoint in progress must not read as a broken store,
+        // and must not come with advice to delete it.
+        for engine_error in [
+            BUFFER_MANAGER,
+            CHECKPOINTING,
+            "Runtime exception: something",
+        ] {
+            for (version, format) in [
+                (Some(40), HEADER_FORMAT_LBUG_0_15),
+                (Some(40), 0),
+                (Some(47), HEADER_FORMAT_LBUG_0_15),
+                (Some(53), HEADER_FORMAT_LBUG_0_15),
+                (Some(LBUG_STORAGE_VERSION), HEADER_FORMAT_LBUG_0_15),
+                (None, 0),
+            ] {
+                assert_eq!(
+                    open_error_with(version, format, engine_error),
+                    format!("Failed to create database: {engine_error}"),
+                    "version {version:?}, format {format}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_error_advises_a_rebuild_for_a_0_14_store_without_the_marker() {
+        // The engine reads such a store without the `graphs` set; a catalog
+        // failure is not the residual case, so no claims about the cause or
+        // the file.
+        let message = open_error_for(Some(40), CORRUPTED_DATA);
+        assert!(message.contains("has storage version 40"), "{message}");
+        assert!(message.contains("older Ladybug"), "{message}");
+        assert!(message.contains("could not read its catalog"), "{message}");
+        assert!(message.contains("run cognify again"), "{message}");
+        assert!(!message.contains("not modified"), "{message}");
+        assert!(!message.contains("header marker"), "{message}");
     }
 
     #[test]
     fn open_error_passes_io_errors_through_whatever_the_version() {
         let lock = "IO exception: Could not set lock on file : /x/graph (Lock is held by \
                     PID 42) (Error: Resource temporarily unavailable)";
-        for version in [Some(40), Some(47), Some(54), None] {
+        for version in [
+            Some(40),
+            Some(47),
+            Some(54),
+            Some(LBUG_STORAGE_VERSION + 1),
+            None,
+        ] {
             assert_eq!(
                 open_error_for(version, lock),
                 format!("Failed to create database: {lock}"),
@@ -4242,12 +4754,17 @@ mod tests {
 
     #[test]
     fn open_error_advises_a_rebuild_for_other_older_versions_without_claims() {
-        let message = open_error_for(Some(47), "Runtime exception: something");
-        assert!(message.contains("has storage version 47"), "{message}");
-        assert!(message.contains("older Ladybug"), "{message}");
-        assert!(message.contains("run cognify again"), "{message}");
-        assert!(!message.contains("not modified"), "{message}");
-        assert!(!message.contains("lbug 0.14"), "{message}");
+        for version in [47, 53] {
+            let message = open_error_for(Some(version), CORRUPTED_CATALOG);
+            assert!(
+                message.contains(&format!("has storage version {version}")),
+                "{message}"
+            );
+            assert!(message.contains("older Ladybug"), "{message}");
+            assert!(message.contains("run cognify again"), "{message}");
+            assert!(!message.contains("not modified"), "{message}");
+            assert!(!message.contains("lbug 0.14"), "{message}");
+        }
     }
 
     #[test]
@@ -4265,11 +4782,13 @@ mod tests {
     #[test]
     fn open_error_adds_nothing_for_the_current_version_or_no_header() {
         for version in [Some(LBUG_STORAGE_VERSION), None] {
-            assert_eq!(
-                open_error_for(version, "boom"),
-                "Failed to create database: boom",
-                "version {version:?}"
-            );
+            for engine_error in ["boom", CORRUPTED_DATA] {
+                assert_eq!(
+                    open_error_for(version, engine_error),
+                    format!("Failed to create database: {engine_error}"),
+                    "version {version:?}"
+                );
+            }
         }
     }
 

@@ -56,6 +56,28 @@ rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
 target_dir="${CARGO_TARGET_DIR:-$repo/target}"
 mkdir -p "$target_dir"
 
+# Temporary (SDK-1694 F5): while .cargo/config.toml pins a LadybugDB commit
+# (LBUG_LIBRARY_DIR = .lbug-engine/<commit>/lib) instead of a release prebuilt,
+# build that engine here too, in the harness's Debian with its gcc, into a
+# cache under the target dir (persisted with it), and point the cargo build at
+# it. The host's .lbug-engine/ link is left alone: it is the host's build.
+lbug_env=()
+lbug_rev="$(sed -nE 's#^[[:space:]]*LBUG_LIBRARY_DIR[[:space:]]*=.*\.lbug-engine/([0-9a-f]{40})/lib.*#\1#p' \
+    "$repo/.cargo/config.toml" | head -1)"
+if [ -n "$lbug_rev" ]; then
+    lbug_cache="${COGNEE_E2E_LBUG_ENGINE_CACHE:-$target_dir/lbug-engine-harness}"
+    mkdir -p "$lbug_cache"
+    docker run --rm \
+        --user "$(id -u):$(id -g)" \
+        -e HOME=/tmp \
+        -e COGNEE_LBUG_ENGINE_CACHE="$lbug_cache" -e COGNEE_LBUG_ENGINE_NO_LINK=1 \
+        -v "$repo:$repo" -v "$lbug_cache:$lbug_cache" \
+        -w "$repo" \
+        "$image" \
+        bash scripts/build-lbug-engine.sh "$repo"
+    lbug_env=(-e "LBUG_LIBRARY_DIR=$lbug_cache/$lbug_rev/lib" -e "LBUG_INCLUDE_DIR=$lbug_cache/$lbug_rev/include")
+fi
+
 # One invocation for both binaries: separate `cargo build -p X` calls resolve
 # features per-subgraph and build duplicate variants of shared deps (that once
 # cost 44 min in CI). HOME points at a scratch dir: the host HOME is not
@@ -68,6 +90,7 @@ docker run --rm \
     -e PATH="$cargo_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e CARGO_TARGET_DIR="$target_dir" \
     -e ORT_CACHE_DIR -e CARGO_INCREMENTAL -e CARGO_PROFILE_RELEASE_DEBUG -e CARGO_TERM_COLOR \
+    "${lbug_env[@]}" \
     -v "$cargo_home:$cargo_home" -v "$rustup_home:$rustup_home" \
     -v "$repo:$repo" -v "$target_dir:$target_dir" \
     -w "$repo" \

@@ -176,43 +176,41 @@ mod tests {
     use super::*;
     use crate::registry::tests::test_ctx;
 
-    /// The factory passes `graph.ladybug.allow_unsafe_legacy_store` through:
-    /// a storage-version-40 store is refused before opening by default and
-    /// opens with the override (SDK-1694 O12).
+    /// The factory opens a storage-version-40 store lbug 0.14 wrote and the
+    /// engine upgrades it in place, with or without the deprecated
+    /// `graph.ladybug.allow_unsafe_legacy_store`, which no longer changes
+    /// anything (SDK-1694 O12, F5).
     #[tokio::test]
-    async fn the_factory_refuses_a_version_40_store_unless_overridden() {
-        let root = tempfile::tempdir().unwrap();
-        let graph = root.path().join("graph");
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
-            &graph,
-        )
-        .unwrap();
-        let mut ctx = test_ctx();
-        ctx.system_root_directory = root.path().to_path_buf();
-        let factory = LadybugGraphFactory::new("ladybug");
-
-        let Err(err) = factory.build(&ctx).await else {
-            panic!("a version-40 store must be refused by default");
-        };
-        let message = err.to_string();
-        assert!(message.contains("refused before opening"), "{message}");
-        assert!(
-            message.contains("graph.ladybug.allow_unsafe_legacy_store"),
-            "{message}"
-        );
-
-        ctx.sections.insert(
-            "graph.ladybug.allow_unsafe_legacy_store".to_string(),
-            serde_json::json!(true),
-        );
-        let engine = factory.build(&ctx).await.unwrap();
-        engine.close().await.unwrap();
-        assert_eq!(
-            cognee_graph::read_store_storage_version(&graph),
-            Some(cognee_graph::LBUG_STORAGE_VERSION)
-        );
+    async fn the_factory_opens_an_lbug_014_store_with_or_without_the_old_override() {
+        for override_value in [None, Some(true), Some(false)] {
+            let root = tempfile::tempdir().unwrap();
+            let graph = root.path().join("graph");
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../graph/tests/fixtures/ladybug/lbug-0.14.1-clean.lbug"),
+                &graph,
+            )
+            .unwrap();
+            let mut ctx = test_ctx();
+            ctx.system_root_directory = root.path().to_path_buf();
+            if let Some(value) = override_value {
+                ctx.sections.insert(
+                    "graph.ladybug.allow_unsafe_legacy_store".to_string(),
+                    serde_json::json!(value),
+                );
+            }
+            let factory = LadybugGraphFactory::new("ladybug");
+            let engine = factory
+                .build(&ctx)
+                .await
+                .unwrap_or_else(|e| panic!("override {override_value:?}: {e}"));
+            engine.close().await.unwrap();
+            assert_eq!(
+                cognee_graph::read_store_storage_version(&graph),
+                Some(cognee_graph::LBUG_STORAGE_VERSION),
+                "override {override_value:?}"
+            );
+        }
     }
 
     /// A second live engine on one graph file is refused with the typed
