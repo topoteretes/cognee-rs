@@ -7,8 +7,9 @@
 # <format>, and GCC 11/12 do not ship it. No GCC 13 aarch64 *cross* toolchain
 # exists for 22.04: the jammy archive stops at gcc-12-cross, and
 # ubuntu-toolchain-r/test has native gcc-13 for jammy but no cross packages.
-# The prebuilt liblbug.a also references GCC 13 libstdc++ symbols, so a
-# GCC 12 runtime (Ubuntu 22.04, Debian 12) could not load the result anyway.
+# The prebuilt aarch64 liblbug.a also imports __cxa_call_terminate
+# (CXXABI_1.3.15, GCC 14's libstdc++), so a GCC 12 runtime (Ubuntu 22.04,
+# Debian 12) could not load the result anyway.
 # The previous base was ubuntu:22.04 (gcc-11, glibc 2.35), which lbug 0.14
 # compiled with.
 #

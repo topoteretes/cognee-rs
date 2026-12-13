@@ -18,12 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
-- **Linux arm64 prebuilds now need glibc 2.39 / libstdc++ 13 (Ubuntu
-  24.04+, Debian 13+, Fedora 40+, RHEL 10), up from glibc 2.35 (Ubuntu 22.04,
-  Debian 12).** This affects the aarch64 Neon addon, the Java JNI library and
+- **Linux arm64 prebuilds now need glibc 2.39 and GCC 14's libstdc++
+  (`CXXABI_1.3.15`): Ubuntu 24.04+, Debian 13+, Fedora 40+, RHEL 10. They
+  previously needed glibc 2.35 (Ubuntu 22.04, Debian 12).** This affects the aarch64 Neon addon, the Java JNI library and
   the C API tarball. It is the same floor as x86_64. lbug 0.23 needs
   libstdc++ 13's `<format>`, and no GCC 13 aarch64 cross toolchain exists for
-  Ubuntu 22.04, so the arm64 build image moved to Ubuntu 24.04. Since lbug 0.23
+  Ubuntu 22.04, so the arm64 build image moved to Ubuntu 24.04. lbug's
+  prebuilt aarch64 engine also imports `__cxa_call_terminate` (GCC 14). Since lbug 0.23
   the Linux artifacts also load `libssl.so.3` / `libcrypto.so.3`.
 
 - **Edges are no longer embedded; the edge re-index is removed (SDK-2041,
