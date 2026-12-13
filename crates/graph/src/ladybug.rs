@@ -1667,6 +1667,38 @@ impl LadybugAdapter {
         value.replace('\\', "\\\\").replace('\'', "\\'")
     }
 
+    /// The node rows of the ids in `id_list` (a [`Self::cypher_id_list`]
+    /// body) as [`GraphDBTrait::get_neighborhood`] returns them; an id with
+    /// no row is left out.
+    fn neighborhood_nodes(&self, id_list: &str) -> GraphDBResult<Vec<GraphNode>> {
+        let nodes_query = format!(
+            "MATCH (n:Node) WHERE n.id IN [{id_list}] RETURN n.id AS id, n.name AS name, n.type AS type, n.properties AS properties"
+        );
+        let mut nodes: Vec<GraphNode> = Vec::new();
+        for row in self.execute_query(&nodes_query)? {
+            if row.len() >= Self::NODE_QUERY_COLUMN_COUNT {
+                let mut node_data = NodeData::new();
+                if let Some(id_str) = row[0].as_str() {
+                    node_data.insert(Cow::Borrowed("id"), json!(id_str));
+                }
+                if let Some(name_str) = row[1].as_str() {
+                    node_data.insert(Cow::Borrowed("name"), json!(name_str));
+                }
+                if let Some(type_str) = row[2].as_str() {
+                    node_data.insert(Cow::Borrowed("type"), json!(type_str));
+                }
+                if let Some(props_str) = row[3].as_str() {
+                    node_data.insert(Cow::Borrowed("properties"), json!(props_str));
+                }
+                let parsed_node = self.parse_node_data(node_data)?;
+                if let Some(id_str) = parsed_node.get("id").and_then(|v| v.as_str()) {
+                    nodes.push((id_str.to_string(), parsed_node));
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
     /// Render values as an escaped, quoted, comma-joined Cypher list body for
     /// use inside `WHERE x IN [ ... ]`.
     ///
@@ -2771,6 +2803,95 @@ impl GraphDBTrait for LadybugAdapter {
         Ok(edges)
     }
 
+    /// Two probes per distinct id, out-edges and in-edges that are not
+    /// self-loops, each stopped at `at_most` rows by `LIMIT`, so a hub costs
+    /// no more than a node with `at_most` edges.
+    async fn count_relations(
+        &self,
+        node_ids: &[String],
+        at_most: usize,
+    ) -> GraphDBResult<HashMap<String, usize>> {
+        let mut counts = HashMap::new();
+        for node_id in node_ids {
+            if counts.contains_key(node_id) {
+                continue;
+            }
+            if at_most == 0 {
+                counts.insert(node_id.clone(), 0);
+                continue;
+            }
+            let id = Self::escape_cypher_string(node_id);
+            let outgoing = self.execute_query(&format!(
+                "MATCH (n:Node)-[r:EDGE]->(:Node) WHERE n.id = '{id}' RETURN 1 LIMIT {at_most}"
+            ))?;
+            let incoming = self.execute_query(&format!(
+                "MATCH (n:Node)<-[r:EDGE]-(m:Node) WHERE n.id = '{id}' AND m.id <> '{id}' \
+                 RETURN 1 LIMIT {at_most}"
+            ))?;
+            counts.insert(
+                node_id.clone(),
+                (outgoing.len() + incoming.len()).min(at_most),
+            );
+        }
+        Ok(counts)
+    }
+
+    /// The incident edges of `other_ids` ([`Self::get_incident_edges`]) kept
+    /// when their other end is in `node_ids`, so a node of `node_ids` with
+    /// many other edges costs nothing; then the node rows of their ends.
+    async fn get_edges_between(
+        &self,
+        node_ids: &[String],
+        other_ids: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        if node_ids.is_empty() || other_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let incident = self.get_incident_edges(other_ids).await?;
+        let (edges, ends) = crate::hub_reads::edges_between(incident, node_ids, other_ids);
+        if ends.is_empty() {
+            return Ok((Vec::new(), edges));
+        }
+        let nodes =
+            self.neighborhood_nodes(&Self::cypher_id_list(ends.iter().map(String::as_str)))?;
+        Ok((nodes, edges))
+    }
+
+    /// The neighbours one edge of `edge_types` away, found by one match that
+    /// filters the relationship in Cypher, then the induced subgraph as
+    /// [`Self::get_neighborhood`] reads it at depth 0.
+    async fn get_neighborhood_by_edge_types(
+        &self,
+        node_ids: &[String],
+        edge_types: &[String],
+    ) -> GraphDBResult<(Vec<GraphNode>, Vec<EdgeData>)> {
+        if node_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if edge_types.is_empty() {
+            return self.get_neighborhood(node_ids, 1).await;
+        }
+        let seed_list = Self::cypher_id_list(node_ids.iter().map(String::as_str));
+        let type_list = Self::cypher_id_list(edge_types.iter().map(String::as_str));
+        let rows = self.execute_query(&format!(
+            "MATCH (seed:Node)-[r:EDGE]-(neighbor:Node) \
+             WHERE seed.id IN [{seed_list}] AND r.relationship_name IN [{type_list}] \
+             RETURN DISTINCT neighbor.id"
+        ))?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut reached: Vec<String> = Vec::new();
+        let neighbours = rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|v| v.as_str()))
+            .map(str::to_string);
+        for id in node_ids.iter().cloned().chain(neighbours) {
+            if seen.insert(id.clone()) {
+                reached.push(id);
+            }
+        }
+        self.get_neighborhood(&reached, 0).await
+    }
+
     /// The matches of [`Self::get_incident_edges`], returning only the two
     /// columns a retrieval text depends on and folding them into a set per
     /// chunk, so no edge is held beyond its row. The text sits inside the
@@ -3426,33 +3547,7 @@ impl GraphDBTrait for LadybugAdapter {
             .join(", ");
 
         // Fetch full node rows for every id in the resolved set.
-        let nodes_query = format!(
-            "MATCH (n:Node) WHERE n.id IN [{id_list}] RETURN n.id AS id, n.name AS name, n.type AS type, n.properties AS properties"
-        );
-        let node_results = self.execute_query(&nodes_query)?;
-
-        let mut nodes: Vec<GraphNode> = Vec::new();
-        for row in node_results {
-            if row.len() >= Self::NODE_QUERY_COLUMN_COUNT {
-                let mut node_data = NodeData::new();
-                if let Some(id_str) = row[0].as_str() {
-                    node_data.insert(Cow::Borrowed("id"), json!(id_str));
-                }
-                if let Some(name_str) = row[1].as_str() {
-                    node_data.insert(Cow::Borrowed("name"), json!(name_str));
-                }
-                if let Some(type_str) = row[2].as_str() {
-                    node_data.insert(Cow::Borrowed("type"), json!(type_str));
-                }
-                if let Some(props_str) = row[3].as_str() {
-                    node_data.insert(Cow::Borrowed("properties"), json!(props_str));
-                }
-                let parsed_node = self.parse_node_data(node_data)?;
-                if let Some(id_str) = parsed_node.get("id").and_then(|v| v.as_str()) {
-                    nodes.push((id_str.to_string(), parsed_node));
-                }
-            }
-        }
+        let nodes = self.neighborhood_nodes(&id_list)?;
 
         // Fetch edges with the DIRECTED pattern so the true stored direction is
         // preserved. This is the bug fix vs. the undirected

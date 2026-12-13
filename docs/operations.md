@@ -939,7 +939,9 @@ Unified orchestration across 18 retrieval strategies selected by `SearchType`
 below), `HybridCompletion` (default; combines vector search over
 chunks/summaries/entities/edge-facts and
 1-hop graph-neighborhood expansion around matched entities, then answers via
-LLM completion). A hybrid search falls back to `GraphCompletion` when it sets
+LLM completion; an entity with more than 1,000 relations, a hub, is read with
+its `is_a` edges and its relations to the nodes nearest the question only, as
+in Python). A hybrid search falls back to `GraphCompletion` when it sets
 `node_type`, `neighborhood_depth` or a positive `feedback_influence` (an unset
 one takes `DEFAULT_FEEDBACK_INFLUENCE`, so a positive default falls back too), or when the
 `DocumentChunk_text` collection is missing; setting `wide_search_top_k` or

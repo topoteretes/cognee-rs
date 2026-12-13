@@ -549,6 +549,14 @@ impl HybridRetriever {
                 vector_db: self.vector_db.as_ref(),
                 query,
                 query_vector,
+                // The fact budget plus every edge the shown entities can
+                // list: fact selection never goes further down the
+                // candidates, and a hub is read to twice that.
+                facts_reach: Some(entities::facts_reach(
+                    facts_top_k,
+                    entities_top_k,
+                    max_edges_per_entity,
+                )),
             },
         )
         .await;

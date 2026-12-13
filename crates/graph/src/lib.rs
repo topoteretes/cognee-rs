@@ -32,6 +32,7 @@ pub mod edge_properties;
 mod edge_type_points;
 mod error;
 mod formatted;
+mod hub_reads;
 pub mod learned_properties;
 mod temporal;
 mod traits;
@@ -66,6 +67,9 @@ pub use edge_type_points::{
 };
 pub use error::{GraphDBError, GraphDBResult};
 pub use formatted::get_formatted_graph_data;
+pub use hub_reads::{
+    default_count_relations, default_edges_between, default_neighborhood_by_edge_types,
+};
 pub use ladybug_sidecars::LADYBUG_SIDECAR_SUFFIXES;
 pub use learned_properties::{LEARNED_EDGE_PROPERTIES, LEARNED_NODE_PROPERTIES};
 pub use temporal::{

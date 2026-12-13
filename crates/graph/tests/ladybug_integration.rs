@@ -99,6 +99,10 @@ ladybug_test!(test_find_edge_type_points_in_use_matches_default);
 ladybug_test!(test_find_edge_type_points_follows_edge_changes);
 ladybug_test!(test_get_degree_one_nodes_matches_default);
 ladybug_test!(test_get_incident_edges);
+// The hub reads hybrid search bounds a hub with (SDK-2075).
+ladybug_test!(test_count_relations_matches_default);
+ladybug_test!(test_get_edges_between_matches_default);
+ladybug_test!(test_get_neighborhood_by_edge_types_matches_default);
 
 /// Timing of `get_degree_one_nodes` against the full-graph trait default on a
 /// cognify-shaped graph (SDK-2018). Ignored: it prints the timings rather than
