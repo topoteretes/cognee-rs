@@ -43,8 +43,8 @@ feedback, **`forget`** what's stale.
 ### Prerequisites
 
 - **Rust toolchain** — install [rustup](https://rustup.rs); the repo's pinned
-  toolchain (Rust 1.91.1, declared in `rust-toolchain.toml`) is selected
-  automatically. The workspace is edition 2024 / resolver 3; MSRV is 1.91.1.
+  toolchain (Rust 1.100.1, declared in `rust-toolchain.toml`) is selected
+  automatically. The workspace is edition 2024 / resolver 3; MSRV is 1.100.1.
 - **Native build tools** — the default features compile two bundled C++ trees,
   so you also need a C/C++ compiler, `cmake` and `protoc`:
 

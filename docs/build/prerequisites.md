@@ -12,7 +12,7 @@ prints the install line for your platform.
 
 | Tool | Needed for | Pulled in by |
 |---|---|---|
-| **Rust 1.91.1** | everything | `rust-toolchain.toml` selects it automatically |
+| **Rust 1.100.1** | everything | `rust-toolchain.toml` selects it automatically |
 | **C/C++ compiler** | every build, including slim | `ring`, plus the bundled C++ trees below |
 | **`cmake`** | Ladybug (graph DB) and AWS-LC (Bedrock TLS) | `lbug`, `aws-lc-sys` |
 | **`protoc`** | LanceDB's Protobuf schemas | `lancedb` → `lance` → `prost-build` |
