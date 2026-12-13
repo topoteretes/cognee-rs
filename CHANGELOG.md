@@ -1033,11 +1033,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   set and the nodes at their ends; `get_neighborhood_by_edge_types(ids,
   edge_types)` is Python's `get_neighborhood(ids, depth=1, edge_types=...)`.
   `LadybugAdapter` and `PgGraphAdapter` override all three (`LIMIT`ed counts,
-  lookups from the smaller side, the relationship filtered in the query) and
+  edges between the sets read without reading the hub's own edges whole —
+  Ladybug from `other_ids`, as Python's Ladybug adapter, pgGraph through the
+  edge primary key — and the relationship filtered in the query) and
   `DatasetRoutedGraphDB` forwards them; shared contract cases pin each
-  override to its default on Ladybug, pgGraph and the mock. An adapter that
-  wraps another must forward them too, or it falls back to the defaults,
-  whose cost grows with a hub's edges.
+  override to its default on Ladybug, pgGraph and the mock. The defaults
+  match Python's interface defaults but read a hub in full about three times
+  per hybrid search, so a backend whose graphs can hold hubs should override
+  all three, and an adapter that wraps another must forward them.
 
 - **Parent-user grant on auto-created datasets (SDK-1883).** Python grants an
   agent/service caller's `parent_user_id` the same four permissions as the

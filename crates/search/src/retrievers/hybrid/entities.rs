@@ -197,9 +197,12 @@ pub(crate) struct EdgeRankingQuery<'a> {
 /// relations to the nodes nearest the question only ([`hub_neighbourhood`]);
 /// every other hit's neighbourhood is read whole, as one read.
 ///
-/// **Fail-open:** an error of any of those reads is logged and the entities
-/// are returned with empty edges and no facts — the error is never
-/// propagated (mirrors Python's `try/except` returning bare entities). A
+/// **Fail-open:** an error of any of those reads — the `count_relations`
+/// probe, which runs on every search, a hub's nearest-node vector searches,
+/// or a graph read — is logged and every entity is returned with empty edges
+/// and no facts, not only the hub. The error is never propagated. This is
+/// Python's behaviour: one `try` in `build_entities` wraps the hub probe, the
+/// plain read and the hub read, and returns bare entities on any exception. A
 /// vector store that cannot score by id, or a failed scoring call, leaves the
 /// neighbours unscored rather than failing the search.
 pub(crate) async fn build_entities(

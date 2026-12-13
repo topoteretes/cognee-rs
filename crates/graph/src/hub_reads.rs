@@ -6,8 +6,15 @@
 //! [`GraphDBTrait::get_edges_between`] their relations to the nodes nearest a
 //! question. The defaults here are built from the reads every backend has
 //! (`get_incident_edges`, `get_neighborhood`), so their cost grows with a
-//! hub's edges. Ladybug and pgGraph override them to stop counting at the
-//! limit and to look the edges up from the smaller side; the shared contract
+//! hub's edges, and a backend that keeps them reads a hub in full about three
+//! times per search: a backend whose graphs can hold hubs should override all
+//! three. Ladybug and pgGraph override them to stop counting at the limit and
+//! so that a hub's own edges are never read whole: Ladybug reads
+//! `get_edges_between` from the nodes of `other_ids` (as Python's Ladybug
+//! adapter does), pgGraph from both sets through the edge primary key. The
+//! type read still scans the hub's adjacency inside the engine on Ladybug,
+//! returning only the matching rows (Python's adapter scans it too). The
+//! shared contract
 //! cases (`test_count_relations_matches_default`,
 //! `test_get_edges_between_matches_default`,
 //! `test_get_neighborhood_by_edge_types_matches_default`) check that each
