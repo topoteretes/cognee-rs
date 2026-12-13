@@ -302,7 +302,12 @@ What the prebuilt costs:
   reuse it across builds.
 - **The archive is chosen by the build host's `uname`, not the Rust target.**
   Cross builds (`cross` for Linux arm64) need the target's archive fetched
-  explicitly and passed in through `LBUG_LIBRARY_DIR` + `LBUG_INCLUDE_DIR`.
+  explicitly. The release workflows run
+  [`ci/lbug/prefetch-cross.sh`](../../ci/lbug/prefetch-cross.sh), which puts
+  it at `$LBUG_PREBUILT_CACHE_DIR/version-<v>-<variant>/lib/`, where lbug's
+  `build.rs` looks before downloading. `LBUG_LIBRARY_DIR` +
+  `LBUG_INCLUDE_DIR` would also work, but `build.rs` then bakes
+  `-Wl,-rpath,<build path>` into the shipped library.
 - **No Android or iOS archives exist.** Those targets build from source
   (`LBUG_BUILD_FROM_SOURCE=1`, which `scripts/android-build-and-deploy.sh`
   sets). That is supported, but only safe in a binary that does not also link

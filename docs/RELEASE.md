@@ -91,7 +91,9 @@ Runs behind the **`release` environment** (required reviewers). Order:
    (`ci/cross/*.Dockerfile`), so the oldest glibc / libstdc++ / libgcc_s the
    Linux artifacts load on is fixed by those images rather than by the GitHub
    runner: glibc 2.39 on x86_64 (Ubuntu 24.04; ort's prebuilt ONNX Runtime
-   rules out anything below 2.38) and 2.35 on aarch64 (Ubuntu 22.04).
+   rules out anything below 2.38) and 2.39 on aarch64 (Ubuntu 24.04; lbug
+   0.23 needs GCC 13's libstdc++, and there is no GCC 13 aarch64 cross
+   toolchain for 22.04).
    [`ci/linux-glibc-floor.txt`](../ci/linux-glibc-floor.txt) records the
    promise; every Linux leg asserts it on the artifact before upload, and
    ci.yml's `capi-check` asserts the x86_64 floor on every PR. Changes to the

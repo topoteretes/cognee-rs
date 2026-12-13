@@ -7,17 +7,19 @@
 # whole repo (COGNEE_REPO_ROOT) at its host path so those resolve.
 #
 # The stock cross image is a minimal Ubuntu that lacks what the build needs:
-#   - gcc-11 / libstdc++ 11 for the bundled lbug C++ engine (C++20),
+#   - GCC 13 / libstdc++ 13 for the bundled lbug C++ engine (C++20 <format>),
 #   - libssl-dev, so ort-sys's ureq/native-tls -> openssl-sys build script links
 #     (the default cross image has no openssl -> the previous capi run failed here).
-# ci/cross/aarch64-gnu.Dockerfile (shared with ts-prebuild) bakes in gcc-11 +
-# cmake + protoc + libssl.
+# ci/cross/aarch64-gnu.Dockerfile (shared with ts-prebuild) bakes in GCC 13 +
+# cmake + protoc + libssl (host and arm64). LBUG_PREBUILT_CACHE_DIR carries
+# the target's prebuilt liblbug (ci/lbug/prefetch-cross.sh).
 
 [build.env]
 volumes = ["COGNEE_REPO_ROOT"]
 passthrough = [
     "CFLAGS_aarch64_unknown_linux_gnu",
     "CXXFLAGS_aarch64_unknown_linux_gnu",
+    "LBUG_PREBUILT_CACHE_DIR",
     "ORT_CACHE_DIR",
 ]
 
