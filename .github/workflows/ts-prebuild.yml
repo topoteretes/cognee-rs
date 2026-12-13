@@ -31,7 +31,9 @@ on:
     paths:
       - ".github/workflows/ts-prebuild.yml"
       - "bindings/Cross.toml"
+      - ".cargo/config.toml"
       - "ci/cross/**"
+      - "ci/lbug/**"
       - "ci/assert-glibc-floor.sh"
       - "ci/linux-glibc-floor.txt"
 
@@ -128,10 +130,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust (stable)
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust-target }}
+
+      # rust-toolchain.toml pins the toolchain and wins over @stable, so the
+      # action's `targets:` input would add the target to the wrong toolchain
+      # (E0463 `can't find crate for std` once stable moves past the pin).
+      # `rustup target add` from the checkout honours the pin, as the wasm32
+      # lane in ci.yml does. `rustup toolchain install` first, so the pinned
+      # toolchain is installed explicitly rather than by deprecated
+      # auto-install.
+      - name: Add the target to the pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.rust-target }}
 
       # Install cross for cross-compilation jobs.
       - name: Install cross
@@ -204,7 +216,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # v3: linux-x64-gnu moved from a native runner build to cross.
-          shared-key: ts-neon-${{ matrix.platform }}-v3
+          # v4: the aarch64 image moved to GCC 13 (ubuntu:24.04); earlier caches hold
+          # gcc-11 objects and the x86_64 lbug archive in OUT_DIR.
+          shared-key: ts-neon-${{ matrix.platform }}-v4
           workspaces: bindings -> target
           cache-on-failure: true
 
@@ -277,6 +291,11 @@ jobs:
           if [ "${{ matrix.rust-target }}" = aarch64-unknown-linux-gnu ]; then
             SVE="-DSIMSIMD_TARGET_NEON_I8=0 -DSIMSIMD_TARGET_NEON_F16=0 -DSIMSIMD_TARGET_NEON_BF16=0 -DSIMSIMD_TARGET_SVE=0 -DSIMSIMD_TARGET_SVE_I8=0 -DSIMSIMD_TARGET_SVE_F16=0 -DSIMSIMD_TARGET_SVE_BF16=0 -DSIMSIMD_TARGET_SVE2=0"
             export CFLAGS_aarch64_unknown_linux_gnu="$SVE" CXXFLAGS_aarch64_unknown_linux_gnu="$SVE"
+            # lbug picks its prebuilt archive by the *host* arch (x86_64 here);
+            # seed the aarch64 one where its build.rs looks first. cross mounts
+            # bindings/target at /target. See ci/lbug/prefetch-cross.sh.
+            ../ci/lbug/prefetch-cross.sh aarch64-unknown-linux-gnu target/lbug-prebuilt
+            export LBUG_PREBUILT_CACHE_DIR=/target/lbug-prebuilt
           fi
           cross build --release -p cognee-ts-neon --target ${{ matrix.rust-target }}
 

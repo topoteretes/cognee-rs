@@ -12,10 +12,12 @@
 #
 # The cross containers are also minimal Ubuntu images that lack the toolchain
 # the bundled lbug C++ engine needs; see ci/cross/aarch64-gnu.Dockerfile (a
-# gcc-11 image — lbug needs C++20 <span> + libstdc++ 11 heterogeneous lookup)
+# GCC 13 / Ubuntu 24.04 image — lbug >= 0.23 needs libstdc++ 13's <format>)
 # and the build-step env that disables simsimd's advanced ARM SIMD kernels.
 #
 #   - ORT_CACHE_DIR: writable in-container path for ort-sys to download into.
+#   - LBUG_PREBUILT_CACHE_DIR: where ci/lbug/prefetch-cross.sh put the
+#     *target's* prebuilt liblbug (lbug's own downloader picks the host arch).
 #   - CFLAGS_*/CXXFLAGS_*: SIMSIMD_TARGET_*=0 disables SVE / NEON-bf16 kernels
 #     the cross toolchain can't assemble (basic NEON + serial fallbacks remain).
 #
@@ -34,11 +36,12 @@ volumes = ["COGNEE_REPO_ROOT"]
 passthrough = [
     "CFLAGS_aarch64_unknown_linux_gnu",
     "CXXFLAGS_aarch64_unknown_linux_gnu",
+    "LBUG_PREBUILT_CACHE_DIR",
     "ORT_CACHE_DIR",
 ]
 
-# gcc-11 (Ubuntu 22.04) cross image — lbug needs libstdc++ 11. See the
-# Dockerfile for details. Build deps (cmake/protoc/libssl) are baked in.
+# GCC 13 (Ubuntu 24.04) cross image — lbug >= 0.23 needs libstdc++ 13. See
+# the Dockerfile for details. Build deps (cmake/protoc/libssl) are baked in.
 # The path is relative to this file, which now sits one level below the repo
 # root rather than two.
 [target.aarch64-unknown-linux-gnu]
