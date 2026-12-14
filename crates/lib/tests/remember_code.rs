@@ -708,7 +708,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// The real enola 0.5.1 on Python's e2e fixture, through
 /// `remember(content_type="code")`, with the graph assertions of
 /// `cognee/tests/test_code_graph_e2e.py:143-256`. Run with
-/// `ENOLA_PATH=<enola> cargo test -p cognee --test remember_code -- --ignored`.
+/// `ENOLA_PATH=<enola> cargo test -p cognee --test it remember_code:: -- --ignored`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real enola 0.5.1 binary (ENOLA_PATH or PATH)"]
 #[allow(

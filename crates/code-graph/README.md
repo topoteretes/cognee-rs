@@ -426,7 +426,7 @@ a real enola 0.5.1 on Python's e2e fixture (`tests/fixtures/code_repo_fixture`)
 and checks Python's known answers:
 
 ```bash
-ENOLA_PATH=/path/to/enola cargo test -p cognee-code-graph --test load -- --ignored
+ENOLA_PATH=/path/to/enola cargo test -p cognee-code-graph --test it load:: -- --ignored
 ```
 
 Known differences from Python, all on input enola does not write:

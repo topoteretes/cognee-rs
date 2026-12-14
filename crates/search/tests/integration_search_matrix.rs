@@ -13,7 +13,7 @@
 //!   OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL,
 //!   COGNEE_E2E_EMBED_MODEL_PATH, COGNEE_E2E_TOKENIZER_PATH
 //!
-//! Run with: cargo test --package cognee-search --test integration_search_matrix
+//! Run with: cargo test --package cognee-search --test it integration_search_matrix::
 
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 use test_utils::create_adapter_from_env;
 
 const GERMANY_TEXT: &str = include_str!("test_data/germany_netherlands.txt");

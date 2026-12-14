@@ -106,10 +106,12 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # Record each cassette-backed test against the live API, one --test
-      # target at a time, and keep every recording that succeeds even when
-      # another one fails (#211): a single failed target used to fail the step
-      # and skip the commit, discarding the good recordings with it.
+      # Record each cassette-backed test against the live API, one test file
+      # at a time (a module of its crate's aggregated `it` test binary,
+      # selected by the `<file>::` filter), and keep every recording that
+      # succeeds even when another one fails (#211): a single failed target
+      # used to fail the step and skip the commit, discarding the good
+      # recordings with it.
       # --test-threads=1 so tests in the same file merge into one cassette
       # without racing the final atomic write. The deterministic embedding
       # engine is chosen in-code (no MOCK_EMBEDDING env needed), so embeddings
@@ -147,16 +149,16 @@ jobs:
           failed=()
           record() {
             local crate=$1 test=$2 cassette=$3
-            echo "::group::Record $crate --test $test -> $cassette"
+            echo "::group::Record $crate --test it $test:: -> $cassette"
             rm -f "$cassette"
-            if cargo test -p "$crate" --test "$test" -- --test-threads=1 \
+            if cargo test -p "$crate" --test it "$test::" -- --test-threads=1 \
               && [ -s "$cassette" ] && jq empty "$cassette" 2>/dev/null \
               && COGNEE_RECORD_LLM= COGNEE_TEST_REPLAY=1 \
-                cargo test -p "$crate" --test "$test" -- --test-threads=1; then
+                cargo test -p "$crate" --test it "$test::" -- --test-threads=1; then
               echo "::endgroup::"
             else
               echo "::endgroup::"
-              echo "::error::$crate --test $test failed, wrote no valid cassette, or does not replay from it; keeping the committed $cassette"
+              echo "::error::$crate --test it $test:: failed, wrote no valid cassette, or does not replay from it; keeping the committed $cassette"
               git checkout HEAD -- "$cassette" 2>/dev/null || rm -f "$cassette"
               failed+=("$crate/$test")
             fi

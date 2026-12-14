@@ -2,6 +2,7 @@
 name = "cognee-cli"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 # Not published to crates.io — the CLI binary is built from source (see the
@@ -128,14 +129,35 @@ pprof = { version = "0.14", default-features = false, features = ["flamegraph"],
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Named by the CI retrieval smoke step with `--test cli_e2e` (assert_pg_suite_ran.sh floor).
+[[test]]
+name = "cli_e2e"
+path = "tests/cli_e2e.rs"
+
+# Named by CI and scripts/check_all.sh with `--test config_key_golden`.
+[[test]]
+name = "config_key_golden"
+path = "tests/config_key_golden.rs"
+
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane
 # that does not enable the feature, and it compiles to a green `running 0
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-# Every other test target here is still auto-discovered; listing these does not
-# opt out of that (`autotests` stays at its edition-2018+ default of `true`).
 
 [[test]]
 name = "cli_bench"

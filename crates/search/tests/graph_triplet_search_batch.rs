@@ -8,7 +8,7 @@
 //! vector search per collection, one ranked list per query.
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test graph_triplet_search_batch -- --nocapture
+//!   cargo test --package cognee-search --test it graph_triplet_search_batch:: -- --nocapture
 
 use std::sync::Mutex;
 

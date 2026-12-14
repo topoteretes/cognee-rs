@@ -5,7 +5,7 @@
 //! - LLM_API_KEY (or alias OPENAI_TOKEN): API token (use "not-needed" for Ollama)
 //! - LLM_MODEL (or alias OPENAI_MODEL): Model name to use for integration tests
 //!
-//! Run with: cargo test --package cognee-llm --test integration_openai
+//! Run with: cargo test --package cognee-llm --test it integration_openai::
 
 use cognee_llm::{GenerationOptions, Llm, LlmExt};
 // Shared LLM env helpers (single source of truth in cognee-test-utils). The

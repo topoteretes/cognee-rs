@@ -18,7 +18,7 @@
 //!   must still drop.
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test graph_load_scoping -- --nocapture
+//!   cargo test --package cognee-search --test it graph_load_scoping:: -- --nocapture
 
 use std::sync::Arc;
 

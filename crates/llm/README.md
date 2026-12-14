@@ -202,7 +202,7 @@ export OPENAI_TOKEN="not-needed"
 export OPENAI_MODEL="llama3.2:3b"
 
 # Run integration tests
-cargo test --package cognee-llm --test integration_openai -- --nocapture
+cargo test --package cognee-llm --test it integration_openai:: -- --nocapture
 ```
 
 Tests will automatically skip if environment variables are not set.

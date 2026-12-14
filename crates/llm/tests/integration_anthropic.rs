@@ -7,7 +7,7 @@
 //! - `ANTHROPIC_MODEL`   (optional; defaults to a current Sonnet model)
 //! - `ANTHROPIC_ENDPOINT`(optional; overrides the default Anthropic base URL)
 //!
-//! Run with: cargo test --package cognee-llm --test integration_anthropic
+//! Run with: cargo test --package cognee-llm --test it integration_anthropic::
 #![allow(
     clippy::disallowed_methods,
     reason = "tests drive configuration through the process env"

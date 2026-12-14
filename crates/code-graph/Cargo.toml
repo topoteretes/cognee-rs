@@ -2,6 +2,7 @@
 name = "cognee-code-graph"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Deterministic code graph for cognee: maps an enola snapshot onto code nodes and typed edges, as Python cognee does."
@@ -37,6 +38,25 @@ tracing.workspace = true
 # `general-category`: Python's `str.isprintable`, for `repr()` in messages.
 unicode-properties.workspace = true
 uuid.workspace = true
+
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Asserts load counts on the process-wide snapshot cache, which a dataset-less
+# load in any other test of the process invalidates; needs a process of its own.
+[[test]]
+name = "code_query_ingested"
+path = "tests/code_query_ingested.rs"
 
 [dev-dependencies]
 cognee-vector = { path = "../vector", features = ["testing"] }

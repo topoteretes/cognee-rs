@@ -1,6 +1,11 @@
 //! Helpers shared by the code graph integration tests.
 
-#![allow(dead_code, reason = "each test binary uses a different subset")]
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test support module: each test uses a different subset, and panics are acceptable failures"
+)]
 
 use std::path::{Path, PathBuf};
 

@@ -2,6 +2,7 @@
 name = "cognee"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Cognee — an AI-memory pipeline that turns raw data into queryable knowledge graphs (umbrella crate)."
@@ -202,14 +203,54 @@ tracing.workspace = true
 url = { workspace = true }
 uuid.workspace = true
 
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# `SpanCapture` fans spans out process-wide and this file asserts span
+# counts; other tests' spans in the same process would break them.
+[[test]]
+name = "component_warm_spans"
+path = "tests/component_warm_spans.rs"
+
+# Named by CI and scripts/check_all.sh with `--test config_key_golden`.
+[[test]]
+name = "config_key_golden"
+path = "tests/config_key_golden.rs"
+
+# The background-task pending count is process-global; this file needs a
+# process of its own.
+[[test]]
+name = "improve_background"
+path = "tests/improve_background.rs"
+
+# The background-task pending count is process-global; this file needs a
+# process of its own.
+[[test]]
+name = "improve_background_summary_acl"
+path = "tests/improve_background_summary_acl.rs"
+
+# Registers the process-wide auto-improve admission check, which every
+# `remember` in the process would consult; needs a process of its own.
+[[test]]
+name = "remember_admission"
+path = "tests/remember_admission.rs"
+
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane
 # that does not enable the feature, and it compiles to a green `running 0
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-# Every other test target here is still auto-discovered; listing these does not
-# opt out of that (`autotests` stays at its edition-2018+ default of `true`).
 
 [[test]]
 name = "pg_full_stack_e2e"

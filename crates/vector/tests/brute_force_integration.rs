@@ -9,7 +9,7 @@
     reason = "integration test — panics are acceptable"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
