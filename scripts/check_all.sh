@@ -68,14 +68,11 @@ bash "$REPO_ROOT/ci/assert-bindings-layout.sh"
 
 echo ""
 echo "================================================================"
-echo "=== Rust: Checking compilation (all targets) ==="
-echo "================================================================"
-cargo check --all-targets
-
-echo ""
-echo "================================================================"
 echo "=== Rust: Running Clippy (all targets) ==="
 echo "================================================================"
+# Also the compilation check: clippy type-checks the same targets and fails on
+# any compile error, so a separate `cargo check --all-targets` first only re-did
+# the workspace crates.
 cargo clippy --all-targets -- -D warnings
 
 echo ""
@@ -217,7 +214,7 @@ echo "================================================================"
 echo "=== Rust: wasm32 Config-1 (logic crates + wasm test drift guard) ==="
 echo "================================================================"
 # The wasm smoke-test files are #![cfg(target_arch = "wasm32")], so the native
-# `cargo check --all-targets` above compiles them to empty crates and never
+# `cargo clippy --all-targets` above compiles them to empty crates and never
 # type-checks them. Type-check the wasm *test* build of every crate whose wasm
 # test layer this repo gates: utils/models (the tokio dev-dep split + the
 # cfg(not(wasm32)) gates on their retry/data_input test modules) and chunking's

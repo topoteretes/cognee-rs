@@ -215,9 +215,10 @@ jobs:
       - name: Self-test the glibc floor assertion
         run: bash ci/assert-glibc-floor.test.sh
 
-      - name: Compilation check
-        run: cargo check --all-targets
-
+      # No separate `cargo check --all-targets` step: clippy performs the same
+      # type-check of the same targets (and fails on any compile error), so a
+      # check step right before it only re-did the first-party crates.
+      #
       # Use default features instead of --all-features.
       # --all-features activates ort-cuda / ort-tensorrt, which causes ort-sys
       # to download a separate ~100 MB CUDA-enabled ONNX Runtime static library
@@ -237,18 +238,11 @@ jobs:
         run: bash scripts/check_env_boundary.sh
 
       # Telemetry feature is OFF by default per design decision 1, so the
-      # default `cargo check --all-targets` above only covers the noop arm.
-      # This step exercises the OTEL-on code path (init_telemetry, OTLP
-      # exporter, tracing-opentelemetry bridge) at compile time.
-      - name: Compilation check (telemetry feature)
-        env:
-          CARGO_TARGET_DIR: target/telemetry
-        run: cargo check --all-targets --features telemetry
-
-      # Mirror of the above for clippy. Catches cfg-gated lints that the
-      # noop-arm clippy run cannot see. We pass the precise (default +
-      # telemetry) combo a downstream user would enable via
-      # `cargo build --features telemetry`.
+      # default clippy run above only covers the noop arm. This step type-checks
+      # and lints the OTEL-on code path (init_telemetry, OTLP exporter,
+      # tracing-opentelemetry bridge), with the precise (default + telemetry)
+      # combo a downstream user would enable via `cargo build --features
+      # telemetry`. (It replaced a separate `cargo check` of the same combo.)
       - name: clippy (telemetry feature)
         env:
           CARGO_TARGET_DIR: target/telemetry
@@ -345,37 +339,6 @@ jobs:
           done
           echo "android-default excludes lancedb/pdfium/tiktoken/aws (sentinels lbug, ort present)"
 
-      - name: Test (cognee-vector lancedb lane)
-        run: cargo test -p cognee-vector --features lancedb
-
-      # `pdf-pure-rust` is on in a workspace build (the `python` member ships it
-      # by default), but `loaders::pdf` prefers pdfium whenever both are
-      # compiled in — so the workspace run exercises pdfium through the
-      # pure-rust test, and `loaders::pdf::pure_rust` is `cfg(not(pdf-pdfium))`
-      # and so is not even type-checked by `cargo check --all-targets`. This is
-      # the only lane that reads a real PDF with the backend the Python, TS and
-      # Java bindings actually ship. The `--lib` run covers the inline tests of
-      # `loaders::pdf::{pure_rust,startxref}`, which compile nowhere else.
-      # Mirrored in scripts/check_all.sh.
-      - name: Test (PDF pure-rust backend lane)
-        run: |
-          cargo test -p cognee-ingestion --no-default-features \
-            --features pdf-pure-rust --test pdf_pure_rust_fixture_extraction
-          cargo test -p cognee-ingestion --no-default-features \
-            --features pdf-pure-rust --lib loaders::pdf::
-
-      # The `session.fs` / `session.redis` config sections exist only when
-      # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
-      # in the workspace enables them, so every other run of these goldens
-      # compiles them out. This is the only lane that pins their env vars and
-      # keys. `config_key_golden_session_stores` declares required-features, so
-      # dropping `--features` here fails loudly instead of running zero tests.
-      # Mirrored in community.yml (lint) and scripts/check_all.sh.
-      - name: Test (config key golden, feature-gated session stores)
-        run: |
-          cargo test -p cognee --features session-fs,session-redis \
-            --test config_key_golden --test config_key_golden_session_stores
-
       - name: License presence (every published crate)
         run: |
           cargo metadata --no-deps --format-version 1 \
@@ -406,18 +369,44 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # While rust-toolchain.toml pins the same version as `rust-version`, every
+      # other lane already builds on the MSRV and this job would repeat lint's
+      # check (8-10 min, plus its own 0.5 GB cache entry). It only adds coverage
+      # once the pin moves ahead of the floor, so it skips itself until then and
+      # re-arms automatically the moment the two diverge.
+      - name: Compare toolchain pin with rust-version
+        id: floor
+        shell: bash
+        run: |
+          pin=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          msrv=$(sed -nE 's/^rust-version *= *"([^"]+)".*/\1/p' Cargo.toml | head -1)
+          echo "pin=$pin msrv=$msrv"
+          if [[ -z "$pin" || -z "$msrv" ]]; then
+            echo "::error::could not read the toolchain pin or rust-version"; exit 1
+          fi
+          if [[ "$pin" == "$msrv" ]]; then
+            echo "distinct=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::pin == MSRV ($msrv): every lane already builds on the floor; skipping"
+          else
+            echo "distinct=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Rust 1.100.1
+        if: steps.floor.outputs.distinct == 'true'
         uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Install mold linker
+        if: steps.floor.outputs.distinct == 'true'
         uses: rui314/setup-mold@v1
         with:
           make-default: true
 
       - name: Install protoc
+        if: steps.floor.outputs.distinct == 'true'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Free disk space
+        if: steps.floor.outputs.distinct == 'true'
         uses: ./.github/actions/free-disk-space
         with:
           tool-cache: false
@@ -429,6 +418,7 @@ jobs:
           docker-images: true
 
       - name: ccache (lbug bundled C++, restore-only)
+        if: steps.floor.outputs.distinct == 'true'
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: lbug-cxx
@@ -436,6 +426,7 @@ jobs:
           save: false
 
       - name: Cache cargo/target (msrv)
+        if: steps.floor.outputs.distinct == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace-msrv-v2
@@ -444,6 +435,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache ORT binary
+        if: steps.floor.outputs.distinct == 'true'
         uses: actions/cache@v4
         with:
           path: target/ort-cache
@@ -455,10 +447,12 @@ jobs:
       # cannot persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
+        if: steps.floor.outputs.distinct == 'true'
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
       - name: Check (MSRV)
+        if: steps.floor.outputs.distinct == 'true'
         run: cargo +1.100.1 check --all-targets
 
   # ── wasm32 Config-1 lane: logic crates compile + run on wasm32 ────────
@@ -794,6 +788,43 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/no-default
         run: cargo test -p cognee-telemetry --no-default-features -- --nocapture
+
+      # The three test lanes below used to run in `lint`. Lint restores a
+      # check-only cache (.rmeta, no .rlib), so they compiled their whole tree
+      # from scratch there -- 18-30 min of a cold lint run, on the critical path
+      # of every job that `needs: lint`. Here they partially reuse the test
+      # cache's rlibs (`-p` resolves features per package, so some deps still
+      # rebuild) and run off the critical path, in parallel with `test`.
+      - name: Test (cognee-vector lancedb lane)
+        run: cargo test -p cognee-vector --features lancedb
+
+      # `pdf-pure-rust` is on in a workspace build (the `python` member ships it
+      # by default), but `loaders::pdf` prefers pdfium whenever both are
+      # compiled in — so the workspace run exercises pdfium through the
+      # pure-rust test, and `loaders::pdf::pure_rust` is `cfg(not(pdf-pdfium))`
+      # and so is not even type-checked by `cargo check --all-targets`. This is
+      # the only lane that reads a real PDF with the backend the Python, TS and
+      # Java bindings actually ship. The `--lib` run covers the inline tests of
+      # `loaders::pdf::{pure_rust,startxref}`, which compile nowhere else.
+      # Mirrored in scripts/check_all.sh.
+      - name: Test (PDF pure-rust backend lane)
+        run: |
+          cargo test -p cognee-ingestion --no-default-features \
+            --features pdf-pure-rust --test pdf_pure_rust_fixture_extraction
+          cargo test -p cognee-ingestion --no-default-features \
+            --features pdf-pure-rust --lib loaders::pdf::
+
+      # The `session.fs` / `session.redis` config sections exist only when
+      # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
+      # in the workspace enables them, so every other run of these goldens
+      # compiles them out. This is the only lane that pins their env vars and
+      # keys. `config_key_golden_session_stores` declares required-features, so
+      # dropping `--features` here fails loudly instead of running zero tests.
+      # Mirrored in community.yml (lint) and scripts/check_all.sh.
+      - name: Test (config key golden, feature-gated session stores)
+        run: |
+          cargo test -p cognee --features session-fs,session-redis \
+            --test config_key_golden --test config_key_golden_session_stores
 
       # RUSTDOCFLAGS=-W missing_docs surfaces undocumented public items as
       # rustdoc warnings (task 23) without failing the `clippy -- -D warnings`

@@ -73,7 +73,7 @@ Before pushing, run the full gate:
 
 ```bash
 scripts/check_all.sh
-# fmt --check → cargo check --all-targets → clippy -D warnings → C/Python/JS binding checks
+# fmt --check → clippy --all-targets -D warnings (also the compile check) → C/Python/JS/Java binding checks
 ```
 
 For tests that exercise the LLM / embedding path (cognify, search, fact extraction), use:
