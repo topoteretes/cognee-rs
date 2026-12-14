@@ -73,7 +73,7 @@ Before pushing, run the full gate:
 
 ```bash
 scripts/check_all.sh
-# fmt --check → cargo check --all-targets → clippy -D warnings → C/Python/JS binding checks
+# fmt --check → clippy --all-targets -D warnings (also the compile check) → C/Python/JS/Java binding checks
 ```
 
 For tests that exercise the LLM / embedding path (cognify, search, fact extraction), use:
@@ -212,8 +212,13 @@ crate maps those onto the `CMAKE_BUILD_TYPE` used for lbug's bundled Ladybug C++
 one alone does nothing for it (`debug = "line-tables-only"` counts as "wants debug info").
 The `bindings/` workspace sets the pair in `[profile.dev]` — a debug build of
 `ts/cognee-ts-neon` went from 12.1 GiB to 3.3 GiB. See
-[docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md) for the full table, and use
-`CARGO_PROFILE_DEV_DEBUG=2 cargo build` when you do need full debug info.
+[docs/build/lbug-rebuilds.md](docs/build/lbug-rebuilds.md) for the full table.
+
+The root workspace's own crates build with `debug = "line-tables-only"` in `[profile.dev]`
+(dependencies are already at `debug = 0`): backtraces keep `file:line`, test binaries are
+half the size, and relinking after an edit is ~3x faster (measurements in the root
+`Cargo.toml`). Use `CARGO_PROFILE_DEV_DEBUG=2 cargo build` when you do need full debug info
+for a debugger — it reuses the same target dir and only rebuilds the workspace crates.
 
 ## Language bindings
 

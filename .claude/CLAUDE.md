@@ -40,7 +40,26 @@ cargo clippy --all-targets
 
 # Run tests (debug mode by default, no --release unless explicitly asked)
 cargo test
+```
 
+### Keep the edit-build-test loop narrow
+
+Every file under `crates/*/tests/` is its own test binary that statically links the whole
+stack (300+ of them, ~80-300 MB each), so *which* tests you build matters more than anything
+else for iteration time:
+
+- Unit tests of one crate: `cargo test -p <crate> --lib` (seconds), not `cargo test -p <crate>`
+  (links every integration binary of that crate: ~45 s for `cognee-search` after an edit).
+- One integration file: `cargo test -p <crate> --test <file_stem>`; add `--features …` from
+  that target's `[[test]] required-features` if it has any.
+- Run the whole workspace (`cargo test`, `scripts/check_all.sh`) once at the end, not per edit.
+- `cargo check -p <crate>` / `cargo test -p <crate>` resolve dependency features for that
+  package alone and can recompile 100+ dependency crates that a workspace build already has;
+  prefer `cargo check --workspace --all-targets` for type-checking.
+- Need full debug info (a debugger)? `CARGO_PROFILE_DEV_DEBUG=2 cargo …` — the dev profile
+  only emits line tables (see root `Cargo.toml`).
+
+```bash
 # After making changes, run the full check suite:
 scripts/check_all.sh
 ```
@@ -150,11 +169,11 @@ docker compose up --build
 scripts/check_all.sh
 ```
 
-Runs in order: `cargo fmt --check` → `cargo check --all-targets` → `cargo clippy -- -D warnings` → config-boundary ratchet (`scripts/check_env_boundary.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
+Runs in order: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` (doubles as the compilation check) → config-boundary ratchet (`scripts/check_env_boundary.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
 
 ### CI (GitHub Actions)
 
-`ci.yml` runs on push/PR to main: lint (fmt + check + clippy), tests (with `OPENAI_KEY` secret via `scripts/run_tests_with_openai.sh`), `cargo doc --no-deps`, and C/Python/TS/Java binding checks. Three dedicated Postgres lanes — `pgvector-postgres`, `pg-single-db-postgres` and `pggraph-postgres` — run the service-container suites listed above; each (and the `redis-session` lane, and `capi/scripts/test.sh` — the C API Rust unit tests, a `capi-check` step in ci.yml and a slim `capi-rust-tests` lane in community.yml for fork PRs) ends with `scripts/ci/assert_pg_suite_ran.sh`, which fails the lane if any case skipped or if the target compiled to fewer tests than its floor (the `pgvector-spans` lane it replaced reported green for its whole life while running zero tests). The keyless ones are mirrored in `community.yml` for fork PRs. Every gating job must appear in the `notify` aggregator's `needs:` list **and** its `needs.*.result` expression — a job missing from either runs, but its result is not rolled up into the aggregate the board reports. (Note that `main` currently has **no** required status checks at all: protection is one approving review, with no rulesets. So no workflow mechanically blocks a merge today; the `notify` roll-up is what a human reads.) `http-parity.yml` runs the cross-SDK Rust↔Python parity suite on push/PR to main (it is *not* `workflow_dispatch`-only). Despite the name, it is now the **CLI/DB lane only** — COGX import + roundtrip contracts, telemetry parity, provenance parity, logging parity and the cross-SDK delete family (relational delete on every PR, delete parity after cognify when `OPENAI_KEY` is set), driven through the two CLIs and the databases they produce. The HTTP parity phases left this repo with `cognee-http-server`, along with the websocket, sync, permissions and visualize specialty tests; there is no longer a phase-1/phase-3 split here and no `run_phase3` input. The telemetry-parity, COGX-import, relational-delete and cognify-type-parity steps need no secrets (the type-parity step, `test_cognify_type_parity.py`, points both CLIs at the in-process scripted OpenAI-compatible endpoint `harness/scripted_llm.py`, so its graphs compare exactly); LLM-gated steps use `OPENAI_KEY` and skip cleanly when absent (fork-safe), except that the two delete steps and the type-parity step set `HARNESS_FAIL_ON_SKIP=1` and fail on any skip. `ts-prebuild.yml` builds Neon prebuilt binaries for multiple platforms (publishes the `cognee-ts` npm package).
+`ci.yml` runs on push/PR to main: lint (fmt + clippy + check-only feature canaries; its feature-lane *tests* run in `docs-and-extras`, off the critical path), an `msrv` job that skips itself while `rust-toolchain.toml` pins the same version as `rust-version`, tests (with `OPENAI_KEY` secret via `scripts/run_tests_with_openai.sh`), `cargo doc --no-deps`, and C/Python/TS/Java binding checks. Three dedicated Postgres lanes — `pgvector-postgres`, `pg-single-db-postgres` and `pggraph-postgres` — run the service-container suites listed above; each (and the `redis-session` lane, and `capi/scripts/test.sh` — the C API Rust unit tests, a `capi-check` step in ci.yml and a slim `capi-rust-tests` lane in community.yml for fork PRs) ends with `scripts/ci/assert_pg_suite_ran.sh`, which fails the lane if any case skipped or if the target compiled to fewer tests than its floor (the `pgvector-spans` lane it replaced reported green for its whole life while running zero tests). The keyless ones are mirrored in `community.yml` for fork PRs. Every gating job must appear in the `notify` aggregator's `needs:` list **and** its `needs.*.result` expression — a job missing from either runs, but its result is not rolled up into the aggregate the board reports. (Note that `main` currently has **no** required status checks at all: protection is one approving review, with no rulesets. So no workflow mechanically blocks a merge today; the `notify` roll-up is what a human reads.) `http-parity.yml` runs the cross-SDK Rust↔Python parity suite on push/PR to main (it is *not* `workflow_dispatch`-only). Despite the name, it is now the **CLI/DB lane only** — COGX import + roundtrip contracts, telemetry parity, provenance parity, logging parity and the cross-SDK delete family (relational delete on every PR, delete parity after cognify when `OPENAI_KEY` is set), driven through the two CLIs and the databases they produce. The HTTP parity phases left this repo with `cognee-http-server`, along with the websocket, sync, permissions and visualize specialty tests; there is no longer a phase-1/phase-3 split here and no `run_phase3` input. The telemetry-parity, COGX-import, relational-delete and cognify-type-parity steps need no secrets (the type-parity step, `test_cognify_type_parity.py`, points both CLIs at the in-process scripted OpenAI-compatible endpoint `harness/scripted_llm.py`, so its graphs compare exactly); LLM-gated steps use `OPENAI_KEY` and skip cleanly when absent (fork-safe), except that the two delete steps and the type-parity step set `HARNESS_FAIL_ON_SKIP=1` and fail on any skip. `ts-prebuild.yml` builds Neon prebuilt binaries for multiple platforms (publishes the `cognee-ts` npm package).
 
 ## Coding Conventions
 

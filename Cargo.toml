@@ -248,6 +248,24 @@ expect_used = "warn"
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 
+[profile.dev]
+# Workspace crates: line tables only, not full DWARF. Panics and backtraces
+# keep file:line (what an agent or a human reads from a failing test); what is
+# lost is variable/type info for stepping in a debugger. Measured on 1.100.1,
+# x86_64-linux, `cargo test -p cognee-search --no-run` (24 test executables):
+#
+#   debug              test exes   rebuild after edit in    in cognee-search
+#                                  cognee-utils
+#   2 (cargo default)  5.3 GiB     36-46 s                  35-43 s
+#   line-tables-only   2.6 GiB     15-19 s                  8-10 s
+#
+# Nearly all of the time is the linker writing DWARF into every test binary.
+# Need a debugger? `CARGO_PROFILE_DEV_DEBUG=2 cargo build …` (env wins over
+# this file; same target dir, only the workspace crates rebuild). Do not add a
+# custom `dev-debug` profile for that: it gets its own target subdir and
+# rebuilds every dependency. CI already forces CARGO_PROFILE_DEV_DEBUG=0.
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 # Level 1 enables constant-folding and dead-code elimination without full
 # optimization, so dependencies (lbug, qdrant, ort, …) run at a usable speed in
