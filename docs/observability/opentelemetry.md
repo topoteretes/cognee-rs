@@ -28,7 +28,7 @@ Then activate at runtime by setting **either**:
 - `COGNEE_TRACING_ENABLED=true`
 
 ```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.your-collector:4317 \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp.your-collector:4317 \
   cognee-cli search --query "what did we ingest yesterday?"
 ```
 
@@ -55,6 +55,11 @@ therefore wire it in without branching on build configuration.
 
 Unrecognized values for the protocol, span-processor, or sampler variables are
 rejected at startup with a descriptive error rather than being silently ignored.
+
+gRPC export is plaintext only: no TLS backend is compiled in for it, so a gRPC
+`https://` endpoint is rejected at startup. For an `https://` collector use
+`http/protobuf`, which verifies the server against the operating system's root
+certificates.
 
 ## Programmatic initialization
 
