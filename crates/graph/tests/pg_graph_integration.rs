@@ -694,3 +694,249 @@ mod first_description {
         .await;
     }
 }
+
+/// `count_relations` reads no more than about `at_most` index entries per
+/// endpoint probe, whatever the hub's degree, in the planner states where
+/// Postgres plans that probe as a bitmap scan (SDK-2126).
+///
+/// A bitmap index scan collects every entry of the hub before the `LIMIT`
+/// above it applies. Postgres picks one on a `graph_edge` that was never
+/// analysed, and on one that was analysed but not vacuumed, already for a hub
+/// of a few thousand edges; after `VACUUM ANALYZE` it picks the bounded
+/// index-only scan by itself, so that state proves nothing and is not run.
+///
+/// The read is measured where the adapter ran it: `graph_edge`'s
+/// `idx_tup_read` (all its indexes) plus `seq_tup_read`, before and after,
+/// so a plan that dodged the index for a sequential scan is counted too.
+/// Statistics are flushed by the reading backend, so each side is taken only
+/// once every other backend on the database has exited — `close()` ends them,
+/// and a backend flushes its counters on exit — and the counter has stopped
+/// moving.
+mod hub_reads {
+    use super::temp_db;
+    use cognee_graph::{GraphDBTrait, PgGraphAdapter};
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+    use std::time::{Duration, Instant};
+
+    /// Each hub's degree: far above [`AT_MOST`], so a read of the whole hub
+    /// cannot pass for a bounded one.
+    const HUB_EDGES: usize = 3000;
+    /// Edges between other nodes, so the hubs are not the whole table.
+    const FILLER_EDGES: usize = 2000;
+    const AT_MOST: usize = 100;
+
+    #[derive(Clone, Copy, Debug)]
+    enum PlannerState {
+        NeverAnalysed,
+        AnalysedNotVacuumed,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Pool {
+        /// [`PgGraphAdapter::new`]: `plan_cache_mode` comes as a connection option.
+        Own,
+        /// [`PgGraphAdapter::from_connection`]: every setting comes per statement.
+        CallerOwned,
+    }
+
+    /// An in-hub `hub_in` and an out-hub `hub_out` of [`HUB_EDGES`] edges each,
+    /// plus filler, inserted in random order, with autovacuum off for the table
+    /// so the planner state is the one the case set up.
+    async fn load(url: &str, state: PlannerState) {
+        let conn = Database::connect(url).await.unwrap();
+        let nodes = HUB_EDGES.max(FILLER_EDGES) + 50;
+        for sql in [
+            "ALTER TABLE graph_edge SET (autovacuum_enabled = false)".to_string(),
+            "ALTER TABLE graph_node SET (autovacuum_enabled = false)".to_string(),
+            format!(
+                "INSERT INTO graph_node (id) SELECT 'n' || g FROM generate_series(1, {nodes}) g"
+            ),
+            "INSERT INTO graph_node (id) VALUES ('hub_in'), ('hub_out')".to_string(),
+            format!(
+                "INSERT INTO graph_edge (source_id, target_id, relationship_name) \
+                 SELECT s, t, r FROM ( \
+                     SELECT 'n' || g AS s, 'hub_in' AS t, 'related_to' AS r \
+                       FROM generate_series(1, {HUB_EDGES}) g \
+                     UNION ALL SELECT 'hub_out', 'n' || g, 'related_to' \
+                       FROM generate_series(1, {HUB_EDGES}) g \
+                     UNION ALL SELECT 'n' || g, 'n' || ({nodes} - g % 50), 'filler' \
+                       FROM generate_series(1, {FILLER_EDGES}) g) edges \
+                 ORDER BY random()"
+            ),
+        ] {
+            conn.execute_unprepared(&sql).await.unwrap();
+        }
+        if let PlannerState::AnalysedNotVacuumed = state {
+            conn.execute_unprepared("ANALYZE graph_edge").await.unwrap();
+            conn.execute_unprepared("ANALYZE graph_node").await.unwrap();
+        }
+        let never_analysed: bool = conn
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT reltuples < 0 AS never FROM pg_class WHERE oid = 'graph_edge'::regclass",
+            ))
+            .await
+            .unwrap()
+            .expect("one row")
+            .try_get("", "never")
+            .unwrap();
+        assert_eq!(
+            never_analysed,
+            matches!(state, PlannerState::NeverAnalysed),
+            "the table must be in the planner state the case is about"
+        );
+        conn.close().await.unwrap();
+    }
+
+    /// Tuples of `graph_edge` read so far, through any of its indexes or a
+    /// sequential scan, once no other backend on the database is left to
+    /// flush more and the counter has held still for three reads in a row.
+    async fn settled_edge_reads(observer: &sea_orm::DatabaseConnection) -> i64 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last: Option<i64> = None;
+        let mut steady = 0;
+        loop {
+            let row = observer
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT (SELECT count(*) FROM pg_stat_activity \
+                             WHERE datname = current_database() AND pid <> pg_backend_pid()) \
+                              AS others, \
+                            (SELECT COALESCE(sum(idx_tup_read), 0) FROM pg_stat_user_indexes \
+                             WHERE relname = 'graph_edge')::bigint \
+                          + (SELECT COALESCE(sum(seq_tup_read), 0) FROM pg_stat_user_tables \
+                             WHERE relname = 'graph_edge')::bigint AS reads",
+                ))
+                .await
+                .unwrap()
+                .expect("one row");
+            let others: i64 = row.try_get("", "others").unwrap();
+            let reads: i64 = row.try_get("", "reads").unwrap();
+            if others == 0 && last == Some(reads) {
+                steady += 1;
+                if steady >= 2 {
+                    return reads;
+                }
+            } else {
+                steady = 0;
+            }
+            last = Some(reads);
+            assert!(
+                Instant::now() < deadline,
+                "the statistics never settled ({others} other backends, {reads} reads)"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    async fn run(name: &str, state: PlannerState, pool: Pool) {
+        let Some(tmp) = temp_db().await else {
+            eprintln!("PGGRAPH_TEST_URL not set — skipping {name}");
+            return;
+        };
+        let url = tmp.url().to_string();
+        let outcome = tokio::spawn(async move {
+            PgGraphAdapter::new(&url)
+                .await
+                .expect("PGGRAPH_TEST_URL is set, so the adapter must connect and migrate")
+                .close()
+                .await
+                .unwrap();
+            load(&url, state).await;
+
+            let mut opts = ConnectOptions::new(url.clone());
+            opts.max_connections(1);
+            let observer = Database::connect(opts).await.unwrap();
+            let before = settled_edge_reads(&observer).await;
+
+            let ids = ["hub_in", "hub_out", "n1"].map(String::from);
+            let counts = match pool {
+                Pool::Own => {
+                    let db = PgGraphAdapter::new(&url).await.unwrap();
+                    let counts = db.count_relations(&ids, AT_MOST).await.unwrap();
+                    db.close().await.unwrap();
+                    counts
+                }
+                Pool::CallerOwned => {
+                    let caller_pool = Database::connect(&url).await.unwrap();
+                    let db = PgGraphAdapter::from_connection(caller_pool.clone())
+                        .await
+                        .unwrap();
+                    let counts = db.count_relations(&ids, AT_MOST).await.unwrap();
+                    drop(db);
+                    caller_pool.close().await.unwrap();
+                    counts
+                }
+            };
+            // n1: an edge into the in-hub, one from the out-hub, one filler.
+            assert_eq!(counts["hub_in"], AT_MOST);
+            assert_eq!(counts["hub_out"], AT_MOST);
+            assert_eq!(counts["n1"], 3);
+
+            let read = settled_edge_reads(&observer).await - before;
+            observer.close().await.unwrap();
+            eprintln!("{state:?}, {pool:?}: count_relations read {read} graph_edge entries");
+            assert!(
+                read > 0,
+                "no read of graph_edge was counted, so the measurement saw nothing"
+            );
+            // One `at_most` probe per hub side that has edges, plus n1's three.
+            // A bitmap probe reads both hubs whole: 2 * HUB_EDGES.
+            assert!(
+                read <= (4 * AT_MOST) as i64,
+                "{state:?}, {pool:?}: count_relations read {read} graph_edge entries \
+                 for two hubs of {HUB_EDGES} edges at at_most = {AT_MOST}; a bounded \
+                 probe reads about {AT_MOST} per hub"
+            );
+        })
+        .await;
+        tmp.cleanup().await;
+        if let Err(join_err) = outcome {
+            assert!(
+                join_err.is_panic(),
+                "the case task was cancelled: {join_err}"
+            );
+            std::panic::resume_unwind(join_err.into_panic());
+        }
+    }
+
+    #[tokio::test]
+    async fn count_relations_is_bounded_on_a_never_analysed_table() {
+        run(
+            "count_relations_is_bounded_on_a_never_analysed_table",
+            PlannerState::NeverAnalysed,
+            Pool::Own,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn count_relations_is_bounded_on_an_unvacuumed_table() {
+        run(
+            "count_relations_is_bounded_on_an_unvacuumed_table",
+            PlannerState::AnalysedNotVacuumed,
+            Pool::Own,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn count_relations_is_bounded_on_a_never_analysed_table_from_connection() {
+        run(
+            "count_relations_is_bounded_on_a_never_analysed_table_from_connection",
+            PlannerState::NeverAnalysed,
+            Pool::CallerOwned,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn count_relations_is_bounded_on_an_unvacuumed_table_from_connection() {
+        run(
+            "count_relations_is_bounded_on_an_unvacuumed_table_from_connection",
+            PlannerState::AnalysedNotVacuumed,
+            Pool::CallerOwned,
+        )
+        .await;
+    }
+}
