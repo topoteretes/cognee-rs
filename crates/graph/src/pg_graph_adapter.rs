@@ -2139,13 +2139,19 @@ impl GraphDBTrait for PgGraphAdapter {
     /// Bounding it takes `(target_id, relationship_name)` and `(source_id,
     /// relationship_name)` indexes, a schema change with a write cost.
     ///
-    /// The edge read is a `(source_id, target_id)` primary-key probe on
-    /// PG17+, in every planner state. PG16 can read a hub's entries there
-    /// too: as a `BitmapAnd` over both endpoint indexes, or, with bitmap
-    /// scans off, as a primary-key scan on `source_id` alone that filters
-    /// `target_id`. Bitmap scans are left on: turning them off trades the
-    /// first plan (an in-hub, about 20 ms per 1M edges) for the second (an
-    /// out-hub, 80 ms against 12 ms for 200k edges).
+    /// The edge read is not bounded either. Its id arrays come from an
+    /// `InitPlan`, so the planner costs them blind, and it can answer
+    /// `source_id = ANY AND target_id = ANY` from one endpoint alone instead
+    /// of the `(source_id, target_id)` primary-key prefix: a primary-key scan
+    /// on `source_id` that filters `target_id` (reads an out-hub; seen on
+    /// PG16), an `idx_graph_edge_target_cover` scan that filters `source_id`
+    /// (reads an in-hub; seen on PG18), or a `BitmapAnd` over both endpoint
+    /// indexes (reads a hub; seen on PG16). Which one wins depends on the
+    /// version and the table's statistics; on a 200k-edge hub each costs
+    /// about 10–25 ms. Bitmap scans are left on: turning them off only swaps
+    /// the `BitmapAnd` for a single-endpoint scan, which on PG16 measured
+    /// 80 ms against 12 ms for a 200k-edge out-hub. Pinning this read to the
+    /// key prefix (a per-id probe) belongs with the indexes above.
     async fn get_neighborhood_by_edge_types(
         &self,
         node_ids: &[String],

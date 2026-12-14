@@ -3569,10 +3569,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `at_most` entries: 1.2 ms against 17.7 ms for two 200k-edge hubs on
   PG16. The setting is scoped to the statement and never reaches a
   caller-owned pool. On a pool `PgGraphAdapter::new` opened, the statement
-  now runs in a transaction: three round trips more. `get_neighborhood_by_edge_types` still
-  reads every index entry of a seed hub: bounding it needs new
-  `(endpoint, relationship_name)` indexes. Its doc comment no longer claims a
-  bound.
+  now runs in a transaction: three round trips more.
+  `get_neighborhood_by_edge_types` still reads every index entry of a seed
+  hub: bounding it needs new `(endpoint, relationship_name)` indexes and a
+  final edge read pinned to the `(source_id, target_id)` key. Its doc comment
+  no longer claims a bound.
 
 - **Re-adding a node or edge keeps what `improve()` learned (SDK-1046).**
   Every cognify that wrote an existing node or edge again — an entity a new
