@@ -88,8 +88,12 @@ async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.lance");
-    let reader = cognee_vector::LanceDbAdapter::new(path.clone()).await.unwrap();
-    let writer = cognee_vector::LanceDbAdapter::new(path.clone()).await.unwrap();
+    let reader = cognee_vector::LanceDbAdapter::new(path.clone())
+        .await
+        .unwrap();
+    let writer = cognee_vector::LanceDbAdapter::new(path.clone())
+        .await
+        .unwrap();
     let id = Uuid::new_v4();
 
     reader.create_collection("Width", "f", 3).await.unwrap();
