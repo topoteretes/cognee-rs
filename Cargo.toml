@@ -70,6 +70,16 @@ async-trait = "0.1.89"
 # the crates the Bedrock adapter imports are declared; the smithy runtime comes
 # in transitively.
 #
+# MSRV exposure: Cargo.lock is not committed, so every clone and CI run resolves
+# these and their transitive aws-smithy-* crates afresh. AWS raises
+# `rust-version` across the whole family at once, and on this graph
+# `resolver = "3"` did NOT fall back to older compatible releases (measured when
+# the MSRV was 1.91.1: a fresh resolve picked aws-smithy-async 1.3.0 /
+# aws-smithy-types 1.6.2 and failed with "rustc 1.91.1 is not supported"). If a
+# release ever needs a newer rustc than rust-toolchain.toml, either move the
+# toolchain or pin the offending crates with `=` (declaring transitive ones here
+# and in cognee-llm's `bedrock` feature so the pin applies).
+#
 # aws-config keeps its DEFAULT features on purpose: the default set
 # (`default-https-client`, `rt-tokio`, `credentials-process`, `sso`) is what
 # carries the SSO leg of the boto3-equivalent credential chain (plan §1.2).

@@ -425,8 +425,7 @@ it on by default, exactly as `lancedb` / `onnx` / `ladybug` are handled today:
 
 ```toml
 # crates/llm/Cargo.toml
-bedrock = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4",
-           "dep:aws-smithy-runtime-api"]
+bedrock = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
 
 # crates/embedding/Cargo.toml
 bedrock = ["cognee-llm/bedrock"]
