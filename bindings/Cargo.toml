@@ -65,6 +65,13 @@
 members = ["../ts/cognee-ts-neon", "../java/cognee-java-jni"]
 resolver = "3"
 
+# Same manifest lints as the root workspace (see the comment on
+# `[workspace.lints.cargo]` in ../Cargo.toml): an unused dependency fails the
+# build. Members opt in with `[lints] workspace = true`.
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 # Debug-profile disk tuning, moved here verbatim from the two crate manifests
 # (which carried character-identical copies; a [profile] block in a non-root
 # member is ignored by cargo).

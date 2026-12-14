@@ -5,6 +5,11 @@
 
 use cognee_telemetry::send_telemetry;
 
+// `tokio` is a dev-dependency for the feature-gated test targets. This is the
+// only test target built without the feature, and cargo's (denied)
+// `unused_dependencies` lint counts a dev-dependency no built test uses.
+use tokio as _;
+
 #[test]
 fn send_telemetry_compiles_without_feature() {
     // The whole point: this file builds with `--no-default-features`.

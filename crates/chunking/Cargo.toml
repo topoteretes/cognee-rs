@@ -15,7 +15,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-async-trait.workspace = true
 cognee-models = { path = "../models", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 serde.workspace = true
@@ -34,6 +33,8 @@ tiktoken-rs = { workspace = true, optional = true }
 # pure chunking primitives (chunk_text, TokenCounter, …) stay wasm-clean.
 # See docs/spike-wasm-config1.md.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Only the storage-backed pipeline (cfg'd out on wasm32) implements an async trait.
+async-trait.workspace = true
 cognee-storage = { path = "../storage", version = "0.2.0" }
 tokio.workspace = true
 

@@ -15,14 +15,15 @@ authors.workspace = true
 workspace = true
 
 [features]
-telemetry = ["cognee-telemetry/telemetry"]
+telemetry = ["dep:cognee-telemetry", "cognee-telemetry/telemetry"]
 pipeline-run-registry = []
 
 [dependencies]
 cognee-database = { path = "../database", version = "0.2.0" }
 cognee-graph = { path = "../graph", version = "0.2.0" }
 cognee-models = { path = "../models", version = "0.2.0" }
-cognee-telemetry = { path = "../telemetry", version = "0.2.0" }
+# Only the `telemetry` feature emits events.
+cognee-telemetry = { path = "../telemetry", version = "0.2.0", optional = true }
 cognee-vector = { path = "../vector", version = "0.2.0" }
 
 async-trait.workspace = true

@@ -15,6 +15,9 @@ authors.workspace = true
 # Distributed as release-artifact tarballs (headers + libs), not a registry crate.
 publish = false
 
+
+[lints]
+workspace = true
 [lib]
 crate-type = ["cdylib", "staticlib"]
 # Note: [target.'cfg(...)'.lib] is NOT a valid Cargo manifest table — only
