@@ -146,7 +146,7 @@ cognee-rs/
 | `ort` (ONNX Runtime) | Local model inference (embeddings) |
 | `lbug` | Embedded graph database (Ladybug) |
 | `reqwest` (rustls-tls) | HTTP client (URL crawling, LLM/embedding APIs) |
-| `aws-config` / `aws-sigv4` / `aws-credential-types` / `aws-smithy-*` | AWS credential resolution + SigV4 request signing for Bedrock (`bedrock` feature; versions pinned exactly — see the note in the workspace `Cargo.toml`) |
+| `aws-config` / `aws-sigv4` / `aws-credential-types` | AWS credential resolution + SigV4 request signing for Bedrock (`bedrock` feature) |
 | `scraper` | HTML parsing for URL ingestion |
 | `sophia` / `sophia_turtle` / `sophia_jsonld` | RDF/OWL ontology parsing |
 | `uuid` (v4, v5) / `sha2` | ID generation / content hashing |

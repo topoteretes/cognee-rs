@@ -388,8 +388,19 @@ impl AwsConfigCredentials {
     async fn sts_sdk_config(settings: &AwsSettings, sts_region: &str) -> aws_config::SdkConfig {
         use aws_config::{BehaviorVersion, Region};
 
-        let mut loader = aws_config::defaults(BehaviorVersion::latest())
-            .region(Region::new(sts_region.to_string()));
+        // A fixed behavior version, not `latest()`: the SDK's defaults for
+        // retries, timeouts and the identity cache change with each behavior
+        // version, and `latest()` would move them on every aws-config upgrade
+        // with no visible diff. Bump it deliberately. When a newer version
+        // ships, this one is marked `#[deprecated]`; that must not fail the
+        // `-D warnings` lanes on a fresh resolve, hence the allow.
+        #[allow(
+            deprecated,
+            reason = "pinned on purpose; superseded behavior versions are deprecated"
+        )]
+        let behavior_version = BehaviorVersion::v2026_12_14();
+        let mut loader =
+            aws_config::defaults(behavior_version).region(Region::new(sts_region.to_string()));
         if let Some(endpoint) = settings.sts_endpoint.as_deref() {
             loader = loader.endpoint_url(endpoint);
         }

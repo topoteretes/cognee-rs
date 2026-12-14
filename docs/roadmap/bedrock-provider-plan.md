@@ -425,8 +425,7 @@ it on by default, exactly as `lancedb` / `onnx` / `ladybug` are handled today:
 
 ```toml
 # crates/llm/Cargo.toml
-bedrock = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4",
-           "dep:aws-smithy-runtime-api"]
+bedrock = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sigv4"]
 
 # crates/embedding/Cargo.toml
 bedrock = ["cognee-llm/bedrock"]
@@ -492,6 +491,10 @@ Pin those versions explicitly with a comment pointing here, so the next
 > 1.91.1`. The pin is now `1.91.1` everywhere (`rust-toolchain.toml`, all four
 > `rust-version` declarations, the `msrv` CI lane, `ios.yml`). When comparing an
 > MSRV against a pin, compare all three components.
+
+> **Resolved.** With the toolchain and MSRV at 1.100.1 the exact pins were
+> lifted to caret requirements (`aws-config 1.14`, `aws-credential-types 1.3`,
+> `aws-sigv4 1.7`), and the pin-only smithy declarations were dropped.
 
 Also: the SigV4 fallback's SSO leg needs `aws-config`'s `sso` feature turned on
 explicitly — verify it is not in the default set before relying on §1.2's
@@ -768,7 +771,7 @@ reaches the same rung, because the rung is chosen from `AwsSettings` and the
 ambient identity, neither of which changes over the process lifetime.
 
 **6.9 The AWS crate line is pinned by the toolchain.** §3 — 1.8.x/1.4.x until
-rustc moves past 1.91. Revisit on the next toolchain bump.
+rustc moves past 1.91. Revisit on the next toolchain bump. *(Resolved: lifted at MSRV 1.100.1, see §3.)*
 
 ---
 
