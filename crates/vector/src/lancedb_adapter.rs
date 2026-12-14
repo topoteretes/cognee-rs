@@ -434,6 +434,19 @@ impl LanceDbAdapter {
                 }
                 other => map_lance_err(other),
             })?;
+        self.table_dimension(table_name, &table).await
+    }
+
+    /// The vector width of the already-open `table`: the cached one, else read
+    /// from its schema (and cached).
+    async fn table_dimension(
+        &self,
+        table_name: &str,
+        table: &lancedb::Table,
+    ) -> VectorDBResult<usize> {
+        if let Some(dim) = self.cached_dimension(table_name).await {
+            return Ok(dim);
+        }
         let schema = table.schema().await.map_err(map_lance_err)?;
         let dim = dimension_from_schema(&schema).ok_or_else(|| {
             VectorDBError::StorageError(format!(
@@ -445,6 +458,29 @@ impl LanceDbAdapter {
             .await
             .insert(table_name.to_string(), dim);
         Ok(dim)
+    }
+
+    /// Refuse a query vector of another width than `table` stores.
+    ///
+    /// Lance would otherwise answer with an engine error of its own wording, or
+    /// none at all on an empty table; this makes every search path refuse a
+    /// mismatched query the same way, as Python's
+    /// `CollectionVectorLengthMismatchError` does.
+    async fn require_query_width(
+        &self,
+        table_name: &str,
+        table: &lancedb::Table,
+        query_vector: &[f32],
+    ) -> VectorDBResult<()> {
+        let expected = self.table_dimension(table_name, table).await?;
+        if query_vector.len() == expected {
+            return Ok(());
+        }
+        Err(VectorDBError::DimensionMismatch {
+            collection: table_name.to_string(),
+            expected,
+            actual: query_vector.len(),
+        })
     }
 }
 
@@ -563,6 +599,8 @@ impl VectorDB for LanceDbAdapter {
                 }
                 other => map_lance_err(other),
             })?;
+        self.require_query_width(&name, &table, query_vector)
+            .await?;
         let stream = table
             .query()
             .limit(top_k)
@@ -638,6 +676,8 @@ impl VectorDB for LanceDbAdapter {
             Err(lancedb::Error::TableNotFound { .. }) => return Ok(Some(vec![])),
             Err(other) => return Err(map_lance_err(other)),
         };
+        self.require_query_width(&name, &table, query_vector)
+            .await?;
         let mut out = Vec::with_capacity(ids.len());
         // Bounded `id IN (...)` predicates, as Python's `SCORE_ID_BATCH_SIZE`.
         for chunk in ids.chunks(SCORE_ID_BATCH) {

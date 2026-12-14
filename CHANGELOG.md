@@ -1550,6 +1550,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A query vector of another width than its collection is refused on every
+  store (SDK-2076, port of Python's `CollectionVectorLengthMismatchError`).**
+  `search_similar`, `search_similar_filtered`, `score_by_ids` and
+  `batch_search_similar` return `VectorDBError::DimensionMismatch` naming the
+  collection's stored width (`expected`) and the query's (`actual`) when they
+  differ, longer or shorter; a query is never trimmed or compared against
+  vectors of another length. The stored width is the collection's, so a
+  created but empty collection refuses too. Before: pgvector raised a bare
+  `StorageError` (`different vector dimensions`) once a row was compared and
+  answered `[]` on an empty collection; LanceDB raised its own engine error;
+  `MockVectorDB` scored the mismatched vectors silently. The brute-force store
+  already refused. Unchanged: a missing collection keeps its answer, and empty
+  `ids` / an empty batch still return `[]`. A new shared contract case,
+  `test_query_width_mismatch_is_refused`, runs on the brute-force, mock,
+  dataset-routed, LanceDB and pgvector stores.
+
 - **Hybrid search reads a hub entity toward the question only (SDK-2075,
   port of Python SDK-1819, `HUB_RELATIONS`).** An entity hit with more than
   1,000 relations (`count_relations`) is no longer read whole: hybrid search

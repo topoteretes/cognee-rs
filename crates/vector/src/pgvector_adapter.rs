@@ -1614,6 +1614,11 @@ pub struct PgVectorAdapter {
     /// collection dropped behind this adapter's back (another process) is
     /// evicted on the first "relation does not exist" error.
     known: RwLock<HashSet<String>>,
+    /// The vector width each collection was created with (its
+    /// `_vector_collections.dimension`), read once per collection per process
+    /// so every search can refuse a query of another width — see
+    /// [`Self::require_query_width`]. Evicted with [`Self::known`].
+    widths: RwLock<HashMap<String, usize>>,
     /// Bulk-load scope state (see [`VectorDB::begin_bulk_load`]).
     bulk: std::sync::Mutex<BulkLoad>,
     /// Whether the installed `vector` extension has the `halfvec` type, probed
@@ -1806,6 +1811,7 @@ impl PgVectorAdapter {
             tuning: PgVectorTuning::default(),
             tuned_sessions: true,
             known: RwLock::new(HashSet::new()),
+            widths: RwLock::new(HashMap::new()),
             bulk: std::sync::Mutex::new(BulkLoad::default()),
             halfvec: features.halfvec,
             iterative_scan: features.iterative_scan,
@@ -1839,6 +1845,7 @@ impl PgVectorAdapter {
             tuning: PgVectorTuning::default(),
             tuned_sessions: false,
             known: RwLock::new(HashSet::new()),
+            widths: RwLock::new(HashMap::new()),
             bulk: std::sync::Mutex::new(BulkLoad::default()),
             halfvec: features.halfvec,
             iterative_scan: features.iterative_scan,
@@ -2283,6 +2290,11 @@ impl PgVectorAdapter {
             .write()
             .expect("collection cache lock")
             .remove(coll);
+        // lock poison is unrecoverable
+        self.widths
+            .write()
+            .expect("collection width cache lock")
+            .remove(coll);
         // A table that is gone has no index to wait for, and one re-created
         // under the same name — possibly by another process, possibly without
         // an index — is checked afresh on its next cold `has_collection`.
@@ -2535,6 +2547,77 @@ impl PgVectorAdapter {
             self.forget(coll);
         }
         missing
+    }
+
+    /// The vector width `coll` was created with, from the cache or its
+    /// `_vector_collections` row; `None` when it has no row (a missing
+    /// collection, whose callers keep their own answer for that).
+    #[allow(clippy::expect_used, reason = "lock poison is unrecoverable")]
+    async fn stored_width(&self, coll: &str) -> VectorDBResult<Option<usize>> {
+        // lock poison is unrecoverable
+        if let Some(width) = self
+            .widths
+            .read()
+            .expect("collection width cache lock")
+            .get(coll)
+            .copied()
+        {
+            return Ok(Some(width));
+        }
+        let query = Query::select()
+            .column(VColl::Dimension)
+            .from(self.registry())
+            .and_where(Expr::col(VColl::CollectionName).eq(coll))
+            .to_owned();
+        let Some(row) = self
+            .db
+            .query_one(self.build(&query))
+            .await
+            .map_err(|e| VectorDBError::StorageError(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let width: i32 = row
+            .try_get("", "dimension")
+            .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+        let width = usize::try_from(width).map_err(|_| {
+            VectorDBError::StorageError(format!(
+                "collection {coll} is registered with a negative dimension {width}"
+            ))
+        })?;
+        self.remember_width(coll, width);
+        Ok(Some(width))
+    }
+
+    #[allow(clippy::expect_used, reason = "lock poison is unrecoverable")]
+    fn remember_width(&self, coll: &str, width: usize) {
+        // lock poison is unrecoverable
+        self.widths
+            .write()
+            .expect("collection width cache lock")
+            .insert(coll.to_string(), width);
+    }
+
+    /// Refuse a query vector of another width than `coll` stores.
+    ///
+    /// Without this, pgvector answers a mismatched query with its own
+    /// `different vector dimensions` error once a row is compared, and with
+    /// `[]` on an empty collection. Port of Python's
+    /// `CollectionVectorLengthMismatchError` (`query_for_collection`), raised
+    /// without `VECTOR_COLLECTION_DIMENSIONS` whenever the widths differ. A
+    /// collection with no registry row is left to the caller's own
+    /// missing-collection answer.
+    async fn require_query_width(&self, coll: &str, query_vector: &[f32]) -> VectorDBResult<()> {
+        match self.stored_width(coll).await? {
+            Some(expected) if expected != query_vector.len() => {
+                Err(VectorDBError::DimensionMismatch {
+                    collection: coll.to_string(),
+                    expected,
+                    actual: query_vector.len(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Returns the default vector dimension this adapter was configured with.
@@ -4194,6 +4277,7 @@ impl VectorDB for PgVectorAdapter {
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
         self.remember(&coll);
+        self.remember_width(&coll, dimension);
         debug!("created collection {coll} (dim={dimension})");
         Ok(())
     }
@@ -4400,6 +4484,7 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
+        self.require_query_width(&coll, query_vector).await?;
         warn_zero_norm_query("pgvector", &coll, query_vector);
 
         let vec_str = Self::format_vector(query_vector);
@@ -4499,6 +4584,7 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
+        self.require_query_width(&coll, query_vector).await?;
         warn_zero_norm_query("pgvector", &coll, query_vector);
 
         let vec_str = Self::format_vector(query_vector);
@@ -4661,6 +4747,7 @@ impl VectorDB for PgVectorAdapter {
         if !self.in_own_schema(data_type, field_name, &coll).await? {
             return Ok(Some(vec![]));
         }
+        self.require_query_width(&coll, query_vector).await?;
 
         // Filter by primary key, then score: no ORDER BY on distance, so the
         // HNSW index (which could drop far-away rows) is never in play and
@@ -4727,6 +4814,12 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
+        // Every query, not just the first: `dim` below is read from the first
+        // one, and a later query of another width would otherwise reach the
+        // engine as a bare `different vector dimensions` error.
+        for query_vector in query_vectors {
+            self.require_query_width(&coll, query_vector).await?;
+        }
         // This override never routes through `search_similar`, so the
         // single-query warning would otherwise never fire on this path.
         warn_zero_norm_query_batch("pgvector", &coll, query_vectors);

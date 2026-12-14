@@ -750,6 +750,129 @@ pub async fn test_batch_search(db: &dyn VectorDB) {
     );
 }
 
+// -- query width ---------------------------------------------------------------
+
+/// Assert `result` is the [`VectorDBError::DimensionMismatch`] refusing a query
+/// of width `actual` against a collection that stores `expected`.
+#[track_caller]
+fn assert_width_refused<T: std::fmt::Debug>(
+    result: Result<T, VectorDBError>,
+    expected: usize,
+    actual: usize,
+    what: &str,
+) {
+    match result {
+        Err(VectorDBError::DimensionMismatch {
+            expected: e,
+            actual: a,
+            ..
+        }) => assert_eq!(
+            (e, a),
+            (expected, actual),
+            "{what}: the refusal must name the stored width and the query's"
+        ),
+        other => panic!(
+            "{what}: a {actual}-wide query against a {expected}-wide collection must be \
+             refused with DimensionMismatch, got {other:?}"
+        ),
+    }
+}
+
+/// A query vector whose width differs from the collection's stored width is
+/// an error on every search path — never a comparison of vectors of different
+/// lengths, and never a silent trim or pad of the query (SDK-2076).
+///
+/// Port of Python's `CollectionVectorLengthMismatchError`, which
+/// `query_for_collection` raises without `VECTOR_COLLECTION_DIMENSIONS` set
+/// whenever the stored width differs from the query's
+/// (`test_a_collection_of_another_length_than_set_is_refused`, case
+/// `({}, 2, 3)`). The stored width is the collection's, so a created but
+/// empty collection refuses too. Unchanged: a missing collection keeps its own
+/// answer (`score_by_ids` → `[]`), and empty `ids` score to `[]` before any
+/// width is consulted.
+pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
+    db.create_collection("Width", "f", 3).await.unwrap();
+    let id = Uuid::new_v4();
+    let points = vec![
+        VectorPoint::new(id, vec![1.0, 0.0, 0.0]).with_metadata("belongs_to_set", json!(["s"])),
+        VectorPoint::new(Uuid::new_v4(), vec![0.0, 1.0, 0.0]),
+    ];
+    db.index_points("Width", "f", &points).await.unwrap();
+
+    let narrow = [1.0, 0.0];
+    let wide = [1.0, 0.0, 0.0, 0.0];
+
+    for query in [&narrow[..], &wide[..]] {
+        let n = query.len();
+        assert_width_refused(
+            db.search_similar("Width", "f", query, 5).await,
+            3,
+            n,
+            "search_similar",
+        );
+        assert_width_refused(
+            db.search_similar_filtered("Width", "f", query, 5, None, "OR")
+                .await,
+            3,
+            n,
+            "search_similar_filtered without a filter",
+        );
+        let set = vec!["s".to_string()];
+        assert_width_refused(
+            db.search_similar_filtered("Width", "f", query, 5, Some(&set), "OR")
+                .await,
+            3,
+            n,
+            "search_similar_filtered with a filter",
+        );
+        assert_width_refused(
+            db.score_by_ids("Width", "f", &[id], query).await,
+            3,
+            n,
+            "score_by_ids",
+        );
+        // The mismatched query is not the first: every query is checked.
+        assert_width_refused(
+            db.batch_search_similar("Width", "f", &[vec![1.0, 0.0, 0.0], query.to_vec()], 5)
+                .await,
+            3,
+            n,
+            "batch_search_similar",
+        );
+    }
+
+    // The stored width is the collection's, not its rows': an empty collection
+    // refuses as well.
+    db.create_collection("WidthEmpty", "f", 3).await.unwrap();
+    assert_width_refused(
+        db.search_similar("WidthEmpty", "f", &narrow, 5).await,
+        3,
+        2,
+        "search_similar on an empty collection",
+    );
+
+    // Unchanged answers: empty ids, and a missing collection.
+    let empty = db
+        .score_by_ids("Width", "f", &[], &narrow)
+        .await
+        .unwrap()
+        .expect("this adapter implements score_by_ids");
+    assert!(empty.is_empty(), "empty ids score to []");
+    let missing = db
+        .score_by_ids("NoSuchWidth", "f", &[id], &narrow)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(missing.is_empty(), "a missing collection scores to []");
+
+    // A query of the stored width still searches.
+    let hits = db
+        .search_similar("Width", "f", &[1.0, 0.0, 0.0], 5)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].id, id);
+}
+
 // -- NUL bytes ---------------------------------------------------------------
 
 /// A NUL byte in point metadata must never break persistence.

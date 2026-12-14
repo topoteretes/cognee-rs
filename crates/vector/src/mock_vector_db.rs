@@ -52,6 +52,21 @@ struct CollectionData {
     points: Vec<VectorPoint>,
 }
 
+impl CollectionData {
+    /// Refuse a query vector of another width than the collection stores,
+    /// rather than scoring it against vectors of a different length.
+    fn check_query_width(&self, key: &str, query_vector: &[f32]) -> VectorDBResult<()> {
+        if query_vector.len() == self.dimension {
+            return Ok(());
+        }
+        Err(VectorDBError::DimensionMismatch {
+            collection: key.to_string(),
+            expected: self.dimension,
+            actual: query_vector.len(),
+        })
+    }
+}
+
 impl MockVectorDB {
     /// Create a new mock vector database
     pub fn new() -> Self {
@@ -349,6 +364,7 @@ impl VectorDB for MockVectorDB {
         let collection = collections
             .get(&key)
             .ok_or_else(|| VectorDBError::CollectionNotFound(key.clone()))?;
+        collection.check_query_width(&key, query_vector)?;
 
         // Compute cosine similarity for all points
         let mut scored_points: Vec<(usize, f32)> = collection
@@ -406,6 +422,7 @@ impl VectorDB for MockVectorDB {
         let collection = collections
             .get(&key)
             .ok_or_else(|| VectorDBError::CollectionNotFound(key.clone()))?;
+        collection.check_query_width(&key, query_vector)?;
 
         // Filter out-of-set points before scoring, then rank and truncate.
         let mut scored_points: Vec<(usize, f32)> = collection
@@ -495,6 +512,7 @@ impl VectorDB for MockVectorDB {
         let Some(collection) = collections.get(&key) else {
             return Ok(Some(vec![]));
         };
+        collection.check_query_width(&key, query_vector)?;
         Ok(Some(
             collection
                 .points
