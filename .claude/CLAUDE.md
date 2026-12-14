@@ -40,7 +40,26 @@ cargo clippy --all-targets
 
 # Run tests (debug mode by default, no --release unless explicitly asked)
 cargo test
+```
 
+### Keep the edit-build-test loop narrow
+
+Every file under `crates/*/tests/` is its own test binary that statically links the whole
+stack (300+ of them, ~80-300 MB each), so *which* tests you build matters more than anything
+else for iteration time:
+
+- Unit tests of one crate: `cargo test -p <crate> --lib` (seconds), not `cargo test -p <crate>`
+  (links every integration binary of that crate: ~45 s for `cognee-search` after an edit).
+- One integration file: `cargo test -p <crate> --test <file_stem>`; add `--features …` from
+  that target's `[[test]] required-features` if it has any.
+- Run the whole workspace (`cargo test`, `scripts/check_all.sh`) once at the end, not per edit.
+- `cargo check -p <crate>` / `cargo test -p <crate>` resolve dependency features for that
+  package alone and can recompile 100+ dependency crates that a workspace build already has;
+  prefer `cargo check --workspace --all-targets` for type-checking.
+- Need full debug info (a debugger)? `CARGO_PROFILE_DEV_DEBUG=2 cargo …` — the dev profile
+  only emits line tables (see root `Cargo.toml`).
+
+```bash
 # After making changes, run the full check suite:
 scripts/check_all.sh
 ```
