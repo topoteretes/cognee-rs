@@ -2,6 +2,7 @@
 name = "cognee-graph"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Knowledge-graph database abstraction (embedded Ladybug) for the cognee pipeline."
@@ -68,8 +69,18 @@ testing = []
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-# Every other test target here is still auto-discovered; listing these does not
-# opt out of that (`autotests` stays at its edition-2018+ default of `true`).
+# Every test file here is feature-gated, so each is listed below and
+# auto-discovery is off (`autotests = false` above); scripts/check_test_modules.sh
+# fails on a file no target compiles (CONTRIBUTING.md § "Integration-test layout").
+
+# The suites gated on exactly `ladybug` that can share a process, as modules
+# of one binary (tests/it_ladybug.rs). The other ladybug files stay separate:
+# they change `$HOME`, re-exec the test binary by test name, or rely on the
+# process-wide store-claim registry / span counts.
+[[test]]
+name = "it_ladybug"
+path = "tests/it_ladybug.rs"
+required-features = ["ladybug"]
 
 [[test]]
 name = "formatted_graph_data"
@@ -80,16 +91,6 @@ required-features = ["testing"]
 name = "mock_contract"
 path = "tests/mock_contract.rs"
 required-features = ["testing"]
-
-[[test]]
-name = "ladybug_close"
-path = "tests/ladybug_close.rs"
-required-features = ["ladybug"]
-
-[[test]]
-name = "ladybug_flush"
-path = "tests/ladybug_flush.rs"
-required-features = ["ladybug"]
 
 [[test]]
 name = "ladybug_stale_instance"
@@ -109,11 +110,6 @@ required-features = ["ladybug"]
 [[test]]
 name = "ladybug_store_version"
 path = "tests/ladybug_store_version.rs"
-required-features = ["ladybug"]
-
-[[test]]
-name = "ladybug_integration"
-path = "tests/ladybug_integration.rs"
 required-features = ["ladybug"]
 
 [[test]]

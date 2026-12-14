@@ -9,7 +9,7 @@
 //! and require no external services.
 #![cfg(feature = "ladybug")]
 
-mod common;
+use crate::common;
 
 use cognee_graph::{GraphDBTrait, LadybugAdapter};
 use serial_test::serial;
@@ -107,7 +107,7 @@ ladybug_test!(test_get_neighborhood_by_edge_types_matches_default);
 /// Timing of `get_degree_one_nodes` against the full-graph trait default on a
 /// cognify-shaped graph (SDK-2018). Ignored: it prints the timings rather than
 /// asserting them. Run with
-/// `cargo test -p cognee-graph --features ladybug --test ladybug_integration
+/// `cargo test -p cognee-graph --features ladybug --test it_ladybug ladybug_integration::
 /// degree_one_timing -- --ignored --nocapture`.
 #[tokio::test]
 #[serial]

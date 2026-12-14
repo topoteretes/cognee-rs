@@ -8,14 +8,12 @@
 //! otherwise. Run one file with `cargo test -p <crate> --test it <file>::`.
 
 mod dataset_scoped_data_migration;
-mod dataset_tenant_lookup;
 mod improve_stamps_migration;
 mod migration_compat;
 mod pipeline_run_payload_fields;
 mod pipeline_run_repository;
 mod provenance_run_scope_oracle;
 mod provenance_run_scope_scale;
-mod resolve_data_id;
 mod run_info_data_migration;
 mod schema_compat;
 mod sync_operations_migration;

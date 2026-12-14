@@ -75,6 +75,13 @@ url.workspace = true
 name = "it"
 path = "tests/it.rs"
 
+# The suites gated on exactly `testing` that can share a process, as modules of one binary
+# (tests/it_testing.rs), like `it` for the ungated ones.
+[[test]]
+name = "it_testing"
+path = "tests/it_testing.rs"
+required-features = ["testing"]
+
 # Run by e2e-cross-sdk/failure-parity/run_rust.sh as `--test failure_parity_probe`.
 [[test]]
 name = "failure_parity_probe"
@@ -86,26 +93,6 @@ path = "tests/failure_parity_probe.rs"
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-
-[[test]]
-name = "global_context_index"
-path = "tests/global_context_index.rs"
-required-features = ["testing"]
-
-[[test]]
-name = "memify_distill_sessions"
-path = "tests/memify_distill_sessions.rs"
-required-features = ["testing"]
-
-[[test]]
-name = "memify_feedback"
-path = "tests/memify_feedback.rs"
-required-features = ["testing"]
-
-[[test]]
-name = "memify_persist_sessions"
-path = "tests/memify_persist_sessions.rs"
-required-features = ["testing"]
 
 # Postgres graph regression test (SDK-1694 O4a review): its file carries
 # `#![cfg(feature = "pggraph")]`, and the CI `pggraph-postgres` lane runs it
