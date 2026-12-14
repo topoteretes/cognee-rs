@@ -90,6 +90,50 @@ These need an OpenAI-compatible endpoint. Configure via `.env` at the repo root:
 
 Plain unit tests that don't touch the LLM run with `cargo test`.
 
+### Integration-test layout
+
+Every integration-test target links the whole stack statically, so each one costs
+80–300 MB of disk and its own link step. Most crates therefore compile their
+integration tests as **one aggregated binary per crate**: `tests/it.rs` declares each
+file under `tests/` as a module (`mod remember_tests;`), and the crate's `Cargo.toml`
+sets `autotests = false` and declares `[[test]] name = "it"`. The files themselves
+stay where they are — only the target they compile into changed.
+
+- **Run one file:** `cargo test -p <crate> --test it <file>::` (the file name is the
+  module path prefix of every test in it); one test: `--test it <file>::<test_name>`.
+- **Add a test file:** create it under `tests/` and add `mod <file>;` to the crate's
+  `tests/it.rs`. Shared helpers (`test_utils.rs`, `common/`) are declared once in
+  `it.rs` and imported by the files that use them with `use crate::test_utils;` —
+  not with their own `mod test_utils;`, which inside a module would look for
+  `tests/<file>/test_utils.rs`.
+- **`scripts/check_test_modules.sh`** (run by `scripts/check_all.sh` and CI lint) fails
+  if a file under `tests/` (or a `tests/<dir>/mod.rs`) is compiled by no test target.
+  With auto-discovery off, a file nobody declares would otherwise never build and its
+  tests would never run, silently. It also fails if a file behind a file-level
+  `#![cfg(feature = ...)]` is compiled by a target without `required-features`.
+- **Tests now share a process under `cargo test`.** Two files' tests run in parallel
+  threads of one process (nextest still gives each test its own process). Anything
+  process-global — the process environment, `set_global_default`, a first-call-wins
+  `OnceLock`, a process-wide registry or background-task counter — must not leak
+  between tests. A file that genuinely needs the process to itself gets its own
+  `[[test]]` entry instead of a `mod` line, with a comment saying why.
+
+Some targets stay separate binaries:
+
+- **feature-gated suites** — a file behind `#![cfg(feature = "...")]` is compiled by a
+  target with `required-features`, so a lane without the feature omits the target rather
+  than building it into a green `running 0 tests`. Never declare one in `it`. Suites gated
+  on exactly the same feature set that can share a process may be grouped the same way
+  (`tests/it_sqlite.rs` with `required-features = ["sqlite"]`, `it_bedrock`, `it_ladybug`,
+  `it_testing`); otherwise the file has a `[[test]]` of its own;
+- **suites a CI step or script names with `--test <name>`** (the Postgres/Redis lanes,
+  whose `scripts/ci/assert_pg_suite_ran.sh` floors count one binary's tests, the
+  wasm lane, `cli_e2e`, `failure_parity_probe`, …);
+- **suites that need a process of their own** (they mutate `$HOME`, install a
+  process-global LLM semaphore, assert on a process-wide counter, …).
+
+Crates with a single test file keep cargo's default auto-discovery.
+
 ### MSRV & lockfiles
 
 The MSRV is **1.100.1**, declared via `rust-version` and pinned for local builds by
