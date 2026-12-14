@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = []
-telemetry = ["cognee-telemetry/telemetry"]
+telemetry = ["dep:cognee-telemetry", "cognee-telemetry/telemetry"]
 
 [dependencies]
 futures.workspace = true
@@ -28,7 +28,8 @@ cognee-graph = { path = "../graph", version = "0.2.0" }
 cognee-llm = { path = "../llm", version = "0.2.0" }
 cognee-models = { path = "../models", version = "0.2.0" }
 cognee-session = { path = "../session", version = "0.2.0", features = ["sea-orm-store"] }
-cognee-telemetry = { path = "../telemetry", version = "0.2.0" }
+# Only the `telemetry` feature emits events.
+cognee-telemetry = { path = "../telemetry", version = "0.2.0", optional = true }
 cognee-truth-subspace = { path = "../truth-subspace", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 cognee-vector = { path = "../vector", version = "0.2.0" }
