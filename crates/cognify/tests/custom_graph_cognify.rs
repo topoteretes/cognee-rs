@@ -16,7 +16,7 @@
 //! of the schema it is asked for rather than in FIFO order, so the result does
 //! not depend on how the fused stage schedules its calls.
 
-mod rollback_harness;
+use crate::rollback_harness;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

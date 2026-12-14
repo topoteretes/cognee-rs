@@ -7,7 +7,7 @@
 //! (SDK-1124): an invalid schema fails `cognify()` before any document is classified, chunked or sent to
 //! the LLM, as Python builds its model class before running a task.
 //!
-//! Run with: cargo test --package cognee-cognify --test custom_graph_schema_validation
+//! Run with: cargo test --package cognee-cognify --test it custom_graph_schema_validation::
 
 use async_trait::async_trait;
 use std::sync::Arc;

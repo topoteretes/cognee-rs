@@ -2,6 +2,7 @@
 name = "cognee-cognify"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Knowledge-graph extraction (cognify) — turn ingested data into a graph for cognee."
@@ -61,14 +62,30 @@ unicode-ident.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
 
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Run by e2e-cross-sdk/failure-parity/run_rust.sh as `--test failure_parity_probe`.
+[[test]]
+name = "failure_parity_probe"
+path = "tests/failure_parity_probe.rs"
+
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane
 # that does not enable the feature, and it compiles to a green `running 0
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-# Every other test target here is still auto-discovered; listing these does not
-# opt out of that (`autotests` stays at its edition-2018+ default of `true`).
 
 [[test]]
 name = "global_context_index"

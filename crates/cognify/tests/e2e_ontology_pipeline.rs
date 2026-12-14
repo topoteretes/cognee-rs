@@ -29,7 +29,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 
 const ONTOLOGY_FIXTURE: &str = "tests/test_data/ontology/tech_taxonomy.ttl";
 const ONTOLOGY_TECH_ONLY_FIXTURE: &str = "tests/test_data/ontology/tech_only.ttl";

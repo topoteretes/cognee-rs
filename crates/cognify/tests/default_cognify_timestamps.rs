@@ -6,7 +6,7 @@
 //! Default cognify of dated text yields shared Timestamp nodes (SDK-1052,
 //! temporal-memify-10) — no separate temporal pipeline involved.
 //!
-//! Run with: cargo test --package cognee-cognify --test default_cognify_timestamps
+//! Run with: cargo test --package cognee-cognify --test it default_cognify_timestamps::
 
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};

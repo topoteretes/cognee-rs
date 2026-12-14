@@ -13,7 +13,7 @@
 //!   OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL,
 //!   COGNEE_E2E_EMBED_MODEL_PATH, COGNEE_E2E_TOKENIZER_PATH
 //!
-//! Run with: cargo test --package cognee-cognify --test integration_default_backend
+//! Run with: cargo test --package cognee-cognify --test it integration_default_backend::
 
 use std::sync::Arc;
 
@@ -38,7 +38,7 @@ use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 
 const AI_TEXT: &str = include_str!("test_data/artificial_intelligence.txt");
 

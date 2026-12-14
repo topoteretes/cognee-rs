@@ -18,8 +18,6 @@
 //! Offline: `MockLlm` / `MockStorage` / `MockGraphDB` / `MockVectorDB` /
 //! `MockEmbeddingEngine`. No network, no LLM key, no skip path.
 
-mod rollback_harness;
-
 use std::sync::Arc;
 
 use cognee_cognify::{CognifyConfig, CognifyResult, cognify};

@@ -55,8 +55,6 @@ use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
-
 /// Minimal fixture text — one paragraph is enough to exercise all four
 /// task names. Larger inputs would just slow the test down without
 /// changing the provenance assertion shape.

@@ -5,13 +5,13 @@
 //! - OPENAI_TOKEN: API token (use "not-needed" for Ollama)
 //! - OPENAI_MODEL: Model name to use for extraction
 //!
-//! Run with: cargo test --package cognee-cognify --test integration_fact_extraction
+//! Run with: cargo test --package cognee-cognify --test it integration_fact_extraction::
 
 use cognee_cognify::{FactExtractor, KnowledgeGraph};
 use std::collections::HashMap;
 
-mod test_data;
-mod test_utils;
+use crate::test_data;
+use crate::test_utils;
 
 use test_data::{TEST_TEXT_RESEARCH, TEST_TEXT_TECHCORP};
 use test_utils::create_llm_from_env;

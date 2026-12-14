@@ -23,8 +23,8 @@
 //!
 //! Offline throughout — see `rollback_harness`.
 
-mod rollback_harness;
-mod token_graph_llm;
+use crate::rollback_harness;
+use crate::token_graph_llm;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

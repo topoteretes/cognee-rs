@@ -6,7 +6,7 @@
 //! Cognify with the cascade extraction strategy (SDK-1052, extraction-28):
 //! three stages per chunk, each `rounds` times, feeding the usual expansion.
 //!
-//! Run with: cargo test --package cognee-cognify --test cascade_extraction
+//! Run with: cargo test --package cognee-cognify --test it cascade_extraction::
 
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};

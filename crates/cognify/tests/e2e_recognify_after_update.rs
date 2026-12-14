@@ -21,7 +21,7 @@
 //! Required env vars: OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL,
 //!   COGNEE_E2E_EMBED_MODEL_PATH, COGNEE_E2E_TOKENIZER_PATH
 //!
-//! Run with: cargo test --package cognee-cognify --test e2e_recognify_after_update
+//! Run with: cargo test --package cognee-cognify --test it e2e_recognify_after_update::
 
 use std::sync::Arc;
 
@@ -45,8 +45,6 @@ use cognee_test_utils::MockVectorDB;
 use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
-
-mod test_utils;
 
 const TEXT_V1: &str = "\
 Alice is a senior software engineer at TechCorp, a leading technology \

@@ -8,7 +8,7 @@
 //! These tests require: OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL (or any embedding
 //! provider configured via EMBEDDING_PROVIDER / EMBEDDING_API_KEY env vars).
 //!
-//! Run with: cargo test --package cognee-cognify --test integration_embeddings
+//! Run with: cargo test --package cognee-cognify --test it integration_embeddings::
 
 use cognee_cognify::{CognifyConfig, CognifyResult, cognify};
 use cognee_database::{DatabaseConnection, connect, initialize};
@@ -20,8 +20,8 @@ use cognee_vector::{MockVectorDB, VectorDB};
 use std::sync::Arc;
 use uuid::Uuid;
 
-mod test_data;
-mod test_utils;
+use crate::test_data;
+use crate::test_utils;
 
 use test_data::{
     TEST_TEXT_EMBEDDINGS_BASIC, TEST_TEXT_EMBEDDINGS_ENTITY, TEST_TEXT_EMBEDDINGS_TRIPLETS_DEFAULT,

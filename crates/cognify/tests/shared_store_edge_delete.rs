@@ -29,7 +29,7 @@
 //!
 //! Offline: a scripted LLM, mock embeddings, mock vectors, in-memory SQLite.
 
-mod token_graph_llm;
+use crate::token_graph_llm;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

@@ -20,7 +20,7 @@
 //!
 //! Offline throughout — see `rollback_harness`.
 
-mod rollback_harness;
+use crate::rollback_harness;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
