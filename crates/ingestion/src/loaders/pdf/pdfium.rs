@@ -1,9 +1,10 @@
 //! PDFium-based PDF text extraction backend.
 //!
-//! Uses `pdfium-render` (with `thread_safe` feature) and `pdfium-auto`
-//! for high-fidelity text extraction from PDF documents. The PDFium
-//! shared library is auto-downloaded and cached by `pdfium-auto` on
-//! first use.
+//! Uses `pdfium-auto`, which binds the `pdfium-render` it is built against
+//! (0.8, with its `thread_safe` feature), for high-fidelity text extraction
+//! from PDF documents. This crate names no `pdfium-render` type, so it takes no
+//! direct dependency on it. The PDFium shared library is auto-downloaded and
+//! cached by `pdfium-auto` on first use.
 //!
 //! Gated behind the `pdf-pdfium` feature.
 //!
