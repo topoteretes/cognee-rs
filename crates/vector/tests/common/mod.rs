@@ -755,7 +755,7 @@ pub async fn test_batch_search(db: &dyn VectorDB) {
 /// Assert `result` is the [`VectorDBError::DimensionMismatch`] refusing a query
 /// of width `actual` against a collection that stores `expected`.
 #[track_caller]
-fn assert_width_refused<T: std::fmt::Debug>(
+pub fn assert_width_refused<T: std::fmt::Debug>(
     result: Result<T, VectorDBError>,
     expected: usize,
     actual: usize,
@@ -849,6 +849,32 @@ pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
         3,
         2,
         "search_similar on an empty collection",
+    );
+    let set = vec!["s".to_string()];
+    assert_width_refused(
+        db.search_similar_filtered("WidthEmpty", "f", &narrow, 5, Some(&set), "OR")
+            .await,
+        3,
+        2,
+        "search_similar_filtered on an empty collection",
+    );
+    assert_width_refused(
+        db.score_by_ids("WidthEmpty", "f", &[id], &narrow).await,
+        3,
+        2,
+        "score_by_ids on an empty collection",
+    );
+    assert_width_refused(
+        db.batch_search_similar(
+            "WidthEmpty",
+            "f",
+            &[vec![1.0, 0.0, 0.0], narrow.to_vec()],
+            5,
+        )
+        .await,
+        3,
+        2,
+        "batch_search_similar on an empty collection",
     );
 
     // Unchanged answers: empty ids, and a missing collection.

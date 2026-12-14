@@ -437,16 +437,13 @@ impl LanceDbAdapter {
         self.table_dimension(table_name, &table).await
     }
 
-    /// The vector width of the already-open `table`: the cached one, else read
-    /// from its schema (and cached).
+    /// The vector width of the already-open `table`, read from its schema
+    /// (authoritative, never the cache) and cached for later writes.
     async fn table_dimension(
         &self,
         table_name: &str,
         table: &lancedb::Table,
     ) -> VectorDBResult<usize> {
-        if let Some(dim) = self.cached_dimension(table_name).await {
-            return Ok(dim);
-        }
         let schema = table.schema().await.map_err(map_lance_err)?;
         let dim = dimension_from_schema(&schema).ok_or_else(|| {
             VectorDBError::StorageError(format!(
@@ -465,7 +462,10 @@ impl LanceDbAdapter {
     /// Lance would otherwise answer with an engine error of its own wording, or
     /// none at all on an empty table; this makes every search path refuse a
     /// mismatched query the same way, as Python's
-    /// `CollectionVectorLengthMismatchError` does.
+    /// `CollectionVectorLengthMismatchError` does. The width comes from the
+    /// open table's schema, not the cache, so a table dropped and re-created
+    /// at another width by another adapter on the same directory is judged by
+    /// the width it has now.
     async fn require_query_width(
         &self,
         table_name: &str,

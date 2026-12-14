@@ -77,3 +77,56 @@ async fn lancedb_query_width_mismatch_is_refused() {
         .unwrap();
     common::test_query_width_mismatch_is_refused(&db).await;
 }
+
+/// LanceDB judges a query by the width the open table stores now, not by its
+/// cached width: a table dropped and re-created at another width by a second
+/// adapter on the same directory must not turn a valid query into a refusal.
+#[cfg(all(feature = "lancedb", not(target_os = "android")))]
+#[tokio::test]
+async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
+    use cognee_vector::{VectorDBError, VectorPoint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.lance");
+    let reader = cognee_vector::LanceDbAdapter::new(path.clone()).await.unwrap();
+    let writer = cognee_vector::LanceDbAdapter::new(path.clone()).await.unwrap();
+    let id = Uuid::new_v4();
+
+    reader.create_collection("Width", "f", 3).await.unwrap();
+    reader
+        .index_points("Width", "f", &[VectorPoint::new(id, vec![1.0, 0.0, 0.0])])
+        .await
+        .unwrap();
+    reader
+        .search_similar("Width", "f", &[1.0, 0.0, 0.0], 5)
+        .await
+        .unwrap();
+
+    writer.delete_collection("Width", "f").await.unwrap();
+    writer.create_collection("Width", "f", 4).await.unwrap();
+    writer
+        .index_points(
+            "Width",
+            "f",
+            &[VectorPoint::new(id, vec![0.0, 0.0, 0.0, 1.0])],
+        )
+        .await
+        .unwrap();
+
+    let hits = reader
+        .search_similar("Width", "f", &[0.0, 0.0, 0.0, 1.0], 5)
+        .await
+        .expect("the re-created table's width answers, not the cached one");
+    assert_eq!(hits[0].id, id);
+    match reader
+        .search_similar("Width", "f", &[1.0, 0.0, 0.0], 5)
+        .await
+    {
+        Err(VectorDBError::DimensionMismatch {
+            expected: 4,
+            actual: 3,
+            ..
+        }) => {}
+        other => panic!("expected DimensionMismatch {{ 4, 3 }}, got {other:?}"),
+    }
+}

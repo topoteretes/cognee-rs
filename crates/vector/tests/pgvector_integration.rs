@@ -99,3 +99,76 @@ pgvector_test!(test_search_similar_filtered_semantics);
 pgvector_test!(test_search_similar_filtered_and_vs_or);
 pgvector_test!(test_search_similar_filtered_none_matches_all);
 pgvector_test!(test_nul_bytes_in_metadata_are_persistable);
+
+/// The stored width the query check compares against is the collection's
+/// `_vector_collections` row, not only this adapter's cache (SDK-2076).
+///
+/// `reader` never created `ColdWidth`, so its first check is the cold registry
+/// read (`SELECT dimension …`) every process pays after a restart. Then the
+/// collection is dropped and re-created at another width behind `reader`'s
+/// back: its cached width is stale, and the check must re-read the row rather
+/// than refuse a query of the width the table now stores.
+#[tokio::test]
+#[serial]
+async fn test_query_width_is_read_from_the_registry() {
+    let Some(writer) = make_adapter().await else {
+        eprintln!(
+            "PGVECTOR_TEST_URL not set — skipping test_query_width_is_read_from_the_registry"
+        );
+        return;
+    };
+    let url = test_url().expect("make_adapter only succeeds with PGVECTOR_TEST_URL set");
+    let id = uuid::Uuid::new_v4();
+    writer.create_collection("ColdWidth", "f", 3).await.unwrap();
+    writer
+        .index_points(
+            "ColdWidth",
+            "f",
+            &[cognee_vector::VectorPoint::new(id, vec![1.0, 0.0, 0.0])],
+        )
+        .await
+        .unwrap();
+
+    let reader = PgVectorAdapter::new(&url, 384).await.unwrap();
+    common::assert_width_refused(
+        reader
+            .search_similar("ColdWidth", "f", &[1.0, 0.0], 5)
+            .await,
+        3,
+        2,
+        "a cold registry read",
+    );
+    let hits = reader
+        .search_similar("ColdWidth", "f", &[1.0, 0.0, 0.0], 5)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].id, id, "a query of the registered width searches");
+
+    // Re-created at width 4 by another adapter: `reader` still caches 3.
+    writer.delete_collection("ColdWidth", "f").await.unwrap();
+    writer.create_collection("ColdWidth", "f", 4).await.unwrap();
+    writer
+        .index_points(
+            "ColdWidth",
+            "f",
+            &[cognee_vector::VectorPoint::new(
+                id,
+                vec![0.0, 0.0, 0.0, 1.0],
+            )],
+        )
+        .await
+        .unwrap();
+    let hits = reader
+        .search_similar("ColdWidth", "f", &[0.0, 0.0, 0.0, 1.0], 5)
+        .await
+        .expect("a stale cached width must be re-read, not refuse the new width");
+    assert_eq!(hits[0].id, id);
+    common::assert_width_refused(
+        reader
+            .search_similar("ColdWidth", "f", &[1.0, 0.0, 0.0], 5)
+            .await,
+        4,
+        3,
+        "the re-created collection's width",
+    );
+}

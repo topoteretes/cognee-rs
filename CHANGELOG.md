@@ -1562,9 +1562,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answered `[]` on an empty collection; LanceDB raised its own engine error;
   `MockVectorDB` scored the mismatched vectors silently. The brute-force store
   already refused. Unchanged: a missing collection keeps its answer, and empty
-  `ids` / an empty batch still return `[]`. A new shared contract case,
-  `test_query_width_mismatch_is_refused`, runs on the brute-force, mock,
-  dataset-routed, LanceDB and pgvector stores.
+  `ids` / an empty batch still return `[]`. The stored width is never
+  trusted stale: LanceDB reads it from the open table's schema, and pgvector
+  re-reads the collection's `_vector_collections` row before refusing from a
+  cached width, so a collection re-created at another width by another
+  process is judged by the width it has now. The `VectorDB` trait docs state
+  the rule. A new shared contract case, `test_query_width_mismatch_is_refused`,
+  runs on the brute-force, mock, dataset-routed, LanceDB and pgvector stores.
 
 - **Hybrid search reads a hub entity toward the question only (SDK-2075,
   port of Python SDK-1819, `HUB_RELATIONS`).** An entity hit with more than

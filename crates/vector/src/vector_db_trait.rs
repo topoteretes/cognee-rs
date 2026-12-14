@@ -111,6 +111,18 @@ pub trait VectorDB: Send + Sync {
     ///
     /// # Returns
     /// Vector of search results sorted by similarity (descending)
+    ///
+    /// # Errors
+    /// A `query_vector` whose length differs from the collection's stored
+    /// width — longer or shorter — is [`VectorDBError::DimensionMismatch`]
+    /// with `expected` the stored width and `actual` the query's, on a
+    /// created-but-empty collection too. The query is never trimmed, padded or
+    /// compared against vectors of another length (SDK-2076, Python's
+    /// `CollectionVectorLengthMismatchError`). The same rule holds for
+    /// [`search_similar_filtered`](Self::search_similar_filtered),
+    /// [`score_by_ids`](Self::score_by_ids) and
+    /// [`batch_search_similar`](Self::batch_search_similar); a missing
+    /// collection keeps its own answer on each of them.
     async fn search_similar(
         &self,
         data_type: &str,
@@ -125,7 +137,8 @@ pub trait VectorDB: Send + Sync {
     ///
     /// # Arguments
     /// * `data_type` / `field_name` / `query_vector` / `top_k` — as
-    ///   [`search_similar`](Self::search_similar).
+    ///   [`search_similar`](Self::search_similar), including its
+    ///   `DimensionMismatch` refusal of a query of another width.
     /// * `node_name` — requested NodeSet names. `None`/empty means "no filter",
     ///   in which case this is exactly [`search_similar`](Self::search_similar).
     /// * `node_name_filter_operator` — `"AND"` (requested ⊆ row's set) or
@@ -297,6 +310,10 @@ pub trait VectorDB: Send + Sync {
     ///   search then leaves the expanded nodes at the distance penalty, as
     ///   Python does when an adapter raises `NotImplementedError`.
     /// * **Empty `ids`** or **unknown collection** → `Ok(Some(vec![]))`.
+    /// * A `query_vector` of another width than the collection stores (empty
+    ///   or not) → [`VectorDBError::DimensionMismatch`], as
+    ///   [`search_similar`](Self::search_similar); empty `ids` and an unknown
+    ///   collection keep their `[]` above.
     /// * **IDs not present** are silently absent; **order is not guaranteed**.
     /// * Implementations must filter by id before scoring (and must not route
     ///   through an approximate index that could drop requested rows), rather
@@ -507,6 +524,10 @@ pub trait VectorDB: Send + Sync {
     ///
     /// Default implementation loops over [`search_similar`]. Backends may override
     /// this with a native batch API for better performance.
+    ///
+    /// Any query — not only the first — of another width than the collection
+    /// stores makes the whole batch [`VectorDBError::DimensionMismatch`], as
+    /// [`search_similar`](Self::search_similar); an empty batch is `[]`.
     async fn batch_search_similar(
         &self,
         data_type: &str,
