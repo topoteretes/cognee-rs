@@ -25,14 +25,6 @@ bedrock = [
     "dep:aws-config",
     "dep:aws-credential-types",
     "dep:aws-sigv4",
-    "dep:aws-smithy-runtime-api",
-    # Not imported by this crate — declared only to hold the MSRV pin on three
-    # transitive smithy crates. See the workspace manifest. Add to this list
-    # whenever a new transitive smithy crate needs pinning; a pin in
-    # [workspace.dependencies] is inert until some crate references it.
-    "dep:aws-smithy-async",
-    "dep:aws-smithy-types",
-    "dep:aws-smithy-runtime-api-macros",
 ]
 
 [dependencies]
@@ -84,16 +76,10 @@ cognee-utils = { path = "../utils", version = "0.2.0" }
 # Content hashing (cassette mock, feature-gated)
 sha2 = { workspace = true, optional = true }
 
-# AWS Bedrock stack (feature-gated). Versions are pinned in the workspace
-# manifest; they were pinned while the MSRV was 1.91.1 — see the comment there
-# before bumping.
+# AWS Bedrock stack (feature-gated; versions in the workspace manifest).
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-sigv4 = { workspace = true, optional = true }
-aws-smithy-async = { workspace = true, optional = true }
-aws-smithy-runtime-api = { workspace = true, optional = true }
-aws-smithy-runtime-api-macros = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
 
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane
