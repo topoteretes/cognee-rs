@@ -73,6 +73,13 @@ mod pure_rust;
 #[cfg(all(feature = "pdf-pure-rust", not(feature = "pdf-pdfium")))]
 mod startxref;
 
+// With both PDF features on, PDFium wins and `pure_rust` is compiled out, which
+// leaves `pdf-extract` linked but unreferenced. Cargo's `unused_dependencies`
+// lint (denied workspace-wide) would then fail the build, and a unified
+// workspace build turns both features on, so mark it used here.
+#[cfg(all(feature = "pdf-pure-rust", feature = "pdf-pdfium"))]
+use pdf_extract as _;
+
 use async_trait::async_trait;
 use cognee_models::Document;
 

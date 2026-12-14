@@ -55,7 +55,6 @@ texting_robots = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 encoding_rs = { workspace = true, optional = true }
-pdfium-render = { workspace = true, optional = true }
 pdfium-auto = { workspace = true, optional = true }
 pdf-extract = { workspace = true, optional = true }
 csv = { workspace = true, optional = true }
@@ -67,7 +66,7 @@ cognee-llm = { path = "../llm", version = "0.2.0", optional = true }
 
 [features]
 default = []
-pdf-pdfium = ["dep:pdfium-render", "dep:pdfium-auto"]
+pdf-pdfium = ["dep:pdfium-auto"]
 pdf-pure-rust = ["dep:pdf-extract"]
 csv-loader = ["dep:csv"]
 # HTML file loading + URL crawling/ingestion (shared scraper/toml machinery).

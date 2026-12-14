@@ -27,11 +27,12 @@ relational-store = ["dep:cognee-database"]
 session-events = ["dep:cognee-database"]
 # Former name of `relational-store`.
 sea-orm-store = ["relational-store"]
-telemetry = ["cognee-telemetry/telemetry"]
+telemetry = ["dep:cognee-telemetry", "cognee-telemetry/telemetry"]
 
 [dependencies]
 cognee-llm = { path = "../llm", version = "0.2.0" }
-cognee-telemetry = { path = "../telemetry", version = "0.2.0" }
+# Only the `telemetry` feature emits events.
+cognee-telemetry = { path = "../telemetry", version = "0.2.0", optional = true }
 async-trait.workspace = true
 chrono.workspace = true
 thiserror.workspace = true

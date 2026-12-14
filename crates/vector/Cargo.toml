@@ -21,12 +21,12 @@ workspace = true
 # `cognee-http-server` and every binding enable it in their own defaults, so a
 # plain build of those is unchanged.
 lancedb  = ["dep:lancedb", "dep:arrow-array", "dep:arrow-schema", "dep:futures"]
-pgvector = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures-util"]
+pgvector = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures-util", "dep:cognee-config-core"]
 testing  = []
 
 [dependencies]
-# Component-owned config sections (PgVectorConfig).
-cognee-config-core = { path = "../config-core", version = "0.2.0" }
+# Component-owned config sections (PgVectorConfig); only the pgvector adapter has one.
+cognee-config-core = { path = "../config-core", version = "0.2.0", optional = true }
 # The dataset scope the per-dataset routing engine reads (`dataset_scope`).
 cognee-models = { path = "../models", version = "0.2.0" }
 # Async

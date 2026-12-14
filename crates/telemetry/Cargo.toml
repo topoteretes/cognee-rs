@@ -33,6 +33,7 @@ telemetry = [
     "dep:dirs",
     "dep:chrono",
     "dep:libc",
+    "dep:tokio",
 ]
 
 [dependencies]
@@ -42,7 +43,8 @@ telemetry = [
 cognee-config-core = { path = "../config-core", version = "0.2.0" }
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true }
+# Only the real (feature-on) dispatcher spawns and flushes on tokio.
+tokio = { workspace = true, optional = true }
 uuid = { workspace = true }
 
 # Feature-gated. All four feature-gated stacks are introduced here so

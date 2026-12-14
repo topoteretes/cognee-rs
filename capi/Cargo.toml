@@ -29,6 +29,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1.21", features = ["v4", "v5", "serde"] }
 
+# Same manifest lints as the root workspace (see the comment on
+# `[workspace.lints.cargo]` in ../Cargo.toml): an unused dependency fails the
+# build. Members opt in with `[lints] workspace = true`.
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
 # Panic-across-FFI safety: abort on panic so an unwinding panic can never
 # cross the `extern "C"` boundary. This is the primary safety floor for the
 # C API; `catch_unwind` in spawn_sdk_op provides graceful degradation on top.
