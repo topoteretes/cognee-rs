@@ -1218,6 +1218,15 @@ jobs:
           cargo test -p cognee-database --features sqlite,postgres \
             --test per_document_delete -- --nocapture 2>&1 | tee pg-per-document-delete.log
 
+      # Same feature pair: concurrent `pipeline_status` marker writes on one
+      # row (cognify + indexing markers racing a clear) must all survive — a
+      # compare-and-swap whose `WHERE` re-check differs per backend.
+      - name: Run pipeline_status concurrent-marker tests (Postgres case)
+        run: |
+          set -o pipefail
+          cargo test -p cognee-database --features sqlite,postgres \
+            --test pipeline_status_concurrent_markers -- --nocapture 2>&1 | tee pg-pipeline-status-race.log
+
       # Same feature pair: one SQLite case and one on a throwaway Postgres
       # database, for the visualization's recent-session listing
       # (`list_recent_session_ids_for_dataset`) — its JSON/timestamp predicate
@@ -1263,6 +1272,7 @@ jobs:
             --log pg-structural-edges.log --min-tests 2 \
             --log pg-run-sweep-nil.log --min-tests 2 \
             --log pg-per-document-delete.log --min-tests 2 \
+            --log pg-pipeline-status-race.log --min-tests 2 \
             --log pg-recent-sessions.log --min-tests 2 \
             --log pg-single-stack.log --min-tests 1 \
             --log pg-full-stack.log   --min-tests 1 \
@@ -1272,6 +1282,7 @@ jobs:
             --require-test structural_edge_ownership_postgres \
             --require-test run_sweep_nil_rows_postgres \
             --require-test per_document_delete_postgres \
+            --require-test concurrent_pipeline_status_writes_survive_on_postgres \
             --require-test recent_session_ids_are_scoped_to_the_caller_and_dataset_on_postgres \
             --require-test temp_database_supports_back_to_back_initialize \
             --require-test relational_pgvector_pggraph_coexist_in_one_database \
