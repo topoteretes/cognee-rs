@@ -59,6 +59,54 @@ const ID_BATCH: usize = 20_000;
 /// 13; see its own note.
 const PLAN_CACHE_LOCAL: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
 
+/// `enable_bitmapscan = off`, as a `SET LOCAL`, for the `LIMIT`ed endpoint
+/// probes of [`GraphDBTrait::count_relations`] (SDK-2126).
+///
+/// A bitmap index scan collects every matching index entry before the heap
+/// is read, so the `LIMIT` above it stops nothing: the probe of a hub reads
+/// all of the hub's entries. Postgres picks that plan for a hub on a
+/// `graph_edge` that was never analysed, and on one that was analysed but
+/// not yet vacuumed (heap not all-visible), whatever its row estimate.
+/// Measured on `postgres:16` with 200k-edge hubs, `at_most = 1001`: 200k
+/// entries per probe and 17.7 ms, against an index-only scan reading 1,001
+/// entries in 1.2 ms with bitmap scans off. SDK-2126 has the PG17, PG18 and
+/// Evokoa numbers (up to 55 ms for a 1M hub, the same 0.2–0.3 ms with this
+/// setting). After `VACUUM ANALYZE` the planner already picks the index-only
+/// scan, so the setting changes nothing there.
+///
+/// Statement-scoped, never on a connection: the other reads here rely on
+/// bitmap scans (`get_incident_edges`' `source_id = ANY OR target_id = ANY`
+/// is a `BitmapOr`), and on a caller-owned pool a session setting would leak
+/// to the relational store's own queries. Always paired with
+/// [`NO_SEQ_SCAN_LOCAL`].
+const NO_BITMAP_SCAN_LOCAL: &str = "SET LOCAL enable_bitmapscan = off";
+
+/// `enable_seqscan = off`, as a `SET LOCAL`, next to [`NO_BITMAP_SCAN_LOCAL`]
+/// on the same probes (SDK-2126).
+///
+/// Each probe compares an endpoint with the outer row's id, so the planner
+/// costs it with the column's average degree (`1 / n_distinct`), the same
+/// for a node of 3 edges and for a hub. When that average is in the
+/// thousands, a sequential scan stopped by the `LIMIT` looks cheaper than
+/// an index scan, but for a low-degree node the `LIMIT` is never reached and
+/// the scan reads the whole table. [`NO_BITMAP_SCAN_LOCAL`] widens that
+/// range: at 4k–9k estimated rows per id the planner picks a bitmap scan
+/// with bitmap scans on and the sequential scan with them off. An average
+/// that high comes from stale statistics, for example a small dense first
+/// batch that was analysed and stored an absolute `n_distinct`, then a large
+/// load before the next autoanalyze. On 860k edges, analysed but not
+/// vacuumed, with `n_distinct` = 100 (8.6k rows per id), `postgres:16` and
+/// `postgres:18` both plan the probe as a sequential scan without this
+/// setting. On `postgres:16` a 100-id hybrid batch at `at_most = 1001` then
+/// took 3.5 s (1.38M buffers), against 52 ms with bitmap scans on and 24 ms
+/// with both settings (index-only scans). In the never-analysed, analysed
+/// and vacuumed states at 860k and 3.4M edges the planner already picks
+/// index-only scans, so the setting changes nothing there. Both endpoint
+/// probes always have an index
+/// (the primary key's `source_id` prefix, `idx_graph_edge_target_cover`), so
+/// the setting never leaves a probe without a plan.
+const NO_SEQ_SCAN_LOCAL: &str = "SET LOCAL enable_seqscan = off";
+
 /// The characters Rust's `str::trim` strips from an ASCII-only string
 /// (`char::is_whitespace` on U+0000..U+007F): tab, LF, VT, FF, CR, space.
 /// Python's `str.strip` also strips U+001C..U+001F; Rust does not, and the
@@ -767,11 +815,37 @@ impl PgGraphAdapter {
     /// One plain statement on this adapter's own pools, where the connection
     /// options already carry the setting.
     async fn query_all_tuned(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        let Some(locals) = Self::tuned_locals(self.tuned_sessions) else {
+        self.query_all_with_locals(stmt, Self::tuned_locals(self.tuned_sessions).as_slice())
+            .await
+    }
+
+    /// The `SET LOCAL`s of [`GraphDBTrait::count_relations`]: what
+    /// [`Self::tuned_locals`] gives, and [`NO_BITMAP_SCAN_LOCAL`] and
+    /// [`NO_SEQ_SCAN_LOCAL`] on every connection — no connection option
+    /// carries those, so even this adapter's own pools pay the transaction for
+    /// them.
+    ///
+    /// Pure in `tuned_sessions` so the decision is testable without a server.
+    fn bounded_probe_locals(tuned_sessions: bool) -> Vec<&'static str> {
+        Self::tuned_locals(tuned_sessions)
+            .into_iter()
+            .chain([NO_BITMAP_SCAN_LOCAL, NO_SEQ_SCAN_LOCAL])
+            .collect()
+    }
+
+    /// [`ConnectionTrait::query_all`] under `locals`, sent as one round trip
+    /// inside the transaction that scopes them to this statement (see
+    /// [`Self::query_all_tuned`]). No `locals` is one plain statement.
+    async fn query_all_with_locals(
+        &self,
+        stmt: Statement,
+        locals: &[&str],
+    ) -> Result<Vec<QueryResult>, DbErr> {
+        if locals.is_empty() {
             return self.db.query_all(stmt).await;
-        };
+        }
         let txn = self.db.begin().await?;
-        txn.execute_unprepared(locals).await?;
+        txn.execute_unprepared(&locals.join("; ")).await?;
         let rows = txn.query_all(stmt).await?;
         txn.commit().await?;
         Ok(rows)
@@ -1980,6 +2054,16 @@ impl GraphDBTrait for PgGraphAdapter {
     /// are not self-loops, each read from its endpoint index and stopped at
     /// `at_most` rows, so a hub costs no more than a node with `at_most`
     /// edges. Python `postgres_demo` `count_relations`.
+    ///
+    /// The bound holds because the statement runs with bitmap scans off
+    /// ([`NO_BITMAP_SCAN_LOCAL`]): a bitmap probe reads every index entry of
+    /// the hub before its `LIMIT` applies, and the planner picks one on a
+    /// table that is not yet vacuumed. Sequential scans are off as well
+    /// ([`NO_SEQ_SCAN_LOCAL`]): under stale statistics the planner can stop a
+    /// sequential scan at the `LIMIT` instead, which reads the whole table for
+    /// a node with fewer edges than `at_most`. The price, on this adapter's own pools,
+    /// is the transaction that scopes the setting: three round trips more than
+    /// the plain statement (a caller-owned pool already paid it).
     async fn count_relations(
         &self,
         node_ids: &[String],
@@ -1996,17 +2080,20 @@ impl GraphDBTrait for PgGraphAdapter {
         }
         let limit = i64::try_from(at_most).unwrap_or(i64::MAX);
         let rows = self
-            .query_all_tuned(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT ids.id, \
+            .query_all_with_locals(
+                Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT ids.id, \
                    (SELECT count(*) FROM (SELECT 1 FROM graph_edge e \
                       WHERE e.source_id = ids.id LIMIT $2) outgoing) \
                  + (SELECT count(*) FROM (SELECT 1 FROM graph_edge e \
                       WHERE e.target_id = ids.id AND e.source_id <> ids.id LIMIT $2) incoming) \
                    AS edges \
                  FROM (SELECT DISTINCT unnest($1::text[]) AS id) ids",
-                [ids.clone().into(), limit.into()],
-            ))
+                    [ids.clone().into(), limit.into()],
+                ),
+                &Self::bounded_probe_locals(self.tuned_sessions),
+            )
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
         let mut counts: HashMap<String, usize> = ids.into_iter().map(|id| (id, 0)).collect();
@@ -2067,9 +2154,35 @@ impl GraphDBTrait for PgGraphAdapter {
     /// (the relationship filtered in SQL), and the induced subgraph over
     /// them. Its edges are read as Python's `postgres_demo`
     /// `get_neighborhood` reads them, `source_id = ANY(ids) AND target_id =
-    /// ANY(ids)`: probes of the `(source_id, target_id)` primary-key prefix,
-    /// so a hub's read does not grow with its other edges, as it would
-    /// through [`INDUCED_SUBGRAPH`]'s per-id read of every out-edge.
+    /// ANY(ids)`, in place of [`INDUCED_SUBGRAPH`]'s per-id read of every
+    /// out-edge. Only edges of `edge_types` and edges among the ends leave
+    /// the store.
+    ///
+    /// **Not bounded by a seed's degree on the index side** (SDK-2126). No
+    /// index has `(endpoint, relationship_name)` as its key prefix, so the
+    /// ids step walks every index entry of a seed hub: an in-hub's entries of
+    /// `idx_graph_edge_target_cover`, with `relationship_name` filtered after
+    /// the lookup, and an out-hub's entries of the primary key, where
+    /// `relationship_name` is the third key column (there the walk shows in
+    /// buffers and time, not in `idx_tup_read`). Measured on PG16–18: about
+    /// 50 ms for a 1M-edge in-hub after `VACUUM ANALYZE`, 105–155 ms when it
+    /// is analysed but not vacuumed. Python `dev` reads the same way.
+    /// Bounding it takes `(target_id, relationship_name)` and `(source_id,
+    /// relationship_name)` indexes, a schema change with a write cost.
+    ///
+    /// The edge read is not bounded either. Its id arrays come from an
+    /// `InitPlan`, so the planner costs them blind, and it can answer
+    /// `source_id = ANY AND target_id = ANY` from one endpoint alone instead
+    /// of the `(source_id, target_id)` primary-key prefix: a primary-key scan
+    /// on `source_id` that filters `target_id` (reads an out-hub; seen on
+    /// PG16), an `idx_graph_edge_target_cover` scan that filters `source_id`
+    /// (reads an in-hub; seen on PG18), or a `BitmapAnd` over both endpoint
+    /// indexes (reads a hub; seen on PG16). Which one wins depends on the
+    /// version and the table's statistics; on a 200k-edge hub each costs
+    /// about 10–25 ms. Bitmap scans are left on: turning them off only swaps
+    /// the `BitmapAnd` for a single-endpoint scan, which on PG16 measured
+    /// 80 ms against 12 ms for a 200k-edge out-hub. Pinning this read to the
+    /// key prefix (a per-id probe) belongs with the indexes above.
     async fn get_neighborhood_by_edge_types(
         &self,
         node_ids: &[String],
@@ -3898,7 +4011,7 @@ mod sanitize_tests {
 )]
 mod session_tuning_tests {
     use super::shared_db_migration_tests::with_temp_db;
-    use super::{PLAN_CACHE_LOCAL, PgGraphAdapter};
+    use super::{NO_BITMAP_SCAN_LOCAL, NO_SEQ_SCAN_LOCAL, PLAN_CACHE_LOCAL, PgGraphAdapter};
     use crate::traits::GraphDBTrait;
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
@@ -3918,6 +4031,89 @@ mod session_tuning_tests {
             "from_connection has no ConnectOptions hook, so the statements must \
              carry what new()'s pool gets as an option"
         );
+    }
+
+    /// `count_relations` turns bitmap and sequential scans off on every
+    /// pool: no connection option carries those settings, a bitmap probe
+    /// reads a hub whole before its `LIMIT` applies, and a sequential one
+    /// reads the whole table for a node with fewer edges than the `LIMIT`
+    /// (SDK-2126).
+    #[test]
+    fn count_relations_turns_bitmap_scans_off_on_every_pool() {
+        assert_eq!(
+            PgGraphAdapter::bounded_probe_locals(true),
+            [NO_BITMAP_SCAN_LOCAL, NO_SEQ_SCAN_LOCAL]
+        );
+        assert_eq!(
+            PgGraphAdapter::bounded_probe_locals(false),
+            [PLAN_CACHE_LOCAL, NO_BITMAP_SCAN_LOCAL, NO_SEQ_SCAN_LOCAL]
+        );
+    }
+
+    /// Every setting of a `count_relations` statement is in force for it, in
+    /// one round trip, and gone afterwards — on a one-connection caller pool,
+    /// so the leak check is exact.
+    #[tokio::test]
+    async fn the_bounded_probe_settings_hold_for_the_statement_only() {
+        with_temp_db(
+            "the_bounded_probe_settings_hold_for_the_statement_only",
+            |url| async move {
+                let mut opts = ConnectOptions::new(url.clone());
+                opts.max_connections(1);
+                let caller_pool: DatabaseConnection = Database::connect(opts).await.unwrap();
+                let shared = PgGraphAdapter::from_connection(caller_pool.clone())
+                    .await
+                    .unwrap();
+                let settings = "SELECT current_setting('plan_cache_mode') AS pc, \
+                                current_setting('enable_bitmapscan') AS bm, \
+                                current_setting('enable_seqscan') AS sq";
+                let rows = shared
+                    .query_all_with_locals(
+                        Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            format!("{settings}, $1::text AS echo"),
+                            ["probe".into()],
+                        ),
+                        &PgGraphAdapter::bounded_probe_locals(shared.tuned_sessions),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].try_get::<String>("", "pc").unwrap(),
+                    "force_custom_plan"
+                );
+                assert_eq!(rows[0].try_get::<String>("", "bm").unwrap(), "off");
+                assert_eq!(rows[0].try_get::<String>("", "sq").unwrap(), "off");
+                assert_eq!(rows[0].try_get::<String>("", "echo").unwrap(), "probe");
+
+                let after = caller_pool
+                    .query_one(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        settings.to_string(),
+                    ))
+                    .await
+                    .unwrap()
+                    .expect("one row");
+                assert_eq!(after.try_get::<String>("", "pc").unwrap(), "auto");
+                assert_eq!(
+                    after.try_get::<String>("", "bm").unwrap(),
+                    "on",
+                    "bitmap scans off must not leak to the next borrower of the \
+                     connection: the relational store's reads rely on them"
+                );
+                assert_eq!(
+                    after.try_get::<String>("", "sq").unwrap(),
+                    "on",
+                    "sequential scans off must not leak to the next borrower of \
+                     the connection"
+                );
+
+                drop(shared);
+                caller_pool.close().await.unwrap();
+            },
+        )
+        .await;
     }
 
     /// What only a server can answer: that the `SET LOCAL` is accepted and in

@@ -3559,6 +3559,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **pgGraph `count_relations` stops at `at_most` in every planner state
+  (SDK-2126).** Hybrid search probes each entity hit with it. On a
+  `graph_edge` that was never analysed, or analysed but not yet vacuumed,
+  Postgres planned each `LIMIT`ed endpoint probe as a bitmap scan. That scan
+  reads all of a hub's index entries before the `LIMIT` applies, about 5–10 ms
+  per 100k hub edges. The statement now runs with `SET LOCAL
+  enable_bitmapscan = off` and `SET LOCAL enable_seqscan = off`, so each probe
+  is an index-only scan reading about `at_most` entries: 1.2 ms against
+  17.7 ms for two 200k-edge hubs on PG16. Sequential scans are off because,
+  under stale statistics (a small dense batch analysed, then a large load),
+  the planner otherwise stops a sequential scan at the `LIMIT`. For a node
+  with fewer edges than `at_most` that scan reads the whole table: a 100-id
+  batch on 860k edges took 3.5 s, against 24 ms with both settings. The
+  settings are scoped to the statement and never reach a
+  caller-owned pool. On a pool `PgGraphAdapter::new` opened, the statement
+  now runs in a transaction: three round trips more.
+  `get_neighborhood_by_edge_types` still reads every index entry of a seed
+  hub: bounding it needs new `(endpoint, relationship_name)` indexes and a
+  final edge read pinned to the `(source_id, target_id)` key. Its doc comment
+  no longer claims a bound.
+
 - **Re-adding a node or edge keeps what `improve()` learned (SDK-1046).**
   Every cognify that wrote an existing node or edge again — an entity a new
   document extracts, the structural `is_a` / `contains` / `is_part_of` /
