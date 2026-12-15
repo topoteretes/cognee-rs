@@ -630,7 +630,7 @@ mod source_evidence {
         let world = world().await;
         world
             .db
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 world.db.get_database_backend(),
                 "DROP TABLE provenance_edge_evidence",
             ))

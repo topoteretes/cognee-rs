@@ -263,7 +263,7 @@ async fn shared_file_is_removed_when_sibling_row_goes_concurrently() {
     let (first, second) = (ids[0], ids[1]);
 
     let hex = |id: Uuid| cognee_database::uuid_hex::to_hex(id);
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER concurrent_sibling_delete AFTER DELETE ON data \

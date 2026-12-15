@@ -86,7 +86,7 @@ pub async fn insert_edge_evidence(
                     .do_nothing()
                     .to_owned(),
             )
-            .do_nothing()
+            .try_insert()
             .exec(&txn)
             .await
             .map_err(map_sea_err)?;

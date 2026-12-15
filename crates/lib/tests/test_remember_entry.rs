@@ -982,7 +982,7 @@ async fn test_entry_on_ended_unbound_session_cannot_bind() {
     db.ensure_and_touch_session("sess-ended", owner, None, None)
         .await
         .expect("unbound session row");
-    conn.execute(Statement::from_string(
+    conn.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "UPDATE session_records SET status = 'completed' \

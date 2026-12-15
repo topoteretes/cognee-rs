@@ -184,7 +184,7 @@ async fn backfill(conn: &impl ConnectionTrait) -> Result<(), DbErr> {
 
     // Shared rows (rare): the oldest membership keeps the id, the others fork.
     let shared: Vec<String> = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT data_id FROM dataset_data GROUP BY data_id HAVING COUNT(*) > 1 \
              ORDER BY data_id",
@@ -225,7 +225,7 @@ async fn split_shared_row(
     // repoint: a membership whose row is gone must not repoint ledger rows at
     // a fork that is never created (Python's guard, same reason).
     let row = conn
-        .query_one(statement(
+        .query_one_raw(statement(
             backend,
             "SELECT dataset_id FROM data WHERE id = {}",
             [data_id.into()],
@@ -238,7 +238,7 @@ async fn split_shared_row(
     }
 
     let datasets: Vec<String> = conn
-        .query_all(statement(
+        .query_all_raw(statement(
             backend,
             "SELECT dataset_id FROM dataset_data WHERE data_id = {} \
              ORDER BY created_at, dataset_id",
@@ -252,7 +252,7 @@ async fn split_shared_row(
         return Ok(0);
     };
 
-    conn.execute(statement(
+    conn.execute_raw(statement(
         backend,
         "UPDATE data SET dataset_id = {} WHERE id = {} AND dataset_id IS NULL",
         [keeper.as_str().into(), data_id.into()],
@@ -292,14 +292,14 @@ async fn split_shared_row(
             })
             .collect();
         values.push(data_id.into());
-        conn.execute(statement(backend, &insert_sql, values))
+        conn.execute_raw(statement(backend, &insert_sql, values))
             .await?;
         // The fork is re-cognified under its new id (D16): its cognify
         // completion marker is cleared, so the next incremental cognify
         // rebuilds it instead of skipping it as already processed. The marker
         // was copied from the original row and describes memory keyed by the
         // original id.
-        conn.execute(statement(
+        conn.execute_raw(statement(
             backend,
             "UPDATE data SET pipeline_status = NULL WHERE id = {}",
             [new_id.as_str().into()],
@@ -307,7 +307,7 @@ async fn split_shared_row(
         .await?;
 
         for table in ledger_tables {
-            conn.execute(statement(
+            conn.execute_raw(statement(
                 backend,
                 &format!(
                     "UPDATE {table} SET data_id = {{}} WHERE data_id = {{}} AND dataset_id = {{}}"
@@ -340,7 +340,7 @@ async fn data_columns(conn: &impl ConnectionTrait) -> Result<Vec<String>, DbErr>
             )));
         }
     };
-    conn.query_all(Statement::from_string(backend, sql))
+    conn.query_all_raw(Statement::from_string(backend, sql))
         .await?
         .iter()
         .map(|row| row.try_get::<String>("", "name"))
@@ -370,7 +370,7 @@ async fn existing_tables<'a>(
     let mut found = Vec::new();
     for table in candidates {
         let exists = conn
-            .query_one(statement(backend, sql, [(*table).into()]))
+            .query_one_raw(statement(backend, sql, [(*table).into()]))
             .await?
             .map(|row| row.try_get::<i64>("", "cnt"))
             .transpose()?

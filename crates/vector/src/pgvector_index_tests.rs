@@ -78,7 +78,7 @@ async fn create_collection_builds_an_hnsw_index() {
         // The opclass has to match the `<=>` the searches order by, or the
         // planner ignores the index and nothing is actually fixed.
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 "SELECT indexdef FROM pg_indexes WHERE indexname = 'Idx_f_halfvec_hnsw'",
             ))
@@ -375,7 +375,7 @@ async fn raw_index_scan_rows(
     .await
     .unwrap();
     let row = txn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             format!(r#"SELECT count(*) AS n FROM (SELECT id FROM "{coll}_f" ORDER BY {order} LIMIT {top_k}) s"#),
         ))
@@ -1320,7 +1320,7 @@ async fn a_search_inside_a_bulk_load_returns_the_exact_nearest_neighbour() {
             // go quietly green on two rows that had stopped inverting — a
             // different pgvector rounding, a changed literal, anything.
             let premise = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     r#"SELECT
                          (SELECT vector <=> '[1,0,0]'::vector FROM "Exact_f" WHERE id = '00000000-0000-0000-0000-00000000000b')
@@ -1613,7 +1613,7 @@ async fn a_bulk_load_finished_by_close_analyzes_what_it_wrote() {
             };
             let reltuples = |db: DatabaseConnection| async move {
                 let row = db
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         "SELECT reltuples FROM pg_class WHERE relname = 'Closed_f'",
                     ))
@@ -2024,7 +2024,7 @@ async fn the_membership_prefilter_handles_null_and_scalar_belongs_to_set() {
             // still be correct, so the index has to be asserted separately.
             let db = Database::connect(&url).await.unwrap();
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT indexdef FROM pg_indexes WHERE indexname = 'Odd_f_set_names'",
                 ))
@@ -2215,7 +2215,7 @@ async fn a_stray_full_precision_index_cannot_serve_an_indexless_search() {
             let unguarded = plan(
                 &adapter
                     .connection()
-                    .query_all(Statement::from_string(
+                    .query_all_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         explain.clone(),
                     ))
@@ -2517,7 +2517,7 @@ async fn a_search_during_the_end_of_load_build_still_sees_an_indexless_collectio
                 let mut waiting = false;
                 for _ in 0..600 {
                     let row = db
-                        .query_one(Statement::from_string(
+                        .query_one_raw(Statement::from_string(
                             DatabaseBackend::Postgres,
                             r#"SELECT count(*) AS n FROM pg_locks
                                 WHERE relation = '"Window_f"'::regclass
@@ -2617,7 +2617,7 @@ async fn a_collection_that_vanishes_mid_load_does_not_poison_the_rest() {
             let pts: Vec<_> = (0..600).map(point).collect();
             let reltuples = |db: DatabaseConnection, table: String| async move {
                 let row = db
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         format!("SELECT reltuples FROM pg_class WHERE relname = '{table}'"),
                     ))
@@ -2881,7 +2881,7 @@ async fn a_3072_d_collection_is_indexed_and_its_searches_use_the_index() {
                 "a 3072-d collection must get its HNSW index (ENG-33)"
             );
             let def: String = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT indexdef FROM pg_indexes WHERE indexname = 'Wide_f_halfvec_hnsw'",
                 ))
@@ -2921,7 +2921,7 @@ async fn a_3072_d_collection_is_indexed_and_its_searches_use_the_index() {
             let txn = sea_orm::TransactionTrait::begin(&db).await.unwrap();
             txn.execute_unprepared(&locals).await.unwrap();
             let plan = txn
-                .query_all(Statement::from_string(
+                .query_all_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     format!("EXPLAIN {candidates}"),
                 ))

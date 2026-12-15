@@ -28,13 +28,13 @@ async-trait.workspace = true
 chrono.workspace  = true
 # `log::LevelFilter` for sqlx statement-log levels; only the sqlite path needs it.
 log = { workspace = true, optional = true }
-sea-orm = { version = "1.1", features = [
+sea-orm = { version = "2.0.4", features = [
     "runtime-tokio-rustls",
     "with-chrono",
     "with-uuid",
     "with-json",
 ] }
-sea-orm-migration = { version = "1.1", features = ["runtime-tokio-rustls"] }
+sea-orm-migration = { version = "2.0.4", features = ["runtime-tokio-rustls"] }
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

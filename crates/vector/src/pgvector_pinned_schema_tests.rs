@@ -26,7 +26,7 @@ fn pinned_url(url: &str, schema: &str) -> String {
 }
 
 async fn count(db: &DatabaseConnection, table: &str) -> i64 {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         db.get_database_backend(),
         format!("SELECT count(*) AS n FROM {table}"),
     ))
@@ -38,7 +38,7 @@ async fn count(db: &DatabaseConnection, table: &str) -> i64 {
 }
 
 async fn exists(db: &DatabaseConnection, table: &str) -> bool {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         db.get_database_backend(),
         format!("SELECT to_regclass('{table}') IS NOT NULL AS present"),
     ))

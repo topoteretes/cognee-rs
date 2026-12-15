@@ -708,7 +708,7 @@ mod live_tests {
     }
 
     async fn strings(db: &DatabaseConnection, sql: &str) -> Vec<String> {
-        db.query_all(Statement::from_string(db.get_database_backend(), sql))
+        db.query_all_raw(Statement::from_string(db.get_database_backend(), sql))
             .await
             .unwrap()
             .into_iter()

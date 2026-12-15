@@ -56,7 +56,8 @@ impl MigrationTrait for Migration {
                 )));
             }
         };
-        conn.execute(Statement::from_string(backend, sql)).await?;
+        conn.execute_raw(Statement::from_string(backend, sql))
+            .await?;
         Ok(())
     }
 
@@ -89,7 +90,7 @@ async fn pipeline_runs_exists(
         }
     };
     Ok(conn
-        .query_one(Statement::from_string(backend, sql))
+        .query_one_raw(Statement::from_string(backend, sql))
         .await?
         .map(|row| row.try_get::<i64>("", "cnt"))
         .transpose()?

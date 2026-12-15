@@ -92,3 +92,22 @@ impl MigratorTrait for Migrator {
         migrations
     }
 }
+
+/// Apply every pending migration of `M` with the transaction scope SeaORM 1.x
+/// used: on Postgres, the whole run (bookkeeping table included) is one
+/// transaction, so a failing migration leaves the schema where it started.
+/// SeaORM 2.0 commits each migration on its own instead; its per-migration
+/// transactions become savepoints inside this one. SQLite runs without a
+/// transaction, as before.
+pub(crate) async fn up_all<M: MigratorTrait>(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<(), DbErr> {
+    use sea_orm::TransactionTrait;
+    if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+        let txn = db.begin().await?;
+        M::up(&txn, None).await?;
+        txn.commit().await
+    } else {
+        M::up(db, None).await
+    }
+}

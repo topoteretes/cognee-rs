@@ -158,7 +158,7 @@ mod postgres {
         // As if the database were opened by a build that has not run the
         // guard yet, with the edge already there.
         use sea_orm::{ConnectionTrait, Statement};
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             "DELETE FROM seaql_migrations \
              WHERE version = 'm20260916_000001_provenance_edge_id_rekey_guard'"

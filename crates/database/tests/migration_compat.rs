@@ -33,7 +33,7 @@ async fn table_names(db: &cognee_database::DatabaseConnection) -> Vec<String> {
         _ => panic!("unsupported database backend"),
     };
     let rows = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))
@@ -139,7 +139,7 @@ async fn impl_migration_preserves_existing_data(url: &str) {
     let dataset_id = uuid::Uuid::new_v4().to_string();
     let owner_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
-    db.execute(sea_orm::Statement::from_string(
+    db.execute_raw(sea_orm::Statement::from_string(
         db.get_database_backend(),
         format!(
             "INSERT INTO datasets (id, name, owner_id, created_at) \
@@ -154,7 +154,7 @@ async fn impl_migration_preserves_existing_data(url: &str) {
 
     // Verify the row is still present.
     let rows = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             db.get_database_backend(),
             format!("SELECT id, name FROM datasets WHERE id = '{dataset_id}'"),
         ))
@@ -382,7 +382,7 @@ async fn migration_tolerates_pipeline_run_id_added_by_python_first() {
         "ALTER TABLE edges ADD COLUMN pipeline_run_id CHAR(32)",
         "CREATE INDEX ix_edges_pipeline_run_id ON edges (pipeline_run_id)",
     ] {
-        db.execute(sea_orm::Statement::from_string(
+        db.execute_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -400,7 +400,7 @@ async fn migration_tolerates_pipeline_run_id_added_by_python_first() {
         ("edges", "ix_edges_pipeline_run_id"),
     ] {
         let columns = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "SELECT name FROM pragma_table_info('{table}') WHERE name = 'pipeline_run_id'"
@@ -415,7 +415,7 @@ async fn migration_tolerates_pipeline_run_id_added_by_python_first() {
         );
 
         let indexes = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "SELECT name FROM sqlite_master \

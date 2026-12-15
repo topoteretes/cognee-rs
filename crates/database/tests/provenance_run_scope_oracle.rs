@@ -698,7 +698,7 @@ mod oracle {
     async fn remaining_ids(db: &DatabaseConnection, table: &str) -> BTreeSet<Uuid> {
         let stmt =
             Statement::from_string(db.get_database_backend(), format!("SELECT id FROM {table}"));
-        db.query_all(stmt)
+        db.query_all_raw(stmt)
             .await
             .expect("select ids")
             .into_iter()

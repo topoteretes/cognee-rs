@@ -35,7 +35,7 @@ async fn add(
     db.ensure_and_touch_session(session_id, user, dataset_id, None)
         .await
         .unwrap();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "UPDATE session_records SET last_activity_at = $1 WHERE session_id = $2 AND user_id = $3",
         [

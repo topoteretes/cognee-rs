@@ -296,12 +296,12 @@ pub(crate) async fn create_database_if_not_exists(
     let admin = database_url(server, MAINTENANCE_DATABASE, None, None)?;
     let db = connect(&admin).await?;
     let failed = sql_error("CREATE DATABASE", name);
-    db.execute(statement(ACQUIRE_LOCK, name))
+    db.execute_raw(statement(ACQUIRE_LOCK, name))
         .await
         .map_err(&failed)?;
     let created = async {
         let exists = db
-            .query_one(statement(
+            .query_one_raw(statement(
                 "SELECT 1 AS present FROM pg_database WHERE datname = $1",
                 name,
             ))
@@ -317,7 +317,7 @@ pub(crate) async fn create_database_if_not_exists(
     .await;
     // Release before reporting: a failed create must not keep the name locked
     // for as long as a pooled connection might live.
-    let released = db.execute(statement(RELEASE_LOCK, name)).await;
+    let released = db.execute_raw(statement(RELEASE_LOCK, name)).await;
     let created = created.map_err(&failed)?;
     released.map_err(&failed)?;
     db.close().await.map_err(&failed)?;
@@ -346,7 +346,7 @@ pub(crate) async fn drop_database_if_exists(
     let admin = database_url(server, MAINTENANCE_DATABASE, None, None)?;
     let db = connect(&admin).await?;
     let failed = sql_error("DROP DATABASE", name);
-    db.execute(statement(ACQUIRE_LOCK, name))
+    db.execute_raw(statement(ACQUIRE_LOCK, name))
         .await
         .map_err(&failed)?;
     // `WITH (FORCE)` (Postgres 13+) terminates the sessions still connected:
@@ -360,7 +360,7 @@ pub(crate) async fn drop_database_if_exists(
         ))
         .await;
     // Release before reporting, as in `create_database_if_not_exists`.
-    let released = db.execute(statement(RELEASE_LOCK, name)).await;
+    let released = db.execute_raw(statement(RELEASE_LOCK, name)).await;
     dropped.map_err(&failed)?;
     released.map_err(&failed)?;
     db.close().await.map_err(&failed)
@@ -387,7 +387,7 @@ async fn provision_in_database(
     let failed = sql_error("provisioning in", &name);
     let db = connect(database).await?;
     let txn = db.begin().await.map_err(&failed)?;
-    txn.execute(statement(ACQUIRE_XACT_LOCK, &name))
+    txn.execute_raw(statement(ACQUIRE_XACT_LOCK, &name))
         .await
         .map_err(&failed)?;
     if with_vector_extension {
@@ -439,7 +439,7 @@ pub(crate) async fn drop_schema_if_exists(
     let failed = sql_error("DROP SCHEMA", schema);
     let db = connect(database).await?;
     let txn = db.begin().await.map_err(&failed)?;
-    txn.execute(statement(ACQUIRE_XACT_LOCK, &name))
+    txn.execute_raw(statement(ACQUIRE_XACT_LOCK, &name))
         .await
         .map_err(&failed)?;
     txn.execute_unprepared(&format!(

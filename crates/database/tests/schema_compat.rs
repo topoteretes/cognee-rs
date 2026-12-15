@@ -15,7 +15,7 @@ use cognee_database::{connect, initialize, uuid_hex};
 async fn column_names(db: &cognee_database::DatabaseConnection, table: &str) -> Vec<String> {
     use sea_orm::ConnectionTrait;
     let rows = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             format!("PRAGMA table_info({table})"),
         ))
@@ -100,7 +100,7 @@ async fn tenant_id_indexes_exist() {
         let db = &db;
         async move {
             let rows = db
-                .query_all(sea_orm::Statement::from_string(
+                .query_all_raw(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
                     format!(
                         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{table}' AND name='{index}'"
@@ -166,7 +166,7 @@ async fn uuids_stored_as_32_char_hex() {
 
     // Read the raw text value from SQLite
     let rows = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT id, owner_id FROM datasets LIMIT 1".to_string(),
         ))
@@ -205,7 +205,7 @@ async fn nodes_and_edges_have_nullable_pipeline_run_id() {
 
     for table in ["nodes", "edges"] {
         let rows = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!("PRAGMA table_info({table})"),
             ))
@@ -240,7 +240,7 @@ async fn pipeline_run_id_indexes_exist() {
         ("edges", "ix_edges_pipeline_run_id"),
     ] {
         let rows = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "SELECT name FROM sqlite_master \
@@ -280,7 +280,7 @@ async fn node_composites_carry_pythons_names_only() {
 
     for superseded in ["idx_nodes_dataset_slug", "idx_nodes_dataset_data"] {
         let rows = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "SELECT name FROM sqlite_master \
@@ -314,7 +314,7 @@ async fn slug_indexes_exist() {
         ("nodes", "index_node_dataset_data"),
     ] {
         let rows = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "SELECT name FROM sqlite_master \
@@ -345,7 +345,7 @@ async fn slug_exclusivity_subquery_uses_the_slug_index() {
         ("edges", "e2", "ix_edges_slug"),
     ] {
         let plan = db
-            .query_all(sea_orm::Statement::from_string(
+            .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "EXPLAIN QUERY PLAN \
@@ -390,7 +390,7 @@ async fn triple_exclusivity_subquery_uses_the_endpoint_index() {
     initialize(&db).await.expect("initialize");
 
     let plan = db
-        .query_all(sea_orm::Statement::from_string(
+        .query_all_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "EXPLAIN QUERY PLAN \
              SELECT \"edges\".\"id\" FROM \"edges\" \

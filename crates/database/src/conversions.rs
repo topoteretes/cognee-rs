@@ -34,6 +34,15 @@ pub(crate) fn map_sea_err(e: sea_orm::DbErr) -> DatabaseError {
                 DatabaseError::QueryError(s)
             }
         }
+        // SeaORM 2.0 runs SQLite inserts as `INSERT … RETURNING`, so a unique
+        // violation there now arrives as `DbErr::Query` rather than `DbErr::Exec`.
+        // Matched on SQLite's own message only, so Postgres maps as before.
+        #[cfg(feature = "sqlite")]
+        sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(sqlx_err))
+            if sqlx_err.to_string().contains("UNIQUE constraint failed") =>
+        {
+            DatabaseError::UniqueViolation(sqlx_err.to_string())
+        }
         _ => DatabaseError::QueryError(e.to_string()),
     }
 }

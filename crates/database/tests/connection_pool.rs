@@ -13,7 +13,7 @@
 //! single connection (that would needlessly serialize concurrent reads) and
 //! runs in WAL mode, the only journal mode where a multi-connection pool
 //! actually buys reader/writer concurrency. Read-only opens must not receive
-//! journal-mode pragmas at all. sea-orm 1.1 exposes the underlying sqlx pool,
+//! journal-mode pragmas at all. sea-orm 2.0 exposes the underlying sqlx pool,
 //! so the configured options are directly assertable.
 #![cfg(feature = "sqlite")]
 
@@ -22,7 +22,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 async fn journal_mode(db: &cognee_database::DatabaseConnection) -> String {
     let mode: String = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "PRAGMA journal_mode;",
         ))
@@ -149,7 +149,7 @@ async fn read_only_file_sqlite_connects_and_keeps_journal_mode() {
     let db = connect(&url).await.expect("read-only connect must succeed");
 
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) FROM t;",
         ))
@@ -216,7 +216,7 @@ async fn read_only_file_permission_connects_without_wal() {
         .expect("plain URL on a read-only file must still connect");
 
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) FROM t;",
         ))
@@ -375,7 +375,7 @@ async fn close_releases_wal_sidecars() {
     let url = format!("sqlite://{}?mode=rwc", path.display());
 
     let db = std::sync::Arc::new(connect(&url).await.expect("connect"));
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TABLE t (x INTEGER)",
     ))
@@ -388,7 +388,7 @@ async fn close_releases_wal_sidecars() {
     for _ in 0..8 {
         let db = std::sync::Arc::clone(&db);
         queries.push(tokio::spawn(async move {
-            db.query_one(Statement::from_string(DatabaseBackend::Sqlite, "SELECT 1"))
+            db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, "SELECT 1"))
                 .await
                 .unwrap();
         }));
@@ -454,7 +454,7 @@ fn close_waits_for_a_straggling_connection() {
     let url = format!("sqlite://{}?mode=rwc", path.display());
 
     let db = rt.block_on(connect(&url)).expect("connect");
-    rt.block_on(db.execute(Statement::from_string(
+    rt.block_on(db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TABLE t (x INTEGER)",
     )))
@@ -610,7 +610,7 @@ fn close_returns_even_when_no_worker_can_drive_the_runtime_clock() {
     let url = format!("sqlite://{}?mode=rwc", path.display());
 
     let db = Arc::new(rt.block_on(connect(&url)).expect("connect"));
-    rt.block_on(db.execute(Statement::from_string(
+    rt.block_on(db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TABLE t (x INTEGER)",
     )))
@@ -758,7 +758,7 @@ fn close_reaps_a_connection_stranded_after_the_pool_was_closed() {
         SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
     };
 
-    rt.block_on(db.execute(Statement::from_string(
+    rt.block_on(db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TABLE t (x INTEGER)",
     )))

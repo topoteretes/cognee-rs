@@ -29,7 +29,7 @@ async fn make_db() -> DatabaseConnection {
 
 async fn column_names(db: &DatabaseConnection, table: &str) -> Vec<String> {
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!("PRAGMA table_info({table})"),
         ))
@@ -45,7 +45,7 @@ async fn column_names(db: &DatabaseConnection, table: &str) -> Vec<String> {
 
 async fn index_names(db: &DatabaseConnection, table: &str) -> Vec<String> {
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{table}' AND name NOT LIKE 'sqlite_%'"
@@ -345,7 +345,7 @@ async fn file_db(tmp: &tempfile::TempDir) -> DatabaseConnection {
 }
 
 async fn exec(db: &DatabaseConnection, sql: &str) {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_string(),
     ))
@@ -356,7 +356,7 @@ async fn exec(db: &DatabaseConnection, sql: &str) {
 /// `(notnull, dflt_value)` of `table.column` from `PRAGMA table_info`.
 async fn column_spec(db: &DatabaseConnection, table: &str, column: &str) -> (bool, Option<String>) {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "SELECT \"notnull\" AS nn, dflt_value FROM pragma_table_info('{table}') \
@@ -372,7 +372,7 @@ async fn column_spec(db: &DatabaseConnection, table: &str, column: &str) -> (boo
 }
 
 async fn count_columns_named(db: &DatabaseConnection, column: &str) -> usize {
-    db.query_all(Statement::from_string(
+    db.query_all_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!("SELECT name FROM pragma_table_info('session_records') WHERE name = '{column}'"),
     ))

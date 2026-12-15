@@ -106,7 +106,7 @@ fn row(
 }
 
 async fn count(db: &DatabaseConnection) -> i64 {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         db.get_database_backend(),
         "SELECT COUNT(*) AS cnt FROM provenance_edge_evidence",
     ))
@@ -122,7 +122,7 @@ async fn migration_creates_the_table_with_pythons_index_names() {
     let seed = seed().await;
     let rows = seed
         .db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             seed.db.get_database_backend(),
             "SELECT name FROM sqlite_master WHERE type='index' \
              AND tbl_name='provenance_edge_evidence'",
@@ -341,7 +341,7 @@ async fn a_python_migrated_sqlite_table_is_shared() {
             (dataset_id, data_id, chunk_id)",
         "CREATE INDEX ix_prov_evidence_run ON provenance_edge_evidence (pipeline_run_id)",
     ] {
-        db.execute(Statement::from_string(db.get_database_backend(), ddl))
+        db.execute_raw(Statement::from_string(db.get_database_backend(), ddl))
             .await
             .unwrap();
     }
@@ -359,7 +359,7 @@ async fn a_python_migrated_sqlite_table_is_shared() {
 
     // Python's row: hex ids, no run, SQLAlchemy's naive DATETIME text, older.
     seed.db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             seed.db.get_database_backend(),
             format!(
                 "INSERT INTO provenance_edge_evidence (id, user_id, dataset_id, data_id, \

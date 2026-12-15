@@ -319,7 +319,7 @@ impl TempPostgresDb {
         use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
         if let Ok(admin) = cognee_database::connect(&self.maintenance_url).await {
             let _ = admin
-                .execute(Statement::from_string(
+                .execute_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name),
                 ))
@@ -389,7 +389,7 @@ pub async fn create_temp_postgres_db(base_url: &str) -> Result<TempPostgresDb, s
         .await
         .map_err(|e| DbErr::Custom(format!("connect to maintenance database failed: {e}")))?;
     admin
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             format!("CREATE DATABASE \"{name}\""),
         ))

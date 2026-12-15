@@ -340,7 +340,7 @@ mod first_description {
     /// The `updated_at` column, which a kept row does not move.
     async fn updated_column(db: &PgGraphAdapter, id: &str) -> String {
         db.connection()
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT updated_at::text AS u FROM graph_node WHERE id = $1",
                 [id.into()],

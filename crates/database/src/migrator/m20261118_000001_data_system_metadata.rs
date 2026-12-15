@@ -83,7 +83,7 @@ mod tests {
     }
 
     async fn column_count(db: &DatabaseConnection) -> usize {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             db.get_database_backend(),
             format!("SELECT name FROM pragma_table_info('{TABLE}') WHERE name = '{COLUMN}'"),
         ))
@@ -118,7 +118,7 @@ mod tests {
              'h', 'u', '2026-11-18T00:00:00Z', -1, -1, '{\"source\": \"code_repo\"}')"
                 .to_string(),
         ] {
-            db.execute(Statement::from_string(db.get_database_backend(), sql))
+            db.execute_raw(Statement::from_string(db.get_database_backend(), sql))
                 .await
                 .expect("simulated alembic statement");
         }
@@ -129,7 +129,7 @@ mod tests {
 
         assert_eq!(column_count(&db).await, 1);
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT system_metadata FROM data WHERE id = 'a'".to_string(),
             ))

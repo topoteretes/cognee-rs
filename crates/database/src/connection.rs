@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
-use sea_orm_migration::MigratorTrait;
 
 use crate::migrator::Migrator;
 use crate::types::DatabaseError;
@@ -378,13 +377,20 @@ fn sqlite_parent_dir_is_writable(path: &std::path::Path) -> bool {
 /// in practice and 2s absolute) and logs at debug rather than blocking teardown
 /// on someone else's work.
 pub async fn close(db: &DatabaseConnection) -> Result<(), DatabaseError> {
-    let closed = db.close_by_ref().await;
-
     // Only SQLite gets the drain: it is the one backend where an on-disk
     // artifact outlives the pool if a connection has not closed yet. A server
     // backend's straggler costs nothing observable.
+    //
+    // For SQLite the drain also does the closing. `close_by_ref` is just
+    // `Pool::close` there, and since sqlx 0.9 that waits for every checked-out
+    // connection to come back: awaited unguarded it would block teardown on an
+    // operation still in flight (forever, with no runtime worker free to return
+    // the connection) before the drain's backstop could start.
     #[cfg(feature = "sqlite")]
-    if matches!(db, DatabaseConnection::SqlxSqlitePoolConnection(_)) {
+    if matches!(
+        db.inner,
+        sea_orm::DatabaseConnectionType::SqlxSqlitePoolConnection(_)
+    ) {
         // Report the count the drain actually decided to give up on, not a fresh
         // `pool.size()`: re-reading it here can observe a straggler that landed in
         // the meantime and log "still holds open connections ... open=0".
@@ -400,14 +406,44 @@ pub async fn close(db: &DatabaseConnection) -> Result<(), DatabaseError> {
                  is dropped."
             );
         }
+        return Ok(());
     }
 
-    closed.map_err(|e| DatabaseError::ConnectionError(e.to_string()))
+    #[cfg(feature = "postgres")]
+    if matches!(
+        db.inner,
+        sea_orm::DatabaseConnectionType::SqlxPostgresPoolConnection(_)
+    ) {
+        close_postgres_pool_now(db.get_postgres_connection_pool()).await;
+        return Ok(());
+    }
+
+    db.close_by_ref()
+        .await
+        .map_err(|e| DatabaseError::ConnectionError(e.to_string()))
 }
 
-/// Finish what sqlx's `Pool::close` starts: leave the closed pool with no open
-/// connections, so SQLite has actually unlinked `-wal`/`-shm` by the time the
-/// caller looks.
+/// Close a Postgres pool's idle connections now and mark it closed, without
+/// waiting for a query still in flight: how `close_by_ref` behaved before sqlx
+/// 0.9, whose `Pool::close` future closes the idle connections only once every
+/// checked-out one is back. A connection checked out of a closed pool is closed
+/// when it is dropped (sqlx documents this), so nothing is left behind.
+#[cfg(feature = "postgres")]
+async fn close_postgres_pool_now(pool: &sea_orm::sqlx::PgPool) {
+    while let Some(idle) = pool.try_acquire() {
+        let _ = idle.close().await;
+    }
+    // Calling `close` marks the pool closed; its future is only the wait.
+    drop(pool.close());
+}
+
+/// Close the pool and finish what sqlx's `Pool::close` starts: leave the closed
+/// pool with no open connections, so SQLite has actually unlinked `-wal`/`-shm`
+/// by the time the caller looks.
+///
+/// The two sqlx behaviours below were measured on sqlx 0.8. Since 0.9
+/// `Pool::close` is a real barrier (it waits for every checked-out connection),
+/// which is why every close here, the first one included, races the backstop.
 ///
 /// **`Pool::close` returning does not mean the pool is empty.** Two independent
 /// sqlx behaviours leave a connection behind, and both are ordinary rather than
@@ -451,7 +487,8 @@ pub async fn close(db: &DatabaseConnection) -> Result<(), DatabaseError> {
 /// `DecrementSizeGuard::drop`, which runs after that connection's own
 /// `close().await` has returned, so `size() == 0` means every connection has
 /// finished `sqlite3_close`. The fast path — the uncontended teardown, which is
-/// every teardown on an idle machine — costs one atomic load and returns.
+/// every teardown on an idle machine — is one sqlx close that has nothing to
+/// wait for, with no backstop thread.
 ///
 /// # Giving up
 ///
@@ -490,8 +527,12 @@ pub async fn close(db: &DatabaseConnection) -> Result<(), DatabaseError> {
 /// Returns the number of connections still open, for the caller to log.
 #[cfg(feature = "sqlite")]
 async fn drain_sqlite_pool(pool: &sea_orm::sqlx::SqlitePool) -> u32 {
+    // Nothing checked out: sqlx's close has only idle connections to close and
+    // returns without waiting on anyone, so it needs no backstop. `size` is read
+    // first so an acquire landing in between shows up as a mismatch.
     let mut open = pool.size();
-    if open == 0 {
+    if open as usize == pool.num_idle() {
+        pool.close().await;
         return 0;
     }
 
@@ -557,7 +598,7 @@ async fn drain_sqlite_pool(pool: &sea_orm::sqlx::SqlitePool) -> u32 {
 
 /// Run all pending migrations on an existing connection.
 pub async fn initialize(db: &DatabaseConnection) -> Result<(), DatabaseError> {
-    Migrator::up(db, None)
+    crate::migrator::up_all::<Migrator>(db)
         .await
         .map_err(|e| DatabaseError::QueryError(e.to_string()))
 }

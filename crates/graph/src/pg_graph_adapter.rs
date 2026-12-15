@@ -19,13 +19,12 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Alias, Cond, Expr, Iden, Query};
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr,
-    ExecResult, QueryResult, Statement, TransactionTrait,
+    ExecResult, ExprTrait, QueryResult, Statement, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use tracing::debug;
 
 use cognee_utils::sanitize::{sanitize_json, sanitize_str, sanitize_string};
@@ -466,23 +465,14 @@ enum GNode {
 }
 
 impl Iden for GNode {
-    #[allow(
-        clippy::expect_used,
-        reason = "writing a static &str into the fmt::Write sink is infallible"
-    )]
-    fn unquoted(&self, s: &mut dyn fmt::Write) {
-        write!(
-            s,
-            "{}",
-            match self {
-                Self::Table => "graph_node",
-                Self::Id => "id",
-                Self::Name => "name",
-                Self::Type => "type",
-                Self::Properties => "properties",
-            }
-        )
-        .expect("write to string cannot fail");
+    fn unquoted(&self) -> &str {
+        match self {
+            Self::Table => "graph_node",
+            Self::Id => "id",
+            Self::Name => "name",
+            Self::Type => "type",
+            Self::Properties => "properties",
+        }
     }
 }
 
@@ -496,23 +486,14 @@ enum GEdge {
 }
 
 impl Iden for GEdge {
-    #[allow(
-        clippy::expect_used,
-        reason = "writing a static &str into the fmt::Write sink is infallible"
-    )]
-    fn unquoted(&self, s: &mut dyn fmt::Write) {
-        write!(
-            s,
-            "{}",
-            match self {
-                Self::Table => "graph_edge",
-                Self::SourceId => "source_id",
-                Self::TargetId => "target_id",
-                Self::RelationshipName => "relationship_name",
-                Self::Properties => "properties",
-            }
-        )
-        .expect("write to string cannot fail");
+    fn unquoted(&self) -> &str {
+        match self {
+            Self::Table => "graph_edge",
+            Self::SourceId => "source_id",
+            Self::TargetId => "target_id",
+            Self::RelationshipName => "relationship_name",
+            Self::Properties => "properties",
+        }
     }
 }
 
@@ -604,6 +585,22 @@ async fn migrate(db: &DatabaseConnection) -> GraphDBResult<()> {
     cleanup_legacy_seaql_migrations(&txn).await?;
     migrator::Migrator::up(&txn, None).await.map_err(failed)?;
     txn.commit().await.map_err(failed)
+}
+
+/// Close a pool's idle connections now and mark it closed, without waiting for
+/// a query still in flight: how `close_by_ref` behaved before sqlx 0.9.
+///
+/// sqlx 0.9's `Pool::close` future closes the idle connections only once every
+/// checked-out one is back, so awaiting it would wait out the in-flight query
+/// and keep the idle backends open meanwhile. A connection checked out of a
+/// closed pool is closed when it is dropped (sqlx documents this), so nothing is
+/// left behind; the running query finishes normally.
+async fn close_pool_now(pool: &sea_orm::sqlx::PgPool) {
+    while let Some(idle) = pool.try_acquire() {
+        let _ = idle.close().await;
+    }
+    // Calling `close` marks the pool closed; its future is only the wait.
+    drop(pool.close());
 }
 
 // ---------------------------------------------------------------------------
@@ -737,6 +734,13 @@ impl PgGraphAdapter {
             debug!("PgGraphAdapter::close is a no-op for a caller-owned connection");
             return Ok(());
         }
+        if matches!(
+            self.db.inner,
+            sea_orm::DatabaseConnectionType::SqlxPostgresPoolConnection(_)
+        ) {
+            close_pool_now(self.db.get_postgres_connection_pool()).await;
+            return Ok(());
+        }
         self.db
             .close_by_ref()
             .await
@@ -767,7 +771,7 @@ impl PgGraphAdapter {
     async fn analyze_if_never_analyzed(&self, table: &str) {
         let probe = self
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 format!(
                     "SELECT (reltuples < 0) AS never FROM pg_class WHERE oid = '{table}'::regclass"
@@ -842,11 +846,11 @@ impl PgGraphAdapter {
         locals: &[&str],
     ) -> Result<Vec<QueryResult>, DbErr> {
         if locals.is_empty() {
-            return self.db.query_all(stmt).await;
+            return self.db.query_all_raw(stmt).await;
         }
         let txn = self.db.begin().await?;
         txn.execute_unprepared(&locals.join("; ")).await?;
-        let rows = txn.query_all(stmt).await?;
+        let rows = txn.query_all_raw(stmt).await?;
         txn.commit().await?;
         Ok(rows)
     }
@@ -854,11 +858,11 @@ impl PgGraphAdapter {
     /// [`Self::query_all_tuned`] for a single-row read.
     async fn query_one_tuned(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         let Some(locals) = Self::tuned_locals(self.tuned_sessions) else {
-            return self.db.query_one(stmt).await;
+            return self.db.query_one_raw(stmt).await;
         };
         let txn = self.db.begin().await?;
         txn.execute_unprepared(locals).await?;
-        let row = txn.query_one(stmt).await?;
+        let row = txn.query_one_raw(stmt).await?;
         txn.commit().await?;
         Ok(row)
     }
@@ -868,11 +872,11 @@ impl PgGraphAdapter {
     /// same sequential scan the read paths fall into.
     async fn execute_tuned(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         let Some(locals) = Self::tuned_locals(self.tuned_sessions) else {
-            return self.db.execute(stmt).await;
+            return self.db.execute_raw(stmt).await;
         };
         let txn = self.db.begin().await?;
         txn.execute_unprepared(locals).await?;
-        let out = txn.execute(stmt).await?;
+        let out = txn.execute_raw(stmt).await?;
         txn.commit().await?;
         Ok(out)
     }
@@ -1171,7 +1175,7 @@ impl GraphDBTrait for PgGraphAdapter {
 
         let row = self
             .db
-            .query_one(self.build(&query))
+            .query_one_raw(self.build(&query))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
 
@@ -2401,7 +2405,7 @@ impl GraphDBTrait for PgGraphAdapter {
 
         let node_rows = self
             .db
-            .query_all(self.build(&node_query))
+            .query_all_raw(self.build(&node_query))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
 
@@ -2429,7 +2433,7 @@ impl GraphDBTrait for PgGraphAdapter {
 
         let edge_rows = self
             .db
-            .query_all(self.build(&edge_query))
+            .query_all_raw(self.build(&edge_query))
             .await
             .map_err(|e| GraphDBError::QueryError(e.to_string()))?;
 
@@ -2450,7 +2454,7 @@ impl GraphDBTrait for PgGraphAdapter {
         // Node count
         let n_row = self
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 "SELECT count(*) AS cnt FROM graph_node".to_string(),
             ))
@@ -2464,7 +2468,7 @@ impl GraphDBTrait for PgGraphAdapter {
         // Edge count
         let e_row = self
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 "SELECT count(*) AS cnt FROM graph_edge".to_string(),
             ))
@@ -2515,7 +2519,7 @@ impl GraphDBTrait for PgGraphAdapter {
         if include_optional {
             let sl_row = self
                 .db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT count(*) AS cnt FROM graph_edge WHERE source_id = target_id"
                         .to_string(),
@@ -3407,7 +3411,7 @@ mod components {
         let mut index: HashMap<K, u32> = HashMap::new();
         {
             let mut nodes = db
-                .stream(Statement::from_string(
+                .stream_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     node_sql.to_string(),
                 ))
@@ -3428,7 +3432,7 @@ mod components {
         let mut uf = UnionFind::new(n);
         {
             let mut edges = db
-                .stream(Statement::from_string(
+                .stream_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     edge_sql.to_string(),
                 ))
@@ -3820,7 +3824,7 @@ mod shared_db_migration_tests {
     /// interpolating it carries no injection risk).
     async fn version_count(db: &DatabaseConnection, table: &str) -> i64 {
         let exists = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 format!("SELECT to_regclass('{table}') IS NOT NULL AS present"),
             ))
@@ -3832,7 +3836,7 @@ mod shared_db_migration_tests {
             return 0;
         }
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 format!("SELECT count(*) AS c FROM {table}"),
             ))
@@ -3898,13 +3902,13 @@ mod shared_db_migration_tests {
 
             // Simulate an older build that recorded the graph version into the
             // DEFAULT `seaql_migrations` table (aux-ran-before-core ordering).
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 "CREATE TABLE seaql_migrations (version VARCHAR PRIMARY KEY, applied_at BIGINT NOT NULL)",
             ))
             .await
             .unwrap();
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 "INSERT INTO seaql_migrations (version, applied_at) \
                  VALUES ('m20250101_000001_create_graph_tables', 0)",
@@ -4163,7 +4167,7 @@ mod session_tuning_tests {
                 // And gone again: the caller's next query on that same, single
                 // connection must see the server default.
                 let after = caller_pool
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         "SELECT current_setting('plan_cache_mode') AS pc".to_string(),
                     ))
@@ -4264,7 +4268,7 @@ mod batch_dedup_tests {
                 .unwrap();
             let row = adapter
                 .db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT name, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS created \
                      FROM graph_node WHERE id = 'x'",

@@ -12,7 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 
 async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!("SELECT name FROM sqlite_master WHERE type='table' AND name='{table}'"),
         ))
