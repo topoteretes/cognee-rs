@@ -112,6 +112,16 @@ and the runtime source of truth is the script's own `--help`. When a new Cargo w
 generated artifact dir is added, extend `CARGO_MANIFESTS` / `ALL_ARTIFACTS` in the script
 (and its header comment, which is what `--help` prints).
 
+**Disk is full** — go down this list and stop once there is enough room (what each mode
+removes: CONTRIBUTING.md § Cleaning build artifacts and `--help`):
+
+1. `bash scripts/clean_all.sh --stale` — removes only build output nothing uses; the warm
+   cache survives.
+2. `git worktree remove .claude/worktrees/<name>` for finished agent worktrees.
+3. `cargo clean --manifest-path bindings/Cargo.toml` — usually the largest workspace; the
+   root cache survives.
+4. `bash scripts/clean_all.sh` — the full clean.
+
 ## Test Patterns
 
 - **Async tests:** `#[tokio::test]` for all async test functions (only async runtime used)
