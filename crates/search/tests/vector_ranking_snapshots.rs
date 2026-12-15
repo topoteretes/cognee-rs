@@ -5,21 +5,21 @@
 )]
 //! Ranking snapshots for every retriever that orders by a vector score.
 //!
-//! SDK-1123 flips `cognee_vector::SearchResult` from a cosine *similarity*
+//! SDK-1123 flipped `cognee_vector::SearchResult` from a cosine *similarity*
 //! (higher is better) to Python's raw *distance* (lower is better). That flip
 //! must not move a single result: these tests pin the **order of the returned
-//! ids** — never a score value — for each vector-ranked path, so the flip can
-//! prove it leaves every ranking where it was.
+//! ids** — never a score value — for each vector-ranked path, proving the flip
+//! left every ranking where it was.
 //!
 //! Every input goes in through the adapters (`index_points`) and every result
 //! comes out of a public retriever, so nothing here names the score field.
 //! Vectors are 2-D unit vectors at hand-picked angles from the query `[1, 0]`,
 //! well apart so no two rows tie, plus the degenerate rows a backend can hold:
 //! a zero-norm row, a row exactly opposite the query (similarity -1, distance
-//! 2) and a NaN row. A NaN row's position is pinned only where a consumer
-//! ranks it itself (triplet search, hybrid entity bullets, the hybrid chunk
-//! merge); where only the adapter's sort places it, SDK-1123 deliberately
-//! moves it last, so only the real rows' order is pinned there.
+//! 2) and a NaN row. A NaN row's position is pinned where a consumer ranks
+//! it itself (triplet search, hybrid entity bullets, the hybrid chunk merge)
+//! and, for CHUNKS, where only the adapter's sort places it: since SDK-1123
+//! that is last, a NaN distance ranking behind every real one.
 //!
 //! Run with:
 //!   cargo test --package cognee-search --test it vector_ranking_snapshots::
@@ -254,9 +254,8 @@ async fn chunks_rank_nearest_first() {
     }
 }
 
-/// A NaN row keeps the real rows in their order. Where the NaN itself lands
-/// is not pinned: today's descending `total_cmp` puts it by its sign bit,
-/// and SDK-1123 deliberately moves it last.
+/// A NaN row keeps the real rows in their order, and the adapters rank its
+/// NaN distance last.
 #[tokio::test]
 async fn a_nan_row_does_not_reorder_the_real_rows() {
     for (adapter, db) in in_memory_stores() {
@@ -271,6 +270,11 @@ async fn a_nan_row_does_not_reorder_the_real_rows() {
             .unwrap();
         let all = texts(&context);
         assert_eq!(all.len(), 7, "{adapter}: every row comes back: {all:?}");
+        assert_eq!(
+            all.last().map(String::as_str),
+            Some("nan"),
+            "{adapter}: NaN last"
+        );
         let real: Vec<&str> = all
             .iter()
             .map(String::as_str)

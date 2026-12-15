@@ -221,13 +221,13 @@ mod tests {
         }
     }
 
-    fn sample_result(text: &str, score: f32) -> SearchResult {
+    fn sample_result(text: &str, distance: f32) -> SearchResult {
         let mut metadata = HashMap::new();
         metadata.insert("text".to_string(), json!(text));
 
         SearchResult {
             id: Uuid::new_v4(),
-            score,
+            distance,
             metadata,
         }
     }
@@ -282,9 +282,9 @@ mod tests {
             Arc::new(TestVectorDb {
                 has_collection: true,
                 results: vec![
-                    sample_result("first", 0.95),
-                    sample_result("second", 0.91),
-                    sample_result("third", 0.80),
+                    sample_result("first", 0.05),
+                    sample_result("second", 0.09),
+                    sample_result("third", 0.20),
                 ],
             }),
             Arc::new(TestEmbeddingEngine),
@@ -299,7 +299,66 @@ mod tests {
         assert_eq!(context.len(), 2);
         assert_eq!(context[0].payload["text"], "first");
         assert_eq!(context[1].payload["text"], "second");
-        assert!(context[0].score.unwrap() >= context[1].score.unwrap());
+        assert!(context[0].score.unwrap() <= context[1].score.unwrap());
+    }
+
+    /// SDK-1123: a CHUNKS item's score is the raw cosine distance, `1 -` the
+    /// cosine similarity it used to carry (within 1e-6), nearest first —
+    /// including a negative similarity (a distance past 1) and the brute-force
+    /// store's zero-norm row, which scores as orthogonal.
+    #[tokio::test]
+    async fn scores_are_one_minus_the_old_similarity() {
+        // `TestEmbeddingEngine` embeds every query as `[1, 0]`.
+        let rows: [(&str, [f32; 2]); 5] = [
+            ("same", [2.0, 0.0]),
+            ("near", [0.8, 0.6]),
+            ("orthogonal", [0.0, 3.0]),
+            ("zero norm", [0.0, 0.0]),
+            ("opposed", [-0.6, -0.8]),
+        ];
+        let db = cognee_vector::BruteForceVectorDB::new();
+        db.create_collection("DocumentChunk", "text", 2)
+            .await
+            .unwrap();
+        let points: Vec<VectorPoint> = rows
+            .iter()
+            .map(|(text, vector)| {
+                VectorPoint::new(Uuid::new_v4(), vector.to_vec()).with_metadata("text", json!(text))
+            })
+            .collect();
+        db.index_points("DocumentChunk", "text", &points)
+            .await
+            .unwrap();
+
+        let retriever = ChunksRetriever::new(Arc::new(db), Arc::new(TestEmbeddingEngine), Some(5));
+        let context = retriever
+            .get_context("query", &SearchParams::default())
+            .await
+            .unwrap();
+
+        // The cosine similarities the items used to carry.
+        let old_similarity: HashMap<&str, f32> = HashMap::from([
+            ("same", 1.0),
+            ("near", 0.8),
+            ("orthogonal", 0.0),
+            ("zero norm", 0.0),
+            ("opposed", -0.6),
+        ]);
+        let texts: Vec<&str> = context
+            .iter()
+            .map(|item| item.payload["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts[..2], ["same", "near"]);
+        assert_eq!(texts[4], "opposed");
+        for item in &context {
+            let text = item.payload["text"].as_str().unwrap();
+            let score = item.score.unwrap();
+            assert!(
+                (score - (1.0 - old_similarity[text])).abs() < 1e-6,
+                "{text}: {score}"
+            );
+        }
+        assert!(context.windows(2).all(|w| w[0].score <= w[1].score));
     }
 
     /// Three chunks: `x` only, `x`+`y`, `y` only — all equidistant from the

@@ -25,7 +25,9 @@ public final class SearchResponse {
         return SearchType.fromWireOrNull(root.path("search_type").asText(null));
     }
 
-    /** The `{kind, data}` result union node. */
+    /** The `{kind, data}` result union node. An item's {@code score} from a vector
+     *  search (CHUNKS, SUMMARIES, RAG/hybrid context) is the raw vector distance
+     *  (cosine distance for the built-in stores): lower is better. */
     public JsonNode result() {
         return root.path("result");
     }

@@ -9,6 +9,12 @@ use crate::types::{EvidenceReference, SearchType};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchItem {
     pub id: Option<Uuid>,
+    /// The retriever's score for this item. For a vector hit (CHUNKS,
+    /// SUMMARIES, RAG context, hybrid lanes) it is the vector store's raw
+    /// distance — cosine distance for the built-in stores — so **lower is
+    /// better**, as Python's `ScoredResult.score`; graph-edge items carry
+    /// their triplet distance (also lower = better). Other retrievers
+    /// (lexical, feedback) document their own scale.
     pub score: Option<f32>,
     pub payload: Value,
 }

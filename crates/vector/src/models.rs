@@ -31,14 +31,27 @@ pub struct VectorPoint {
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
-/// Result from similarity search
+/// Result from a vector search.
+///
+/// Mirrors Python's `ScoredResult` (`vector/models/ScoredResult.py`) and the
+/// `VectorDBInterface` contract (`vector_db_interface.py`): search results are
+/// ordered by `distance` **ascending**, and `distance` is the backend's raw
+/// distance — cosine distance (`1 - cosine_similarity`, nominally in `[0, 2]`)
+/// for every built-in adapter — so **lower is better**. It is not a similarity.
+/// The value is unclamped: float rounding can put an identical vector a few ULP
+/// below `0` and an opposite one slightly above `2`, so consumers that
+/// range-check it (like the triplet search, which clamps negatives to `0` as
+/// Python's `map_vector_distances_to_graph_nodes` does) must tolerate that.
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     /// Data point ID
     pub id: Uuid,
 
-    /// Similarity score (higher = more similar)
-    pub score: f32,
+    /// Raw backend distance to the query (cosine distance for the built-in
+    /// adapters): **lower = closer**. Results are sorted by it ascending, with
+    /// a non-finite (NaN) distance — e.g. from a zero-norm vector — last.
+    /// [`crate::VectorDB::retrieve`] sets a placeholder `0.0`, as Python does.
+    pub distance: f32,
 
     /// Metadata from the indexed point
     pub metadata: HashMap<String, serde_json::Value>,

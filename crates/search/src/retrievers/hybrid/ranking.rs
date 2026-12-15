@@ -8,7 +8,7 @@
 //! # Divergence: the default fusion is no longer rank-only RRF
 //!
 //! Python fuses the chunk lane and the `TextSummary` lane with Reciprocal Rank
-//! Fusion over **ranks only**; the similarities both lanes computed are thrown
+//! Fusion over **ranks only**; the distances both lanes computed are thrown
 //! away. RRF's constant `k` is calibrated for candidate lists of thousands, and
 //! these lists are 20 and 5 long: with `k = 40` the whole chunk lane spans
 //! `1/41 … 1/60`, so the difference between its best and worst hit is smaller
@@ -113,7 +113,8 @@ pub(crate) enum ChunkLaneFusion {
     /// `rank_chunk_summary_pairs` verbatim. Kept as an opt-in so a deployment
     /// can reproduce the Python ranking byte for byte.
     ReciprocalRank,
-    /// Per-lane min–max normalised similarity, summed with a lane weight.
+    /// Per-lane min–max normalised vector distance, inverted so a lane's
+    /// closest hit scores `1.0`, summed with a lane weight.
     ///
     /// The default, because RRF's rank-only score is miscalibrated for lanes
     /// this short. With `k = rrf_k(10) = 40` and a 20-long chunk lane, the
@@ -126,7 +127,7 @@ pub(crate) enum ChunkLaneFusion {
     /// for candidate lists of thousands, where the intra-lane spread dwarfs
     /// the cross-lane bonus; it degenerates at these lengths.
     ///
-    /// Normalising each lane's own similarities to `[0, 1]` over its own
+    /// Normalising each lane's own distances to `[0, 1]` over its own
     /// candidates restores the missing information — *how much* better a hit
     /// is than its neighbours — without comparing raw scores across lanes,
     /// whose scales differ. (This is why it is not the max-of-raw-cosines
@@ -149,18 +150,20 @@ impl Default for ChunkLaneFusion {
     }
 }
 
-/// Lowest and highest similarity a lane assigned across its own candidates.
+/// Lowest and highest vector distance a lane assigned across its own
+/// candidates (the lane's best and worst hit: lower is closer).
 type LaneBounds = Option<(f64, f64)>;
 
 /// Min–max bounds of one lane's scores over the pairs it both ranked and
 /// scored. `None` when the lane ranked nothing.
 ///
-/// Non-finite similarities are excluded. `f64::min`/`max` return the *other*
+/// Non-finite distances are excluded. `f64::min`/`max` return the *other*
 /// operand when one is NaN, so folding a NaN in leaves the bounds silently
 /// unchanged while the pair carrying it still normalises against them — and
-/// `(NaN - low) / span` is NaN, which the descending `total_cmp` sort then ranks
-/// above `+inf`. [`lanes_are_scored`] already keeps such a lane out of
-/// relative-score fusion entirely; this is the second lock on the same door.
+/// `(high - NaN) / span` is NaN, which the descending `total_cmp` sort of the
+/// fused scores then ranks above `+inf`. [`lanes_are_scored`] already keeps
+/// such a lane out of relative-score fusion entirely; this is the second lock
+/// on the same door.
 fn lane_bounds(
     pairs: &[ChunkSummaryPair],
     rank_of: impl Fn(&ChunkSummaryPair) -> Option<usize>,
@@ -183,10 +186,10 @@ fn lane_bounds(
 /// Whether every pair a lane ranked also carries a *usable* score for that lane
 /// — present, and finite.
 ///
-/// A vector adapter that does not report similarities must fall back to
+/// A vector adapter that does not report distances must fall back to
 /// rank-only fusion rather than silently rank its hits as the lane's worst.
 ///
-/// A non-finite similarity is treated the same way, and for a sharper reason: a
+/// A non-finite distance is treated the same way, and for a sharper reason: a
 /// NaN or infinity does not merely misrank the pair carrying it, it corrupts the
 /// whole ranking. NaN propagates through the min–max normalisation into the
 /// fused sum, and the descending `total_cmp` sort orders `+NaN` above `+inf` and
@@ -195,10 +198,11 @@ fn lane_bounds(
 /// rank-only fusion keeps the two lanes under one rule and costs only the score
 /// calibration, which is exactly the thing that row could not supply.
 ///
-/// Narrow in practice: Qdrant returns `0.0` for a zero-norm row and LanceDB
-/// filters non-finite rows out, so this is reachable on pgvector, where a
-/// zero-norm embedding yields NaN cosine distance and a collection smaller than
-/// `LIMIT` lets it through.
+/// Narrow in practice: Qdrant reports a zero-norm row as distance `1.0`
+/// (similarity 0) and LanceDB filters non-finite rows out, so this is reachable
+/// on pgvector, where a zero-norm embedding yields a NaN cosine distance that a
+/// collection smaller than `LIMIT` lets through, and on the in-memory
+/// brute-force and mock stores, which report a NaN distance for a NaN row.
 fn lanes_are_scored(pairs: &[ChunkSummaryPair]) -> bool {
     let usable = |score: Option<f32>| score.is_some_and(f32::is_finite);
     pairs.iter().all(|pair| {
@@ -207,15 +211,20 @@ fn lanes_are_scored(pairs: &[ChunkSummaryPair]) -> bool {
     })
 }
 
-/// A lane score mapped onto `[0, 1]` against that lane's own spread.
+/// A lane's vector distance mapped onto `[0, 1]` against that lane's own
+/// spread, **inverted**: the lane's closest hit (`low`) scores `1.0` and its
+/// farthest (`high`) `0.0`, so a higher fused score is still a better pair.
+/// For a cosine distance `d = 1 - s` this is exactly the min–max normalised
+/// similarity `(s - s_min) / (s_max - s_min)` the lanes scored before the
+/// vector layer reported distances, so rankings are unchanged.
 ///
-/// A lane whose candidates are all equally similar — one hit, or a tie within
-/// the resolution of the f32 similarities it was handed — has no spread to
+/// A lane whose candidates are all equally close — one hit, or a tie within
+/// the resolution of the f32 distances it was handed — has no spread to
 /// normalise against; every candidate is then the lane's best hit and scores
 /// `1.0`, which keeps a single-hit lane from being silently discarded.
 ///
 /// The tie threshold is relative, not `f64::EPSILON`. These spans come from f32
-/// cosine similarities, whose ULP around a typical `0.7` is ~6e-8 — some 300
+/// cosine distances, whose ULP around a typical `0.3` is ~3e-8 — some 100
 /// million times `f64::EPSILON`. An absolute `f64::EPSILON` guard therefore only
 /// ever fired on bitwise-identical values, and let a one-ULP spread — f32
 /// rounding noise, not signal — be stretched across the entire `[0, 1]` range
@@ -224,15 +233,15 @@ fn lanes_are_scored(pairs: &[ChunkSummaryPair]) -> bool {
 /// A non-finite score cannot reach here through [`rank_chunk_summary_pairs`]
 /// (see [`lanes_are_scored`]); if one ever did it scores `0.0` — the lane's
 /// worst — rather than poisoning the sort.
-fn normalized(score: f64, (low, high): (f64, f64)) -> f64 {
-    if !score.is_finite() {
+fn normalized(distance: f64, (low, high): (f64, f64)) -> f64 {
+    if !distance.is_finite() {
         return 0.0;
     }
     let span = high - low;
     if span <= high.abs().max(1.0) * f64::from(f32::EPSILON) {
         1.0
     } else {
-        (score - low) / span
+        (high - distance) / span
     }
 }
 
@@ -248,7 +257,7 @@ fn normalized(score: f64, (low, high): (f64, f64)) -> f64 {
 /// `(-final, -fusion, min_rank, chunk_id)` (float legs via `f64::total_cmp`, per
 /// the locked total-ordering decision).
 ///
-/// [`ChunkLaneFusion::RelativeScore`] needs a similarity on every ranked pair;
+/// [`ChunkLaneFusion::RelativeScore`] needs a distance on every ranked pair;
 /// where the vector adapter reported none, the call falls back to
 /// [`ChunkLaneFusion::ReciprocalRank`] for the whole ranking so the two lanes
 /// are never mixed under different rules.
@@ -309,7 +318,7 @@ pub(crate) fn rank_chunk_summary_pairs_personalized(
     // `Some(..)` selects relative-score fusion and carries what it needs: each
     // lane's own spread, plus the summary lane's weight. `None` is rank-only
     // RRF — either because it was asked for, or because a lane reported hits
-    // with no similarity attached.
+    // with no distance attached.
     let relative: Option<(LaneBounds, LaneBounds, f64)> = match fusion {
         ChunkLaneFusion::ReciprocalRank => None,
         ChunkLaneFusion::RelativeScore {
@@ -321,7 +330,7 @@ pub(crate) fn rank_chunk_summary_pairs_personalized(
         )),
         ChunkLaneFusion::RelativeScore { .. } => {
             tracing::debug!(
-                "a hybrid chunk lane reported hits with no similarity score; \
+                "a hybrid chunk lane reported hits with no distance score; \
                  falling back to reciprocal-rank fusion"
             );
             None
@@ -349,11 +358,11 @@ pub(crate) fn rank_chunk_summary_pairs_personalized(
                 // own worst hit contributes nothing either, which is what makes
                 // this a *relative* score.
                 let chunk_part = match (pair.vector_score, chunk_bounds) {
-                    (Some(score), Some(bounds)) => normalized(f64::from(score), bounds),
+                    (Some(distance), Some(bounds)) => normalized(f64::from(distance), bounds),
                     _ => 0.0,
                 };
                 let summary_part = match (pair.summary_score, summary_bounds) {
-                    (Some(score), Some(bounds)) => normalized(f64::from(score), bounds),
+                    (Some(distance), Some(bounds)) => normalized(f64::from(distance), bounds),
                     _ => 0.0,
                 };
                 chunk_part + summary_lane_weight * summary_part
@@ -456,7 +465,14 @@ mod tests {
         }
     }
 
-    /// Like [`pair`] but with the lane similarities relative-score fusion needs.
+    /// Like [`pair`] but with the lane scores relative-score fusion needs.
+    ///
+    /// The fixtures are written as cosine *similarities* (higher = closer, how
+    /// these cases were first pinned) and stored as the cosine distances
+    /// `1 - s` the lanes actually carry, so every expected order below is the
+    /// one the similarity-space fusion produced — the proof that inverting the
+    /// normalisation leaves rankings unchanged. A non-finite similarity stays
+    /// non-finite.
     fn scored_pair(
         id: &str,
         vector: Option<(usize, f32)>,
@@ -464,9 +480,9 @@ mod tests {
     ) -> ChunkSummaryPair {
         ChunkSummaryPair {
             vector_rank: vector.map(|(rank, _)| rank),
-            vector_score: vector.map(|(_, score)| score),
+            vector_score: vector.map(|(_, similarity)| 1.0 - similarity),
             summary_rank: summary.map(|(rank, _)| rank),
-            summary_score: summary.map(|(_, score)| score),
+            summary_score: summary.map(|(_, similarity)| 1.0 - similarity),
             ..pair(id, None, None, None)
         }
     }
@@ -1383,9 +1399,10 @@ mod tests {
         assert_eq!(normalized(low, (low, high)), 1.0);
         assert_eq!(normalized(high, (low, high)), 1.0);
 
-        // A real spread still normalises, and still spans the full range.
-        assert_eq!(normalized(0.4, (0.4, 0.9)), 0.0);
-        assert_eq!(normalized(0.9, (0.4, 0.9)), 1.0);
+        // A real spread still normalises, and still spans the full range —
+        // inverted, since these are distances: the closest hit scores 1.0.
+        assert_eq!(normalized(0.4, (0.4, 0.9)), 1.0);
+        assert_eq!(normalized(0.9, (0.4, 0.9)), 0.0);
     }
 
     /// A single-hit lane scores `1.0` — but only when that hit is real. The

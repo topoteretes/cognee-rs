@@ -323,13 +323,12 @@ impl SearchRetriever for CompletionRetriever {
 }
 
 /// Stable re-sort of chunk hits by personalized distance (Python's
-/// `_stable_sort_by_personal_distance`). Rust scores are similarities, so
-/// each is taken back to Python's distance space (`1 - score`, never
-/// negative for a cosine similarity) and a preferred chunk's distance shrinks
-/// by `personal_factor`; scaling the similarity instead would demote a liked
-/// chunk whose similarity is negative. A chunk with no weight keeps its
-/// distance, and ties keep the engine's order. The chunk id is
-/// `payload["id"]`, falling back to the hit id.
+/// `_stable_sort_by_personal_distance`). Each hit's score is already the
+/// vector store's raw cosine distance (lower = better, never negative beyond
+/// float noise), and a preferred chunk's distance shrinks by
+/// `personal_factor`. A chunk with no weight keeps its distance, a hit with
+/// no score or a NaN one sorts last, and ties keep the engine's order. The
+/// chunk id is `payload["id"]`, falling back to the hit id.
 fn sort_by_personal_score(
     context: &mut SearchContext,
     weights: &HashMap<String, f64>,
@@ -338,7 +337,8 @@ fn sort_by_personal_score(
     let personalized_distance = |item: &crate::types::SearchItem| -> f64 {
         let distance = item
             .score
-            .map_or(f64::INFINITY, |score| 1.0 - f64::from(score));
+            .filter(|score| !score.is_nan())
+            .map_or(f64::INFINITY, f64::from);
         let id = item
             .payload
             .get("id")
@@ -521,13 +521,13 @@ mod tests {
         }
     }
 
-    fn sample_result(text: &str, score: f32) -> SearchResult {
+    fn sample_result(text: &str, distance: f32) -> SearchResult {
         let mut metadata = HashMap::new();
         metadata.insert("text".to_string(), json!(text));
 
         SearchResult {
             id: Uuid::new_v4(),
-            score,
+            distance,
             metadata,
         }
     }
@@ -570,8 +570,8 @@ mod tests {
             Arc::new(TestVectorDb {
                 has_collection: true,
                 results: vec![
-                    sample_result("chunk one", 0.93),
-                    sample_result("chunk two", 0.88),
+                    sample_result("chunk one", 0.07),
+                    sample_result("chunk two", 0.12),
                 ],
             }),
             Arc::new(TestEmbeddingEngine),
@@ -1016,17 +1016,17 @@ mod tests {
         assert!(!prompt.contains("What this user prefers"), "{prompt}");
     }
 
-    // Python ranks in distance space: a liked chunk's distance shrinks. With
-    // a negative similarity, scaling the similarity instead would push the
-    // liked chunk down; in distance space it still moves up.
+    // Python ranks in distance space: a liked chunk's distance shrinks. A
+    // cosine distance past 1 (a negative similarity) still shrinks, so the
+    // liked chunk moves up.
     #[test]
-    fn a_liked_chunk_moves_up_even_with_a_negative_similarity() {
-        let item = |id: &str, score: f32| crate::types::SearchItem {
+    fn a_liked_chunk_moves_up_even_past_an_orthogonal_distance() {
+        let item = |id: &str, distance: f32| crate::types::SearchItem {
             id: None,
-            score: Some(score),
+            score: Some(distance),
             payload: serde_json::json!({"id": id}),
         };
-        let mut context = vec![item("neutral", -0.15), item("liked", -0.2)];
+        let mut context = vec![item("neutral", 1.15), item("liked", 1.2)];
         let weights = HashMap::from([("liked".to_string(), 1.0)]);
         super::sort_by_personal_score(&mut context, &weights, 0.3);
         let order: Vec<_> = context
@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(order, ["liked", "neutral"]);
 
         // No weights: the engine's order stands, ties included.
-        let mut context = vec![item("a", 0.5), item("b", 0.5), item("c", 0.9)];
+        let mut context = vec![item("a", 0.5), item("b", 0.5), item("c", 0.1)];
         super::sort_by_personal_score(&mut context, &HashMap::new(), 0.3);
         let order: Vec<_> = context
             .iter()
@@ -1104,7 +1104,7 @@ mod tests {
     fn chunk_hit(id: u128, payload: serde_json::Value) -> SearchResult {
         SearchResult {
             id: Uuid::from_u128(id),
-            score: 0.9,
+            distance: 0.1,
             metadata: payload
                 .as_object()
                 .unwrap()

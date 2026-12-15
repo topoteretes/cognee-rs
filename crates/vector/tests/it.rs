@@ -10,5 +10,6 @@
 mod brute_force_integration;
 mod common;
 mod cross_dataset_dedup;
+mod nan_ranks_last;
 mod provenance_payload;
 mod query_width_contract;

@@ -67,8 +67,8 @@ fn score_to_f64(score: f32) -> Option<f64> {
 /// One `segment` reference per chunk, `rank` the chunk's position in
 /// `context` (items skipped for lacking an id still use up a rank, as in
 /// Python), deduplicated per `(source_ref_key | data_id | dataset, chunk id)`.
-/// `score` is the retriever's own relevance value for the hit; Rust vector
-/// hits carry a similarity where Python's carry a distance.
+/// `score` is the retriever's own value for the hit — for a vector hit the
+/// raw vector distance (lower = closer), as in Python.
 pub fn chunk_context_evidence(
     context: &[SearchItem],
     dataset_id: Option<Uuid>,

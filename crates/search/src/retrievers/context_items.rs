@@ -11,7 +11,7 @@ pub(crate) fn search_results_to_context(
             let payload = serde_json::to_value(result.metadata)?;
             Ok(SearchItem {
                 id: Some(result.id),
-                score: Some(result.score),
+                score: Some(result.distance),
                 payload,
             })
         })

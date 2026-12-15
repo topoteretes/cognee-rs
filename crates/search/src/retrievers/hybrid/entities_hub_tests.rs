@@ -416,10 +416,12 @@ async fn hub_graph(relations: usize, node_sets: Option<[&str; 3]>) -> MockGraphD
     graph
 }
 
+/// An entity hit at cosine `similarity` to the query, carried as the vector
+/// distance `1 - similarity` a search reports.
 fn hit(id: &str, name: &str, similarity: f32) -> SearchItem {
     SearchItem {
         id: Uuid::parse_str(id).ok(),
-        score: Some(similarity),
+        score: Some(1.0 - similarity),
         payload: json!({"id": id, "name": name, "type": "Entity"}),
     }
 }

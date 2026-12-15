@@ -272,8 +272,9 @@ fn search_results_from_batches(batches: Vec<RecordBatch>) -> VectorDBResult<Vec<
             })?;
 
         // LanceDB's `nearest_to` appends a `_distance` column with the
-        // distance from the query (lower = closer for Cosine/L2). Convert
-        // distance back to a similarity score so callers can sort descending.
+        // distance from the query (lower = closer for Cosine/L2), already in
+        // ascending order. It is the `VectorDB` score as is — Python's
+        // LanceDB adapter returns `_distance` unchanged too.
         let distance_col = batch
             .column_by_name("_distance")
             .ok_or_else(|| VectorDBError::StorageError("missing _distance column".to_string()))?
@@ -291,13 +292,13 @@ fn search_results_from_batches(batches: Vec<RecordBatch>) -> VectorDBResult<Vec<
             let metadata: HashMap<String, serde_json::Value> =
                 serde_json::from_str(metadata_col.value(row))?;
 
-            // Cosine distance is in [0, 2]; clamp + invert to similarity.
-            let distance = distance_col.value(row).max(0.0);
-            let score = (1.0 - distance).clamp(-1.0, 1.0);
+            // The engine's native cosine distance, unclamped: a float-noise
+            // `-1e-7` for an identical vector is still the closest row.
+            let distance = distance_col.value(row);
 
             out.push(SearchResult {
                 id,
-                score,
+                distance,
                 metadata,
             });
         }
@@ -653,7 +654,7 @@ impl VectorDB for LanceDbAdapter {
             .into_iter()
             .map(|(id, metadata)| SearchResult {
                 id,
-                score: 0.0,
+                distance: 0.0,
                 metadata,
             })
             .collect())
@@ -830,8 +831,13 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, target, "nearest point should be the target");
         assert_eq!(results[0].metadata.get("kind").unwrap(), &json!("target"));
-        // Cosine distance from target to itself ~= 0 → score ~= 1.
-        assert!(results[0].score > 0.99);
+        // Cosine distance from target to itself ~= 0; the orthogonal one ~= 1.
+        assert!(results[0].distance.abs() < 0.01, "{}", results[0].distance);
+        assert!(
+            (results[1].distance - 1.0).abs() < 0.01,
+            "{}",
+            results[1].distance
+        );
     }
 
     #[tokio::test]
@@ -1248,14 +1254,14 @@ mod tests {
         let ids: std::collections::HashSet<Uuid> = results.iter().map(|r| r.id).collect();
         assert_eq!(ids, [id1, id2].into_iter().collect());
         for r in &results {
-            assert_eq!(r.score, 0.0, "retrieve always sets score to 0.0");
+            assert_eq!(r.distance, 0.0, "retrieve always sets distance to 0.0");
         }
         let r1 = results.iter().find(|r| r.id == id1).unwrap();
         assert_eq!(r1.metadata.get("kind").unwrap(), &json!("a"));
     }
 
     /// Scores every requested row, including one far from the query, and
-    /// returns `search_similar`'s similarity scale.
+    /// returns `search_similar`'s cosine-distance scale.
     #[tokio::test]
     async fn score_by_ids_scores_requested_rows_only() {
         let (adapter, _dir) = fresh_adapter().await;
@@ -1282,10 +1288,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let by_id: std::collections::HashMap<Uuid, f32> =
-            scored.iter().map(|r| (r.id, r.score)).collect();
+            scored.iter().map(|r| (r.id, r.distance)).collect();
         assert_eq!(by_id.len(), 2, "{by_id:?}");
-        assert!((by_id[&near] - 0.6).abs() < 1e-3, "{by_id:?}");
-        assert!((by_id[&far] + 1.0).abs() < 1e-3, "{by_id:?}");
+        // Cosine distance: 1 - 0.6 and 1 - (-1).
+        assert!((by_id[&near] - 0.4).abs() < 1e-3, "{by_id:?}");
+        assert!((by_id[&far] - 2.0).abs() < 1e-3, "{by_id:?}");
 
         let missing = adapter
             .score_by_ids("Nope", "text", &[near], &[1.0, 0.0])

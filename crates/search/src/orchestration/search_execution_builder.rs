@@ -1229,7 +1229,7 @@ mod tests {
         ) -> VectorDBResult<Vec<SearchResult>> {
             Ok(vec![SearchResult {
                 id: Uuid::new_v4(),
-                score: 0.9,
+                distance: 0.1,
                 metadata: [("text".to_string(), json!("Alice works at Acme."))]
                     .into_iter()
                     .collect(),

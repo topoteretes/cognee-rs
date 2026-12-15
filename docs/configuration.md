@@ -1587,11 +1587,12 @@ store without DLT data behaves as before. Graph completion also searches
 **Chunk-lane fusion.** `chunk_lane_fusion` chooses how the `DocumentChunk_text`
 lane and the `TextSummary_text` lane are combined:
 
-- `"relative_score"` (the default) normalises each lane's own similarities to
-  `[0, 1]` against that lane's own candidates and adds them, the summary lane
-  weighted by `summary_lane_weight`.
+- `"relative_score"` (the default) normalises each lane's own vector distances
+  to `[0, 1]` against that lane's own candidates — inverted, so the lane's
+  closest hit scores `1` — and adds them, the summary lane weighted by
+  `summary_lane_weight`.
 - `"reciprocal_rank"` is Python's `rank_chunk_summary_pairs` verbatim — RRF over
-  ranks only, with the similarities discarded.
+  ranks only, with the distances discarded.
 
 The default diverges from Python deliberately. RRF's constant `k` is calibrated
 for candidate lists of thousands; these lists are `2 * chunks_top_k` and

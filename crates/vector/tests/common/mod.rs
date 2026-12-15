@@ -252,10 +252,18 @@ pub async fn test_index_and_search(db: &dyn VectorDB) {
         .unwrap();
 
     assert_eq!(results.len(), 2);
-    // First result is the exact-match vector — should have the highest score.
+    // The score is the raw cosine distance, lower = closer, ascending: the
+    // exact-match vector leads at ~0.0, an orthogonal one follows at ~1.0.
+    assert_eq!(results[0].id, points[0].id, "the exact match must lead");
     assert!(
-        results[0].score >= results[1].score,
-        "results should be ordered by similarity desc"
+        results[0].distance <= results[1].distance,
+        "results should be ordered by distance ascending"
+    );
+    assert!(results[0].distance.abs() < 1e-3, "{}", results[0].distance);
+    assert!(
+        (results[1].distance - 1.0).abs() < 1e-3,
+        "{}",
+        results[1].distance
     );
 }
 
@@ -516,6 +524,71 @@ pub async fn test_search_similar_filtered_none_matches_all(db: &dyn VectorDB) {
     assert_eq!(r.len(), 2, "empty node_name behaves as no filter");
 }
 
+// -- NaN ordering -----------------------------------------------------------
+
+/// A row whose vector has a NaN component has a NaN distance to every query.
+/// The ascending distance order puts it LAST, after every real row (a plain
+/// `total_cmp` would rank a NaN first or last depending on its sign bit), in
+/// both `search_similar` and `search_similar_filtered`, filtered or not. Only
+/// for stores that accept such a vector at index time (the in-memory scans).
+pub async fn test_nan_vector_ranks_last(db: &dyn VectorDB) {
+    db.create_collection("NanLast", "f", 2).await.unwrap();
+    let nan = Uuid::new_v4();
+    let near = Uuid::new_v4();
+    let mid = Uuid::new_v4();
+    let far = Uuid::new_v4();
+    let tag = |p: VectorPoint| p.with_metadata("belongs_to_set", json!(["s"]));
+    // The NaN row goes in first so insertion order cannot put it last.
+    db.index_points(
+        "NanLast",
+        "f",
+        &[
+            tag(VectorPoint::new(nan, vec![f32::NAN, 0.0])),
+            tag(VectorPoint::new(far, vec![-1.0, 0.0])),
+            tag(VectorPoint::new(near, vec![1.0, 0.0])),
+            tag(VectorPoint::new(mid, vec![0.0, 1.0])),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let query = [1.0, 0.0];
+    let names = vec!["s".to_string()];
+    let runs = [
+        (
+            "search_similar",
+            db.search_similar("NanLast", "f", &query, 10).await.unwrap(),
+        ),
+        (
+            "search_similar_filtered (no filter)",
+            db.search_similar_filtered("NanLast", "f", &query, 10, None, "OR")
+                .await
+                .unwrap(),
+        ),
+        (
+            "search_similar_filtered (filter)",
+            db.search_similar_filtered("NanLast", "f", &query, 10, Some(&names), "OR")
+                .await
+                .unwrap(),
+        ),
+    ];
+    for (method, r) in runs {
+        let ids: Vec<Uuid> = r.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![near, mid, far, nan], "{method}: NaN row last");
+        assert!(r[3].distance.is_nan(), "{method}: {}", r[3].distance);
+        assert!(r[..3].iter().all(|r| r.distance.is_finite()), "{method}");
+    }
+
+    // A top_k that cuts the tail drops the NaN row, never a real one.
+    let r = db.search_similar("NanLast", "f", &query, 3).await.unwrap();
+    let ids: Vec<Uuid> = r.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        vec![near, mid, far],
+        "top_k truncation drops NaN first"
+    );
+}
+
 // -- deletion ---------------------------------------------------------------
 
 pub async fn test_delete_points(db: &dyn VectorDB) {
@@ -563,14 +636,14 @@ pub async fn test_retrieve_round_trip(db: &dyn VectorDB) {
         "retrieve should return exactly the known requested ids"
     );
     for r in &results {
-        assert_eq!(r.score, 0.0, "retrieve always sets score to 0.0");
+        assert_eq!(r.distance, 0.0, "retrieve always sets distance to 0.0");
     }
     let r1 = results.iter().find(|r| r.id == id1).unwrap();
     assert_eq!(r1.metadata.get("k"), Some(&json!("v1")));
 }
 
 /// `score_by_ids` scores exactly the requested ids that exist, with no top-k
-/// cutoff, on `search_similar`'s similarity scale, and answers `[]` for empty
+/// cutoff, on `search_similar`'s cosine-distance scale, and answers `[]` for empty
 /// ids or a missing collection.
 pub async fn test_score_by_ids(db: &dyn VectorDB) {
     db.create_collection("ScoreIds", "f", 2).await.unwrap();
@@ -591,11 +664,12 @@ pub async fn test_score_by_ids(db: &dyn VectorDB) {
         .unwrap()
         .expect("this adapter implements score_by_ids");
     let by_id: std::collections::HashMap<Uuid, f32> =
-        scored.iter().map(|r| (r.id, r.score)).collect();
+        scored.iter().map(|r| (r.id, r.distance)).collect();
     assert_eq!(by_id.len(), 2, "exactly the known requested ids: {by_id:?}");
     // The farthest row is scored too: no ANN index or top-k may drop it.
-    assert!((by_id[&mid] - 0.6).abs() < 1e-3, "{by_id:?}");
-    assert!((by_id[&far] + 1.0).abs() < 1e-3, "{by_id:?}");
+    // Cosine distance: 1 - 0.6 and 1 - (-1).
+    assert!((by_id[&mid] - 0.4).abs() < 1e-3, "{by_id:?}");
+    assert!((by_id[&far] - 2.0).abs() < 1e-3, "{by_id:?}");
 
     let near_hit = db
         .score_by_ids("ScoreIds", "f", &[near], &query)

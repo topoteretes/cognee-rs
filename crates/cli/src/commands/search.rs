@@ -228,9 +228,16 @@ fn render_output(
                     println!("No results found for your query.");
                 } else {
                     println!("Found {} result(s):", items.len());
+                    // A vector search's score is the raw distance (SDK-1123).
+                    let score_label = match response.search_type {
+                        SearchType::Chunks | SearchType::Summaries => {
+                            "Score (distance, lower is better)"
+                        }
+                        _ => "Score",
+                    };
                     for (index, item) in items.iter().enumerate() {
                         println!("Result {}:", index + 1);
-                        println!("  Score: {:?}", item.score);
+                        println!("  {score_label}: {:?}", item.score);
                         println!("  Payload: {}", item.payload);
                     }
                 }

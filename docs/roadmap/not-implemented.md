@@ -146,9 +146,8 @@ Partial stages:
   re-ranking, preference text as guidance) read the preferences, including hybrid chunk ranking
   and hybrid completion/preview guidance (SDK-1045). On a session search the preference lines
   are the `Preferences` section of the session guidance block, as in Python; a sessionless
-  search carries the standalone preference block. RAG scores are similarities in
-  Rust; the re-rank takes each back to Python's distance space (`1 - score`) and scales that,
-  so the order matches Python's. A RAG completion's turn records its chunks' ids, so ratings
+  search carries the standalone preference block. RAG scores are raw vector distances, as
+  in Python (SDK-1123), and the re-rank scales that distance, so the order matches Python's. A RAG completion's turn records its chunks' ids, so ratings
   can weight chunks.
 
 - **`global_context_index`** — on by default (`improve.global_context_index`; per-call `build_global_context_index` overrides it either way); builds Python's

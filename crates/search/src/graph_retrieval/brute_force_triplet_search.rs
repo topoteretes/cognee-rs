@@ -620,7 +620,7 @@ impl QueryHits {
             keep_nearest(
                 &mut self.node_distances,
                 node_id.clone(),
-                similarity_to_distance(result.score),
+                clamp_distance(result.distance),
             );
             if let Some(dataset_id) = result.metadata.get("dataset_id").and_then(|v| v.as_str()) {
                 node_dataset_ids
@@ -635,17 +635,16 @@ impl QueryHits {
     }
 }
 
-/// A cosine similarity as a cosine distance (`1 - similarity`), never below
-/// zero.
+/// A vector store's cosine distance ([`SearchResult::distance`], already
+/// lower = better), never below zero.
 ///
-/// An exact match computed in floating point can land a hair above a
-/// similarity of 1 (a distance of about -1e-7); it is a distance of 0, as
-/// Python's `map_vector_distances_to_graph_nodes` clamps it. Without the clamp
-/// such a node would count as no match when an edge is scored from it
-/// ([`matched_distance`]). A NaN (pgvector's similarity for a zero-norm row)
-/// stays NaN, so it keeps ranking last.
-fn similarity_to_distance(similarity: f32) -> f32 {
-    let distance = 1.0 - similarity;
+/// An exact match computed in floating point can land a hair below a
+/// distance of 0 (about -1e-7, e.g. LanceDB's unclamped `_distance`); it is a
+/// distance of 0, as Python's `map_vector_distances_to_graph_nodes` clamps
+/// it. Without the clamp such a node would count as no match when an edge is
+/// scored from it ([`matched_distance`]). A NaN (pgvector's distance for a
+/// zero-norm row) stays NaN, so it keeps ranking last.
+fn clamp_distance(distance: f32) -> f32 {
     if distance < 0.0 { 0.0 } else { distance }
 }
 
@@ -876,7 +875,7 @@ impl ProjectedGraph {
         // makes the top-k context handed to the LLM identical across runs and across
         // backends.
         //
-        // A NaN score (pgvector returns a NaN similarity for a zero-norm row or
+        // A NaN score (pgvector returns a NaN distance for a zero-norm row or
         // query) ranks last. `partial_cmp(..).unwrap_or(Equal)` made the comparator
         // intransitive in that case, which the standard sort detects and panics on.
         let rank_key = |score: f32| if score.is_nan() { f32::INFINITY } else { score };
@@ -987,7 +986,7 @@ impl<'a> GraphLoad<'a> {
 }
 
 /// Merge `distance` into `map[id]`, keeping the nearer one. A NaN (pgvector's
-/// similarity for a zero-norm row) never displaces a real distance and is
+/// distance for a zero-norm row) never displaces a real distance and is
 /// always displaced by one, so a node scored in several collections ranks on
 /// its best real match.
 fn keep_nearest(map: &mut HashMap<String, f32>, id: String, distance: f32) {
@@ -1098,7 +1097,7 @@ async fn score_neighborhood_expansion(
             keep_nearest(
                 node_distances,
                 node_id.clone(),
-                similarity_to_distance(result.score),
+                clamp_distance(result.distance),
             );
             if let Some(dataset_id) = result.metadata.get("dataset_id").and_then(|v| v.as_str()) {
                 node_dataset_ids
@@ -1330,16 +1329,13 @@ mod penalty_default_tests {
     fn a_distance_rounded_below_zero_is_a_match_of_distance_zero() {
         let mut query_hits = QueryHits::default();
         let mut dataset_ids = HashMap::new();
-        let result = |id: Uuid, score: f32| SearchResult {
+        let result = |id: Uuid, distance: f32| SearchResult {
             id,
-            score,
+            distance,
             metadata: HashMap::new(),
         };
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        query_hits.absorb(
-            vec![result(a, 1.0 + 1.2e-7), result(b, 0.4)],
-            &mut dataset_ids,
-        );
+        query_hits.absorb(vec![result(a, -1.2e-7), result(b, 0.6)], &mut dataset_ids);
         assert_eq!(query_hits.node_distances[&a.to_string()], 0.0);
 
         let graph = ProjectedGraph::new(

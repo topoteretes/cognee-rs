@@ -572,10 +572,10 @@ mod tests {
         (id.to_string(), props)
     }
 
-    fn entity_hit(id: &str, score: f32) -> SearchResult {
+    fn entity_hit(id: &str, distance: f32) -> SearchResult {
         SearchResult {
             id: Uuid::parse_str(id).unwrap(),
-            score,
+            distance,
             metadata: HashMap::new(),
         }
     }
@@ -586,9 +586,9 @@ mod tests {
         collections.insert(
             TestVectorDb::key("Entity", "name"),
             vec![
-                entity_hit("00000000-0000-0000-0000-000000000001", 0.95),
-                entity_hit("00000000-0000-0000-0000-000000000002", 0.80),
-                entity_hit("00000000-0000-0000-0000-000000000003", 0.40),
+                entity_hit("00000000-0000-0000-0000-000000000001", 0.05),
+                entity_hit("00000000-0000-0000-0000-000000000002", 0.20),
+                entity_hit("00000000-0000-0000-0000-000000000003", 0.60),
             ],
         );
 
@@ -803,7 +803,7 @@ mod tests {
             .unwrap();
         let hit = |id: Uuid, text: &str| SearchResult {
             id,
-            score: 0.9,
+            distance: 0.1,
             metadata: HashMap::from([("text".to_string(), json!(text))]),
         };
         let collections = HashMap::from([(
@@ -1068,7 +1068,7 @@ mod tests {
             },
             HashMap::from([(
                 TestVectorDb::key("Entity", "name"),
-                vec![entity_hit(alice, 0.9)],
+                vec![entity_hit(alice, 0.1)],
             )]),
             &llm,
         );
@@ -1133,7 +1133,7 @@ mod tests {
             },
             HashMap::from([(
                 TestVectorDb::key("Entity", "name"),
-                vec![entity_hit(alice, 0.9), entity_hit(preference, 0.95)],
+                vec![entity_hit(alice, 0.1), entity_hit(preference, 0.05)],
             )]),
             &llm,
         );

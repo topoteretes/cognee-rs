@@ -547,21 +547,23 @@ const HNSW_HALFVEC_SUFFIX: &str = "_halfvec_hnsw";
 const HNSW_VECTOR_SUFFIX: &str = "_vector_hnsw";
 const SET_NAMES_SUFFIX: &str = "_set_names";
 
-/// Leading `ORDER BY` key that keeps a `NaN` similarity score *last* rather
-/// than first, for a `score DESC` ordering over the `score` alias.
+/// Leading `ORDER BY` key of the exact fallback in
+/// [`PgVectorAdapter::candidate_select_sql`]: `{NAN_LAST}, distance` sorts
+/// real distances, then `NaN`, then `NULL`.
 ///
-/// Postgres sorts `NaN` as greater than every other `float8` (and equal to
-/// itself, which is why `= 'NaN'` is the test), so a bare `ORDER BY score DESC`
-/// leads with it. A `NaN` score is not hypothetical: it is what
-/// `1 - (vector <=> $1)` gives for a stored vector of norm zero — the case
-/// [`warn_zero_norm_points`] exists to warn about — so without this key a
-/// single all-zero row becomes `results[0]` of every search over a collection
-/// at or below `top_k`. The distance ordering that selects candidates sorts
-/// `NaN` last on its own (it is an `ASC` ordering), so this only has to repair
-/// the outer re-sort.
+/// A `NaN` distance is not hypothetical: it is what `vector <=> $1` gives for
+/// a stored vector of norm zero — the case [`warn_zero_norm_points`] exists
+/// to warn about. Postgres sorts `NaN` as greater than every other `float8`
+/// (and equal to itself, which is why `= 'NaN'` is the test), so under the
+/// ascending distance order every search returns (lower = closer, the
+/// `VectorDB` contract) `NaN` already sorts last on its own, and the outer
+/// re-sorts need no extra key. The fallback keeps this one for a second
+/// reason: its ordering must not be one an HNSW index can serve, and an
+/// ordering that *leads* with a boolean is not, whatever the session
+/// settings — so the fallback is exact by construction.
 ///
-/// Sorting booleans ascending puts `false` (every real score) before `true`.
-const NAN_LAST: &str = "(score = 'NaN'::float8)";
+/// Sorting booleans ascending puts `false` (every real distance) before `true`.
+const NAN_LAST: &str = "(distance = 'NaN'::float8)";
 
 /// Lowest `vector` extension version that has the `halfvec` type and the
 /// `halfvec_cosine_ops` opclass (pgvector 0.7.0, May 2024).
@@ -991,7 +993,7 @@ mod bulk_defer_tests {
 /// collection's index is dropped right now. What it protects
 /// is the two paths this adapter and `docs/tools/backends.md` both declare
 /// *exact*, where an fp16 ordering would reorder rows at the `LIMIT` boundary
-/// and the outer `ORDER BY score DESC` would not notice — it only re-sorts a
+/// and the outer `ORDER BY distance` would not notice — it only re-sorts a
 /// candidate set already chosen.
 #[cfg(test)]
 mod candidate_order_tests {
@@ -2965,7 +2967,7 @@ impl PgVectorAdapter {
     /// fp16 cast exists to match the `halfvec_cosine_ops` index; it costs ~0.1%
     /// of the distance, which is a fine trade against an approximate index but
     /// not against a path this adapter *declares exact*, where it would reorder
-    /// rows at the `LIMIT` boundary for nothing. The outer `ORDER BY score DESC`
+    /// rows at the `LIMIT` boundary for nothing. The outer `ORDER BY distance`
     /// does not repair that — it only re-sorts a candidate set already chosen.
     /// Four cases, and in all four the plain `vector <=> …` is no slower,
     /// because there is no *fp16* index to match:
@@ -3070,7 +3072,7 @@ impl PgVectorAdapter {
         !indexless && Self::is_indexable_dimension(dim, halfvec) && top_k <= HNSW_EF_SEARCH_MAX
     }
 
-    /// The candidate rows of one similarity search: `(id, score, metadata,
+    /// The candidate rows of one similarity search: `(id, distance, metadata,
     /// exact_fallback)` for at most `top_k` rows of `coll` nearest `query` (a
     /// vector-typed SQL expression — `$1::vector`, or the LATERAL `q.vec`) by
     /// `order`. The caller re-sorts them. `exact_fallback` is true on the rows
@@ -3097,7 +3099,7 @@ impl PgVectorAdapter {
     /// another. The fp16 index has a second, deterministic blind spot: a
     /// vector whose components all underflow `halfvec` (below ~3e-8) is
     /// zero-norm *in the index*, so it is not stored, while its full-precision
-    /// score is perfectly valid.
+    /// distance is perfectly valid.
     ///
     /// Short is the only signal that is both cheap and sound: when the
     /// collection really holds fewer than `top_k` searchable rows the exact
@@ -3112,26 +3114,27 @@ impl PgVectorAdapter {
     ///
     /// - **A zero-norm query** (`vector_norm(query) = 0`: an empty query string
     ///   under a real provider, `MOCK_EMBEDDING=zero`) never falls back. Every
-    ///   score is `NaN`, so the exact scan could rank nothing and would only
+    ///   distance is `NaN`, so the exact scan could rank nothing and would only
     ///   cost a full scan; the index answer stands, exactly as it did before
     ///   this fallback existed (on pgvector 0.8.7 that is up to `top_k` rows,
-    ///   all scored `NaN` — the HNSW walk does not stop on `NaN` distances).
+    ///   all at a `NaN` distance — the HNSW walk does not stop on `NaN`
+    ///   distances).
     /// - **Zero-norm or `NULL` stored vectors** are *kept* by the fallback,
-    ///   last, with a `NaN` / `NULL` score: the fallback's answer is the exact
-    ///   scan's answer, the same one a collection too small for the planner to
-    ///   use the index, an indexless bulk load, or a `top_k` above
+    ///   last, with a `NaN` / `NULL` distance: the fallback's answer is the
+    ///   exact scan's answer, the same one a collection too small for the
+    ///   planner to use the index, an indexless bulk load, or a `top_k` above
     ///   [`HNSW_EF_SEARCH_MAX`] already gives. Dropping them here only would
     ///   make the rows a search can see depend on the plan once more, which is
     ///   the bug class this fallback removes. The cost: a collection whose
     ///   searchable rows number fewer than `top_k` pays the exact scan on every
     ///   search — counted on the span by [`Self::record_exact_fallbacks`].
     ///
-    /// The fallback orders by the score expression rather than `vector <=>
-    /// query`, so that no HNSW index — the fp16 one or a legacy
+    /// The fallback orders by `{NAN_LAST}, distance` rather than by `vector <=>
+    /// query` alone, so that no HNSW index — the fp16 one or a legacy
     /// `vector_cosine_ops` one — can match it whatever the session settings
-    /// are: it is exact by construction. `{NAN_LAST}, score DESC` sorts real
-    /// scores, then `NaN`, then `NULL` — the order the ascending distance of
-    /// the exact path gives.
+    /// are (an ordering that leads with a boolean is not one an index serves):
+    /// it is exact by construction. It sorts real distances, then `NaN`, then
+    /// `NULL` — the order the ascending distance of the exact path gives.
     ///
     /// Without `guard_short` (an exact scan already) this is the plain
     /// `ORDER BY … LIMIT`, and the exact branch would only scan the table a
@@ -3146,22 +3149,24 @@ impl PgVectorAdapter {
         // `top_k` is a `usize` interpolated as a literal (see `search_similar`
         // for why it is not a bind parameter), so it carries no injection risk.
         let limit = i64::try_from(top_k).unwrap_or(i64::MAX);
-        let scored = format!("SELECT id, 1 - (vector <=> {query}) AS score, metadata FROM {table}");
+        // The native cosine distance (lower = closer), selected as is — the
+        // `VectorDB` score, as Python's adapter returns it.
+        let scored = format!("SELECT id, vector <=> {query} AS distance, metadata FROM {table}");
         if !guard_short {
             return format!(
-                "SELECT id, score, metadata, false AS exact_fallback FROM \
+                "SELECT id, distance, metadata, false AS exact_fallback FROM \
                  ({scored} ORDER BY {order} LIMIT {limit}) c"
             );
         }
         format!(
             r#"WITH ann AS MATERIALIZED ({scored} ORDER BY {order} LIMIT {limit}),
                     short AS (SELECT count(*) < {limit} AND vector_norm({query}) > 0 AS s FROM ann)
-               SELECT id, score, metadata, false AS exact_fallback
+               SELECT id, distance, metadata, false AS exact_fallback
                  FROM ann WHERE NOT (SELECT s FROM short)
                UNION ALL
-               (SELECT id, score, metadata, true AS exact_fallback
+               (SELECT id, distance, metadata, true AS exact_fallback
                   FROM ({scored} WHERE (SELECT s FROM short)) e
-                 ORDER BY {NAN_LAST}, score DESC LIMIT {limit})"#
+                 ORDER BY {NAN_LAST}, distance LIMIT {limit})"#
         )
     }
 
@@ -3988,9 +3993,6 @@ impl PgVectorAdapter {
         stmts
     }
 
-    /// Decode one `(id, score, metadata)` query row into a [`SearchResult`].
-    /// Shared by `search_similar` and `batch_search_similar` so the metadata
-    /// decode and `score as f32` cast live in one place.
     /// The `exact_fallback` column [`Self::candidate_select_sql`] emits.
     fn row_is_exact_fallback(row: &sea_orm::QueryResult) -> VectorDBResult<bool> {
         row.try_get("", "exact_fallback")
@@ -4015,12 +4017,15 @@ impl PgVectorAdapter {
         }
     }
 
+    /// Decode one `(id, distance, metadata)` query row into a
+    /// [`SearchResult`]. Shared by every search path so the metadata decode
+    /// and `distance as f32` cast live in one place.
     fn row_to_search_result(row: &sea_orm::QueryResult) -> VectorDBResult<SearchResult> {
         let id: Uuid = row
             .try_get("", "id")
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
-        let score: f64 = row
-            .try_get("", "score")
+        let distance: f64 = row
+            .try_get("", "distance")
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
         let metadata_val: serde_json::Value = row
             .try_get("", "metadata")
@@ -4033,17 +4038,18 @@ impl PgVectorAdapter {
         };
         Ok(SearchResult {
             id,
-            score: score as f32,
+            distance: distance as f32,
             metadata,
         })
     }
 
     /// Decode one `(id, metadata)` retrieve row into a [`SearchResult`],
-    /// always setting `score: 0.0`. `retrieve` is a direct fetch (not a
-    /// similarity search), so the score is a placeholder — matching Python's
-    /// `ScoredResult(score=0)`. A separate decoder from `row_to_search_result`
-    /// because the retrieve query intentionally does not select a `score`
-    /// column (no fake `0 AS score` is added just to reuse the other decoder).
+    /// always setting `distance: 0.0`. `retrieve` is a direct fetch (not a
+    /// similarity search), so the distance is a placeholder — matching
+    /// Python's `ScoredResult(score=0)`. A separate decoder from
+    /// `row_to_search_result` because the retrieve query intentionally does
+    /// not select a `distance` column (no fake `0 AS distance` is added just
+    /// to reuse the other decoder).
     fn row_to_retrieve_result(row: &sea_orm::QueryResult) -> VectorDBResult<SearchResult> {
         let id: Uuid = row
             .try_get("", "id")
@@ -4059,7 +4065,7 @@ impl PgVectorAdapter {
         };
         Ok(SearchResult {
             id,
-            score: 0.0,
+            distance: 0.0,
             metadata,
         })
     }
@@ -4505,8 +4511,7 @@ impl VectorDB for PgVectorAdapter {
 
         let vec_str = Self::format_vector(query_vector);
 
-        // cosine distance `<=>` returns 0..2 (0 = identical).
-        // Convert to similarity: score = 1 - distance.
+        // cosine distance `<=>` returns 0..2 (0 = identical), the score as is.
         // `LIMIT` is a literal, not a bind parameter: sqlx prepares and caches
         // the statement, and after five executions Postgres may switch it to a
         // generic plan, which has to cost `LIMIT $2` without knowing the value
@@ -4532,8 +4537,8 @@ impl VectorDB for PgVectorAdapter {
             Self::ann_scan_is_approximate(dim, top_k, self.halfvec, indexless),
         );
         let sql = format!(
-            r#"SELECT id, score, metadata, exact_fallback FROM ({candidates}) r
-               ORDER BY {NAN_LAST}, score DESC"#
+            r#"SELECT id, distance, metadata, exact_fallback FROM ({candidates}) r
+               ORDER BY distance"#
         );
 
         // `ef_search` must cover `top_k`, or the index scan ends early and the
@@ -4629,7 +4634,7 @@ impl VectorDB for PgVectorAdapter {
         };
         let limit = i64::try_from(top_k).unwrap_or(i64::MAX);
         let sql = format!(
-            r#"SELECT id, 1 - (vector <=> $1::vector) AS score, metadata
+            r#"SELECT id, vector <=> $1::vector AS distance, metadata
                FROM {table}
                WHERE cognee_vector_set_names(metadata) {predicate} $2::text[]
                ORDER BY (vector <=> $1::vector) + 0, id
@@ -4769,7 +4774,7 @@ impl VectorDB for PgVectorAdapter {
         // HNSW index (which could drop far-away rows) is never in play and
         // every requested row is scored exactly in fp32.
         let sql = format!(
-            r#"SELECT id, 1 - (vector <=> $1::vector) AS score, metadata
+            r#"SELECT id, vector <=> $1::vector AS distance, metadata
                FROM {table}
                WHERE id = ANY($2::uuid[])"#,
             table = self.qualified(&coll),
@@ -4865,11 +4870,11 @@ impl VectorDB for PgVectorAdapter {
         );
 
         let sql = format!(
-            r#"SELECT q.idx AS idx, t.id AS id, t.score AS score, t.metadata AS metadata,
+            r#"SELECT q.idx AS idx, t.id AS id, t.distance AS distance, t.metadata AS metadata,
                       t.exact_fallback AS exact_fallback
                FROM unnest(ARRAY[{array_literal}]) WITH ORDINALITY AS q(vec, idx)
                CROSS JOIN LATERAL ({candidates}) t
-               ORDER BY q.idx, (t.score = 'NaN'::float8), t.score DESC"#
+               ORDER BY q.idx, t.distance"#
         );
 
         // Each LATERAL subquery is its own index scan with its own `LIMIT

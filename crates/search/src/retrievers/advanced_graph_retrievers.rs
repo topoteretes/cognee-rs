@@ -988,12 +988,12 @@ mod tests {
             vec![
                 SearchResult {
                     id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
-                    score: 0.9,
+                    distance: 0.1,
                     metadata: HashMap::new(),
                 },
                 SearchResult {
                     id: Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap(),
-                    score: 0.8,
+                    distance: 0.2,
                     metadata: HashMap::new(),
                 },
             ],
