@@ -5,7 +5,7 @@ use cognee_models::{Data, Dataset};
 use cognee_utils::tracing_keys::{COGNEE_DB_ROW_COUNT, COGNEE_DB_SYSTEM};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr,
 };
 use tracing::{Span, instrument, warn};
 use uuid::Uuid;
@@ -746,6 +746,10 @@ pub async fn mark_pipeline_status_complete(
 }
 
 /// The body of both markers, recording on the caller's span.
+///
+/// The marker is written through [`swap_pipeline_status`], so a concurrent
+/// write of another entry on the same row — the early-indexing marker lands on
+/// the same `Data` row as the cognify marker in one run — cannot be lost.
 async fn write_pipeline_status_complete(
     db: &DatabaseConnection,
     data_id: Uuid,
@@ -753,31 +757,115 @@ async fn write_pipeline_status_complete(
     pipeline_name: &str,
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
-    let model = data::Entity::find_by_id(uuid_hex::to_hex(data_id))
-        .one(db)
-        .await
-        .map_err(map_sea_err)?;
+    let written = swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+        with_completion_marker(current, pipeline_name, dataset_id).map(Some)
+    })
+    .await?;
+    Span::current().record(COGNEE_DB_ROW_COUNT, i64::from(written));
+    Ok(())
+}
 
-    let Some(model) = model else {
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
-    };
+/// How many times [`swap_pipeline_status`] re-reads a row whose
+/// `pipeline_status` another writer changed between its read and its write.
+/// Each retry means some other writer made progress on the same row, so a
+/// bound this high is only ever reached by a writer that never stops
+/// rewriting the column.
+const PIPELINE_STATUS_SWAP_ATTEMPTS: usize = 64;
 
-    let mut parsed: serde_json::Value = match model.pipeline_status {
-        Some(ref status_json) => serde_json::from_str(status_json)
-            .unwrap_or(serde_json::Value::Object(Default::default())),
-        None => serde_json::Value::Object(Default::default()),
-    };
-
-    if !parsed.is_object() {
-        parsed = serde_json::Value::Object(Default::default());
+/// Rewrite one row's `pipeline_status` without losing a concurrent writer's
+/// update.
+///
+/// `pipeline_status` is one JSON text column holding every pipeline's
+/// markers, so every change to it is a read-modify-write. A plain
+/// read-then-`UPDATE` loses an update when two writers interleave (two
+/// pipelines marking the same row in one run). This is a compare-and-swap
+/// instead: the `UPDATE` only applies `WHERE pipeline_status` still equals the
+/// value `edit` was computed from (`IS NULL` for an absent value), and on a
+/// miss the row is re-read and `edit` re-run.
+///
+/// That one conditional statement is atomic on both backends without an
+/// explicit transaction: SQLite runs it under its single writer lock, and
+/// Postgres re-evaluates the `WHERE` against the newest row version after
+/// waiting on a concurrent writer's row lock (READ COMMITTED), so the second
+/// of two racing writers matches zero rows and retries rather than
+/// overwriting. At a stricter Postgres isolation level (REPEATABLE READ or
+/// SERIALIZABLE as the server or role default) the waiting writer instead
+/// fails with a serialization error (SQLSTATE 40001), which this function
+/// returns as an error rather than retrying: the marker write fails, but no
+/// update is lost. A read-then-write transaction would need `SELECT ... FOR
+/// UPDATE` on Postgres and `BEGIN IMMEDIATE` on SQLite, which sea-orm's
+/// deferred `begin()` cannot issue.
+///
+/// `edit` gets the current value and returns `None` to leave the row alone,
+/// or `Some(new)` to write `new` (`Some(None)` writes `NULL`). `snapshot` is
+/// the value the caller already read, if any, to save the first read.
+///
+/// Returns whether a write landed: `false` for a missing row or an `edit`
+/// that declined.
+async fn swap_pipeline_status<F>(
+    db: &DatabaseConnection,
+    id: &str,
+    snapshot: Option<Option<String>>,
+    mut edit: F,
+) -> Result<bool, DatabaseError>
+where
+    F: FnMut(Option<&str>) -> Result<Option<Option<String>>, DatabaseError>,
+{
+    let mut snapshot = snapshot;
+    for _ in 0..PIPELINE_STATUS_SWAP_ATTEMPTS {
+        let current = match snapshot.take() {
+            Some(current) => current,
+            None => {
+                let model = data::Entity::find_by_id(id.to_owned())
+                    .one(db)
+                    .await
+                    .map_err(map_sea_err)?;
+                let Some(model) = model else {
+                    return Ok(false);
+                };
+                model.pipeline_status
+            }
+        };
+        let Some(new_status) = edit(current.as_deref())? else {
+            return Ok(false);
+        };
+        let unchanged = match current {
+            Some(current) => data::Column::PipelineStatus.eq(current),
+            None => data::Column::PipelineStatus.is_null(),
+        };
+        let result = data::Entity::update_many()
+            .col_expr(data::Column::PipelineStatus, Expr::value(new_status))
+            .col_expr(data::Column::UpdatedAt, Expr::value(Some(Utc::now())))
+            .filter(data::Column::Id.eq(id.to_owned()))
+            .filter(unchanged)
+            .exec(db)
+            .await
+            .map_err(map_sea_err)?;
+        if result.rows_affected > 0 {
+            return Ok(true);
+        }
+        // Another writer changed the column (or deleted the row) since the
+        // read: re-read and re-apply the edit on its result.
     }
-    let serde_json::Value::Object(ref mut top_map) = parsed else {
-        // Unreachable: the line above guarantees an object.
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(());
-    };
+    Err(DatabaseError::QueryError(format!(
+        "pipeline_status of Data {id} kept changing under \
+         {PIPELINE_STATUS_SWAP_ATTEMPTS} attempts to update it"
+    )))
+}
 
+/// `status` with `pipeline_status[pipeline_name][<dataset key>]` set to
+/// [`DATA_ITEM_PROCESSING_COMPLETED`], serialised. A value that is not an
+/// object, or a pipeline entry that is not one, is replaced (see
+/// [`mark_cognify_pipeline_status_complete`]).
+fn with_completion_marker(
+    status: Option<&str>,
+    pipeline_name: &str,
+    dataset_id: Uuid,
+) -> Result<Option<String>, DatabaseError> {
+    let mut top_map = match status.map(serde_json::from_str::<serde_json::Value>) {
+        Some(Ok(serde_json::Value::Object(map))) => map,
+        _ => serde_json::Map::new(),
+    };
     let inner = top_map
         .entry(pipeline_name.to_string())
         .or_insert_with(|| serde_json::Value::Object(Default::default()));
@@ -790,17 +878,57 @@ async fn write_pipeline_status_complete(
             serde_json::Value::String(DATA_ITEM_PROCESSING_COMPLETED.to_string()),
         );
     }
+    serialize_pipeline_status(&serde_json::Value::Object(top_map)).map(Some)
+}
 
-    let new_status = serde_json::to_string(&parsed).map_err(|e| {
-        DatabaseError::QueryError(format!("Failed to serialize pipeline_status: {e}"))
-    })?;
+/// `status` with every `dataset_keys` entry removed from the pipelines in
+/// `pipelines` (`None`: from every pipeline), for the clearers.
+///
+/// Returns `None` when nothing was removed (the row is left alone). Otherwise
+/// the new value: an emptied pipeline entry in scope is dropped, and an
+/// emptied `pipeline_status` becomes `NULL` (`Some(None)`). A value that is
+/// absent, unparseable or not an object has nothing to clear.
+fn without_dataset_entries(
+    status: Option<&str>,
+    dataset_keys: &[String],
+    pipelines: Option<&[&str]>,
+) -> Result<Option<Option<String>>, DatabaseError> {
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let Ok(serde_json::Value::Object(mut top_map)) = serde_json::from_str(status) else {
+        return Ok(None);
+    };
+    let in_scope = |name: &str| pipelines.is_none_or(|names| names.contains(&name));
 
-    let mut active = model.into_active_model();
-    active.pipeline_status = Set(Some(new_status));
-    active.updated_at = Set(Some(Utc::now()));
-    active.update(db).await.map_err(map_sea_err)?;
-    Span::current().record(COGNEE_DB_ROW_COUNT, 1i64);
-    Ok(())
+    let mut modified = false;
+    for (name, inner) in top_map.iter_mut() {
+        if !in_scope(name) {
+            continue;
+        }
+        if let serde_json::Value::Object(inner_map) = inner {
+            for key in dataset_keys {
+                modified |= inner_map.remove(key).is_some();
+            }
+        }
+    }
+    if !modified {
+        return Ok(None);
+    }
+    top_map.retain(|name, value| {
+        !in_scope(name) || !matches!(value, serde_json::Value::Object(map) if map.is_empty())
+    });
+
+    if top_map.is_empty() {
+        Ok(Some(None))
+    } else {
+        serialize_pipeline_status(&serde_json::Value::Object(top_map)).map(|s| Some(Some(s)))
+    }
+}
+
+fn serialize_pipeline_status(value: &serde_json::Value) -> Result<String, DatabaseError> {
+    serde_json::to_string(value)
+        .map_err(|e| DatabaseError::QueryError(format!("Failed to serialize pipeline_status: {e}")))
 }
 
 /// The subset of `data_ids` already marked complete for `dataset_id`'s cognify
@@ -961,7 +1089,9 @@ pub async fn clear_pipeline_status_for_dataset(
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     // The dataset's rows, in one query on the indexed `data.dataset_id`.
     // Updates stay per-row because each row's pipeline_status JSON is mutated
-    // independently, and only rows that actually change are written back.
+    // independently, and only rows that actually change are written back —
+    // each through `swap_pipeline_status`, seeded with the value read here, so
+    // a marker written concurrently is not overwritten.
     let models = data::Entity::find()
         .filter(data::Column::DatasetId.eq(uuid_hex::to_hex(dataset_id)))
         .all(db)
@@ -976,46 +1106,16 @@ pub async fn clear_pipeline_status_for_dataset(
     let mut updated_count = 0usize;
 
     for model in models {
-        let Some(ref status_json) = model.pipeline_status else {
-            continue;
-        };
-
-        let mut parsed: serde_json::Value = serde_json::from_str(status_json)
-            .unwrap_or(serde_json::Value::Object(Default::default()));
-
-        let serde_json::Value::Object(ref mut top_map) = parsed else {
-            continue;
-        };
-
-        let mut modified = false;
-        for (_pipeline_name, inner) in top_map.iter_mut() {
-            if let serde_json::Value::Object(inner_map) = inner {
-                for key in &dataset_keys {
-                    modified |= inner_map.remove(key).is_some();
-                }
-            }
-        }
-
-        if !modified {
+        if model.pipeline_status.is_none() {
             continue;
         }
-
-        // Remove pipeline entries whose inner map is now empty
-        top_map.retain(|_, v| !matches!(v, serde_json::Value::Object(m) if m.is_empty()));
-
-        let new_status = if top_map.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&parsed).map_err(|e| {
-                DatabaseError::QueryError(format!("Failed to serialize pipeline_status: {e}"))
-            })?)
-        };
-
-        let mut active = model.into_active_model();
-        active.pipeline_status = Set(new_status);
-        active.updated_at = Set(Some(Utc::now()));
-        active.update(db).await.map_err(map_sea_err)?;
-        updated_count += 1;
+        let written = swap_pipeline_status(db, &model.id, Some(model.pipeline_status), |current| {
+            without_dataset_entries(current, &dataset_keys, None)
+        })
+        .await?;
+        if written {
+            updated_count += 1;
+        }
     }
 
     Span::current().record(COGNEE_DB_ROW_COUNT, updated_count as i64);
@@ -1051,56 +1151,13 @@ pub async fn clear_pipeline_status_for_data(
     pipeline_names: &[&str],
 ) -> Result<bool, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
-    let model = data::Entity::find_by_id(uuid_hex::to_hex(data_id))
-        .one(db)
-        .await
-        .map_err(map_sea_err)?;
-    let Some(model) = model else {
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(false);
-    };
-    let Some(ref status_json) = model.pipeline_status else {
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(false);
-    };
-    let mut parsed: serde_json::Value =
-        serde_json::from_str(status_json).unwrap_or(serde_json::Value::Object(Default::default()));
-    let serde_json::Value::Object(ref mut top_map) = parsed else {
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(false);
-    };
-
     let dataset_keys = pipeline_status_dataset_key_variants(dataset_id);
-    let mut modified = false;
-    for name in pipeline_names {
-        if let Some(serde_json::Value::Object(inner_map)) = top_map.get_mut(*name) {
-            for key in &dataset_keys {
-                modified |= inner_map.remove(key).is_some();
-            }
-        }
-    }
-    if !modified {
-        Span::current().record(COGNEE_DB_ROW_COUNT, 0i64);
-        return Ok(false);
-    }
-    top_map.retain(|name, value| {
-        !pipeline_names.contains(&name.as_str())
-            || !matches!(value, serde_json::Value::Object(map) if map.is_empty())
-    });
-
-    let new_status = if top_map.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&parsed).map_err(|e| {
-            DatabaseError::QueryError(format!("Failed to serialize pipeline_status: {e}"))
-        })?)
-    };
-    let mut active = model.into_active_model();
-    active.pipeline_status = Set(new_status);
-    active.updated_at = Set(Some(Utc::now()));
-    active.update(db).await.map_err(map_sea_err)?;
-    Span::current().record(COGNEE_DB_ROW_COUNT, 1i64);
-    Ok(true)
+    let written = swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+        without_dataset_entries(current, &dataset_keys, Some(pipeline_names))
+    })
+    .await?;
+    Span::current().record(COGNEE_DB_ROW_COUNT, i64::from(written));
+    Ok(written)
 }
 
 /// Clear only the `cognify_pipeline` entry for `dataset_id` from a single
@@ -1123,59 +1180,11 @@ pub async fn clear_cognify_pipeline_status_for_data(
     dataset_id: Uuid,
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
-    let model = data::Entity::find_by_id(uuid_hex::to_hex(data_id))
-        .one(db)
-        .await
-        .map_err(map_sea_err)?;
-
-    let Some(model) = model else {
-        return Ok(());
-    };
-
-    let Some(ref status_json) = model.pipeline_status else {
-        return Ok(());
-    };
-
-    let mut parsed: serde_json::Value =
-        serde_json::from_str(status_json).unwrap_or(serde_json::Value::Object(Default::default()));
-
-    let serde_json::Value::Object(ref mut top_map) = parsed else {
-        return Ok(());
-    };
-
     let dataset_keys = pipeline_status_dataset_key_variants(dataset_id);
-    let Some(inner) = top_map.get_mut(COGNIFY_PIPELINE_STATUS_KEY) else {
-        return Ok(());
-    };
-    let mut modified = false;
-    if let serde_json::Value::Object(inner_map) = inner {
-        for key in &dataset_keys {
-            modified |= inner_map.remove(key).is_some();
-        }
-    }
-
-    if !modified {
-        return Ok(());
-    }
-
-    // Remove `cognify_pipeline` if its inner map is now empty.
-    top_map.retain(|k, v| {
-        k != COGNIFY_PIPELINE_STATUS_KEY
-            || !matches!(v, serde_json::Value::Object(m) if m.is_empty())
-    });
-
-    let new_status = if top_map.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&parsed).map_err(|e| {
-            DatabaseError::QueryError(format!("Failed to serialize pipeline_status: {e}"))
-        })?)
-    };
-
-    let mut active = model.into_active_model();
-    active.pipeline_status = Set(new_status);
-    active.updated_at = Set(Some(Utc::now()));
-    active.update(db).await.map_err(map_sea_err)?;
+    swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+        without_dataset_entries(current, &dataset_keys, Some(&[COGNIFY_PIPELINE_STATUS_KEY]))
+    })
+    .await?;
     Ok(())
 }
 

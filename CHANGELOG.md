@@ -3624,6 +3624,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another requested id out. The limit is now the number of matching rows and
   each id keeps its nearest row, as Python's `score_by_ids` does.
 
+- **Concurrent `pipeline_status` writes no longer drop a completion marker.**
+  One cognify run writes two markers on the same `Data` row: the cognify
+  marker and the early-indexing marker (`indexing_pipeline`). Both read the
+  JSON column, edited it and wrote the whole value back, so when they
+  interleaved the later write lost the earlier marker, and a document that
+  had finished cognify was cognified again on the next run. The clearers
+  (`clear_pipeline_status_for_dataset`, `clear_pipeline_status_for_data`,
+  `clear_cognify_pipeline_status_for_data`) had the same race. The marker
+  write and the three clearers are now a compare-and-swap: the `UPDATE`
+  applies only while the column still holds the value the edit was computed
+  from, and retries on a fresh read otherwise. One statement, atomic on
+  SQLite and Postgres alike; the JSON written is unchanged. One full-row
+  writer remains: `update_data`, used by the ingest pinned-row refresh,
+  still writes back the `pipeline_status` it read (or `NULL` when the
+  content changed) without a compare-and-swap.
+
 - **pgGraph `count_relations` stops at `at_most` in every planner state
   (SDK-2126).** Hybrid search probes each entity hit with it. On a
   `graph_edge` that was never analysed, or analysed but not yet vacuumed,
