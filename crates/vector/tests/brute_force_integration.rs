@@ -59,8 +59,8 @@ async fn brute_force_end_to_end_search_and_prune() {
         .unwrap();
     assert_eq!(db.collection_size(DATA_TYPE, FIELD_NAME).await.unwrap(), 50);
 
-    // Use one of the indexed vectors as the query so we expect a near-1.0
-    // top score against itself.
+    // Use one of the indexed vectors as the query so we expect a near-0.0
+    // top distance against itself.
     let query = points[0].vector.clone();
     let results = db
         .search_similar(DATA_TYPE, FIELD_NAME, &query, 5)
@@ -77,10 +77,10 @@ async fn brute_force_end_to_end_search_and_prune() {
     }
     for w in results.windows(2) {
         assert!(
-            w[0].score >= w[1].score,
-            "scores must be sorted descending: {} then {}",
-            w[0].score,
-            w[1].score
+            w[0].distance <= w[1].distance,
+            "distances must be sorted ascending: {} then {}",
+            w[0].distance,
+            w[1].distance
         );
     }
     assert_eq!(
@@ -169,6 +169,11 @@ async fn brute_force_search_similar_filtered_and_vs_or() {
 #[tokio::test]
 async fn brute_force_search_similar_filtered_none_matches_all() {
     common::test_search_similar_filtered_none_matches_all(&BruteForceVectorDB::new()).await;
+}
+
+#[tokio::test]
+async fn brute_force_nan_vector_ranks_last() {
+    common::test_nan_vector_ranks_last(&BruteForceVectorDB::new()).await;
 }
 
 // -- upsert_raw_vectors contract (shared helpers) ---------------------------

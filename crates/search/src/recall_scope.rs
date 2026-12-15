@@ -833,7 +833,11 @@ pub struct RecallItem {
     pub source: RecallSource,
     /// Content (question, answer, search result text, or trace fields).
     pub content: serde_json::Value,
-    /// Relevance score (keyword overlap for session/trace, similarity for graph).
+    /// Relevance score, **higher = more relevant**: the keyword-overlap count
+    /// for session/trace entries, and for graph and code entries a rank-based
+    /// placeholder (`1.0`, then `1.0 - 0.01 * position`) — not a vector
+    /// similarity or distance; a vector hit's own distance stays on its
+    /// `content`.
     pub score: f64,
 }
 

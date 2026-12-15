@@ -13,11 +13,12 @@
 //! **Memory:** O(n × dim). At ~6 GB for 1M × 1536-dim, this is a
 //! soft cap — beyond that, pgvector is the correct choice.
 //!
-//! **Distance metric:** every collection uses cosine similarity
-//! (higher = more similar). The `VectorDB` trait's
-//! `create_collection(data_type, field_name, dimension)` does not carry
-//! a `DistanceMetric`; per-collection metric plumbing is beyond T5's
-//! scope.
+//! **Distance metric:** every collection scores by cosine distance
+//! (`1 - cosine similarity`, lower = closer), returned ascending — the
+//! `VectorDB` contract (see [`crate::SearchResult::distance`]). The
+//! `VectorDB` trait's `create_collection(data_type, field_name, dimension)`
+//! does not carry a `DistanceMetric`; per-collection metric plumbing is
+//! beyond T5's scope.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::distance::{cmp_similarity_as_distance, cosine_distance, cosine_similarity};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
 use crate::node_filter::metadata_matches_node_filter;
@@ -60,24 +62,6 @@ impl BruteForceVectorDB {
     fn key(data_type: &str, field_name: &str) -> String {
         format!("{data_type}_{field_name}")
     }
-}
-
-/// Cosine similarity in `[-1.0, 1.0]`. Higher = more similar.
-///
-/// `EPSILON` guards the denominator against zero-magnitude inputs; we
-/// deliberately do not special-case NaN (matches `MockVectorDB`).
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len(), "cosine_similarity inputs must match");
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for i in 0..a.len() {
-        dot += a[i] * b[i];
-        na += a[i] * a[i];
-        nb += b[i] * b[i];
-    }
-    let denom = (na.sqrt() * nb.sqrt()).max(f32::EPSILON);
-    dot / denom
 }
 
 #[async_trait]
@@ -135,8 +119,9 @@ impl VectorDB for BruteForceVectorDB {
         }
 
         // Unlike LanceDB/pgvector this backend keeps the row — the denominator
-        // is clamped with `max(f32::EPSILON)` — but it scores 0.0 and so ranks
-        // below every real match. Degenerate either way, worth the same signal.
+        // has no direction, so it scores as orthogonal (distance 1.0): behind
+        // every row with positive cosine similarity, ahead of rows pointing away
+        // from the query. Degenerate either way, worth the same signal.
         warn_zero_norm_points("brute-force", &key, points);
 
         // Upsert by id: replace existing, otherwise append. On replace, union
@@ -226,14 +211,15 @@ impl VectorDB for BruteForceVectorDB {
                 .collect()
         };
 
-        // Higher score first (descending). `total_cmp` orders NaN deterministically.
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Closest first (ascending distance), NaN last — ranked at the
+        // similarity's precision, reported as the distance `1 - s`.
+        scored.sort_by(|a, b| cmp_similarity_as_distance(a.1, b.1));
         scored.truncate(top_k);
         Ok(scored
             .into_iter()
-            .map(|(id, score, metadata)| SearchResult {
+            .map(|(id, similarity, metadata)| SearchResult {
                 id,
-                score,
+                distance: 1.0 - similarity,
                 metadata,
             })
             .collect())
@@ -293,13 +279,13 @@ impl VectorDB for BruteForceVectorDB {
                 .collect()
         };
 
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.sort_by(|a, b| cmp_similarity_as_distance(a.1, b.1));
         scored.truncate(top_k);
         Ok(scored
             .into_iter()
-            .map(|(id, score, metadata)| SearchResult {
+            .map(|(id, similarity, metadata)| SearchResult {
                 id,
-                score,
+                distance: 1.0 - similarity,
                 metadata,
             })
             .collect())
@@ -330,7 +316,7 @@ impl VectorDB for BruteForceVectorDB {
             .filter(|p| ids.contains(&p.id))
             .map(|p| SearchResult {
                 id: p.id,
-                score: 0.0,
+                distance: 0.0,
                 metadata: p.metadata.clone(),
             })
             .collect())
@@ -365,7 +351,7 @@ impl VectorDB for BruteForceVectorDB {
                 .filter(|p| ids.contains(&p.id))
                 .map(|p| SearchResult {
                     id: p.id,
-                    score: cosine_similarity(&p.vector, query_vector),
+                    distance: cosine_distance(&p.vector, query_vector),
                     metadata: p.metadata.clone(),
                 })
                 .collect(),
@@ -483,18 +469,18 @@ mod tests {
         db.index_points("T", "f", &[p_v2]).await.unwrap();
         assert_eq!(db.collection_size("T", "f").await.unwrap(), 1);
 
-        // Query for [0,1] → the upserted vector should score 1.0.
+        // Query for [0,1] → the upserted vector should be at distance 0.0.
         let results = db.search_similar("T", "f", &[0.0, 1.0], 1).await.unwrap();
         assert_eq!(results.len(), 1);
         assert!(
-            (results[0].score - 1.0).abs() < 1e-5,
-            "upserted vector should score 1.0, got {}",
-            results[0].score
+            results[0].distance.abs() < 1e-5,
+            "upserted vector should be at distance 0.0, got {}",
+            results[0].distance
         );
     }
 
     #[tokio::test]
-    async fn search_ranks_descending() {
+    async fn search_ranks_by_ascending_distance() {
         let db = BruteForceVectorDB::new();
         db.create_collection("T", "f", 3).await.unwrap();
         let a = point(1, vec![1.0, 0.0, 0.0]);
@@ -508,15 +494,16 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].id, Uuid::from_u128(1), "A should rank first");
-        // Tail order is implementation-defined for ties (both 0.0) under
-        // total_cmp; just assert descending and that A wins.
-        assert!(results[0].score >= results[1].score);
-        assert!(results[1].score >= results[2].score);
+        // Tail order is implementation-defined for ties (both 1.0); just
+        // assert ascending and that A wins.
+        assert!(results[0].distance <= results[1].distance);
+        assert!(results[1].distance <= results[2].distance);
         assert!(
-            (results[0].score - 1.0).abs() < 1e-5,
-            "self-similarity should be ~1.0, got {}",
-            results[0].score
+            results[0].distance.abs() < 1e-5,
+            "self-distance should be ~0.0, got {}",
+            results[0].distance
         );
+        assert!((results[1].distance - 1.0).abs() < 1e-5);
     }
 
     #[tokio::test]
@@ -637,7 +624,7 @@ mod tests {
                 .collect()
         );
         for r in &results {
-            assert_eq!(r.score, 0.0, "retrieve always sets score to 0.0");
+            assert_eq!(r.distance, 0.0, "retrieve always sets distance to 0.0");
         }
         // Metadata is returned verbatim.
         let r1 = results.iter().find(|r| r.id == Uuid::from_u128(1)).unwrap();

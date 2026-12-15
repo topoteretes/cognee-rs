@@ -457,18 +457,18 @@ async fn a_search_trapped_in_a_closed_hnsw_component_still_returns_top_k() {
 ///
 /// The fp16 index cannot store a vector whose components all underflow
 /// `halfvec` (below ~3e-8): cast to `halfvec(8)` it is all zeros, and the
-/// cosine index skips zero-norm values. Its full-precision score is perfectly
-/// valid, though. So 60 ordinary rows plus 90 rows of magnitude ~1e-9 give an
-/// index that can return at most 60 of a top-100, on every run — and the 90
-/// tiny rows score *higher* than most of the 60, so a wrong answer is visible
+/// cosine index skips zero-norm values. Its full-precision distance is
+/// perfectly valid, though. So 60 ordinary rows plus 90 rows of magnitude
+/// ~1e-9 give an index that can return at most 60 of a top-100, on every run —
+/// and the 90 tiny rows are *closer* than most of the 60, so a wrong answer is visible
 /// in the ranking too, not just the count. (On a pre-`halfvec` server the
 /// legacy full-precision index stores them, nothing is short, and the case
 /// says so and stops.)
 ///
 /// The batch mixes three queries so the LATERAL path has to re-evaluate the
 /// materialised candidates and the gate per query, with different outcomes:
-/// the ordinary query falls back; a zero-norm query must *not* (it scores
-/// every row `NaN`, so the exact scan could rank nothing — see
+/// the ordinary query falls back; a zero-norm query must *not* (every row is
+/// at a `NaN` distance from it, so the exact scan could rank nothing — see
 /// `zero_norm_queries_keep_the_index_answer_and_zero_norm_rows_rank_last`); and a third, different direction falls back to its own ranking
 /// rather than reusing the first query's rows.
 #[tokio::test]
@@ -503,17 +503,17 @@ async fn an_index_that_cannot_see_rows_is_completed_by_the_exact_scan() {
                 "precondition: the fp16 index holds only the 60 ordinary rows"
             );
 
-            // The true top 100, from the full-precision scores.
+            // The true top 100, from the full-precision distances.
             let expected = {
                 let mut scored: Vec<_> = points
                     .iter()
                     .map(|p| {
                         let dot: f32 = p.vector.iter().zip(&query).map(|(a, b)| a * b).sum();
                         let norm: f32 = p.vector.iter().map(|a| a * a).sum::<f32>().sqrt();
-                        (p.id, dot / norm)
+                        (p.id, 1.0 - dot / norm)
                     })
                     .collect();
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                scored.sort_by(|a, b| crate::cmp_distance(a.1, b.1));
                 scored.truncate(100);
                 scored
                     .into_iter()
@@ -537,8 +537,8 @@ async fn an_index_that_cannot_see_rows_is_completed_by_the_exact_scan() {
                 "the fallback must return the true top 100"
             );
             assert!(
-                single.windows(2).all(|w| w[0].score >= w[1].score),
-                "rows must be in score order"
+                single.windows(2).all(|w| w[0].distance <= w[1].distance),
+                "rows must be in ascending distance order"
             );
 
             let other = v8(1.0, 0.5);
@@ -556,10 +556,10 @@ async fn an_index_that_cannot_see_rows_is_completed_by_the_exact_scan() {
             assert_eq!(
                 batched[1].len(),
                 60,
-                "a zero-norm query keeps the index's answer (60 NaN-scored rows) — it must \
+                "a zero-norm query keeps the index's answer (60 NaN-distance rows) — it must \
                  not fall back to scanning for rows it cannot rank"
             );
-            assert!(batched[1].iter().all(|h| h.score.is_nan()));
+            assert!(batched[1].iter().all(|h| h.distance.is_nan()));
             let other_single = adapter
                 .search_similar("Tiny", "f", &other, 100)
                 .await
@@ -589,13 +589,13 @@ async fn an_index_that_cannot_see_rows_is_completed_by_the_exact_scan() {
 /// without a direction, pinned on an index-served collection.
 ///
 /// - **Zero-norm query: unchanged, and no exact scan.** It returns what the
-///   index scan returns — up to `top_k` rows, every score `NaN` — exactly as
-///   before the fallback existed, whether that answer is full or short. A
-///   zero-norm query scores every row `NaN`, so falling back could rank
+///   index scan returns — up to `top_k` rows, every distance `NaN` — exactly
+///   as before the fallback existed, whether that answer is full or short. A
+///   zero-norm query puts every row at a `NaN` distance, so falling back could rank
 ///   nothing and would only cost a full scan.
 /// - **Zero-norm stored rows: the exact scan's answer.** The cosine index
 ///   does not store them, so a short index answer falls back and they come
-///   back last, scored `NaN` — the answer an exact scan (a small collection,
+///   back last, at a `NaN` distance — the answer an exact scan (a small collection,
 ///   a bulk load, `top_k` above 1000) already gives, so what a search sees
 ///   no longer depends on the plan.
 #[tokio::test]
@@ -635,11 +635,15 @@ async fn zero_norm_queries_keep_the_index_answer_and_zero_norm_rows_rank_last() 
                 "a short index answer is completed by the exact scan"
             );
             assert!(
-                hits[..60].iter().all(|h| !h.score.is_nan())
-                    && hits[60..].iter().all(|h| h.score.is_nan()),
-                "real scores first, then the NaN-scored zero-norm rows"
+                hits[..60].iter().all(|h| !h.distance.is_nan())
+                    && hits[60..].iter().all(|h| h.distance.is_nan()),
+                "real distances first, then the NaN-distance zero-norm rows"
             );
-            assert!(hits[..60].windows(2).all(|w| w[0].score >= w[1].score));
+            assert!(
+                hits[..60]
+                    .windows(2)
+                    .all(|w| w[0].distance <= w[1].distance)
+            );
             let batched = adapter
                 .batch_search_similar("Mixed", "f", std::slice::from_ref(&query), 100)
                 .await
@@ -658,7 +662,7 @@ async fn zero_norm_queries_keep_the_index_answer_and_zero_norm_rows_rank_last() 
                 raw,
                 "a zero-norm query returns what the index returns, nothing more"
             );
-            assert!(hits.iter().all(|h| h.score.is_nan()));
+            assert!(hits.iter().all(|h| h.distance.is_nan()));
             let batched = adapter
                 .batch_search_similar("Mixed", "f", &[zero.clone(), query], 100)
                 .await
@@ -1259,7 +1263,7 @@ async fn a_caller_owned_connection_answers_every_search_the_same_way() {
 /// to 0.5, and a sum of squares does not preserve the order under that. Both
 /// gaps are strict and pgvector computes either distance in `double` over the
 /// stored `float4`/`half`, so neither comparison sits near its own resolution.
-/// At `top_k = 1` the outer `ORDER BY score DESC` cannot repair the choice:
+/// At `top_k = 1` the outer `ORDER BY distance` cannot repair the choice:
 /// there is one row to re-sort.
 ///
 /// Inside the scope there is no index, so the only plan is a scan and the
@@ -1832,12 +1836,12 @@ async fn a_dropped_bulk_load_guard_closes_the_scope_and_the_next_load_reindexes(
     .await;
 }
 
-/// A stored vector of norm zero scores `NaN` (`1 - (0 <=> q)`), and Postgres
-/// sorts `NaN` as **greater than** every other float. The outer
-/// `ORDER BY score DESC` that re-sorts an iterative scan's candidates therefore
-/// used to hand that row back as `results[0]` of every search over a collection
-/// at or below `top_k` — ahead of genuine matches, where the single
-/// distance-ASC ordering it replaced had put it last. Only
+/// A stored vector of norm zero is at a `NaN` distance (`0 <=> q`), and
+/// Postgres sorts `NaN` as **greater than** every other float. When the outer
+/// re-sort of an iterative scan's candidates was a similarity `score DESC`,
+/// that handed the row back as `results[0]` of every search over a collection
+/// at or below `top_k` — ahead of genuine matches. The ascending `distance`
+/// re-sort puts it last on its own; this pins that it stays there. Only
 /// `brute_force_triplet_search` re-ranks on its own; every other consumer of
 /// `search_similar` reads the order given.
 ///
@@ -1904,16 +1908,16 @@ async fn a_zero_norm_stored_vector_sorts_last_rather_than_first() {
             assert_eq!(
                 hits[0].id, near,
                 "the nearest real vector must lead the results, not the \
-                 zero-norm row whose NaN score Postgres sorts highest"
+                 zero-norm row whose NaN distance Postgres sorts highest"
             );
             assert_eq!(
                 hits.last().map(|h| h.id),
                 Some(zero),
-                "the zero-norm row must come last: its score is not a similarity"
+                "the zero-norm row must come last: its NaN distance ranks nothing"
             );
             assert_eq!(
                 hits[1].id, far,
-                "and the real rows must keep their own descending order"
+                "and the real rows must keep their own ascending distance order"
             );
 
             let batched = adapter
@@ -2945,8 +2949,8 @@ async fn a_3072_d_collection_is_indexed_and_its_searches_use_the_index() {
                 "a stored vector is its own nearest neighbour"
             );
             assert!(
-                hits.windows(2).all(|w| w[0].score >= w[1].score),
-                "rows must come back sorted by their exact score"
+                hits.windows(2).all(|w| w[0].distance <= w[1].distance),
+                "rows must come back sorted by their exact distance"
             );
             let batched = adapter
                 .batch_search_similar("Wide", "f", std::slice::from_ref(&query), 10)
@@ -3006,7 +3010,7 @@ async fn a_wide_collection_found_without_its_index_is_searched_exactly_until_it_
             let hits = reader.search_similar("Up", "f", &query, 5).await.unwrap();
             assert_eq!(hits.len(), 5);
             assert_eq!(hits[0].id, ids[3]);
-            assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+            assert!(hits.windows(2).all(|w| w[0].distance <= w[1].distance));
 
             // The repair, run by one of them.
             let report = reader.create_missing_vector_indexes().await.unwrap();

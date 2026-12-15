@@ -459,6 +459,12 @@ export interface CogneeRecallOptions {
  */
 export interface CogneeSearchItem {
   id: string | null;
+  /**
+   * The retriever's score. For a vector search (`CHUNKS`, `SUMMARIES`, RAG and
+   * hybrid context) it is the raw vector distance — cosine distance for the
+   * built-in stores — so **lower is better**, as in Python. Graph-edge items
+   * carry their triplet distance (also lower is better).
+   */
   score: number | null;
   payload: Record<string, unknown>;
 }
@@ -594,6 +600,10 @@ export interface CogneeNormalizedResult {
   search_type: SearchTypeString;
   text: string;
   system_prompt: string | null;
+  /**
+   * The entry's `score`, when its payload carries one: for chunk and summary
+   * results the raw vector distance, so **lower is better**.
+   */
   score: number | null;
   /**
    * The dataset the entry came from and its name: `null` when it cannot be

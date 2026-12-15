@@ -563,8 +563,8 @@ fn between_kept_neighbours(neighbourhood: &Neighbourhood) -> Vec<usize> {
 /// Query distance of the entities and of every scorable neighbour, by node id.
 ///
 /// Port of `score_neighborhood` (`entities.py`). The entity hits bring their
-/// search distance (`1 - similarity`: Rust's vector stores report a
-/// similarity where Python's report a distance). Neighbours of a type in
+/// search distance (the vector store's raw cosine distance, as in Python).
+/// Neighbours of a type in
 /// [`NODE_VECTOR_COLLECTIONS`] are scored by id against the vectors already
 /// stored; nothing is embedded. A neighbour without a stored vector is left
 /// out (its edges rank unscored) and logged. A vector store that cannot score
@@ -578,7 +578,7 @@ async fn score_neighborhood(
 ) -> HashMap<String, f32> {
     let mut distances: HashMap<String, f32> = entity_hits
         .iter()
-        .filter_map(|hit| Some((result_id(hit)?, 1.0 - hit.score?)))
+        .filter_map(|hit| Some((result_id(hit)?, hit.score?)))
         .collect();
 
     let mut ids_by_collection: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
@@ -641,7 +641,7 @@ async fn score_neighborhood(
     for ((&(data_type, field), ids), hits) in ids_by_collection.iter().zip(scored) {
         let found: HashMap<String, f32> = hits
             .into_iter()
-            .map(|hit| (hit.id.to_string(), 1.0 - hit.score))
+            .map(|hit| (hit.id.to_string(), hit.distance))
             .collect();
         let missing = ids.iter().filter(|id| !found.contains_key(*id)).count();
         distances.extend(found);
@@ -1519,11 +1519,11 @@ mod tests {
         db
     }
 
-    /// An entity hit with an id and a similarity score.
-    fn scored_hit(id: Uuid, name: &str, similarity: Option<f32>) -> SearchItem {
+    /// An entity hit with an id and a vector-distance score.
+    fn scored_hit(id: Uuid, name: &str, distance: Option<f32>) -> SearchItem {
         SearchItem {
             id: Some(id),
-            score: similarity,
+            score: distance,
             payload: json!({"id": id.to_string(), "name": name}),
         }
     }
@@ -1976,7 +1976,7 @@ mod tests {
             ("Entity", "name", acme, 0.05),
         ])
         .await;
-        let hits = vec![scored_hit(alice, "Alice", Some(0.9))];
+        let hits = vec![scored_hit(alice, "Alice", Some(0.1))];
 
         let (entities, facts) = build_ranked(&graph, &vectors, &hits, 5, None, "").await;
         assert_eq!(
@@ -2027,7 +2027,7 @@ mod tests {
         .await;
         let vectors =
             stored_vectors(&[("Entity", "name", acme, 0.3), ("Entity", "name", oslo, 0.3)]).await;
-        let hits = vec![scored_hit(alice, "Alice", Some(0.7))];
+        let hits = vec![scored_hit(alice, "Alice", Some(0.3))];
 
         let (entities, _) =
             build_ranked(&graph, &vectors, &hits, 5, None, "Where is the office?").await;

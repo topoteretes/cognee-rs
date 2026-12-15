@@ -18,6 +18,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **Vector scores are raw distances, lower is better (SDK-1123).** Search
+  results now report what Python's `VectorDBInterface` reports: the backend's
+  raw distance — cosine distance (`1 - cosine similarity`, in `[0, 2]`) for
+  every built-in store — ordered ascending, with a NaN distance last.
+  `cognee_vector::SearchResult::score` is renamed to
+  `SearchResult::distance` (still `f32`), so code that read the old
+  similarity fails to compile instead of silently inverting; read
+  `1.0 - distance` where a similarity is wanted. LanceDB returns its
+  `_distance` unclamped, pgvector selects `vector <=> $1`, and the
+  brute-force and mock stores share `cognee_vector::cosine_distance`. Every
+  user-facing vector score flips with it, keeping its name: `SearchItem.score`
+  of CHUNKS, SUMMARIES, RAG and hybrid context items, the RAG evidence
+  `score`, and the same fields in the Python, TypeScript, Java and C
+  bindings and the CLI. A caller that sorts or thresholds on them must flip
+  the comparison. Rankings are unchanged. `retrieve()` keeps a placeholder
+  score of `0.0`, as in Python — read as a distance it claims a perfect
+  match, so do not rank by it. Graph triplet scores, recall item scores,
+  lexical (BM25/Jaccard) and feedback scores are unchanged.
+
 - **Linux arm64 prebuilds now need glibc 2.39 and GCC 14's libstdc++
   (`CXXABI_1.3.15`): Ubuntu 24.04+, Debian 13+, Fedora 40+, RHEL 10. They
   previously needed glibc 2.35 (Ubuntu 22.04, Debian 12).** This affects the aarch64 Neon addon, the Java JNI library and
@@ -1030,6 +1049,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dispatched)` line at the end.
 
 ### Added
+
+- **CHUNKS and SUMMARIES answers carry the vector distance as
+  `payload["score"]` (SDK-1123).** As Python's `ChunksRetriever` and
+  `SummariesRetriever` (`public_chunk_payload(hit) | {"score": hit.score}`),
+  each returned item's payload now also holds its raw distance — lower is
+  better, the same value as the item's `score` — overwriting any `score` the
+  stored payload had; a NaN distance is written as `null`. Only the answer
+  changes: `only_context` results, evidence and prompts keep the stored
+  payload, and the normalized recall `score` (read from the item) is
+  unchanged.
 
 - **Graph reads that bound a hub: `count_relations`, `get_edges_between`
   and `get_neighborhood_by_edge_types` (SDK-2075, port of Python SDK-1819).**

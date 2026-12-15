@@ -622,7 +622,9 @@ impl IndexBuild<'_, '_> {
                 id.clone(),
                 results
                     .into_iter()
-                    .map(|r| (r.id.to_string(), 1.0 - f64::from(r.score)))
+                    // The vector store's score is already Python's raw cosine
+                    // distance, compared to `placement_distance_threshold` as is.
+                    .map(|r| (r.id.to_string(), f64::from(r.distance)))
                     .collect(),
             );
         }

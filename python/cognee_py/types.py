@@ -336,7 +336,9 @@ class SearchResult(TypedDict):
 
     The exact fields depend on the ``search_type`` used.  Common keys are
     ``text`` / ``score`` for chunk-based types and ``answer`` for completion
-    types.
+    types. A vector search's ``score`` is the raw vector distance (cosine
+    distance for the built-in stores), so **lower is better**, as in Python
+    cognee.
     """
 
     pass  # open-ended: fields vary by search_type
@@ -355,6 +357,7 @@ class RecallResult(TypedDict):
     auto_routed: bool
     search_response: Any
     # One typed entry (kind, text, score, metadata, raw, ...) per graph item.
+    # A chunk/summary entry's ``score`` is a raw vector distance: lower is better.
     normalized_results: list[Any]
 
 

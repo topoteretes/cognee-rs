@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+use crate::distance::{cmp_similarity_as_distance, cosine_distance, cosine_similarity};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
 use crate::node_filter::metadata_matches_node_filter;
@@ -177,19 +178,6 @@ impl MockVectorDB {
             .iter()
             .find(|p| p.id == point_id)
             .map(|p| p.metadata.clone())
-    }
-
-    /// Compute cosine similarity between two vectors
-    fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-        let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-        let mag_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let mag_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-        if mag_a == 0.0 || mag_b == 0.0 {
-            0.0
-        } else {
-            dot / (mag_a * mag_b)
-        }
     }
 }
 
@@ -366,29 +354,30 @@ impl VectorDB for MockVectorDB {
             .ok_or_else(|| VectorDBError::CollectionNotFound(key.clone()))?;
         collection.check_query_width(&key, query_vector)?;
 
-        // Compute cosine similarity for all points
+        // Compute the cosine similarity of every point
         let mut scored_points: Vec<(usize, f32)> = collection
             .points
             .iter()
             .enumerate()
             .map(|(idx, point)| {
-                let score = Self::cosine_similarity(&point.vector, query_vector);
-                (idx, score)
+                let similarity = cosine_similarity(&point.vector, query_vector);
+                (idx, similarity)
             })
             .collect();
 
-        // Sort by score descending
-        scored_points.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Closest first (ascending distance), NaN last — ranked at the
+        // similarity's precision, reported as the distance `1 - s`
+        scored_points.sort_by(|a, b| cmp_similarity_as_distance(a.1, b.1));
 
         // Take top k
         let results: Vec<SearchResult> = scored_points
             .into_iter()
             .take(top_k)
-            .map(|(idx, score)| {
+            .map(|(idx, similarity)| {
                 let point = &collection.points[idx];
                 SearchResult {
                     id: point.id,
-                    score,
+                    distance: 1.0 - similarity,
                     metadata: point.metadata.clone(),
                 }
             })
@@ -438,21 +427,21 @@ impl VectorDB for MockVectorDB {
                 None => true,
             })
             .map(|(idx, point)| {
-                let score = Self::cosine_similarity(&point.vector, query_vector);
-                (idx, score)
+                let similarity = cosine_similarity(&point.vector, query_vector);
+                (idx, similarity)
             })
             .collect();
 
-        scored_points.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored_points.sort_by(|a, b| cmp_similarity_as_distance(a.1, b.1));
 
         let results: Vec<SearchResult> = scored_points
             .into_iter()
             .take(top_k)
-            .map(|(idx, score)| {
+            .map(|(idx, similarity)| {
                 let point = &collection.points[idx];
                 SearchResult {
                     id: point.id,
-                    score,
+                    distance: 1.0 - similarity,
                     metadata: point.metadata.clone(),
                 }
             })
@@ -491,7 +480,7 @@ impl VectorDB for MockVectorDB {
             .filter(|p| ids.contains(&p.id))
             .map(|p| SearchResult {
                 id: p.id,
-                score: 0.0,
+                distance: 0.0,
                 metadata: p.metadata.clone(),
             })
             .collect())
@@ -520,7 +509,7 @@ impl VectorDB for MockVectorDB {
                 .filter(|p| ids.contains(&p.id))
                 .map(|p| SearchResult {
                     id: p.id,
-                    score: Self::cosine_similarity(&p.vector, query_vector),
+                    distance: cosine_distance(&p.vector, query_vector),
                     metadata: p.metadata.clone(),
                 })
                 .collect(),
@@ -615,7 +604,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(results.len(), 2);
-        assert!(results[0].score >= results[1].score);
+        assert!(results[0].distance <= results[1].distance);
     }
 
     #[tokio::test]
@@ -666,7 +655,7 @@ mod tests {
         let ids: std::collections::HashSet<Uuid> = results.iter().map(|r| r.id).collect();
         assert_eq!(ids, [id1, id2].into_iter().collect());
         for r in &results {
-            assert_eq!(r.score, 0.0, "retrieve always sets score to 0.0");
+            assert_eq!(r.distance, 0.0, "retrieve always sets distance to 0.0");
         }
         let r1 = results.iter().find(|r| r.id == id1).unwrap();
         assert_eq!(r1.metadata.get("k"), Some(&json!("v1")));

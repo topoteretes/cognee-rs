@@ -510,6 +510,11 @@ void cg_sdk_add_and_cognify(const CgSdk*        sdk,
  *                                          //  structured, source: "graph"}
  *     }
  *
+ *   Scores: a vector search's item `score` (CHUNKS, SUMMARIES, RAG/hybrid
+ *     context, and a normalized chunk/summary entry's `score`) is the raw
+ *     vector distance — cosine distance for the built-in stores — so lower
+ *     is better, as in Python cognee.
+ *
  * SearchType strings (SCREAMING_SNAKE_CASE — all 18 valid values):
  *   SUMMARIES, CHUNKS, RAG_COMPLETION, GRAPH_COMPLETION,
  *   GRAPH_COMPLETION_DECOMPOSITION, GRAPH_SUMMARY_COMPLETION, CYPHER,

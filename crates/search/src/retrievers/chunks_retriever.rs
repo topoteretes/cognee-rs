@@ -6,13 +6,23 @@ use cognee_session::SessionContext;
 use cognee_vector::VectorDB;
 
 use crate::retrievers::SearchRetriever;
-use crate::retrievers::context_items::search_node_filtered;
+use crate::retrievers::context_items::{search_node_filtered, with_payload_scores};
 use crate::types::{SearchContext, SearchError, SearchOutput, SearchParams, SearchType};
 
 const CHUNKS_DATA_TYPE: &str = "DocumentChunk";
 const CHUNKS_FIELD_NAME: &str = "text";
 const DEFAULT_TOP_K: usize = 10;
 
+/// CHUNKS: vector search over the `DocumentChunk_text` collection.
+///
+/// # Score direction
+///
+/// Each item's `score` is the vector layer's **raw distance: lower is a better
+/// match** (cosine distance for the built-in stores,
+/// `cognee_vector::SearchResult::distance`), closest first, as Python. As
+/// Python's `ChunksRetriever` (`chunks_retriever.py:88-91`), the completion
+/// also writes that distance into each item's payload as `payload["score"]`,
+/// overwriting any stored `score`; the context items keep the stored payload.
 pub struct ChunksRetriever {
     vector_db: Arc<dyn VectorDB>,
     embedding_engine: Arc<dyn EmbeddingEngine>,
@@ -96,7 +106,9 @@ impl SearchRetriever for ChunksRetriever {
             None => self.get_context(query, params).await?,
         };
 
-        Ok(SearchOutput::Items(output_context))
+        // Python returns each hit's payload with its distance under
+        // `"score"` (`chunks_retriever.py:88-91`).
+        Ok(SearchOutput::Items(with_payload_scores(output_context)))
     }
 }
 
@@ -221,13 +233,13 @@ mod tests {
         }
     }
 
-    fn sample_result(text: &str, score: f32) -> SearchResult {
+    fn sample_result(text: &str, distance: f32) -> SearchResult {
         let mut metadata = HashMap::new();
         metadata.insert("text".to_string(), json!(text));
 
         SearchResult {
             id: Uuid::new_v4(),
-            score,
+            distance,
             metadata,
         }
     }
@@ -282,9 +294,9 @@ mod tests {
             Arc::new(TestVectorDb {
                 has_collection: true,
                 results: vec![
-                    sample_result("first", 0.95),
-                    sample_result("second", 0.91),
-                    sample_result("third", 0.80),
+                    sample_result("first", 0.05),
+                    sample_result("second", 0.09),
+                    sample_result("third", 0.20),
                 ],
             }),
             Arc::new(TestEmbeddingEngine),
@@ -299,7 +311,158 @@ mod tests {
         assert_eq!(context.len(), 2);
         assert_eq!(context[0].payload["text"], "first");
         assert_eq!(context[1].payload["text"], "second");
-        assert!(context[0].score.unwrap() >= context[1].score.unwrap());
+        assert!(context[0].score.unwrap() <= context[1].score.unwrap());
+    }
+
+    /// SDK-1123: a CHUNKS item's score is the raw cosine distance, `1 -` the
+    /// cosine similarity it used to carry (within 1e-6), nearest first —
+    /// including a negative similarity (a distance past 1) and the brute-force
+    /// store's zero-norm row, which scores as orthogonal.
+    #[tokio::test]
+    async fn scores_are_one_minus_the_old_similarity() {
+        // `TestEmbeddingEngine` embeds every query as `[1, 0]`.
+        let rows: [(&str, [f32; 2]); 5] = [
+            ("same", [2.0, 0.0]),
+            ("near", [0.8, 0.6]),
+            ("orthogonal", [0.0, 3.0]),
+            ("zero norm", [0.0, 0.0]),
+            ("opposed", [-0.6, -0.8]),
+        ];
+        let db = cognee_vector::BruteForceVectorDB::new();
+        db.create_collection("DocumentChunk", "text", 2)
+            .await
+            .unwrap();
+        let points: Vec<VectorPoint> = rows
+            .iter()
+            .map(|(text, vector)| {
+                VectorPoint::new(Uuid::new_v4(), vector.to_vec()).with_metadata("text", json!(text))
+            })
+            .collect();
+        db.index_points("DocumentChunk", "text", &points)
+            .await
+            .unwrap();
+
+        let retriever = ChunksRetriever::new(Arc::new(db), Arc::new(TestEmbeddingEngine), Some(5));
+        let context = retriever
+            .get_context("query", &SearchParams::default())
+            .await
+            .unwrap();
+
+        // The cosine similarities the items used to carry.
+        let old_similarity: HashMap<&str, f32> = HashMap::from([
+            ("same", 1.0),
+            ("near", 0.8),
+            ("orthogonal", 0.0),
+            ("zero norm", 0.0),
+            ("opposed", -0.6),
+        ]);
+        let texts: Vec<&str> = context
+            .iter()
+            .map(|item| item.payload["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts[..2], ["same", "near"]);
+        assert_eq!(texts[4], "opposed");
+        for item in &context {
+            let text = item.payload["text"].as_str().unwrap();
+            let score = item.score.unwrap();
+            assert!(
+                (score - (1.0 - old_similarity[text])).abs() < 1e-6,
+                "{text}: {score}"
+            );
+        }
+        assert!(context.windows(2).all(|w| w[0].score <= w[1].score));
+    }
+
+    /// SDK-1123 / Python `chunks_retriever.py:88-91`: the CHUNKS answer is
+    /// each hit's payload with its distance under `"score"` — overwriting a
+    /// `score` the stored payload carried — while the context items keep the
+    /// stored payload.
+    #[tokio::test]
+    async fn completion_payload_carries_the_distance_as_score() {
+        let mut stale = sample_result("stale", 0.25);
+        stale.metadata.insert("score".to_string(), json!("stored"));
+        let retriever = ChunksRetriever::new(
+            Arc::new(TestVectorDb {
+                has_collection: true,
+                results: vec![sample_result("first", 0.1), stale],
+            }),
+            Arc::new(TestEmbeddingEngine),
+            Some(2),
+        );
+
+        let context = retriever
+            .get_context("query", &SearchParams::default())
+            .await
+            .unwrap();
+        assert!(context[0].payload.get("score").is_none());
+        assert_eq!(context[1].payload["score"], "stored");
+
+        let SearchOutput::Items(items) = retriever
+            .get_completion(
+                "query",
+                Some(context),
+                &SessionContext::default(),
+                &SearchParams::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected items output");
+        };
+        assert_eq!(items[0].payload["text"], "first");
+        // 0.1 is not dyadic: widening the f32 verbatim would print
+        // 0.10000000149011612 here next to the item's own `0.1`.
+        assert_eq!(items[0].payload["score"], 0.1);
+        assert_eq!(items[1].payload["text"], "stale");
+        assert_eq!(items[1].payload["score"], 0.25);
+        for item in &items {
+            assert_eq!(
+                serde_json::to_string(&item.payload["score"]).unwrap(),
+                serde_json::to_string(&item.score).unwrap(),
+                "payload score serializes to the same text as the item score"
+            );
+        }
+    }
+
+    /// A NaN distance has no JSON number, so its payload score is `null`;
+    /// an item without a score writes `null` too, as Python would write
+    /// `None`.
+    #[tokio::test]
+    async fn completion_payload_score_is_null_without_a_finite_score() {
+        let retriever = ChunksRetriever::new(
+            Arc::new(TestVectorDb {
+                has_collection: true,
+                results: vec![],
+            }),
+            Arc::new(TestEmbeddingEngine),
+            Some(2),
+        );
+        let context = vec![
+            crate::types::SearchItem {
+                id: None,
+                score: Some(f32::NAN),
+                payload: json!({"text": "nan"}),
+            },
+            crate::types::SearchItem {
+                id: None,
+                score: None,
+                payload: json!({"text": "none", "score": 0.1}),
+            },
+        ];
+        let SearchOutput::Items(items) = retriever
+            .get_completion(
+                "query",
+                Some(context),
+                &SessionContext::default(),
+                &SearchParams::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected items output");
+        };
+        assert!(items[0].payload["score"].is_null());
+        assert!(items[1].payload["score"].is_null());
     }
 
     /// Three chunks: `x` only, `x`+`y`, `y` only — all equidistant from the

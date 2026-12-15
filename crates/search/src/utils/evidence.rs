@@ -53,8 +53,11 @@ fn py_string(value: Option<&Value>) -> Option<String> {
 
 /// A vector score as a JSON-friendly `f64`: widening an `f32` verbatim would
 /// serialize `0.1` as `0.10000000149011612`, so go through its shortest
-/// decimal form instead.
-fn score_to_f64(score: f32) -> Option<f64> {
+/// decimal form instead. `None` for a non-finite score (JSON has no NaN).
+///
+/// Shared with the CHUNKS / SUMMARIES `payload["score"]` writer, so the
+/// payload, evidence and the item's own f32 `score` all print the same text.
+pub(crate) fn score_to_f64(score: f32) -> Option<f64> {
     if !score.is_finite() {
         return None;
     }
@@ -67,8 +70,8 @@ fn score_to_f64(score: f32) -> Option<f64> {
 /// One `segment` reference per chunk, `rank` the chunk's position in
 /// `context` (items skipped for lacking an id still use up a rank, as in
 /// Python), deduplicated per `(source_ref_key | data_id | dataset, chunk id)`.
-/// `score` is the retriever's own relevance value for the hit; Rust vector
-/// hits carry a similarity where Python's carry a distance.
+/// `score` is the retriever's own value for the hit — for a vector hit the
+/// raw vector distance (lower = closer), as in Python.
 pub fn chunk_context_evidence(
     context: &[SearchItem],
     dataset_id: Option<Uuid>,

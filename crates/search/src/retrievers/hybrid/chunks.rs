@@ -185,15 +185,16 @@ pub(crate) async fn search_collections(
         hits.append(&mut channel);
     }
 
-    // Rust vector adapters expose cosine similarity (higher is better), while
-    // Python's vector result carries distance (lower is better). Both implement
-    // the same global merge across collection-local top-k lists.
+    // Global merge across the collection-local top-k lists, as Python's
+    // `merge_scored`: the score is the raw vector distance, so lower first, and
+    // a hit without a finite score sorts last (stable, so ties keep the
+    // collection order).
     let sortable_score = |score: Option<f32>| {
         score
             .filter(|value| value.is_finite())
-            .unwrap_or(f32::NEG_INFINITY)
+            .unwrap_or(f32::INFINITY)
     };
-    hits.sort_by(|left, right| sortable_score(right.score).total_cmp(&sortable_score(left.score)));
+    hits.sort_by(|left, right| sortable_score(left.score).total_cmp(&sortable_score(right.score)));
     let mut seen = HashSet::new();
     hits.retain(|hit| {
         let Some(id) = result_id(hit) else {
@@ -767,7 +768,7 @@ mod tests {
 
         // Python's merge is a stable score sort. The ordinary chunk channel
         // is first in `chunk_collections`, so it wins an exact cross-channel
-        // tie; this also pins Rust's higher-similarity/lower-distance mapping.
+        // tie; distances are compared as is, lower first.
         assert_eq!(
             hits.iter().filter_map(result_id).collect::<Vec<_>>(),
             [document.to_string(), row.to_string()]

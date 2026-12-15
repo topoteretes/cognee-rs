@@ -8,7 +8,7 @@ use uuid::Uuid;
 /// [`VectorDB::search_similar_filtered`] fallback.
 ///
 /// The default fallback cannot filter inside the engine, so it over-fetches by
-/// pure similarity and drops out-of-set rows afterwards (limit-then-filter).
+/// pure vector distance and drops out-of-set rows afterwards (limit-then-filter).
 /// Widening the fetch to the whole collection whenever it fits under this cap
 /// makes that limit-then-filter *exactly* equal to a server-side
 /// filter-then-limit (the window can no longer be exhausted by out-of-set rows),
@@ -51,6 +51,25 @@ pub struct VectorIndexBackfill {
 }
 
 /// Vector database trait
+///
+/// # Score contract
+/// Every search method ([`search_similar`](Self::search_similar),
+/// [`search_similar_filtered`](Self::search_similar_filtered),
+/// [`batch_search_similar`](Self::batch_search_similar),
+/// [`score_by_ids`](Self::score_by_ids)) reports
+/// [`SearchResult::distance`]: the backend's **raw distance** to the query —
+/// cosine distance (`1 - cosine similarity`, nominally in `[0, 2]`) for every
+/// built-in adapter — so **lower is better**; it is not a similarity. It is
+/// unclamped: float rounding can put an identical vector a few ULP below `0`
+/// and an opposite one slightly above `2`, so range-checking consumers must
+/// tolerate that. Ranked searches
+/// return their results ordered by it ascending, with a NaN distance (a
+/// zero-norm row on pgvector, a NaN component in memory) last; see
+/// [`crate::cmp_distance`]. Adapters emit the engine's native distance rather
+/// than converting through a similarity. This is Python's
+/// `VectorDBInterface` contract (`vector_db_interface.py`: "`score` is the
+/// backend's raw distance -- cosine distance for the built-in adapters -- so
+/// lower is better").
 #[async_trait]
 pub trait VectorDB: Send + Sync {
     /// Create a collection for (data_type, field_name) pair
@@ -110,7 +129,9 @@ pub trait VectorDB: Send + Sync {
     /// * `top_k` - Number of results to return
     ///
     /// # Returns
-    /// Vector of search results sorted by similarity (descending)
+    /// Vector of search results sorted by [`SearchResult::distance`]
+    /// ascending (closest first, NaN last) — see the trait-level score
+    /// contract.
     ///
     /// # Errors
     /// A `query_vector` whose length differs from the collection's stored
@@ -148,11 +169,11 @@ pub trait VectorDB: Send + Sync {
     /// Direct port of the `node_name` argument Python threads into
     /// `vector_engine.search(...)`, which filters **inside the engine before
     /// applying the limit** so every returned row is in-set and no valid in-set
-    /// row is ever crowded out by higher-similarity out-of-set rows.
+    /// row is ever crowded out by closer out-of-set rows.
     ///
     /// # Default implementation (bounded, client-side)
     /// The provided default cannot push the predicate into the engine, so it
-    /// over-fetches by pure similarity, drops out-of-set rows via
+    /// over-fetches by pure vector distance, drops out-of-set rows via
     /// [`crate::node_filter::metadata_matches_node_filter`], then truncates to
     /// `top_k` (limit-then-filter). It widens the fetch to the whole collection
     /// whenever that fits under [`NODE_FILTER_RECALL_FETCH_CAP`], making it
@@ -271,9 +292,10 @@ pub trait VectorDB: Send + Sync {
     ///
     /// Returns the stored `metadata` payload for each of the requested `ids`
     /// that exists in the `(data_type, field_name)` collection, with a
-    /// placeholder `score` of `0.0` on every result (the field only carries
-    /// meaning for similarity search, so callers must not read it as a
-    /// similarity value). Direct port of Python's `VectorDBInterface.retrieve`.
+    /// placeholder `distance` of `0.0` on every result, as Python's adapters
+    /// set `score=0` there. The field only carries meaning for a search; read
+    /// as a distance, `0.0` would claim a perfect match, so callers must not
+    /// rank by it. Direct port of Python's `VectorDBInterface.retrieve`.
     ///
     /// # Semantics
     /// * **Empty `ids`** → `Ok(vec![])` without touching storage.
@@ -296,8 +318,8 @@ pub trait VectorDB: Send + Sync {
 
     /// Score the stored points with the given `ids` against `query_vector`,
     /// with no top-k cutoff: every requested id that exists is returned with
-    /// its cosine similarity in `score` (higher = more similar, the same scale
-    /// as [`search_similar`](Self::search_similar)) and its `metadata`.
+    /// its raw distance in `distance` (lower = closer, the same scale as
+    /// [`search_similar`](Self::search_similar)) and its `metadata`.
     ///
     /// Graph search uses this to give the nodes a k-hop neighborhood expansion
     /// discovered a real distance, since they were not among the query's

@@ -31,7 +31,9 @@ public final class RecallResult {
 
     /** One normalized entry per graph item in {@link #items()}, in order (open-ended
      *  array of objects with snake_case keys: kind, search_type, text, system_prompt,
-     *  score, dataset_id, dataset_name, metadata, raw, structured, source). */
+     *  score, dataset_id, dataset_name, metadata, raw, structured, source). A chunk or
+     *  summary entry's {@code score} is the raw vector distance (cosine distance for the
+     *  built-in stores): lower is better. */
     public JsonNode normalizedResults() {
         return root.path("normalizedResults");
     }
