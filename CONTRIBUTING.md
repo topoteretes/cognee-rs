@@ -161,9 +161,23 @@ allow 1.85 in principle. The aarch64 build never compiles the AVX-512 path, so a
 build on an older toolchain while CI on x86_64 will not. 1.100.1 is the declared floor
 regardless, and the `msrv` CI lane builds against it.)
 
-`Cargo.lock` is intentionally **not committed** (see `.gitignore`); the edition-2024
-MSRV-aware resolver (`resolver = "3"`) picks dependency versions compatible with the declared
-`rust-version` on a fresh resolve.
+The three workspaces' `Cargo.lock` files (root, `capi/`, `bindings/`) **are committed**, so
+every clone, worktree and CI run builds the same graph. Version bumps arrive in one weekly PR
+opened by `.github/workflows/cargo-update.yml`. In a feature PR, change the lock only for what
+the PR adds or removes: a build or `cargo update --workspace` does that, and bare
+`cargo update` (which moves everything) does not belong there. `scripts/check_lockfiles.sh`
+(in `check_all.sh` and CI lint) fails when a lock no longer matches its manifests.
+Consumers of the published crates resolve their own graph; the lock does not reach them.
+
+`.cargo/config.toml` sets `registry.global-min-publish-age = "3 days"`, a supply-chain
+cooldown: any resolve in this repo (`cargo update`, `cargo add`, a new dependency) only picks
+versions published at least three days ago, so a malicious release has time to be caught and
+yanked first. When an urgent fix needs a newer release, prefix that one command with
+`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, for example
+`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate>`.
+
+On any resolve, the edition-2024 MSRV-aware resolver (`resolver = "3"`) picks dependency
+versions compatible with the declared `rust-version`.
 
 That last point is why the declarations have to agree. The resolver caps each workspace
 at versions its own `rust-version` allows, so a workspace declaring a lower MSRV resolves an

@@ -70,8 +70,9 @@ async-trait = "0.1.89"
 # the crates the Bedrock adapter imports are declared; the smithy runtime comes
 # in transitively.
 #
-# MSRV exposure: Cargo.lock is not committed, so every clone and CI run resolves
-# these and their transitive aws-smithy-* crates afresh. AWS raises
+# MSRV exposure: the committed Cargo.lock holds these and their transitive
+# aws-smithy-* crates still for in-repo builds, but the weekly cargo-update PR
+# and every downstream consumer resolve them afresh. AWS raises
 # `rust-version` across the whole family at once, and on this graph
 # `resolver = "3"` did NOT fall back to older compatible releases (measured when
 # the MSRV was 1.91.1: a fresh resolve picked aws-smithy-async 1.3.0 /
@@ -130,7 +131,8 @@ rayon = "1.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "stream", "multipart"] }
 # Floors only, never imported: reqwest's rustls-tls compiles these roots into
-# every binary, and Cargo.lock is not committed, so without a floor a build can
+# every binary, and a consumer of the published crates resolves its own graph
+# (our committed Cargo.lock does not reach it), so without a floor a build can
 # still resolve roots that trust the revoked eMudhra intermediates (SDK-1218).
 rustls-webpki = ">=0.103.16, <0.104"
 webpki-roots = ">=1.0.10, <2"

@@ -146,6 +146,11 @@ jobs:
       - name: integration-test module check
         run: bash scripts/check_test_modules.sh
 
+      # The three workspaces' Cargo.lock files are committed; fail when one
+      # no longer matches its manifests (scripts/check_lockfiles.sh).
+      - name: Cargo.lock freshness check
+        run: bash scripts/check_lockfiles.sh
+
       # The `session.fs` / `session.redis` config sections exist only when
       # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
       # in the workspace enables them, so every other run of these goldens

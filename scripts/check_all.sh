@@ -89,6 +89,12 @@ bash "$REPO_ROOT/scripts/check_test_modules.sh"
 
 echo ""
 echo "================================================================"
+echo "=== Rust: Committed Cargo.lock files match their manifests ==="
+echo "================================================================"
+bash "$REPO_ROOT/scripts/check_lockfiles.sh"
+
+echo ""
+echo "================================================================"
 echo "=== Rust: Compilation check (telemetry feature) ==="
 echo "================================================================"
 cargo check --all-targets --features telemetry

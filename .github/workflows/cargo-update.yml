@@ -1,0 +1,98 @@
+name: cargo update
+
+# Weekly refresh of the three committed Cargo.lock files (root, capi/,
+# bindings/) in one PR, so dependency versions move on a schedule instead of
+# inside feature PRs (which should only touch the lock for what they add).
+#
+# `cargo update` runs with the repo's own .cargo/config.toml, so the
+# supply-chain cooldown there (registry.global-min-publish-age) and the
+# MSRV-aware resolver both apply: nothing younger than the cooldown is picked.
+#
+# A push made with GITHUB_TOKEN does not trigger `pull_request` workflows, so
+# the job dispatches ci.yml on the update branch itself; its checks attach to
+# the branch head and show up on the PR. Review and merge the PR like any other.
+on:
+  schedule:
+    # Tuesdays 05:37 UTC: away from ci.yml's Mon/Thu 03:11 warm-up and
+    # publish-dry-run.yml's 04:17.
+    - cron: "37 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: cargo-update
+  cancel-in-progress: false
+
+env:
+  BRANCH: automation/cargo-update
+
+jobs:
+  update:
+    if: github.repository == 'topoteretes/cognee-rs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && cargo -V
+
+      - name: cargo update (all three workspaces)
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/changes.md"
+          for manifest in Cargo.toml capi/Cargo.toml bindings/Cargo.toml; do
+            out=$(cargo update --manifest-path "$manifest" --color never 2>&1)
+            changes=$(printf '%s\n' "$out" |
+              grep -E '^ *(Updating|Downgrading|Adding|Removing) [a-z0-9_-]+ v' || true)
+            if [ -n "$changes" ]; then
+              {
+                echo "### \`$(dirname "$manifest")/Cargo.lock\`"
+                echo '```'
+                printf '%s\n' "$changes" | sed 's/^ *//'
+                echo '```'
+              } >> "$RUNNER_TEMP/changes.md"
+            fi
+          done
+          bash scripts/check_lockfiles.sh
+
+      - name: Open or refresh the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Cargo.lock capi/Cargo.lock bindings/Cargo.lock; then
+            echo "All locks already current; nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add Cargo.lock capi/Cargo.lock bindings/Cargo.lock
+          git commit -q -m "chore(deps): weekly cargo update"
+          git push --force origin "$BRANCH"
+
+          {
+            echo "Weekly \`cargo update\` of the committed lock files (\`.github/workflows/cargo-update.yml\`)."
+            echo "Versions published less than \`registry.global-min-publish-age\` ago (\`.cargo/config.toml\`) were held back."
+            echo ""
+            cat "$RUNNER_TEMP/changes.md"
+            echo ""
+            echo "CI is dispatched on this branch by the workflow (pushes made with \`GITHUB_TOKEN\` do not trigger \`pull_request\` runs)."
+            echo "The branch is force-pushed on every run; to keep changes, merge it first."
+          } > "$RUNNER_TEMP/body.md"
+
+          pr=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore(deps): weekly cargo update" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          gh workflow run ci.yml --ref "$BRANCH"

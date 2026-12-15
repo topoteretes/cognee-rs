@@ -98,6 +98,16 @@ their own are separate `[[test]]` targets:
 scripts/check_all.sh
 ```
 
+### Cargo.lock (committed)
+
+The root, `capi/` and `bindings/` `Cargo.lock` files are committed. Commit the lock changes
+your PR causes (a new/removed dependency: a build or `cargo update --workspace` writes them),
+and nothing else — **never run a bare `cargo update`** in a feature PR; the weekly
+`cargo-update.yml` PR moves versions. `.cargo/config.toml` enforces a 3-day
+`min-publish-age` cooldown on every resolve; never weaken it in config, and use the one-shot
+override in CONTRIBUTING.md (MSRV section) only when a fix truly cannot wait.
+`scripts/check_lockfiles.sh` (in `check_all.sh` and CI) catches a stale lock.
+
 ### Cleaning build artifacts (disk space)
 
 The repo has **three** Cargo workspaces (root, `capi/`, `bindings/`), so `cargo clean` at
@@ -213,7 +223,7 @@ docker compose up --build
 scripts/check_all.sh
 ```
 
-Runs in order: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` (doubles as the compilation check) → config-boundary ratchet (`scripts/check_env_boundary.sh`) → integration-test module check (`scripts/check_test_modules.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
+Runs in order: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` (doubles as the compilation check) → config-boundary ratchet (`scripts/check_env_boundary.sh`) → integration-test module check (`scripts/check_test_modules.sh`) → Cargo.lock freshness (`scripts/check_lockfiles.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
 
 ### CI (GitHub Actions)
 

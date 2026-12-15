@@ -170,18 +170,13 @@ in the *same* profile — `ts/scripts/check.sh` builds release and
 
 ## Complementary measures
 
-### Keep resolutions stable (no committed lockfile)
+### Keep resolutions stable (committed lockfile)
 
-This repo intentionally does not commit `Cargo.lock` (SDK). To reduce churn
-frequency anyway:
-
-- Don't run bare `cargo update`; bump specific crates with
-  `cargo update -p <crate>`.
-- If churn becomes painful again, lbug's volatile build-dep closure can be
-  stabilized with exact pins in `[workspace.dependencies]` the same way
-  `time = "=0.3.46"` is pinned today (e.g. `cc = "=1.2.60"` declared as a
-  build-dependency of `cognee-graph`). Trade-off: exact pins propagate to
-  SDK consumers if/when crates are published, so prefer ccache.
+The three workspaces' `Cargo.lock` files are committed, so lbug's build-dependency
+closure (`cc`, `cmake`, …) only moves when the weekly cargo-update PR moves it,
+and a fresh worktree resolves the same graph as the main checkout. Don't run a
+bare `cargo update` in a feature PR; see CONTRIBUTING.md (MSRV section) for the
+lock-file rules and the 3-day publish-age cooldown.
 
 ### Reclaim disk
 
