@@ -111,7 +111,7 @@ once_cell = "1"
 opentelemetry = { version = "=0.31", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.31", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-client"] }
 opentelemetry-semantic-conventions = "=0.31"
-opentelemetry_sdk = { version = "=0.31", default-features = false, features = ["trace", "rt-tokio"] }
+opentelemetry_sdk = { version = "=0.32", default-features = false, features = ["trace", "rt-tokio"] }
 # PINNED, not a range. `ort` is a pre-release line, so a `2.0.0-rc.11`
 # requirement admits every later rc -- and rc.14 (2026-10-13) shipped a
 # breaking API change together with an MSRV bump to 1.92, which took out
