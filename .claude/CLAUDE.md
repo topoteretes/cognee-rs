@@ -112,6 +112,18 @@ and the runtime source of truth is the script's own `--help`. When a new Cargo w
 generated artifact dir is added, extend `CARGO_MANIFESTS` / `ALL_ARTIFACTS` in the script
 (and its header comment, which is what `--help` prints).
 
+**Disk is full** — go down this list and stop once there is enough room. Use `--dry-run`
+first at each step:
+
+1. `bash scripts/clean_all.sh --stale` removes only output no current build uses (old
+   toolchains, units unused for a while, targets of finished agent worktrees). The
+   warm cache survives.
+2. Remove finished agent worktrees with `git worktree remove .claude/worktrees/<name>`.
+   `--stale` only clears their `target/`, never the worktree itself.
+3. Clean only the bindings workspace with `cargo clean --manifest-path bindings/Cargo.toml`.
+   It is usually the largest, and the root cache survives.
+4. Run the full `bash scripts/clean_all.sh` (add `--all` for the non-Cargo outputs).
+
 ## Test Patterns
 
 - **Async tests:** `#[tokio::test]` for all async test functions (only async runtime used)

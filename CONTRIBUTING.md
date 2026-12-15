@@ -196,8 +196,20 @@ most of the disk usage behind (the bindings `target/` alone routinely exceeds 20
 bash scripts/clean_all.sh                   # cargo clean all 3 workspaces
 bash scripts/clean_all.sh --all             # ...plus non-Cargo build outputs
 bash scripts/clean_all.sh --dry-run --all   # report sizes, delete nothing
+bash scripts/clean_all.sh --stale --dry-run # only what no current build uses
 bash scripts/clean_all.sh --help            # authoritative flag/artifact list
 ```
+
+`--stale` is the gentle option: instead of `cargo clean` it removes only build output that
+no current build can use, so the next build stays warm. That is output of older
+toolchains (the flat `deps/` + `.fingerprint/` layout of pre-1.100 cargo, such as the 1.91
+toolchain this repo pinned before, and
+fingerprints or incremental caches written by another rustc), build units no build has
+used for 14 days (`--stale-days N`), and the `target/` dirs of Claude agent worktrees that
+are no longer registered or whose branch is merged. Recent use is read from atime, because
+a no-op cargo build changes no mtimes, so the age category is skipped on `noatime`
+mounts and off Linux. A build that holds its cargo lock right now is never touched. The
+`--help` header explains how each category is detected and why it is safe.
 
 | Workspace | Target dir | Cleaned by root `cargo clean`? |
 |---|---|---|
