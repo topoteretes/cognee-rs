@@ -3,6 +3,7 @@
     clippy::expect_used,
     reason = "test code — panics are acceptable failures"
 )]
+#![cfg(all(feature = "sqlite", feature = "ladybug", feature = "lancedb"))]
 //! Regression test for issue #132: a warmed handle must release its SQLite
 //! `-wal`/`-shm` sidecars when it is closed, not at process exit.
 //!

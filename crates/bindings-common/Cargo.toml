@@ -99,6 +99,14 @@ path = "tests/remember_self_improvement.rs"
 
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`
 # (see the `required-features` note in the OSS `.claude/CLAUDE.md`).
+# Reaches into the SQLite pool (`get_sqlite_connection_pool`), so it cannot
+# build without `sqlite`; its handles warm the default embedded stores
+# (Ladybug graph, LanceDB vectors), so it cannot pass without those either.
+[[test]]
+name = "handle_close"
+path = "tests/handle_close.rs"
+required-features = ["sqlite", "ladybug", "lancedb"]
+
 [[test]]
 name = "prune_legacy_graph"
 path = "tests/prune_legacy_graph.rs"
