@@ -10,7 +10,6 @@
 mod code_repo_keyless;
 mod cognify_opts;
 mod graph_backend_registry;
-mod handle_close;
 mod improve_stage_run;
 mod recall_session_owner;
 mod remember_code_keyless;
