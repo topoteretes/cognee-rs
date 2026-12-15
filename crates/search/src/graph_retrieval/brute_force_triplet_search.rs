@@ -16,6 +16,7 @@ use cognee_models::EdgeType;
 use crate::graph_retrieval::edge_distance::{edge_distance, relation_text_matches};
 use crate::graph_retrieval::triplet_ranking::element_weight;
 use crate::graph_retrieval::{DEFAULT_ELEMENT_WEIGHT, TripletElement, rank_edge_score};
+use crate::node_name_scope::NODE_SET_TYPE;
 use crate::types::SearchError;
 
 const DEFAULT_WIDE_SEARCH_TOP_K: usize = 100;
@@ -375,8 +376,19 @@ pub async fn brute_force_triplet_search(
 /// * the **whole graph** is loaded (`get_graph_data`) — or the NodeSet
 ///   subgraph with `node_type` + `node_name` — since there is no seed set to
 ///   scope it by, and every loaded edge is ranked;
-/// * `wide_search_top_k` and `node_name` play no part in the vector search,
-///   and `neighborhood_depth` yields no triplets: the projection needs seed
+/// * with a **typed scope** — a `node_type` other than `NodeSet` plus
+///   `node_name` (Python's `typed_scope`) — the subgraph is loaded **first**
+///   and only its nodes are scored, by id, with one
+///   [`VectorDB::score_by_ids_batch`] per collection (Python's
+///   `NodeEdgeVectorSearch._run_id_search`): the same distances the unlimited
+///   search gives them, without reading the other rows; an adapter that cannot
+///   score by id is searched whole instead. A typed scope skips the
+///   `has_results` check, so its edges are ranked at the distance penalty even
+///   when no vector matches; a scope with no node yields empty lists. A
+///   `NodeSet` `node_type` is no typed scope: the collections are scanned
+///   whole and the subgraph loaded after them, as Python does;
+/// * `wide_search_top_k` plays no part in the vector search, nor does
+///   `node_name` beyond selecting a typed scope's ids, and `neighborhood_depth` yields no triplets: the projection needs seed
 ///   ids, which batch mode never has (Python's `get_memory_fragment` swallows
 ///   the resulting `ValueError`);
 /// * `neighbor_cap` (`search.triplet_neighbor_cap`) does not apply either:
@@ -436,66 +448,81 @@ pub async fn brute_force_triplet_search_batch(
         )));
     }
 
-    let searched = search_collections(vector_db, &SEARCH_COLLECTIONS, |data_type, field_name| {
-        let query_vectors = &query_vectors;
-        async move {
-            let results = async {
-                let size = vector_db.collection_size(data_type, field_name).await?;
-                if size == 0 {
-                    return Ok(Vec::new());
-                }
-                vector_db
-                    .batch_search_similar(data_type, field_name, query_vectors, size)
-                    .await
-            }
-            .await;
-            match results {
-                // Dropped since `has_collection` saw it: empty, as Python's
-                // `_search_batch_collection` answers a `CollectionNotFoundError`.
-                Err(VectorDBError::CollectionNotFound(_)) => Ok(None),
-                Err(error) => Err(error.into()),
-                Ok(results) if results.is_empty() => Ok(None),
-                // One list per query, or the distances would land on the wrong
-                // query — `batch_search_similar` is an overridable method.
-                Ok(results) if results.len() != query_vectors.len() => {
-                    Err(SearchError::VectorError(format!(
-                        "batch_search_similar on {data_type}/{field_name} returned {} result \
-                         lists for {} queries",
-                        results.len(),
-                        query_vectors.len()
-                    )))
-                }
-                Ok(results) => Ok(Some(results)),
-            }
-        }
-    })
-    .await?;
-
-    let mut hits: Vec<QueryHits> = (0..queries.len()).map(|_| QueryHits::default()).collect();
-    let mut node_dataset_ids = HashMap::<String, String>::new();
-    for (_, _, per_query) in searched {
-        for (query_hits, results) in hits.iter_mut().zip(per_query) {
-            query_hits.absorb(results, &mut node_dataset_ids);
-        }
-    }
-
-    // Python's `has_results`: any node hit for any query.
-    if hits.iter().all(QueryHits::is_empty) {
-        debug!("no vector results for any query in the batch — returning empty");
-        tracing::Span::current().record("cognee.result.count", 0u64);
-        return Ok(empty());
-    }
-
-    let (graph_nodes, graph_edges) = match GraphLoad::resolve(config) {
+    let load = GraphLoad::resolve(config);
+    let (hits, node_dataset_ids, graph_nodes, graph_edges) = match load {
         GraphLoad::NodeSet {
             node_type,
             node_names,
-        } => {
-            graph_db
-                .get_nodeset_subgraph(node_type, node_names, &config.node_name_filter_operator)
-                .await?
+        } if node_type != NODE_SET_TYPE => {
+            let Some(scoped) = search_typed_scope_batch(
+                vector_db,
+                graph_db,
+                &query_vectors,
+                node_type,
+                node_names,
+                &config.node_name_filter_operator,
+            )
+            .await?
+            else {
+                debug!("the typed scope has no nodes — returning empty");
+                tracing::Span::current().record("cognee.result.count", 0u64);
+                return Ok(empty());
+            };
+            scoped
         }
-        _ => graph_db.get_graph_data().await?,
+        load => {
+            let searched =
+                search_collections(vector_db, &SEARCH_COLLECTIONS, |data_type, field_name| {
+                    let query_vectors = &query_vectors;
+                    async move {
+                        let results = async {
+                            let size = vector_db.collection_size(data_type, field_name).await?;
+                            if size == 0 {
+                                return Ok(Vec::new());
+                            }
+                            vector_db
+                                .batch_search_similar(data_type, field_name, query_vectors, size)
+                                .await
+                        }
+                        .await;
+                        per_query_results(
+                            "batch_search_similar",
+                            data_type,
+                            field_name,
+                            results,
+                            query_vectors.len(),
+                        )
+                    }
+                })
+                .await?;
+            let (hits, node_dataset_ids) = absorb_per_query(searched, queries.len());
+
+            // Python's `has_results`: any node hit for any query.
+            if hits.iter().all(QueryHits::is_empty) {
+                debug!("no vector results for any query in the batch — returning empty");
+                tracing::Span::current().record("cognee.result.count", 0u64);
+                return Ok(empty());
+            }
+            let (graph_nodes, graph_edges) = match load {
+                // A `NodeSet`-typed scope: Python's `typed_scope` is false, so
+                // the collections are scanned whole and the subgraph loaded
+                // after them.
+                GraphLoad::NodeSet {
+                    node_type,
+                    node_names,
+                } => {
+                    graph_db
+                        .get_nodeset_subgraph(
+                            node_type,
+                            node_names,
+                            &config.node_name_filter_operator,
+                        )
+                        .await?
+                }
+                _ => graph_db.get_graph_data().await?,
+            };
+            (hits, node_dataset_ids, graph_nodes, graph_edges)
+        }
     };
     let graph = ProjectedGraph::new(graph_nodes, graph_edges);
 
@@ -509,6 +536,138 @@ pub async fn brute_force_triplet_search_batch(
         ranked.iter().map(Vec::len).sum::<usize>() as u64,
     );
     Ok(ranked)
+}
+
+/// One collection's per-query results from a batch method (`method`, named in
+/// the error), as the batch search merges them: `None` when the collection
+/// has nothing for the batch — no list at all, or dropped since
+/// `has_collection` saw it (Python's `_search_batch_collection` answers a
+/// `CollectionNotFoundError` with empty results) — and an error unless there
+/// is one list per query, or the distances would land on the wrong query
+/// (both batch methods are overridable).
+fn per_query_results(
+    method: &str,
+    data_type: &str,
+    field_name: &str,
+    results: Result<Vec<Vec<SearchResult>>, VectorDBError>,
+    query_count: usize,
+) -> Result<Option<Vec<Vec<SearchResult>>>, SearchError> {
+    match results {
+        Err(VectorDBError::CollectionNotFound(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(results) if results.is_empty() => Ok(None),
+        Ok(results) if results.len() != query_count => Err(SearchError::VectorError(format!(
+            "{method} on {data_type}/{field_name} returned {} result lists for {query_count} \
+             queries",
+            results.len(),
+        ))),
+        Ok(results) => Ok(Some(results)),
+    }
+}
+
+/// Merge every collection's per-query results, in collection order, into one
+/// [`QueryHits`] per query and the first-wins node dataset ids.
+fn absorb_per_query<C>(
+    searched: Vec<(C, C, Vec<Vec<SearchResult>>)>,
+    query_count: usize,
+) -> (Vec<QueryHits>, HashMap<String, String>) {
+    let mut hits: Vec<QueryHits> = (0..query_count).map(|_| QueryHits::default()).collect();
+    let mut node_dataset_ids = HashMap::<String, String>::new();
+    for (_, _, per_query) in searched {
+        for (query_hits, results) in hits.iter_mut().zip(per_query) {
+            query_hits.absorb(results, &mut node_dataset_ids);
+        }
+    }
+    (hits, node_dataset_ids)
+}
+
+/// A typed scope's subgraph and its nodes' distances to every query of a
+/// batch, or `None` when the scope has no node (Python returns empty lists
+/// before any vector read).
+///
+/// Port of Python's typed-scope batch search (`brute_force_triplet_search`
+/// with a `query_batch`, a `node_type` that is not `NodeSet` and a
+/// `node_name`): the scope is fixed by the graph, so it is loaded first and
+/// only its nodes are scored, one [`VectorDB::score_by_ids_batch`] call per
+/// collection (`NodeEdgeVectorSearch._run_id_search`), instead of reading
+/// every row of every collection. The ranking only looks up the subgraph's
+/// nodes, so the result is the full scan's. A collection whose adapter cannot
+/// score by id (`Ok(None)`) is still scanned whole, as Python's fallback
+/// scans it. There is no `has_results` check: a typed scope ranks its edges
+/// at the distance penalty even when no vector matches (Python's
+/// `not vector_search.has_results() and not typed_scope`).
+#[allow(
+    clippy::type_complexity,
+    reason = "a private helper's one-off tuple: hits, dataset ids, nodes, edges"
+)]
+async fn search_typed_scope_batch(
+    vector_db: &dyn VectorDB,
+    graph_db: &dyn GraphDBTrait,
+    query_vectors: &[Vec<f32>],
+    node_type: &str,
+    node_names: &[String],
+    node_name_filter_operator: &str,
+) -> Result<
+    Option<(
+        Vec<QueryHits>,
+        HashMap<String, String>,
+        Vec<GraphNode>,
+        Vec<EdgeData>,
+    )>,
+    SearchError,
+> {
+    let (graph_nodes, graph_edges) = graph_db
+        .get_nodeset_subgraph(node_type, node_names, node_name_filter_operator)
+        .await?;
+    if graph_nodes.is_empty() {
+        return Ok(None);
+    }
+    // Internal nodes are never projected, so they need no distance; a node id
+    // that is no UUID has no vector row to score.
+    let mut ids: Vec<Uuid> = graph_nodes
+        .iter()
+        .filter(|(_, properties)| !marks_internal(properties.get(INTERNAL_PROPERTY)))
+        .filter_map(|(id, _)| Uuid::parse_str(id).ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    // Independent per collection: concurrently, merged in collection order.
+    let ids = &ids;
+    let searched = search_collections(
+        vector_db,
+        &SEARCH_COLLECTIONS,
+        |data_type, field_name| async move {
+            let (method, results) = match vector_db
+                .score_by_ids_batch(data_type, field_name, ids, query_vectors)
+                .await
+            {
+                Ok(Some(lists)) => ("score_by_ids_batch", Ok(lists)),
+                Ok(None) => {
+                    debug!(
+                        "vector adapter does not score by id — scanning \
+                         {data_type}/{field_name} whole"
+                    );
+                    let scanned = async {
+                        let size = vector_db.collection_size(data_type, field_name).await?;
+                        if size == 0 {
+                            return Ok(Vec::new());
+                        }
+                        vector_db
+                            .batch_search_similar(data_type, field_name, query_vectors, size)
+                            .await
+                    }
+                    .await;
+                    ("batch_search_similar", scanned)
+                }
+                Err(error) => ("score_by_ids_batch", Err(error)),
+            };
+            per_query_results(method, data_type, field_name, results, query_vectors.len())
+        },
+    )
+    .await?;
+    let (hits, node_dataset_ids) = absorb_per_query(searched, query_vectors.len());
+    Ok(Some((hits, node_dataset_ids, graph_nodes, graph_edges)))
 }
 
 /// Python's `validate_queries` for a batch: non-empty, and no blank query.

@@ -39,12 +39,13 @@ use uuid::Uuid;
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{
     SearchResult, VectorPoint, dedup_points_by_id_cow, dedup_points_by_id_last_wins_cow,
-    write_window_points,
+    unique_ids, write_window_points,
 };
 use crate::vector_db_trait::VectorDB;
-use crate::zero_norm::{warn_zero_norm_points, warn_zero_norm_query};
+use crate::zero_norm::{warn_zero_norm_points, warn_zero_norm_query, warn_zero_norm_query_batch};
 
-/// Ids per `id IN (...)` predicate in [`VectorDB::score_by_ids`] (Python's
+/// Ids per `id IN (...)` predicate in [`VectorDB::score_by_ids`] and
+/// [`VectorDB::score_by_ids_batch`] (Python's
 /// `LanceDBAdapter.SCORE_ID_BATCH_SIZE`).
 const SCORE_ID_BATCH: usize = 1000;
 
@@ -250,6 +251,121 @@ fn id_metadata_from_batches(
         }
     }
     Ok(out)
+}
+
+/// One stored row as [`VectorDB::score_by_ids_batch`] scores it locally.
+struct StoredRow {
+    id: Uuid,
+    vector: Vec<f32>,
+    metadata: HashMap<String, serde_json::Value>,
+}
+
+/// Decode a plain (non-`nearest_to`) query's `id`, `vector` and `metadata`
+/// columns into [`StoredRow`]s.
+fn stored_rows_from_batches(batches: Vec<RecordBatch>) -> VectorDBResult<Vec<StoredRow>> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let id_col = batch
+            .column_by_name("id")
+            .ok_or_else(|| VectorDBError::StorageError("missing id column".to_string()))?
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .ok_or_else(|| VectorDBError::StorageError("id column type mismatch".to_string()))?;
+        let vector_col = batch
+            .column_by_name("vector")
+            .ok_or_else(|| VectorDBError::StorageError("missing vector column".to_string()))?
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .ok_or_else(|| {
+                VectorDBError::StorageError("vector column type mismatch".to_string())
+            })?;
+        let metadata_col = batch
+            .column_by_name("metadata")
+            .ok_or_else(|| VectorDBError::StorageError("missing metadata column".to_string()))?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                VectorDBError::StorageError("metadata column type mismatch".to_string())
+            })?;
+        for row in 0..batch.num_rows() {
+            let id = Uuid::from_slice(id_col.value(row))
+                .map_err(|e| VectorDBError::StorageError(format!("id is not a valid UUID: {e}")))?;
+            let values = vector_col.value(row);
+            let vector = values
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| {
+                    VectorDBError::StorageError("vector items are not Float32".to_string())
+                })?
+                .values()
+                .to_vec();
+            let metadata: HashMap<String, serde_json::Value> =
+                serde_json::from_str(metadata_col.value(row))?;
+            out.push(StoredRow {
+                id,
+                vector,
+                metadata,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// LanceDB's cosine distance (`1 - x·y / (|x| |y|)`, lance-linalg's formula),
+/// computed here for [`VectorDB::score_by_ids_batch`], or `None` where LanceDB
+/// yields `NaN` — a zero-norm row or query, or a `NaN` component. Its exact
+/// search drops such a row (`KNNVectorDistanceExec` filters `NaN`, see
+/// [`crate::zero_norm`]), so `score_by_ids` never returns it and the batch
+/// must not either. Accumulated in `f64`, so it agrees with the engine's `f32`
+/// result to within its rounding.
+fn lance_cosine_distance(row: &[f32], query: &[f32]) -> Option<f32> {
+    let (mut dot, mut row_sq, mut query_sq) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in row.iter().zip(query) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        dot += x * y;
+        row_sq += x * x;
+        query_sq += y * y;
+    }
+    let distance = (1.0 - dot / (row_sq.sqrt() * query_sq.sqrt())) as f32;
+    (!distance.is_nan()).then_some(distance)
+}
+
+/// Score `rows` against every query vector: one list per vector, in order,
+/// with each id once at its nearest row (Python's `_nearest_per_id`: a table
+/// can hold more than one row for an id), in the order the ids first appear.
+fn score_rows_against_queries(
+    rows: &[StoredRow],
+    query_vectors: &[Vec<f32>],
+) -> Vec<Vec<SearchResult>> {
+    query_vectors
+        .iter()
+        .map(|query_vector| {
+            let mut nearest: Vec<SearchResult> = Vec::new();
+            let mut position: HashMap<Uuid, usize> = HashMap::new();
+            for row in rows {
+                let Some(distance) = lance_cosine_distance(&row.vector, query_vector) else {
+                    continue;
+                };
+                match position.get(&row.id) {
+                    Some(&index) => {
+                        if distance < nearest[index].distance {
+                            nearest[index].distance = distance;
+                            nearest[index].metadata = row.metadata.clone();
+                        }
+                    }
+                    None => {
+                        position.insert(row.id, nearest.len());
+                        nearest.push(SearchResult {
+                            id: row.id,
+                            distance,
+                            metadata: row.metadata.clone(),
+                        });
+                    }
+                }
+            }
+            nearest
+        })
+        .collect()
 }
 
 fn search_results_from_batches(batches: Vec<RecordBatch>) -> VectorDBResult<Vec<SearchResult>> {
@@ -679,27 +795,91 @@ impl VectorDB for LanceDbAdapter {
         };
         self.require_query_width(&name, &table, query_vector)
             .await?;
+        let ids = unique_ids(ids);
         let mut out = Vec::with_capacity(ids.len());
         // Bounded `id IN (...)` predicates, as Python's `SCORE_ID_BATCH_SIZE`.
         for chunk in ids.chunks(SCORE_ID_BATCH) {
+            let predicate = id_predicate(chunk);
+            // A table can hold more than one row for an id, so the limit is
+            // the number of matching rows, not of ids (Python's
+            // `limit(max(1, count_rows(where)))`).
+            let matching = table
+                .count_rows(Some(predicate.clone()))
+                .await
+                .map_err(map_lance_err)?;
             // Prefilter (the vector-query default) and bypass the ANN index, so
             // an indexed table still scores every requested row, including
             // neighbours far from the query.
             let stream = table
                 .query()
-                .only_if(id_predicate(chunk))
+                .only_if(predicate)
                 .nearest_to(query_vector)
                 .map_err(map_lance_err)?
                 .distance_type(DistanceType::Cosine)
                 .bypass_vector_index()
-                .limit(chunk.len())
+                .limit(matching.max(1))
                 .execute()
                 .await
                 .map_err(map_lance_err)?;
             let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
-            out.extend(search_results_from_batches(batches)?);
+            // Rows come nearest first: keep each id's first, i.e. nearest, row
+            // (Python's `nearest.setdefault`).
+            let mut seen = std::collections::HashSet::with_capacity(chunk.len());
+            out.extend(
+                search_results_from_batches(batches)?
+                    .into_iter()
+                    .filter(|result| seen.insert(result.id)),
+            );
         }
         Ok(Some(out))
+    }
+
+    /// Python's `LanceDBAdapter.score_by_ids_batch`: the requested rows are
+    /// fetched once (one filtered scan per id chunk) and every vector is
+    /// scored locally, so a batch costs about one `score_by_ids` instead of
+    /// one per vector — the `id IN (...)` filter is the cost on a fragmented
+    /// table. The distances are lance-linalg's cosine formula
+    /// ([`lance_cosine_distance`]), with its `NaN` rows dropped as the engine
+    /// drops them.
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        if ids.is_empty() || query_vectors.is_empty() {
+            return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+        }
+        let name = collection_name(data_type, field_name);
+        warn_zero_norm_query_batch("lancedb", &name, query_vectors);
+        let table = match self.connection.open_table(&name).execute().await {
+            Ok(t) => t,
+            Err(lancedb::Error::TableNotFound { .. }) => {
+                return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+            }
+            Err(other) => return Err(map_lance_err(other)),
+        };
+        let expected = self.table_dimension(&name, &table).await?;
+        if let Some(query_vector) = query_vectors.iter().find(|q| q.len() != expected) {
+            return Err(VectorDBError::DimensionMismatch {
+                collection: name,
+                expected,
+                actual: query_vector.len(),
+            });
+        }
+        let mut rows = Vec::new();
+        for chunk in unique_ids(ids).chunks(SCORE_ID_BATCH) {
+            let stream = table
+                .query()
+                .only_if(id_predicate(chunk))
+                .execute()
+                .await
+                .map_err(map_lance_err)?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
+            rows.extend(stored_rows_from_batches(batches)?);
+        }
+        Ok(Some(score_rows_against_queries(&rows, query_vectors)))
     }
 
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {
@@ -1300,6 +1480,112 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(missing.is_empty());
+    }
+
+    /// A table can hold two rows for one id (appended outside the folding
+    /// upsert): both methods answer the id once, at its nearest row, and the
+    /// repeat costs no other id its place (Python's
+    /// `test_lancedb_answers_a_repeated_id_with_its_nearest_row_in_both_methods`).
+    #[tokio::test]
+    async fn score_by_ids_answers_a_repeated_id_with_its_nearest_row_in_both_methods() {
+        let (adapter, _dir) = fresh_adapter().await;
+        adapter.create_collection("Chunk", "text", 2).await.unwrap();
+        let repeated = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        // Nearest first for the query [1, 0]: repeated (0.0), its second row
+        // (1.0), other (1.6) — a two-id limit would keep `repeated` twice.
+        let table = adapter
+            .connection
+            .open_table("Chunk_text")
+            .execute()
+            .await
+            .unwrap();
+        write_points(
+            &table,
+            build_schema(2),
+            2,
+            &[
+                point(repeated, vec![0.0, 1.0], "far"),
+                point(repeated, vec![1.0, 0.0], "near"),
+                point(other, vec![-0.6, -0.8], "other"),
+            ],
+            &HashMap::new(),
+            10,
+        )
+        .await
+        .unwrap();
+
+        let query = vec![1.0, 0.0];
+        let single = adapter
+            .score_by_ids("Chunk", "text", &[repeated, other], &query)
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = adapter
+            .score_by_ids_batch(
+                "Chunk",
+                "text",
+                &[repeated, other],
+                std::slice::from_ref(&query),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        for results in [&single, &batch[0]] {
+            assert_eq!(results.len(), 2, "{results:?}");
+            let by_id: HashMap<Uuid, &SearchResult> = results.iter().map(|r| (r.id, r)).collect();
+            assert!(by_id[&repeated].distance.abs() < 1e-3, "{results:?}");
+            assert_eq!(
+                by_id[&repeated].metadata.get("kind").unwrap(),
+                &json!("near")
+            );
+            assert!((by_id[&other].distance - 1.6).abs() < 1e-3, "{results:?}");
+        }
+    }
+
+    /// The local scoring of `score_by_ids_batch` drops what LanceDB's exact
+    /// search drops: a zero-norm row (its distance is `NaN`) for every query,
+    /// and every row for a zero-norm query, exactly as `score_by_ids` does.
+    #[tokio::test]
+    async fn score_by_ids_batch_drops_nan_rows_like_score_by_ids() {
+        let (adapter, _dir) = fresh_adapter().await;
+        adapter.create_collection("Chunk", "text", 2).await.unwrap();
+        let real = Uuid::new_v4();
+        let zero = Uuid::new_v4();
+        adapter
+            .index_points(
+                "Chunk",
+                "text",
+                &[
+                    point(real, vec![0.6, 0.8], "a"),
+                    point(zero, vec![0.0, 0.0], "b"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let queries = vec![vec![1.0, 0.0], vec![0.0, 0.0]];
+        let batch = adapter
+            .score_by_ids_batch("Chunk", "text", &[real, zero], &queries)
+            .await
+            .unwrap()
+            .unwrap();
+        for (list, query) in batch.iter().zip(&queries) {
+            let single = adapter
+                .score_by_ids("Chunk", "text", &[real, zero], query)
+                .await
+                .unwrap()
+                .unwrap();
+            let ids = |results: &[SearchResult]| results.iter().map(|r| r.id).collect::<Vec<_>>();
+            assert_eq!(ids(list), ids(&single), "query {query:?}");
+            for (b, s) in list.iter().zip(&single) {
+                assert!((b.distance - s.distance).abs() < 1e-6, "{b:?} vs {s:?}");
+            }
+        }
+        assert_eq!(batch[0].len(), 1, "the zero-norm row is dropped");
+        assert_eq!(batch[0][0].id, real);
+        assert!(batch[1].is_empty(), "a zero-norm query scores nothing");
     }
 
     #[tokio::test]

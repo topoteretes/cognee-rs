@@ -1050,6 +1050,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`VectorDB::score_by_ids_batch` (SDK-2143, port of Python's
+  `VectorDBInterface.score_by_ids_batch`).** `score_by_ids` for several query
+  vectors over the same ids: one list per vector, in their order, each with
+  what `score_by_ids` returns for it (raw distances, metadata, missing ids
+  omitted; one empty list per vector for empty ids or a missing collection;
+  `Ok(None)` where `score_by_ids` is unsupported). The trait default scores
+  the vectors concurrently through `score_by_ids`, so an external adapter
+  keeps working; `DatasetRoutedVectorDB` forwards it. LanceDB fetches the
+  requested rows once and scores every vector locally (its `NaN` rows dropped
+  as its engine drops them), pgvector runs one statement per id chunk with a
+  distance per vector (`vector <=> $n`, in groups of 256 vectors), and the
+  brute-force and mock stores share one scan. An empty batch answers
+  `Ok(Some(vec![]))` on every adapter, so it is no capability probe. Batch
+  graph triplet search with a typed scope — a `node_type` other than
+  `NodeSet` plus `node_name`, Python's `typed_scope` — now loads the subgraph
+  first and scores only its nodes with it, as Python's batch search does,
+  instead of reading every row of every node collection; an adapter without
+  scoring by id is still searched whole. As in Python, a typed scope skips the
+  "no vector results" early return, so its edges are ranked at the distance
+  penalty when no vector matches (they used to come back empty), and a scope
+  with no node returns empty lists. A `NodeSet` `node_type` keeps the full
+  scan. The new `cognee_vector::unique_ids` de-duplicates ids, first
+  occurrence kept. `cognee-vector` now always depends on `futures-util`
+  (previously only with `pgvector`).
+
 - **CHUNKS and SUMMARIES answers carry the vector distance as
   `payload["score"]` (SDK-1123).** As Python's `ChunksRetriever` and
   `SummariesRetriever` (`public_chunk_payload(hit) | {"score": hit.score}`),
@@ -3587,6 +3612,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `make_*_task_with_rank` builders let a custom pipeline supply its own values.
 
 ### Fixed
+
+- **`score_by_ids` answers a repeated id once (SDK-2143).** An id passed
+  twice whose copies fell in different `IN (...)` / `= ANY(...)` chunks
+  (LanceDB's 1 000 ids, pgvector's 20 000) came back twice; LanceDB and
+  pgvector now de-duplicate the ids first, as Python's `dict.fromkeys` does.
+
+- **LanceDB `score_by_ids` keeps each id's nearest row (SDK-2143).** A table
+  can hold more than one row for an id; the search was limited to the number
+  of ids, so a repeated id's rows could fill it, come back twice and push
+  another requested id out. The limit is now the number of matching rows and
+  each id keeps its nearest row, as Python's `score_by_ids` does.
 
 - **pgGraph `count_relations` stops at `at_most` in every planner state
   (SDK-2126).** Hybrid search probes each entity hit with it. On a

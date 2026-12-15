@@ -176,6 +176,19 @@ impl VectorDB for DatasetRoutedVectorDB {
             .await
     }
 
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        self.engine()
+            .await?
+            .score_by_ids_batch(data_type, field_name, ids, query_vectors)
+            .await
+    }
+
     async fn collection_size(&self, data_type: &str, field_name: &str) -> VectorDBResult<usize> {
         self.engine()
             .await?

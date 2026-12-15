@@ -123,6 +123,19 @@ impl VectorPoint {
     }
 }
 
+/// `ids` without repeats, first occurrence kept (Python's `dict.fromkeys`).
+///
+/// The id-scoring methods ([`VectorDB::score_by_ids`] and
+/// [`VectorDB::score_by_ids_batch`](crate::VectorDB::score_by_ids_batch)) run
+/// one statement per id chunk, so an id repeated across two chunks would be
+/// answered twice; adapters de-duplicate first.
+///
+/// [`VectorDB::score_by_ids`]: crate::VectorDB::score_by_ids
+pub fn unique_ids(ids: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
 /// Fold repeated ids in `points` down to one point per distinct id, preserving
 /// the order in which each id first appears.
 ///

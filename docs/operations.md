@@ -970,10 +970,15 @@ triplets, as in Python.
 `brute_force_triplet_search_batch` is Python's batch mode
 (`query_batch=`): several queries share one graph load and come back as one
 ranked list each. As in Python it searches every vector collection without a
-limit and loads the whole graph (or the NodeSet subgraph), so it costs far more
-than a single search on a large store — `search.triplet_neighbor_cap` does not
-bound it, and `wide_search_top_k`, `node_name` (in the vector search) and
-`neighborhood_depth` do not apply. Unlike Python it skips `Triplet_text`, whose
+limit and loads the whole graph (or, with a `NodeSet` `node_type` and
+`node_name`, the NodeSet subgraph after the search), so it costs far more than
+a single search on a large store — `search.triplet_neighbor_cap` does not
+bound it, and `wide_search_top_k` and `neighborhood_depth` do not apply. A
+typed scope — any other `node_type` with `node_name` — takes Python's id path
+instead: the subgraph is loaded first and only its nodes are scored, with one
+`VectorDB::score_by_ids_batch` per collection (an adapter without id scoring
+scans the collection whole), and its edges are ranked at the distance penalty
+even when no vector matches; a scope with no node returns empty lists. Unlike Python it skips `Triplet_text`, whose
 ids are never graph nodes. `GraphRetrieverCore::search_batch` sends a lone
 query to the single-query search instead, as `get_triplets_batch` does.
 

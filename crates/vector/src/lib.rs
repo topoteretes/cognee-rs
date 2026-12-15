@@ -41,7 +41,8 @@ pub use distance::{cmp_distance, cosine_distance};
 pub use error::{VectorDBError, VectorDBResult};
 pub use models::{
     CollectionConfig, DATASET_ID_KEY, DATASET_IDS_KEY, DistanceMetric, SearchResult, VectorPoint,
-    WRITE_WINDOW_BYTES, dedup_points_by_id, dedup_points_by_id_last_wins, write_window_points,
+    WRITE_WINDOW_BYTES, dedup_points_by_id, dedup_points_by_id_last_wins, unique_ids,
+    write_window_points,
 };
 pub use vector_db_trait::{BulkLoadGuard, VectorDB, VectorIndexBackfill};
 

@@ -519,3 +519,352 @@ async fn each_query_ranks_edges_by_its_own_words() {
     assert_eq!(order(&ranked[0]), ["founded", "married"]);
     assert_eq!(order(&ranked[1]), ["married", "founded"]);
 }
+
+/// A [`MockVectorDB`] that logs the batch reads, and optionally cannot score
+/// by id (`score_by_ids_batch` answers `None`), like an external adapter.
+struct ScopeRecorder {
+    inner: MockVectorDB,
+    scores_by_id: bool,
+    log: Mutex<Vec<String>>,
+}
+
+impl ScopeRecorder {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone() // lock poison is unrecoverable
+    }
+}
+
+#[async_trait]
+impl VectorDB for ScopeRecorder {
+    async fn create_collection(&self, d: &str, f: &str, dim: usize) -> VectorDBResult<()> {
+        self.inner.create_collection(d, f, dim).await
+    }
+    async fn has_collection(&self, d: &str, f: &str) -> VectorDBResult<bool> {
+        self.inner.has_collection(d, f).await
+    }
+    async fn index_points(&self, d: &str, f: &str, points: &[VectorPoint]) -> VectorDBResult<()> {
+        self.inner.index_points(d, f, points).await
+    }
+    async fn search_similar(
+        &self,
+        d: &str,
+        f: &str,
+        query_vector: &[f32],
+        top_k: usize,
+    ) -> VectorDBResult<Vec<SearchResult>> {
+        self.inner.search_similar(d, f, query_vector, top_k).await
+    }
+    async fn batch_search_similar(
+        &self,
+        d: &str,
+        f: &str,
+        query_vectors: &[Vec<f32>],
+        top_k: usize,
+    ) -> VectorDBResult<Vec<Vec<SearchResult>>> {
+        self.log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push(format!("batch_search_similar {d}_{f}"));
+        self.inner
+            .batch_search_similar(d, f, query_vectors, top_k)
+            .await
+    }
+    async fn score_by_ids_batch(
+        &self,
+        d: &str,
+        f: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        if !self.scores_by_id {
+            return Ok(None);
+        }
+        self.log
+            .lock()
+            .unwrap() // lock poison is unrecoverable
+            .push(format!("score_by_ids_batch {d}_{f} ids={}", ids.len()));
+        self.inner
+            .score_by_ids_batch(d, f, ids, query_vectors)
+            .await
+    }
+    async fn delete_collection(&self, d: &str, f: &str) -> VectorDBResult<()> {
+        self.inner.delete_collection(d, f).await
+    }
+    async fn retrieve(&self, d: &str, f: &str, ids: &[Uuid]) -> VectorDBResult<Vec<SearchResult>> {
+        self.inner.retrieve(d, f, ids).await
+    }
+    async fn collection_size(&self, d: &str, f: &str) -> VectorDBResult<usize> {
+        self.inner.collection_size(d, f).await
+    }
+}
+
+/// Typed graph for the NodeSet batch: entity `H` links to `A` and `B`, and
+/// `E` to `F`. `A`, `B` and an `X` outside every scope have `Entity_name`
+/// rows; the hub has a `TextSummary_text` row, so two collections merge.
+async fn typed_fixture(scores_by_id: bool) -> (ScopeRecorder, MockGraphDB) {
+    const X: Uuid = Uuid::from_u128(0x99);
+    let inner = MockVectorDB::new();
+    inner.create_collection("Entity", "name", 2).await.unwrap();
+    inner
+        .index_points(
+            "Entity",
+            "name",
+            &[
+                VectorPoint::new(A, vec![1.0, 0.0]).with_metadata("dataset_id", json!("ds-a")),
+                VectorPoint::new(B, vec![0.0, 1.0]).with_metadata("dataset_id", json!("ds-b")),
+                VectorPoint::new(X, vec![1.0, 0.0]).with_metadata("dataset_id", json!("ds-x")),
+            ],
+        )
+        .await
+        .unwrap();
+    inner
+        .create_collection("TextSummary", "text", 2)
+        .await
+        .unwrap();
+    inner
+        .index_points(
+            "TextSummary",
+            "text",
+            &[VectorPoint::new(HUB, vec![0.6, 0.8]).with_metadata("dataset_id", json!("ds-h"))],
+        )
+        .await
+        .unwrap();
+
+    let graph = MockGraphDB::new();
+    for (id, name) in [(HUB, "H"), (A, "A"), (B, "B"), (E, "E"), (F, "F")] {
+        graph
+            .add_node_raw(json!({ "id": id.to_string(), "name": name, "type": "Entity" }))
+            .await
+            .unwrap();
+    }
+    for (source, target, rel) in [(HUB, A, "to_a"), (HUB, B, "to_b"), (E, F, "e_f")] {
+        graph
+            .add_edge(&source.to_string(), &target.to_string(), rel, None)
+            .await
+            .unwrap();
+    }
+    let vector_db = ScopeRecorder {
+        inner,
+        scores_by_id,
+        log: Mutex::new(Vec::new()),
+    };
+    (vector_db, graph)
+}
+
+fn typed_config(names: &[&str]) -> GraphRetrievalConfig {
+    GraphRetrievalConfig {
+        node_type: Some("Entity".to_string()),
+        node_name: Some(names.iter().map(|name| name.to_string()).collect()),
+        ..config()
+    }
+}
+
+fn full_ranking(edges: &[RankedGraphEdge]) -> Vec<(String, f32, Option<String>)> {
+    edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.relationship_name.clone(),
+                edge.score,
+                edge.dataset_id.clone(),
+            )
+        })
+        .collect()
+}
+
+/// A typed-scope batch (`node_type` other than `NodeSet` + `node_name`) loads
+/// the subgraph first and scores only its nodes, one `score_by_ids_batch` per
+/// collection (Python's typed-scope batch path), and
+/// ranks exactly as the unlimited per-collection search it replaces — which
+/// an adapter that cannot score by id still gets. A scope whose nodes have no
+/// vector keeps its edges at the penalty, as before.
+#[tokio::test]
+async fn typed_scope_batch_scores_the_subgraph_by_id_as_the_full_scan_ranks() {
+    // H's scope is H, A and B; E's is E and F.
+    for (names, scope) in [(&["H"][..], 3), (&["E"][..], 2)] {
+        let (by_id, by_id_graph) = typed_fixture(true).await;
+        let (scan, scan_graph) = typed_fixture(false).await;
+        let config = typed_config(names);
+        let scored = brute_force_triplet_search_batch(
+            &["x", "y"],
+            &by_id,
+            &KeyedEmbedding,
+            &by_id_graph,
+            &config,
+        )
+        .await
+        .unwrap();
+        let scanned = brute_force_triplet_search_batch(
+            &["x", "y"],
+            &scan,
+            &KeyedEmbedding,
+            &scan_graph,
+            &config,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(scored.len(), 2);
+        for (by_id_list, scan_list) in scored.iter().zip(&scanned) {
+            assert_eq!(
+                full_ranking(by_id_list),
+                full_ranking(scan_list),
+                "{names:?}"
+            );
+        }
+        assert_eq!(
+            by_id.log(),
+            [
+                format!("score_by_ids_batch Entity_name ids={scope}"),
+                format!("score_by_ids_batch TextSummary_text ids={scope}")
+            ],
+            "only the subgraph's ids are scored, nothing is scanned"
+        );
+        assert_eq!(
+            scan.log(),
+            [
+                "batch_search_similar Entity_name",
+                "batch_search_similar TextSummary_text"
+            ]
+        );
+        assert_eq!(by_id_graph.get_call_log(), ["get_nodeset_subgraph"]);
+    }
+
+    // The scope's real distances: `to_a` is the "x" query's exact match.
+    let (by_id, graph) = typed_fixture(true).await;
+    let ranked = brute_force_triplet_search_batch(
+        &["x", "y"],
+        &by_id,
+        &KeyedEmbedding,
+        &graph,
+        &typed_config(&["H"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ranked[0][0].relationship_name, "to_a");
+    assert_eq!(ranked[0][0].dataset_id.as_deref(), Some("ds-h"));
+    assert_eq!(ranked[1][0].relationship_name, "to_b");
+}
+
+/// No collection holds a row: a typed scope still ranks its edges, at the
+/// distance penalty (Python skips the `has_results` early return for a typed
+/// scope: `not vector_search.has_results() and not typed_scope`).
+#[tokio::test]
+async fn typed_scope_batch_without_vector_rows_ranks_at_the_penalty() {
+    let (_, graph) = typed_fixture(true).await;
+    let empty = ScopeRecorder {
+        inner: MockVectorDB::new(),
+        scores_by_id: true,
+        log: Mutex::new(Vec::new()),
+    };
+    let config = typed_config(&["H"]);
+    let ranked =
+        brute_force_triplet_search_batch(&["x", "y"], &empty, &KeyedEmbedding, &graph, &config)
+            .await
+            .unwrap();
+    assert_eq!(ranked.len(), 2);
+    for list in &ranked {
+        let mut names: Vec<&str> = list
+            .iter()
+            .map(|edge| edge.relationship_name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["to_a", "to_b"], "{list:?}");
+        assert!(
+            list.iter()
+                .all(|edge| edge.score == list[0].score && edge.score > 0.0),
+            "every edge at the same penalty distance: {list:?}"
+        );
+    }
+    assert_eq!(graph.get_call_log(), ["get_nodeset_subgraph"]);
+    // No collection exists, so nothing is scored.
+    assert!(empty.log().is_empty(), "{:?}", empty.log());
+
+    // A scope with no node: empty lists, and no vector read.
+    let (by_id, graph) = typed_fixture(true).await;
+    let ranked = brute_force_triplet_search_batch(
+        &["x", "y"],
+        &by_id,
+        &KeyedEmbedding,
+        &graph,
+        &typed_config(&["nobody"]),
+    )
+    .await
+    .unwrap();
+    assert!(ranked.iter().all(Vec::is_empty), "{ranked:?}");
+    assert!(by_id.log().is_empty(), "{:?}", by_id.log());
+}
+
+/// A `NodeSet` `node_type` is no typed scope (Python's
+/// `not issubclass(node_type, NodeSet)`): the collections are scanned whole
+/// even by an adapter that scores by id, the subgraph is loaded after them,
+/// and with no vector row the batch answers empty lists without reading the
+/// graph (`has_results`).
+#[tokio::test]
+async fn node_set_type_batch_scans_whole_and_keeps_has_results() {
+    const SET: Uuid = Uuid::from_u128(0x5e7);
+    let node_set_config = GraphRetrievalConfig {
+        node_type: Some("NodeSet".to_string()),
+        node_name: Some(vec!["S".to_string()]),
+        ..config()
+    };
+    let (by_id, graph) = typed_fixture(true).await;
+    graph
+        .add_node_raw(json!({ "id": SET.to_string(), "name": "S", "type": "NodeSet" }))
+        .await
+        .unwrap();
+    for target in [A, B] {
+        graph
+            .add_edge(
+                &SET.to_string(),
+                &target.to_string(),
+                "belongs_to_set",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let ranked = brute_force_triplet_search_batch(
+        &["x", "y"],
+        &by_id,
+        &KeyedEmbedding,
+        &graph,
+        &node_set_config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ranked.len(), 2);
+    assert!(ranked.iter().all(|list| !list.is_empty()), "{ranked:?}");
+    assert_eq!(
+        by_id.log(),
+        [
+            "batch_search_similar Entity_name",
+            "batch_search_similar TextSummary_text"
+        ],
+        "a NodeSet scope is scanned whole, never scored by id"
+    );
+    assert_eq!(graph.get_call_log(), ["get_nodeset_subgraph"]);
+
+    let (_, graph) = typed_fixture(true).await;
+    let empty = ScopeRecorder {
+        inner: MockVectorDB::new(),
+        scores_by_id: true,
+        log: Mutex::new(Vec::new()),
+    };
+    let ranked = brute_force_triplet_search_batch(
+        &["x", "y"],
+        &empty,
+        &KeyedEmbedding,
+        &graph,
+        &node_set_config,
+    )
+    .await
+    .unwrap();
+    assert!(ranked.iter().all(Vec::is_empty), "{ranked:?}");
+    assert!(
+        graph.get_call_log().is_empty(),
+        "{:?}",
+        graph.get_call_log()
+    );
+    assert!(empty.log().is_empty(), "{:?}", empty.log());
+}

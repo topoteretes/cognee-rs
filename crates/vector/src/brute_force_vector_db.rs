@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::distance::{cmp_similarity_as_distance, cosine_distance, cosine_similarity};
+use crate::distance::{cmp_similarity_as_distance, cosine_similarity, score_points_by_ids};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
 use crate::node_filter::metadata_matches_node_filter;
@@ -344,18 +344,38 @@ impl VectorDB for BruteForceVectorDB {
                 actual: query_vector.len(),
             });
         }
-        let ids: std::collections::HashSet<&Uuid> = ids.iter().collect();
         Ok(Some(
-            coll.points
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .map(|p| SearchResult {
-                    id: p.id,
-                    distance: cosine_distance(&p.vector, query_vector),
-                    metadata: p.metadata.clone(),
-                })
-                .collect(),
+            score_points_by_ids(&coll.points, ids, &[query_vector])
+                .pop()
+                .unwrap_or_default(),
         ))
+    }
+
+    /// One pass over the collection for the whole batch, scored by the same
+    /// helper as [`score_by_ids`](VectorDB::score_by_ids).
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        if ids.is_empty() || query_vectors.is_empty() {
+            return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+        }
+        let key = Self::key(data_type, field_name);
+        let g = self.collections.read().await;
+        let Some(coll) = g.get(&key) else {
+            return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+        };
+        if let Some(query_vector) = query_vectors.iter().find(|q| q.len() != coll.dimension) {
+            return Err(VectorDBError::DimensionMismatch {
+                collection: key,
+                expected: coll.dimension,
+                actual: query_vector.len(),
+            });
+        }
+        Ok(Some(score_points_by_ids(&coll.points, ids, query_vectors)))
     }
 
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {
