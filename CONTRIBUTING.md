@@ -101,6 +101,9 @@ stay where they are — only the target they compile into changed.
 
 - **Run one file:** `cargo test -p <crate> --test it <file>::` (the file name is the
   module path prefix of every test in it); one test: `--test it <file>::<test_name>`.
+  libtest filters by **substring**, so `type_delete::` also selects
+  `structural_edge_type_delete::` — read the `running N tests` line, or use
+  `cargo nextest run -p <crate> --test it -E 'test(/^<file>::/)'` for an exact match.
 - **Add a test file:** create it under `tests/` and add `mod <file>;` to the crate's
   `tests/it.rs`. Shared helpers (`test_utils.rs`, `common/`) are declared once in
   `it.rs` and imported by the files that use them with `use crate::test_utils;` —
@@ -109,13 +112,15 @@ stay where they are — only the target they compile into changed.
 - **`scripts/check_test_modules.sh`** (run by `scripts/check_all.sh` and CI lint) fails
   if a file under `tests/` (or a `tests/<dir>/mod.rs`) is compiled by no test target.
   With auto-discovery off, a file nobody declares would otherwise never build and its
-  tests would never run, silently. It also fails if a file behind a file-level
-  `#![cfg(feature = ...)]` is compiled by a target without `required-features`.
+  tests would never run, silently. It also fails if a feature-gated file — a file-level
+  `#![cfg(feature = ...)]`, or `#[cfg(feature = ...)]` on its `mod` line — is compiled by a
+  target without `required-features`. It cannot check that the features *match*.
 - **Tests now share a process under `cargo test`.** Two files' tests run in parallel
   threads of one process (nextest still gives each test its own process). Anything
   process-global — the process environment, `set_global_default`, a first-call-wins
-  `OnceLock`, a process-wide registry or background-task counter, `SpanCapture` (it
-  collects every test's spans) — must not leak
+  `OnceLock`, a process-wide registry or background-task counter (`wait_for_background_tasks`
+  drains every file's tasks, which is why `cognee`'s `improve_e2e` is separate), `SpanCapture`
+  (it collects every test's spans) — must not leak
   between tests. A file that genuinely needs the process to itself gets its own
   `[[test]]` entry instead of a `mod` line, with a comment saying why.
 
@@ -126,14 +131,19 @@ Some targets stay separate binaries:
   than building it into a green `running 0 tests`. Never declare one in `it`. Suites gated
   on exactly the same feature set that can share a process may be grouped the same way
   (`tests/it_sqlite.rs` with `required-features = ["sqlite"]`, `it_bedrock`, `it_ladybug`,
-  `it_testing`); otherwise the file has a `[[test]]` of its own;
+  `it_testing`, `it_pipeline_run_registry`): group as soon as two files share the exact
+  set; otherwise the file has a `[[test]]` of its own;
 - **suites a CI step or script names with `--test <name>`** (the Postgres/Redis lanes,
   whose `scripts/ci/assert_pg_suite_ran.sh` floors count one binary's tests, the
   wasm lane, `cli_e2e`, `failure_parity_probe`, …);
 - **suites that need a process of their own** (they mutate `$HOME`, install a
   process-global LLM semaphore, assert on a process-wide counter, …).
 
-Crates with a single test file keep cargo's default auto-discovery.
+Crates not yet converted (session, telemetry, embedding, chunking, observability, components,
+migration, logging, truth-subspace) keep cargo's default auto-discovery, so a new file there is
+built as its own binary automatically. Convert such a crate once it has two or more ungated
+test files, rather than adding another binary; telemetry's `noop_fallback`
+(`cfg(not(feature))`) and chunking's wasm32-only targets stay as they are.
 
 ### MSRV & lockfiles
 

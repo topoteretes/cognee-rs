@@ -83,13 +83,8 @@ path = "tests/it_ladybug.rs"
 required-features = ["ladybug"]
 
 [[test]]
-name = "formatted_graph_data"
-path = "tests/formatted_graph_data.rs"
-required-features = ["testing"]
-
-[[test]]
-name = "mock_contract"
-path = "tests/mock_contract.rs"
+name = "it_testing"
+path = "tests/it_testing.rs"
 required-features = ["testing"]
 
 [[test]]

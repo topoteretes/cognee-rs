@@ -12,7 +12,6 @@ mod component_manager_close;
 mod dataset_deletion;
 mod default_ledger_user;
 mod delete_parity_matrix;
-mod improve_e2e;
 mod improve_sync_only;
 mod ingest_pipeline_tests;
 mod llm_temperature_wiring;

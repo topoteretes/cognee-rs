@@ -227,6 +227,14 @@ path = "tests/component_warm_spans.rs"
 name = "config_key_golden"
 path = "tests/config_key_golden.rs"
 
+# `a_background_improve_returns_at_once_and_runs_after_the_holder` asserts
+# that `wait_for_background_tasks` drains every background task in the
+# process; in `it` it would also wait on (and time out behind) the detached
+# tasks `remember_*` files spawn. Needs a process of its own.
+[[test]]
+name = "improve_e2e"
+path = "tests/improve_e2e.rs"
+
 # The background-task pending count is process-global; this file needs a
 # process of its own.
 [[test]]

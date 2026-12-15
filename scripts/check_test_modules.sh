@@ -16,13 +16,16 @@
 # `tests/*/main.rs`, `tests/*/mod.rs` — is reached by none of them. Fixture
 # `.rs` files deeper in `tests/` are data, not code, and are not checked.
 #
-# It also fails if a file behind a file-level `#![cfg(... feature ...)]` is
-# compiled by a target that declares no `required-features`: such a module
+# It also fails if a feature-gated file — a file-level `#![cfg(... feature ...)]`,
+# or `#[cfg(... feature ...)]` on the `mod` item that declares it — is compiled
+# by a target that declares no `required-features`: such a module
 # silently compiles to nothing in a lane without the feature, so the target
 # reports green with its tests missing (.claude/CLAUDE.md "Feature-gated tests").
 # Give the file its own `[[test]]` with `required-features` instead.
 #
 # Crates that keep auto-discovery are not checked: cargo builds every file there.
+#
+# Needs Python 3.11+ (tomllib) or the `tomli` package.
 #
 # Usage: scripts/check_test_modules.sh
 set -euo pipefail
@@ -34,16 +37,24 @@ import glob
 import os
 import re
 import sys
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # older python3 (e.g. stock macOS): the tomli backport
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        sys.exit("check_test_modules: needs Python 3.11+ (tomllib) or `pip install tomli`")
 
+# Outer attributes may sit on the `mod` line or on lines above it.
 MOD = re.compile(
-    r'^[ \t]*(?:#\[path\s*=\s*"(?P<path>[^"]+)"\][ \t]*\n[ \t]*)?'
-    r"(?:#\[[^\]]*\][ \t]*\n[ \t]*)*"
+    r"^[ \t]*(?:#\[[^\]]*\]\s*)*"
     r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*;",
     re.M,
 )
 # A file-level cfg that mentions a cargo feature (`not(feature = ...)` included).
-FEATURE_GATE = re.compile(r"^#!\[cfg\([^\]]*\bfeature\b", re.M)
+FEATURE_GATE = re.compile(r"^[ \t]*#!\[cfg\([^\]]*\bfeature\b", re.M)
+# The same gate written on the declaring `mod` item: `#[cfg(feature = ...)] mod x;`.
+MOD_FEATURE_GATE = re.compile(r"#\[cfg\([^\]]*\bfeature\b")
 # A `#[path]` that is separated from its `mod` by other attributes.
 PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 
@@ -55,25 +66,27 @@ def strip_comments(src):
 
 
 def children(path, is_dir_owner):
-    """Module files declared by the file at `path` (non-inline `mod` items)."""
+    """Module files declared by the file at `path` (non-inline `mod` items), as
+    (file, owns_its_directory, feature_gated_on_the_mod_item) triples."""
     src = strip_comments(open(path, encoding="utf-8").read())
     here = os.path.dirname(path)
     base = here if is_dir_owner else os.path.join(here, os.path.splitext(os.path.basename(path))[0])
     out = []
     for m in MOD.finditer(src):
         block = m.group(0)
+        gated = bool(MOD_FEATURE_GATE.search(block))
         attr = PATH_ATTR.search(block)
         if attr:
             # A `#[path]` on a non-inline `mod` is relative to the declaring file's directory.
-            out.append((os.path.normpath(os.path.join(here, attr.group(1))), True))
+            out.append((os.path.normpath(os.path.join(here, attr.group(1))), True, gated))
             continue
         name = m.group("name")
         flat = os.path.join(base, name + ".rs")
         nested = os.path.join(base, name, "mod.rs")
         if os.path.isfile(flat):
-            out.append((os.path.normpath(flat), False))
+            out.append((os.path.normpath(flat), False, gated))
         elif os.path.isfile(nested):
-            out.append((os.path.normpath(nested), True))
+            out.append((os.path.normpath(nested), True, gated))
     return out
 
 
@@ -89,18 +102,28 @@ for manifest in sorted(glob.glob("crates/*/Cargo.toml")):
 
     reached = set()
     for t in cfg.get("test", []):
-        root = os.path.normpath(os.path.join(crate, t.get("path", os.path.join("tests", t["name"] + ".rs"))))
+        if "path" in t:
+            root = os.path.normpath(os.path.join(crate, t["path"]))
+        else:  # cargo's inference: tests/<name>.rs, else tests/<name>/main.rs
+            root = os.path.normpath(os.path.join(tests, t["name"] + ".rs"))
+            if not os.path.isfile(root):
+                root = os.path.normpath(os.path.join(tests, t["name"], "main.rs"))
         if not os.path.isfile(root):
             failures.append(f"{manifest}: [[test]] {t['name']}: path {root} does not exist")
             continue
         gated_target = bool(t.get("required-features"))
         seen = set()
-        stack = [(root, True)]
+        stack = [(root, True, False)]
         while stack:
-            path, owner = stack.pop()
+            path, owner, mod_gated = stack.pop()
             if path in seen:
                 continue
             seen.add(path)
+            if not gated_target and mod_gated:
+                failures.append(
+                    f"{path}: declared under `#[cfg(...feature...)]` in [[test]] {t['name']}, which has no "
+                    f"required-features — give the file its own [[test]] with required-features in {manifest}"
+                )
             if not gated_target and FEATURE_GATE.search(open(path, encoding="utf-8").read()):
                 failures.append(
                     f"{path}: file-level `#![cfg(...feature...)]` in [[test]] {t['name']}, which has no "

@@ -59,29 +59,14 @@ path = "tests/it.rs"
 # then fails with the feature to pass rather than reporting a green zero.
 
 [[test]]
-name = "pipeline_run_lifecycle"
-path = "tests/pipeline_run_lifecycle.rs"
-required-features = ["pipeline-run-registry"]
-
-[[test]]
-name = "pipeline_run_registry"
-path = "tests/pipeline_run_registry.rs"
+name = "it_pipeline_run_registry"
+path = "tests/it_pipeline_run_registry.rs"
 required-features = ["pipeline-run-registry"]
 
 [[test]]
 name = "pipeline_telemetry_events"
 path = "tests/pipeline_telemetry_events.rs"
 required-features = ["telemetry"]
-
-[[test]]
-name = "scoped_run_watcher"
-path = "tests/scoped_run_watcher.rs"
-required-features = ["pipeline-run-registry"]
-
-[[test]]
-name = "scoped_watcher_payload_persistence"
-path = "tests/scoped_watcher_payload_persistence.rs"
-required-features = ["pipeline-run-registry"]
 
 [dev-dependencies]
 cognee-database = { path = "../database", features = ["sqlite"] }
