@@ -24,7 +24,7 @@
     reason = "test code — panics are acceptable failures"
 )]
 
-mod common;
+use crate::common;
 
 use cognee_code_graph::{
     CodeNode, build_code_graph_edges, map_facts_to_data_points, parse_enola_snapshot,

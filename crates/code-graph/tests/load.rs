@@ -1486,7 +1486,7 @@ async fn a_repository_that_is_not_a_directory_is_rejected() {
 
 /// The real enola 0.5.1 on Python's e2e fixture, with Python's known answers
 /// (`cognee/tests/test_code_graph_e2e.py`). Run with
-/// `ENOLA_PATH=<enola> cargo test -p cognee-code-graph --test load -- --ignored`.
+/// `ENOLA_PATH=<enola> cargo test -p cognee-code-graph --test it load:: -- --ignored`.
 #[tokio::test]
 #[ignore = "needs a real enola 0.5.1 binary (ENOLA_PATH or PATH)"]
 #[allow(

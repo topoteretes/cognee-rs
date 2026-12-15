@@ -7,8 +7,7 @@
 //! trait defaults: the shared contract cases then pin the default itself.
 #![cfg(feature = "testing")]
 
-#[allow(dead_code, reason = "only the bounded-read cases run against the mock")]
-mod common;
+use crate::common;
 
 use cognee_graph::MockGraphDB;
 

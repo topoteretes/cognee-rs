@@ -15,7 +15,7 @@
 //! `A` win, which only its weights can do.
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test triplet_importance_feedback -- --nocapture
+//!   cargo test --package cognee-search --test it triplet_importance_feedback:: -- --nocapture
 
 use std::collections::HashMap;
 

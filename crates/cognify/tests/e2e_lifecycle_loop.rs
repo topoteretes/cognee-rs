@@ -14,7 +14,7 @@
 //!   OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL,
 //!   COGNEE_E2E_EMBED_MODEL_PATH, COGNEE_E2E_TOKENIZER_PATH
 //!
-//! Run with: cargo test --package cognee-cognify --test e2e_lifecycle_loop
+//! Run with: cargo test --package cognee-cognify --test it e2e_lifecycle_loop::
 
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 use test_utils::{create_deterministic_embedding_engine, create_llm_from_env};
 
 const TEST_TEXT: &str = "Alice works at TechCorp in San Francisco as a software engineer.";

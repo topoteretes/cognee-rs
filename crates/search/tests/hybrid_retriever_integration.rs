@@ -17,7 +17,7 @@
 //!   `OPENAI_TOKEN` are unset, mirroring `temporal_retriever_integration.rs`.
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test hybrid_retriever_integration \
+//!   cargo test --package cognee-search --test it hybrid_retriever_integration:: \
 //!     -- --nocapture
 #![allow(
     clippy::disallowed_methods,

@@ -2,6 +2,7 @@
 name = "cognee-database"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Relational metadata store (SQLite/Postgres via SeaORM) for the cognee AI-memory pipeline."
@@ -47,14 +48,50 @@ serde_json.workspace = true
 # probe); gated behind the `sqlite` feature so non-sqlite builds don't link it.
 tokio = { workspace = true, optional = true }
 
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# The suites gated on exactly `sqlite` that can share a process, as modules of one binary
+# (tests/it_sqlite.rs), like `it` for the ungated ones.
+# The other `sqlite` suites stay separate because a CI step names them with
+# `--test` (assert_pg_suite_ran.sh floors) or they capture process-wide spans.
+[[test]]
+name = "it_sqlite"
+path = "tests/it_sqlite.rs"
+required-features = ["sqlite"]
+
+# Quarantined with `#![cfg(any())]` pending its T3 re-home; kept as its own
+# (empty) target so it stays where .claude/CLAUDE.md describes it.
+[[test]]
+name = "pipeline_run_attribution"
+path = "tests/pipeline_run_attribution.rs"
+
+# Named by a CI step with `--test`; its assert_pg_suite_ran.sh floor counts this binary.
+[[test]]
+name = "pipeline_run_nul_bytes"
+path = "tests/pipeline_run_nul_bytes.rs"
+
+# Named by a CI step with `--test`; its assert_pg_suite_ran.sh floor counts this binary.
+[[test]]
+name = "provenance_batch"
+path = "tests/provenance_batch.rs"
+
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.
 # Without a `required-features` entry cargo still builds the target in a lane
 # that does not enable the feature, and it compiles to a green `running 0
 # tests` that is indistinguishable from a lane that really ran them. Declaring
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
-# Every other test target here is still auto-discovered; listing these does not
-# opt out of that (`autotests` stays at its edition-2018+ default of `true`).
 
 [[test]]
 name = "recent_session_ids"
@@ -62,58 +99,8 @@ path = "tests/recent_session_ids.rs"
 required-features = ["sqlite"]
 
 [[test]]
-name = "audit_query_consolidation"
-path = "tests/audit_query_consolidation.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "connection_pool"
-path = "tests/connection_pool.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "data_update_last_accessed"
-path = "tests/data_update_last_accessed.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "data_unused_listing"
-path = "tests/data_unused_listing.rs"
-required-features = ["sqlite"]
-
-[[test]]
 name = "pipeline_run_listing"
 path = "tests/pipeline_run_listing.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "data_update_node_set"
-path = "tests/data_update_node_set.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "data_system_metadata"
-path = "tests/data_system_metadata.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "pipeline_status_key_compat"
-path = "tests/pipeline_status_key_compat.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "edge_evidence"
-path = "tests/edge_evidence.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "provenance_run_scope"
-path = "tests/provenance_run_scope.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "provenance_transaction"
-path = "tests/provenance_transaction.rs"
 required-features = ["sqlite"]
 
 [[test]]
@@ -134,16 +121,6 @@ required-features = ["sqlite"]
 [[test]]
 name = "relational_ops_span_instrumentation"
 path = "tests/relational_ops_span_instrumentation.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "session_schema"
-path = "tests/session_schema.rs"
-required-features = ["sqlite"]
-
-[[test]]
-name = "graph_build_evidence"
-path = "tests/graph_build_evidence.rs"
 required-features = ["sqlite"]
 
 [dev-dependencies]

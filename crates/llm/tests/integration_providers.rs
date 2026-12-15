@@ -12,7 +12,7 @@
 //! - gemini:  `GEMINI_LLM_API_KEY`,  `GEMINI_LLM_MODEL`,  `GEMINI_LLM_ENDPOINT`  (endpoint defaults to the Gemini OpenAI-compat shim)
 //! - custom:  `CUSTOM_LLM_API_KEY`,  `CUSTOM_LLM_MODEL`,  `CUSTOM_LLM_ENDPOINT`  (endpoint is required)
 //!
-//! Run with: cargo test --package cognee-llm --test integration_providers
+//! Run with: cargo test --package cognee-llm --test it integration_providers::
 #![allow(
     clippy::disallowed_methods,
     reason = "tests drive configuration through the process env"

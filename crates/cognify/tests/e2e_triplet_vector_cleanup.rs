@@ -30,7 +30,7 @@ use cognee_vector::{VectorDB, VectorPoint};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 use test_utils::{create_deterministic_embedding_engine, create_llm_from_env};
 
 const AI_TEXT: &str = include_str!("test_data/artificial_intelligence.txt");

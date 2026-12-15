@@ -10,15 +10,15 @@
 //! - OPENAI_TOKEN: API token (use "not-needed" for Ollama)
 //! - OPENAI_MODEL: Model name to use for summarization
 //!
-//! Run with: cargo test --package cognee-cognify --test integration_summarization
+//! Run with: cargo test --package cognee-cognify --test it integration_summarization::
 
 use cognee_chunking::CutType;
 use cognee_cognify::{SummarizedContent, SummaryExtractor, TextSummary};
 use cognee_models::DocumentChunk;
 use uuid::Uuid;
 
-mod test_data;
-mod test_utils;
+use crate::test_data;
+use crate::test_utils;
 
 use test_data::{TEST_TEXT_ARTICLE, TEST_TEXT_SHORT};
 use test_utils::create_llm_from_env;

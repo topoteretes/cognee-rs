@@ -16,7 +16,7 @@
 //!   OPENAI_URL, OPENAI_TOKEN, OPENAI_MODEL,
 //!   COGNEE_E2E_EMBED_MODEL_PATH, COGNEE_E2E_TOKENIZER_PATH
 //!
-//! Run with: cargo test --package cognee-delete --test hard_mode_orphan_sweep
+//! Run with: cargo test --package cognee-delete --test it hard_mode_orphan_sweep::
 #![allow(
     clippy::disallowed_methods,
     reason = "tests drive configuration through the process env"

@@ -33,7 +33,7 @@ These files are small RDF fixtures used by `cognee-ontology` integration tests: 
 - Fixtures are stored locally to keep tests deterministic and offline.
 - These files are intended for test validation only.
 - If upstream files change, update fixtures intentionally and re-run:
-  - `cargo test -p cognee-ontology --test loader_fixtures_test`
+  - `cargo test -p cognee-ontology --test it loader_fixtures_test::`
 
 ## Download date
 

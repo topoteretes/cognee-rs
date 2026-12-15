@@ -2,6 +2,7 @@
 name = "cognee-search"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Context retrieval (search) over the cognee knowledge graph and vector store."
@@ -45,6 +46,19 @@ schemars.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
+
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
 
 [dev-dependencies]
 sea-orm          = { version = "1.1", default-features = false }

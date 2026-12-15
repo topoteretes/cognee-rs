@@ -44,14 +44,48 @@ cargo test
 
 ### Keep the edit-build-test loop narrow
 
-Every file under `crates/*/tests/` is its own test binary that statically links the whole
-stack (300+ of them, ~80-300 MB each), so *which* tests you build matters more than anything
-else for iteration time:
+Every integration-test target statically links the whole stack (~80-300 MB each), so *which*
+tests you build matters more than anything else for iteration time. Most crates therefore
+compile their ungated test files as modules of **one aggregated binary**, `tests/it.rs`
+(`autotests = false`; layout and rules in
+[CONTRIBUTING.md § Integration-test layout](../CONTRIBUTING.md#integration-test-layout)), and
+only feature-gated suites, suites CI names with `--test`, and suites that need a process of
+their own are separate `[[test]]` targets:
 
 - Unit tests of one crate: `cargo test -p <crate> --lib` (seconds), not `cargo test -p <crate>`
-  (links every integration binary of that crate: ~45 s for `cognee-search` after an edit).
-- One integration file: `cargo test -p <crate> --test <file_stem>`; add `--features …` from
-  that target's `[[test]] required-features` if it has any.
+  (also builds and links that crate's integration binaries).
+- One integration file of an aggregated crate: `cargo test -p <crate> --test it <file_stem>::`
+  (one test: `--test it <file_stem>::<test_name>`). The filter is a **substring** match, so
+  `type_delete::` also runs `structural_edge_type_delete::`; check the `running N tests` count,
+  or use `cargo nextest run -p <crate> --test it -E 'test(/^<file_stem>::/)'` for an exact
+  match. A separate target (it has its own
+  `[[test]]` entry in the crate's `Cargo.toml`): `cargo test -p <crate> --test <file_stem>`;
+  add `--features …` from that target's `[[test]] required-features` if it has any.
+- **Where a new test file goes** (decide in this order; full rationale in CONTRIBUTING.md):
+  1. It touches process-global state → its own `[[test]]` with a comment saying why. Under
+     `cargo test` every file of `it` / `it_<feature>` shares **one process** (nextest isolates
+     each test, so CI will *not* catch a leak — only local `cargo test` does). Process-global
+     means: process env (`set_var`, `$HOME`, cwd), a global tracing subscriber or
+     `SpanCapture`, a first-call-wins `OnceLock` (LLM pacer / in-flight permits), a
+     process-wide registry or admission hook, or `wait_for_background_tasks` / the
+     background-task count (it drains *every* file's tasks), or re-exec of its own binary.
+  2. A CI step or script names it with `--test <name>`, or `assert_pg_suite_ran.sh` floors
+     its test count → its own `[[test]]` (renaming it breaks the lane).
+  3. Its whole file is behind `#![cfg(feature = …)]` → never in `it`. Add it to the crate's
+     `it_<feature>` group if one exists for exactly that feature set, else create the group
+     (`tests/it_<feature>.rs` + `[[test]]` with `required-features`) once two files share the
+     set, else its own `[[test]]` with `required-features`.
+  4. Otherwise → `mod <file_stem>;` in the crate's `tests/it.rs`. Shared helpers are declared
+     once in `it.rs` and imported with `use crate::<helper>;`, never their own `mod`.
+  `scripts/check_test_modules.sh` (in `check_all.sh` and CI lint) fails on a file no target
+  compiles and on a feature-gated file (file-level `#![cfg]` or `#[cfg]` on its `mod` line)
+  reached from a target without `required-features`; it cannot check the features *match*.
+- Crates still on cargo's auto-discovery (no `autotests = false`: session, telemetry,
+  embedding, chunking, observability, components, migration, logging, truth-subspace, …) build
+  every `tests/*.rs` as its own binary automatically. Once such a crate has two or more ungated
+  test files, convert it (`autotests = false`, `tests/it.rs`, explicit `[[test]]` entries for
+  the rest) rather than adding a third binary. Leave telemetry's `noop_fallback` and the
+  chunking wasm targets as they are (see "Feature-gated tests" below).
 - Run the whole workspace (`cargo test`, `scripts/check_all.sh`) once at the end, not per edit.
 - `cargo check -p <crate>` / `cargo test -p <crate>` resolve dependency features for that
   package alone and can recompile 100+ dependency crates that a workspace build already has;
@@ -84,10 +118,10 @@ generated artifact dir is added, extend `CARGO_MANIFESTS` / `ALL_ARTIFACTS` in t
 - **Mock objects** (behind `testing` feature flag): `MockStorage` (HashMap-based), `MockGraphDB`, `MockVectorDB`. No MockDatabase — tests use real in-memory SQLite (`sqlite::memory:`). All mocks re-exported via `cognee-test-utils`.
 - **Temp directories:** `tempfile::tempdir()` for isolated test environments
 - **Inline tests:** `#[cfg(test)] mod tests` in source files for focused unit tests
-- **Integration tests:** 27 files under `crates/*/tests/` across 12 crates (ingestion, cognify, search, database, embedding, session, CLI, etc.)
+- **Integration tests:** ~300 files under `crates/*/tests/` across 24 crates; 15 crates turn auto-discovery off (`autotests = false`): in 14 of them (cognify, database, llm, lib, search, ingestion, bindings-common, visualization, delete, code-graph, core, vector, ontology, cli) the ungated files are modules of one aggregated `tests/it.rs` binary, and suites sharing one feature set are grouped likewise (`it_sqlite` in database, `it_bedrock` in llm, `it_ladybug` and `it_testing` in graph, `it_testing` in cognify, `it_pipeline_run_registry` in core); graph has only feature groups — see "Keep the edit-build-test loop narrow" above
 - **E2E tests:** CLI E2E via `assert_cmd`, integration tests requiring `COGNEE_E2E_EMBED_MODEL_PATH` / `COGNEE_E2E_TOKENIZER_PATH` env vars, cross-SDK tests in `e2e-cross-sdk/`
 - **Conditional skipping:** Tests gracefully skip when required env vars or models are unavailable
-- **Feature-gated tests:** e.g. `#![cfg(feature = "fs")]` for filesystem-specific session tests. A file-level `#![cfg(feature = ...)]` **also needs a matching `[[test]] required-features` entry** in that crate's `Cargo.toml` — without one, a lane that does not enable the feature still builds the target and reports a green `running 0 tests`, indistinguishable from a lane that ran them. Every such target in the repo is wired this way (SDK-666), so **a new feature-gated test file needs its `[[test]]` entry added at the same time** — nothing detects a missing one. The single exception **among feature-gated targets** is `crates/telemetry/tests/noop_fallback.rs`: it is gated on `cfg(not(feature = "telemetry"))`, and `required-features` is a conjunction of features that must be ON, so it cannot be declared and still reports a green zero wherever `telemetry` is enabled. It is covered instead by a dedicated `--no-default-features` lane in both `scripts/check_all.sh` and `ci.yml` — that lane is the only thing that runs it, so do not drop it (its manifest says so at the `[[test]]` group). Three more targets are gated on something other than a feature, so `required-features` — which takes feature names only — cannot express them either, and they stay green zeros on every native lane: `crates/chunking/tests/wasm.rs` and `wasm_browser.rs` (`cfg(target_arch = "wasm32")`), of which only `wasm.rs` is actually executed anywhere in CI (the wasm32 lane runs it under Node; `wasm_browser.rs` is compile-checked there and needs a browser + WebDriver to run, so it is a manual local step); and `crates/database/tests/pipeline_run_attribution.rs` (`cfg(any())`), quarantined pending its T3 re-home, which therefore runs **nowhere** — nothing will notice if it is never restored.
+- **Feature-gated tests:** e.g. `#![cfg(feature = "fs")]` for filesystem-specific session tests. A file-level `#![cfg(feature = ...)]` **also needs a `[[test]]` target with a matching `required-features` entry** in that crate's `Cargo.toml` — without one, a lane that does not enable the feature still builds the target and reports a green `running 0 tests`, indistinguishable from a lane that ran them. Every such target in the repo is wired this way (SDK-666), so **a new feature-gated test file needs its `[[test]]` entry added at the same time**. That target may be a group of files gated on exactly the same features (`tests/it_sqlite.rs` with `required-features = ["sqlite"]`, …), but do **not** declare a feature-gated file as a `mod` of the ungated `tests/it.rs`: `#![cfg(feature = ...)]` on a module silently drops just that module, so `it` stays green with that file's tests missing, and `required-features` cannot be set per module. In crates with `autotests = false`, `scripts/check_test_modules.sh` fails on both mistakes — a file no target compiles, and a file-level feature `cfg` reached by a target without `required-features` — but it cannot check that the declared features *match* the file's `cfg`, and it does not look at crates that keep auto-discovery. The single exception **among feature-gated targets** is `crates/telemetry/tests/noop_fallback.rs`: it is gated on `cfg(not(feature = "telemetry"))`, and `required-features` is a conjunction of features that must be ON, so it cannot be declared and still reports a green zero wherever `telemetry` is enabled. It is covered instead by a dedicated `--no-default-features` lane in both `scripts/check_all.sh` and `ci.yml` — that lane is the only thing that runs it, so do not drop it (its manifest says so at the `[[test]]` group). Three more targets are gated on something other than a feature, so `required-features` — which takes feature names only — cannot express them either, and they stay green zeros on every native lane: `crates/chunking/tests/wasm.rs` and `wasm_browser.rs` (`cfg(target_arch = "wasm32")`), of which only `wasm.rs` is actually executed anywhere in CI (the wasm32 lane runs it under Node; `wasm_browser.rs` is compile-checked there and needs a browser + WebDriver to run, so it is a manual local step); and `crates/database/tests/pipeline_run_attribution.rs` (`cfg(any())`), quarantined pending its T3 re-home, which therefore runs **nowhere** — nothing will notice if it is never restored.
 - **Serial tests:** `#[serial_test::serial]` for PostgreSQL tests that cannot run in parallel
 - **Test fixtures:** Ontology test files in `crates/ontology/tests/fixtures/`, shared test data modules in cognify and search
 
@@ -169,7 +203,7 @@ docker compose up --build
 scripts/check_all.sh
 ```
 
-Runs in order: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` (doubles as the compilation check) → config-boundary ratchet (`scripts/check_env_boundary.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
+Runs in order: `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` (doubles as the compilation check) → config-boundary ratchet (`scripts/check_env_boundary.sh`) → integration-test module check (`scripts/check_test_modules.sh`) → C API check (`capi/scripts/check.sh`) → C API Rust unit tests (`capi/scripts/test.sh`, slim features; a `capi-check` step in CI) → Python binding check (`python/scripts/check.sh`) → TS binding check (`ts/scripts/check.sh`) → Java binding check (`java/scripts/check.sh`).
 
 ### CI (GitHub Actions)
 

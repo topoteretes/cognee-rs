@@ -83,6 +83,12 @@ bash "$REPO_ROOT/scripts/check_env_boundary.sh"
 
 echo ""
 echo "================================================================"
+echo "=== Rust: Every integration-test file belongs to a test target ==="
+echo "================================================================"
+bash "$REPO_ROOT/scripts/check_test_modules.sh"
+
+echo ""
+echo "================================================================"
 echo "=== Rust: Compilation check (telemetry feature) ==="
 echo "================================================================"
 cargo check --all-targets --features telemetry

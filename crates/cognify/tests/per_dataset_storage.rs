@@ -14,7 +14,7 @@
 //! Fully offline: `MockLlm` (or the scripted `TypesLlm`), `MockStorage`,
 //! `MockEmbeddingEngine` and in-memory SQLite.
 
-mod token_graph_llm;
+use crate::token_graph_llm;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

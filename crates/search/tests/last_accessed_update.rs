@@ -20,7 +20,7 @@
 //! is set; otherwise it uses the real OpenAI-compatible endpoint (OPENAI_URL /
 //! OPENAI_TOKEN / OPENAI_MODEL). No local embedding model is required.
 //!
-//! Run with: cargo test --package cognee-search --test last_accessed_update
+//! Run with: cargo test --package cognee-search --test it last_accessed_update::
 
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ use cognee_vector::VectorDB;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-mod test_utils;
+use crate::test_utils;
 use test_utils::{create_deterministic_embedding_engine, create_llm_from_env};
 
 // ---------------------------------------------------------------------------

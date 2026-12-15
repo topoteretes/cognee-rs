@@ -17,8 +17,8 @@
 //! Offline: a scripted extraction LLM (`token_graph_llm`) and a real Ladybug
 //! graph.
 
-mod rollback_harness;
-mod token_graph_llm;
+use crate::rollback_harness;
+use crate::token_graph_llm;
 
 use std::collections::HashMap;
 use std::sync::Arc;

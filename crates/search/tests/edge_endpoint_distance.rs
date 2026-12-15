@@ -14,7 +14,7 @@
 //! holds an `EdgeType` collection from an older run is not read.
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test edge_endpoint_distance -- --nocapture
+//!   cargo test --package cognee-search --test it edge_endpoint_distance:: -- --nocapture
 
 use async_trait::async_trait;
 use cognee_embedding::{EmbeddingEngine, EmbeddingResult};

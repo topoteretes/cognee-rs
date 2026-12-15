@@ -42,7 +42,7 @@
 // and this crate's `[dev-dependencies]` already enable all three for every test
 // build. Leaving the file ungated means it cannot compile to zero cases, under
 // any feature set. Do not "restore" the attribute.
-mod rollback_harness;
+use crate::rollback_harness;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};

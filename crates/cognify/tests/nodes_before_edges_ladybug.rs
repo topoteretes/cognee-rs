@@ -9,7 +9,7 @@
 //! fails whenever the persistence layer writes an edge before its endpoints.
 //! See `nodes_before_edges/mod.rs` for the scenario.
 
-mod nodes_before_edges;
+use crate::nodes_before_edges;
 
 use std::sync::Arc;
 

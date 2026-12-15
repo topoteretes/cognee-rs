@@ -237,6 +237,13 @@ jobs:
       - name: config-boundary ratchet
         run: bash scripts/check_env_boundary.sh
 
+      # Most crates compile their integration tests as modules of one
+      # aggregated `tests/it.rs` binary with auto-discovery off, so a test file
+      # nobody declares would never build. Fail on any such file
+      # (CONTRIBUTING.md § "Integration-test layout").
+      - name: integration-test module check
+        run: bash scripts/check_test_modules.sh
+
       # Telemetry feature is OFF by default per design decision 1, so the
       # default clippy run above only covers the noop arm. This step type-checks
       # and lints the OTEL-on code path (init_telemetry, OTLP exporter,

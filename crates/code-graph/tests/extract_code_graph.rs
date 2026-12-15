@@ -7,7 +7,7 @@
     reason = "test code — panics are acceptable failures"
 )]
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeSet, HashSet};
 

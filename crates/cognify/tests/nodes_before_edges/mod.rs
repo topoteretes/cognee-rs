@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code — panics are acceptable failures"
+)]
 //! Shared scenario of the nodes-before-edges regression tests: a cognify run
 //! whose every ledger edge must exist in a real graph backend.
 //!

@@ -128,7 +128,7 @@ When a prompt, schema, or model changes, replay fails with `MissPolicy::Error`.
 Regenerate locally with real credentials:
 
 ```bash
-COGNEE_RECORD_LLM=1 cargo test -p cognee-cognify --test <name> -- --test-threads=1
+COGNEE_RECORD_LLM=1 cargo test -p cognee-cognify --test it <file>:: -- --test-threads=1
 ```
 
 or trigger the **Record LLM cassettes** workflow

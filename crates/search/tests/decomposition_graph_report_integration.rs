@@ -13,7 +13,7 @@
 //! for the same graph (see [`PYTHON_REPORT_TOP_3`]).
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test decomposition_graph_report_integration
+//!   cargo test --package cognee-search --test it decomposition_graph_report_integration::
 
 use std::sync::{Arc, Mutex};
 

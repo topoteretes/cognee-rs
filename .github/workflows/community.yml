@@ -139,6 +139,13 @@ jobs:
       - name: config-boundary ratchet
         run: bash scripts/check_env_boundary.sh
 
+      # Most crates compile their integration tests as modules of one
+      # aggregated `tests/it.rs` binary with auto-discovery off, so a test file
+      # nobody declares would never build. Fail on any such file
+      # (CONTRIBUTING.md § "Integration-test layout").
+      - name: integration-test module check
+        run: bash scripts/check_test_modules.sh
+
       # The `session.fs` / `session.redis` config sections exist only when
       # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
       # in the workspace enables them, so every other run of these goldens

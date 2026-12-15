@@ -8,7 +8,7 @@
 //! `_get_top_triplet_importances` in `brute_force_triplet_search.py`).
 //!
 //! Run with:
-//!   cargo test --package cognee-search --test graph_neighborhood_projection -- --nocapture
+//!   cargo test --package cognee-search --test it graph_neighborhood_projection:: -- --nocapture
 
 use std::collections::HashMap;
 

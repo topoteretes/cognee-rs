@@ -14,7 +14,7 @@
 //! order, so a host can render those entries. Stated as what a caller reads
 //! back; offline throughout (see `rollback_harness`).
 
-mod rollback_harness;
+use crate::rollback_harness;
 
 use std::sync::Arc;
 

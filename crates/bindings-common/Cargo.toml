@@ -2,6 +2,7 @@
 name = "cognee-bindings-common"
 version.workspace = true
 edition.workspace = true
+autotests = false
 rust-version.workspace = true
 license.workspace = true
 description = "Shared facade (HandleState, CogneeServices, SdkError, wire helpers) consumed by the Python / JS / C API cognee bindings."
@@ -70,6 +71,31 @@ cognee-config-core = { path = "../config-core", version = "0.2.0" }
 cognee-database = { path = "../database", features = ["testing"] }
 tempfile = "3"
 tracing-subscriber = { workspace = true }
+
+# Integration tests (CONTRIBUTING.md § "Integration-test layout"): every
+# ungated file under tests/ is a module of the one aggregated `it` target
+# (tests/it.rs) instead of its own statically linked executable, hence
+# `autotests = false` above. A new test file must be listed in tests/it.rs or
+# get an entry of its own here; scripts/check_test_modules.sh fails otherwise.
+# The other targets stay separate binaries because they are feature-gated
+# (`required-features`, below), a CI step or script names them with `--test`,
+# or they need a process of their own.
+
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# The background-task pending count is process-global; this file needs a
+# process of its own.
+[[test]]
+name = "improve_background"
+path = "tests/improve_background.rs"
+
+# Registers the process-wide auto-improve admission check; needs a
+# process of its own.
+[[test]]
+name = "remember_self_improvement"
+path = "tests/remember_self_improvement.rs"
 
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`
 # (see the `required-features` note in the OSS `.claude/CLAUDE.md`).

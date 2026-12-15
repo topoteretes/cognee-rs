@@ -15,7 +15,7 @@
 //! network or filesystem.
 //!
 //! Run with:
-//!   cargo test --package cognee-cognify --test integration_text_summary_payload
+//!   cargo test --package cognee-cognify --test it integration_text_summary_payload::
 
 use std::sync::Arc;
 

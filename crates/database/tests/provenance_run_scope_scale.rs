@@ -30,7 +30,7 @@
 // compiles down to nothing and libtest prints `running 0 tests … ok`. That is
 // the silent no-op `scripts/ci/assert_pg_suite_ran.sh` exists to make
 // impossible, and it is how this file spent its first life — `cargo test -p
-// cognee-database --test provenance_run_scope_scale` reported green while
+// cognee-database --test provenance_run_scope_scale` (now `--test it provenance_run_scope_scale::`) reported green while
 // running zero cases. `cargo test --workspace` (what CI runs) turns the feature
 // on by unification, so the healthy path is unaffected; the one case below
 // keeps the unhealthy one loud.

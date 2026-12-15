@@ -11,7 +11,7 @@
 //! persistence and a fake `Temporal` retriever that captures the `SessionContext`
 //! it receives so assertions can inspect the history propagation.
 //!
-//! Run with: cargo test --package cognee-search --test temporal_session -- --nocapture
+//! Run with: cargo test --package cognee-search --test it temporal_session:: -- --nocapture
 
 use std::sync::{Arc, Mutex};
 
