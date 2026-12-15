@@ -1050,6 +1050,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CHUNKS and SUMMARIES answers carry the vector distance as
+  `payload["score"]` (SDK-1123).** As Python's `ChunksRetriever` and
+  `SummariesRetriever` (`public_chunk_payload(hit) | {"score": hit.score}`),
+  each returned item's payload now also holds its raw distance — lower is
+  better, the same value as the item's `score` — overwriting any `score` the
+  stored payload had; a NaN distance is written as `null`. Only the answer
+  changes: `only_context` results, evidence and prompts keep the stored
+  payload, and the normalized recall `score` (read from the item) is
+  unchanged.
+
 - **Graph reads that bound a hub: `count_relations`, `get_edges_between`
   and `get_neighborhood_by_edge_types` (SDK-2075, port of Python SDK-1819).**
   Three `GraphDBTrait` methods with working defaults (exported as

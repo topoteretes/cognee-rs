@@ -850,6 +850,24 @@ mod tests {
         assert!(entry.dataset_id.is_none());
     }
 
+    /// SDK-1123: a CHUNKS / SUMMARIES recall item's content is the serialized
+    /// `SearchItem`, whose top-level `score` and `payload["score"]` hold the
+    /// same distance, so the normalized score is that distance — what Python's
+    /// `_score_from` reads off `public_chunk_payload(hit) | {"score": ...}`.
+    /// The payload key does not change which score is lifted.
+    #[test]
+    fn vector_hit_entry_score_is_its_distance() {
+        let item = crate::types::SearchItem {
+            id: None,
+            score: Some(0.25),
+            payload: json!({"text": "chunk body", "score": 0.25}),
+        };
+        let content = serde_json::to_value(&item).expect("item");
+        let entry = build_graph_entry(content, CoreSearchType::Chunks, None, None);
+        assert_eq!(entry.score, Some(0.25));
+        assert_eq!(entry.raw["payload"]["score"], json!(0.25));
+    }
+
     /// `_text_from_dict` walks `text, completion, summary, name, content,
     /// answer` in order and skips empty strings.
     #[test]

@@ -6,7 +6,7 @@ use cognee_session::SessionContext;
 use cognee_vector::VectorDB;
 
 use crate::retrievers::SearchRetriever;
-use crate::retrievers::context_items::search_results_to_context;
+use crate::retrievers::context_items::{search_results_to_context, with_payload_scores};
 use crate::types::{SearchContext, SearchError, SearchOutput, SearchParams, SearchType};
 
 const SUMMARIES_DATA_TYPE: &str = "TextSummary";
@@ -20,9 +20,10 @@ const DEFAULT_TOP_K: usize = 10;
 /// Each item's `score` is the vector layer's **raw distance: lower is a better
 /// match** (cosine distance for the built-in stores,
 /// `cognee_vector::SearchResult::distance`), and items come closest first —
-/// the same direction as Python, whose `SummariesRetriever` writes that raw
-/// backend distance into each payload as `payload["score"]`
-/// (`summaries_retriever.py:112-118`).
+/// the same direction as Python. As Python's `SummariesRetriever`
+/// (`summaries_retriever.py:118-121`), the completion also writes that
+/// distance into each item's payload as `payload["score"]`, overwriting any
+/// stored `score`; the context items keep the stored payload.
 pub struct SummariesRetriever {
     vector_db: Arc<dyn VectorDB>,
     embedding_engine: Arc<dyn EmbeddingEngine>,
@@ -102,7 +103,9 @@ impl SearchRetriever for SummariesRetriever {
             None => self.get_context(query, params).await?,
         };
 
-        Ok(SearchOutput::Items(output_context))
+        // Python returns each hit's payload with its distance under
+        // `"score"` (`summaries_retriever.py:118-121`).
+        Ok(SearchOutput::Items(with_payload_scores(output_context)))
     }
 }
 
@@ -306,6 +309,55 @@ mod tests {
         assert_eq!(context[0].payload["text"], "first summary");
         assert_eq!(context[1].payload["text"], "second summary");
         assert!(context[0].score.unwrap() <= context[1].score.unwrap());
+    }
+
+    /// SDK-1123 / Python `summaries_retriever.py:118-121`: the SUMMARIES
+    /// answer is each hit's payload with its distance under `"score"` —
+    /// overwriting a stored `score` — while the context items keep the
+    /// stored payload.
+    #[tokio::test]
+    async fn completion_payload_carries_the_distance_as_score() {
+        let mut stale = sample_result("second summary", 0.75);
+        stale.metadata.insert("score".to_string(), json!(42));
+        let retriever = SummariesRetriever::new(
+            Arc::new(TestVectorDb {
+                has_collection: true,
+                results: vec![sample_result("first summary", 0.3), stale],
+            }),
+            Arc::new(TestEmbeddingEngine),
+            Some(2),
+        );
+
+        let context = retriever
+            .get_context("query", &SearchParams::default())
+            .await
+            .unwrap();
+        assert!(context[0].payload.get("score").is_none());
+        assert_eq!(context[1].payload["score"], 42);
+
+        let SearchOutput::Items(items) = retriever
+            .get_completion(
+                "query",
+                None,
+                &SessionContext::default(),
+                &SearchParams::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected items output");
+        };
+        assert_eq!(items[0].payload["text"], "first summary");
+        assert_eq!(items[0].payload["score"], 0.3);
+        assert_eq!(items[1].payload["text"], "second summary");
+        assert_eq!(items[1].payload["score"], 0.75);
+        for item in &items {
+            assert_eq!(
+                serde_json::to_string(&item.payload["score"]).unwrap(),
+                serde_json::to_string(&item.score).unwrap(),
+                "payload score serializes to the same text as the item score"
+            );
+        }
     }
 
     /// Pins the documented score direction: a raw distance, lower is a better
