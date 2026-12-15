@@ -114,7 +114,8 @@ stay where they are — only the target they compile into changed.
 - **Tests now share a process under `cargo test`.** Two files' tests run in parallel
   threads of one process (nextest still gives each test its own process). Anything
   process-global — the process environment, `set_global_default`, a first-call-wins
-  `OnceLock`, a process-wide registry or background-task counter — must not leak
+  `OnceLock`, a process-wide registry or background-task counter, `SpanCapture` (it
+  collects every test's spans) — must not leak
   between tests. A file that genuinely needs the process to itself gets its own
   `[[test]]` entry instead of a `mod` line, with a comment saying why.
 

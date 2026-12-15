@@ -95,6 +95,17 @@ aws-sigv4 = { workspace = true, optional = true }
 name = "it"
 path = "tests/it.rs"
 
+# `SpanCapture` collects spans process-wide and these files take the first
+# `llm.api_call` span they see, which under `cargo test` can be another
+# test's; they need a process of their own.
+[[test]]
+name = "anthropic_span_instrumentation"
+path = "tests/anthropic_span_instrumentation.rs"
+
+[[test]]
+name = "openai_span_instrumentation"
+path = "tests/openai_span_instrumentation.rs"
+
 # The suites gated on exactly `bedrock` that can share a process, as modules of one binary
 # (tests/it_bedrock.rs), like `it` for the ungated ones.
 # The other `bedrock` suites stay separate: they mutate the process env or

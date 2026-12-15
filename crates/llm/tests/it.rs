@@ -8,7 +8,6 @@
 //! otherwise. Run one file with `cargo test -p <crate> --test it <file>::`.
 
 mod anthropic_request_deadline;
-mod anthropic_span_instrumentation;
 mod anthropic_truncation_retry;
 mod integration_anthropic;
 mod integration_openai;
@@ -16,7 +15,6 @@ mod integration_providers;
 mod openai_json_schema_mode;
 mod openai_max_completion_tokens;
 mod openai_request_deadline;
-mod openai_span_instrumentation;
 mod openai_structured_output;
 mod openai_structured_output_mode;
 mod openai_truncation_retry;
