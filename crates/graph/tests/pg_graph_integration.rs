@@ -725,10 +725,24 @@ mod hub_reads {
     const FILLER_EDGES: usize = 2000;
     const AT_MOST: usize = 100;
 
+    /// Edges of the dense first batch of [`PlannerState::StaleStatistics`],
+    /// from [`DENSE_SOURCES`] sources to [`DENSE_TARGETS`] targets: both
+    /// counts under 10% of the batch, so `ANALYZE` stores them as absolute
+    /// `n_distinct` values that do not grow with the table.
+    const DENSE_EDGES: usize = 2000;
+    const DENSE_SOURCES: usize = 20;
+    const DENSE_TARGETS: usize = 100;
+
     #[derive(Clone, Copy, Debug)]
     enum PlannerState {
         NeverAnalysed,
         AnalysedNotVacuumed,
+        /// Analysed after a small dense first batch, then loaded with the
+        /// hubs and filler and not analysed again: the planner costs each
+        /// probe at about `edges / DENSE_SOURCES` matching rows, and with
+        /// bitmap scans off it stops a sequential scan at the `LIMIT`, which
+        /// reads the whole table for `n1` (SDK-2126).
+        StaleStatistics,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -752,8 +766,26 @@ mod hub_reads {
                 "INSERT INTO graph_node (id) SELECT 'n' || g FROM generate_series(1, {nodes}) g"
             ),
             "INSERT INTO graph_node (id) VALUES ('hub_in'), ('hub_out')".to_string(),
-            format!(
+        ] {
+            conn.execute_unprepared(&sql).await.unwrap();
+        }
+        if let PlannerState::StaleStatistics = state {
+            // Between nodes past the filler's sources, so no edge of `n1`, the
+            // one low-degree id probed, is added.
+            let first = FILLER_EDGES + 1;
+            conn.execute_unprepared(&format!(
                 "INSERT INTO graph_edge (source_id, target_id, relationship_name) \
+                 SELECT 'n' || ({first} + g % {DENSE_SOURCES}), \
+                        'n' || ({first} + {DENSE_SOURCES} + g % {DENSE_TARGETS}), \
+                        'dense' || g \
+                 FROM generate_series(1, {DENSE_EDGES}) g ORDER BY random()"
+            ))
+            .await
+            .unwrap();
+            conn.execute_unprepared("ANALYZE graph_edge").await.unwrap();
+        }
+        for sql in [format!(
+            "INSERT INTO graph_edge (source_id, target_id, relationship_name) \
                  SELECT s, t, r FROM ( \
                      SELECT 'n' || g AS s, 'hub_in' AS t, 'related_to' AS r \
                        FROM generate_series(1, {HUB_EDGES}) g \
@@ -762,8 +794,7 @@ mod hub_reads {
                      UNION ALL SELECT 'n' || g, 'n' || ({nodes} - g % 50), 'filler' \
                        FROM generate_series(1, {FILLER_EDGES}) g) edges \
                  ORDER BY random()"
-            ),
-        ] {
+        )] {
             conn.execute_unprepared(&sql).await.unwrap();
         }
         if let PlannerState::AnalysedNotVacuumed = state {
@@ -785,6 +816,22 @@ mod hub_reads {
             matches!(state, PlannerState::NeverAnalysed),
             "the table must be in the planner state the case is about"
         );
+        if let PlannerState::StaleStatistics = state {
+            let analysed_rows: f32 = conn
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT reltuples FROM pg_class WHERE oid = 'graph_edge'::regclass",
+                ))
+                .await
+                .unwrap()
+                .expect("one row")
+                .try_get("", "reltuples")
+                .unwrap();
+            assert_eq!(
+                analysed_rows, DENSE_EDGES as f32,
+                "the statistics must be the dense batch's alone"
+            );
+        }
         conn.close().await.unwrap();
     }
 
@@ -921,6 +968,16 @@ mod hub_reads {
     }
 
     #[tokio::test]
+    async fn count_relations_is_bounded_under_stale_statistics() {
+        run(
+            "count_relations_is_bounded_under_stale_statistics",
+            PlannerState::StaleStatistics,
+            Pool::Own,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn count_relations_is_bounded_on_a_never_analysed_table_from_connection() {
         run(
             "count_relations_is_bounded_on_a_never_analysed_table_from_connection",
@@ -935,6 +992,16 @@ mod hub_reads {
         run(
             "count_relations_is_bounded_on_an_unvacuumed_table_from_connection",
             PlannerState::AnalysedNotVacuumed,
+            Pool::CallerOwned,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn count_relations_is_bounded_under_stale_statistics_from_connection() {
+        run(
+            "count_relations_is_bounded_under_stale_statistics_from_connection",
+            PlannerState::StaleStatistics,
             Pool::CallerOwned,
         )
         .await;

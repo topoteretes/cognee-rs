@@ -1470,6 +1470,7 @@ jobs:
             --require-test a_second_run_keeps_the_first_non_empty_description \
             --require-test count_relations_is_bounded_on_a_never_analysed_table \
             --require-test count_relations_is_bounded_on_an_unvacuumed_table \
+            --require-test count_relations_is_bounded_under_stale_statistics \
             --require-test the_bounded_probe_settings_hold_for_the_statement_only \
             --require-test test_replace_nodes_overwrites
 
