@@ -30,3 +30,4 @@ mod test_utils;
 mod triplet_completion_removed;
 mod triplet_importance_feedback;
 mod truth_subspace_rerank_integration;
+mod vector_ranking_snapshots;

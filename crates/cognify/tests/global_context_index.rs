@@ -600,6 +600,67 @@ async fn llm_incremental_update_only_regenerates_the_touched_bucket_and_the_root
     assert!(again.is_empty());
 }
 
+/// Incremental placement reads each new summary's cosine distance to the
+/// placed ones (SDK-1123 pins it before the vector layer's score flips from
+/// similarity to distance). `cars cars cats` embeds to `[1, 2, 0, …]`: its
+/// distance is 0.553 to `cats purr` and 0.106 to `cars roar`; `rain jazz` is
+/// at distance 1 from both.
+async fn place_after_two_buckets(placement_distance_threshold: f64) -> (Harness, [String; 4]) {
+    let h = Harness::new().await;
+    let cats = h.text_summary("cats purr").await;
+    let cars = h.text_summary("cars roar").await;
+    build_global_context_index(&h.store(), &no_llm(), &llm_method(Default::default()))
+        .await
+        .unwrap();
+
+    let mixed = h.text_summary("cars cars cats").await;
+    let unrelated = h.text_summary("rain jazz").await;
+    let options = LlmIndexOptions {
+        placement_distance_threshold,
+        ..Default::default()
+    };
+    build_global_context_index(&h.store(), &no_llm(), &llm_method(options))
+        .await
+        .unwrap();
+    (h, [cats, cars, mixed, unrelated])
+}
+
+async fn bucket_of(h: &Harness, summary: &str) -> String {
+    let edges = h.edges("summarized_in").await;
+    let parents: Vec<&String> = edges
+        .iter()
+        .filter(|(source, _)| source == summary)
+        .map(|(_, target)| target)
+        .collect();
+    assert_eq!(parents.len(), 1, "{summary} has one bucket: {edges:?}");
+    parents[0].clone()
+}
+
+#[tokio::test]
+async fn llm_placement_joins_the_nearest_bucket_within_the_threshold() {
+    // Both buckets are within 0.6; the nearer one (cars, 0.106) wins.
+    let (h, [cats, cars, mixed, unrelated]) = place_after_two_buckets(0.6).await;
+    let cats_bucket = bucket_of(&h, &cats).await;
+    let cars_bucket = bucket_of(&h, &cars).await;
+    assert_ne!(cats_bucket, cars_bucket);
+    assert_eq!(bucket_of(&h, &mixed).await, cars_bucket);
+    let unrelated_bucket = bucket_of(&h, &unrelated).await;
+    assert_ne!(unrelated_bucket, cats_bucket);
+    assert_ne!(unrelated_bucket, cars_bucket);
+}
+
+#[tokio::test]
+async fn llm_placement_opens_a_bucket_beyond_the_threshold() {
+    // At the default 0.5 only cars (0.106) is close enough; at 0.05 neither is.
+    let (h, [_, cars, mixed, _]) = place_after_two_buckets(0.5).await;
+    assert_eq!(bucket_of(&h, &mixed).await, bucket_of(&h, &cars).await);
+
+    let (h, [cats, cars, mixed, _]) = place_after_two_buckets(0.05).await;
+    let mixed_bucket = bucket_of(&h, &mixed).await;
+    assert_ne!(mixed_bucket, bucket_of(&h, &cats).await);
+    assert_ne!(mixed_bucket, bucket_of(&h, &cars).await);
+}
+
 #[tokio::test]
 async fn llm_builds_upper_levels_when_a_level_overflows() {
     let h = Harness::new().await;
