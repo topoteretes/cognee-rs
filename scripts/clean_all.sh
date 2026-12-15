@@ -41,7 +41,7 @@
 #                      build output that no current build uses, so the warm
 #                      cache survives (see "Stale sweep" below). Combines with
 #                      --dry-run (per-category sizes and total) and with
-#                      --all / --xcframework / --docker.
+#                      --all / --xcframework / --docker (not --include-models).
 #   --stale-days N     age threshold of --stale's "unused" category (default
 #                      14, minimum 2). Implies --stale.
 #   --repo DIR         act on the checkout at DIR instead of the one this
@@ -106,7 +106,9 @@
 #
 # --stale never touches a profile dir or worktree target whose cargo lock is
 # held (a build running right now), uplifted binaries in <profile>/, or
-# target/models.
+# target/models (a worktree's included). The locks are checked while scanning
+# and taken again around each removal, so a build started mid-sweep is either
+# left alone or waits for the removal to finish.
 #
 # Not touched: local databases and data stores (cognee.db, .data_storage/,
 # .cognee_system/) — they can hold a developer's own knowledge graph.
@@ -174,6 +176,10 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+if [[ $STALE -eq 1 && $INCLUDE_MODELS -eq 1 ]]; then
+    echo "error: --include-models does not combine with --stale (which never removes target/models)" >&2
+    exit 2
+fi
 if [[ -n $REPO_ARG ]]; then
     REPO_ROOT="$(cd "$REPO_ARG" && pwd)"
 fi
@@ -379,6 +385,7 @@ atime_tracked() {
 # the probe fails. Cached as one "<version>|<result>" line per toolchain.
 probe_toolchain() {
     local ws=$1 ver dir json layout hash cached
+    local -a bdir
     ver=$(cd "$ws" && RUSTUP_AUTO_INSTALL=0 rustc -V 2> /dev/null) || return 0
     ver=${ver#rustc }
     cached=$(grep -F -- "$ver|" "$STALE_TMP/probes" 2> /dev/null | head -n 1) || cached=""
@@ -390,10 +397,18 @@ probe_toolchain() {
         printf '[package]\nname = "clean_all_probe"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n' \
             > "$dir/Cargo.toml"
         : > "$dir/src/lib.rs"
+        # A build.build-dir from a cargo config file (stable since 1.91) would
+        # send the probe's fingerprints elsewhere: pin it into the probe dir.
+        # Toolchains that predate the key get no override.
+        bdir=()
+        if (cd "$ws" && RUSTUP_AUTO_INSTALL=0 cargo -V 2> /dev/null) |
+            awk '{ split($2, v, "."); exit !(v[1] > 1 || v[2] >= 91) }'; then
+            bdir=(--config "build.build-dir='$dir/target'")
+        fi
         if (cd "$ws" && env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR \
             -u CARGO_BUILD_BUILD_DIR -u CARGO_BUILD_TARGET RUSTUP_AUTO_INSTALL=0 \
             cargo check --quiet --offline --manifest-path "$dir/Cargo.toml" \
-            --target-dir "$dir/target") > /dev/null 2>&1; then
+            --target-dir "$dir/target" "${bdir[@]+"${bdir[@]}"}") > /dev/null 2>&1; then
             json=$(find "$dir/target" -path '*fingerprint*' -name 'lib-clean_all_probe.json' 2> /dev/null |
                 head -n 1) || json=""
             layout=""
@@ -413,10 +428,15 @@ probe_toolchain() {
     fi
 }
 
-# report_and_queue CATEGORY LABEL LISTFILE — print one line for the paths in
-# LISTFILE, add them to the category total and to the removal queue.
+# report_and_queue CATEGORY LABEL LISTFILE MODE LOCKDIR... — print one line for
+# the paths in LISTFILE, add them to the category total and queue them as one
+# removal group. MODE is "rm" (delete in place) or "rename" (move aside under
+# the lock, delete after releasing it). LOCKDIRs are the profile dirs whose
+# cargo locks are taken around the removal (see remove_group).
+GROUP_N=0
 report_and_queue() {
-    local cat=$1 label=$2 list=$3 kb n
+    local cat=$1 label=$2 list=$3 mode=$4 kb n g
+    shift 4
     [[ -s $list ]] || return 0
     n=$(wc -l < "$list" | tr -d ' ')
     kb=$(list_kb "$list")
@@ -428,7 +448,71 @@ report_and_queue() {
         worktrees) KB_WORKTREES=$((KB_WORKTREES + kb)) ;;
         *) KB_UNUSED=$((KB_UNUSED + kb)) ;;
     esac
-    cat "$list" >> "$STALE_TMP/queue"
+    GROUP_N=$((GROUP_N + 1))
+    g="$STALE_TMP/g.$GROUP_N"
+    cp "$list" "$g.paths"
+    : > "$g.locks"
+    if [[ $# -gt 0 ]]; then
+        printf '%s\n' "$@" > "$g.locks"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$mode" "$kb" "$cat" "$label" > "$g.meta"
+}
+
+# remove_group N — delete queued group N while holding the cargo locks of its
+# profile dirs. The scan can take minutes; a build that started since then
+# either holds a lock already (the group is skipped and its size taken off the
+# totals) or blocks on it until the removal is done. "rename" groups (whole
+# worktree target dirs, which hold the lock files themselves) are only moved
+# aside under the lock — a build starting afterwards sees no target/ and starts
+# fresh — and deleted once it is released. Without flock(1) nothing is locked
+# (lock_held already warned).
+remove_group() {
+    local g="$STALE_TMP/g.$1" mode kb cat label d f rc=0
+    local -a cmd=()
+    IFS=$'\t' read -r mode kb cat label < "$g.meta"
+    if command -v flock > /dev/null 2>&1; then
+        while IFS= read -r d; do
+            [[ -n $d ]] || continue
+            for f in "$d"/.cargo-lock "$d"/.cargo-build-lock "$d"/.cargo-artifact-lock; do
+                if [[ -f $f ]]; then
+                    cmd+=(flock -n -E 75 "$f")
+                fi
+            done
+        done < "$g.locks"
+    fi
+    : > "$g.doomed"
+    if [[ $mode == rename ]]; then
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        "${cmd[@]+"${cmd[@]}"}" bash -c '
+            while IFS= read -r p; do
+                [[ -e $p ]] || continue
+                if mv -- "$p" "$p.clean_all-stale.$3"; then
+                    printf "%s\n" "$p.clean_all-stale.$3" >> "$2"
+                fi
+            done < "$1"' _ "$g.paths" "$g.doomed" "$$" || rc=$?
+    else
+        # Also drop the package dirs the unit removals left empty.
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        "${cmd[@]+"${cmd[@]}"}" bash -c '
+            tr "\n" "\0" < "$1" | xargs -0 rm -rf --
+            while IFS= read -r d; do
+                if [[ -d $d/build ]]; then
+                    find "$d/build" -mindepth 1 -maxdepth 1 -type d -empty -delete 2> /dev/null || true
+                fi
+            done < "$2"' _ "$g.paths" "$g.locks" || rc=$?
+    fi
+    if [[ $rc -eq 75 ]]; then
+        printf 'SKIP  %-14s %-44s a cargo build started during the sweep\n' "$cat" "$label"
+        case "$cat" in
+            old-toolchain) KB_OLD=$((KB_OLD - kb)) ;;
+            worktrees) KB_WORKTREES=$((KB_WORKTREES - kb)) ;;
+            *) KB_UNUSED=$((KB_UNUSED - kb)) ;;
+        esac
+        return 0
+    fi
+    if [[ -s $g.doomed ]]; then
+        tr '\n' '\0' < "$g.doomed" | xargs -0 rm -rf --
+    fi
 }
 
 # sweep_profile PROFILE_DIR LAYOUT RUSTC_HASH VERSION ATIME_OK
@@ -514,7 +598,7 @@ sweep_profile() {
                 }' >> "$t.old" || true
     fi
     LC_ALL=C sort -u -o "$t.old" "$t.old"
-    report_and_queue old-toolchain "$label" "$t.old"
+    report_and_queue old-toolchain "$label" "$t.old" rm "$p"
 
     # --- unused-<N>d -------------------------------------------------------
     if [[ $atime_ok -ne 1 ]]; then
@@ -549,7 +633,7 @@ sweep_profile() {
             LC_ALL=C comm -23 - "$t.old" >> "$t.unused" || true
     fi
     LC_ALL=C sort -u -o "$t.unused" "$t.unused"
-    report_and_queue "unused-${STALE_DAYS}d" "$label" "$t.unused"
+    report_and_queue "unused-${STALE_DAYS}d" "$label" "$t.unused" rm "$p"
 }
 
 # is_live_lock REASON — true when a `git worktree lock` reason names a process
@@ -597,6 +681,7 @@ merge_state() {
 sweep_worktrees() {
     local common main wt_root base b wt real self reason branch locked state label tgt
     local row registered why busy pd rp rb rl rr
+    local -a pds
     local list="$STALE_TMP/wt"
     common=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2> /dev/null) || {
         echo "SKIP  worktrees: $REPO_ROOT is not a git checkout"
@@ -635,7 +720,11 @@ sweep_worktrees() {
         [[ $real != "$self" ]] || continue
         : > "$list"
         for tgt in target capi/target bindings/target; do
-            if [[ -d $wt/$tgt ]]; then
+            if [[ $tgt == target && -d $wt/$MODELS_DIR ]]; then
+                # Keep the downloaded models (see MODELS_DIR): queue the rest.
+                find "$wt/target" -mindepth 1 -maxdepth 1 ! -name models 2> /dev/null |
+                    LC_ALL=C sort >> "$list" || true
+            elif [[ -d $wt/$tgt ]]; then
                 echo "$wt/$tgt" >> "$list"
             fi
         done
@@ -685,29 +774,30 @@ sweep_worktrees() {
         fi
 
         busy=0
-        while IFS= read -r tgt; do
+        pds=()
+        for tgt in target capi/target bindings/target; do
             while IFS= read -r pd; do
+                pds+=("$pd")
                 if lock_held "$pd"; then
                     busy=1
                 fi
-            done < <(profile_dirs "$tgt")
-        done < "$list"
+            done < <(profile_dirs "$wt/$tgt")
+        done
         if [[ $busy -eq 1 ]]; then
             printf 'SKIP  %-44s a cargo build holds its lock right now\n' "$label"
             continue
         fi
-        report_and_queue worktrees "$label ($why)" "$list"
+        report_and_queue worktrees "$label ($why)" "$list" rename "${pds[@]+"${pds[@]}"}"
     done
 }
 
 stale_sweep() {
-    local manifest ws target probe layout rhash ver atime_ok p total_kb=0
+    local manifest ws target probe layout rhash ver atime_ok p n total_kb=0
     if [[ $REPO_ROOT == *$'\n'* ]]; then
         echo "error: --stale refuses a repo path containing a newline" >&2
         exit 2
     fi
     STALE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/clean_all-stale.XXXXXX")
-    : > "$STALE_TMP/queue"
     : > "$STALE_TMP/probes"
 
     echo "================================================================"
@@ -741,25 +831,18 @@ stale_sweep() {
     done
     sweep_worktrees
 
+    if [[ $DRY_RUN -eq 0 ]]; then
+        for ((n = 1; n <= GROUP_N; n++)); do
+            remove_group "$n"
+        done
+    fi
+
     echo ""
     printf '  %-14s %10s\n' old-toolchain "$(human "$KB_OLD")" \
         "unused-${STALE_DAYS}d" "$(human "$KB_UNUSED")" worktrees "$(human "$KB_WORKTREES")"
     freed_kb=$((freed_kb + KB_OLD + KB_UNUSED + KB_WORKTREES))
-    printf '  %-14s %10s  (the three target/ dirs hold %s)\n' \
-        total "$(human "$freed_kb")" "$(human "$total_kb")"
-
-    if [[ $DRY_RUN -eq 0 && -s $STALE_TMP/queue ]]; then
-        tr '\n' '\0' < "$STALE_TMP/queue" | xargs -0 rm -rf --
-        # Package dirs the unit removals above left empty.
-        for manifest in "${CARGO_MANIFESTS[@]}"; do
-            ws=$(dirname "$manifest")
-            while IFS= read -r p; do
-                if [[ -d $p/build ]]; then
-                    find "$p/build" -mindepth 1 -maxdepth 1 -type d -empty -delete 2> /dev/null || true
-                fi
-            done < <(profile_dirs "$REPO_ROOT/$ws/target")
-        done
-    fi
+    printf '  %-14s %10s  (old-toolchain + unused: %s of the %s in this checkout'"'"'s target/ dirs)\n' \
+        total "$(human "$freed_kb")" "$(human $((KB_OLD + KB_UNUSED)))" "$(human "$total_kb")"
     rm -rf -- "$STALE_TMP"
 }
 
@@ -948,7 +1031,7 @@ if docker_ok; then
     fi
 fi
 
-if [[ $ALL -eq 0 ]]; then
+if [[ $ALL -eq 0 && $STALE -eq 0 ]]; then
     echo "Cargo targets only. --all also drops node_modules, the Neon .node"
     echo "files, java/target, capi/build*, ios/.build and python/dist."
     echo "See --help for the full list."
