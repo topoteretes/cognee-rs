@@ -3910,7 +3910,11 @@ pub(crate) async fn run_code_routes_completing(
         };
         let Err(error) = loaded else {
             if let Some(log) = completion {
-                log.complete(item.id).await;
+                log.complete(
+                    item.id,
+                    Some(item.content_hash.as_str()).filter(|hash| !hash.is_empty()),
+                )
+                .await;
             }
             continue;
         };
@@ -4296,6 +4300,7 @@ async fn run_code_graph_pipeline_in_scope(
     // it runs in for a dataset-routed store.
     crate::edge_text_vectors::drop_edge_text_vectors(vector_db.as_ref()).await;
     let processed: Vec<Uuid> = data_items.iter().map(|item| item.id).collect();
+    let content_hashes = rollback::content_hashes(&data_items);
     // A repository that fails to load fails the run, as the task raises in
     // Python's `run_custom_pipeline`: nothing here judges a failure report
     // the way cognify's end-of-run gate does, so a recorded (not raised)
@@ -4381,6 +4386,7 @@ async fn run_code_graph_pipeline_in_scope(
         processed: processed.clone(),
         // One repository per run, stamped only once the run succeeded.
         completed: BTreeSet::new(),
+        content_hashes: content_hashes.clone(),
         config,
     };
     if let Err(e) = executed {
@@ -4396,8 +4402,12 @@ async fn run_code_graph_pipeline_in_scope(
     // warning, as cognify's own marker writes are.
     for data_id in processed {
         for name in [COGNIFY_PIPELINE_STAMP_NAME, CODE_GRAPH_PIPELINE_NAME] {
-            if let Err(e) = cognee_database::ProvenanceDb::mark_pipeline_status_complete(
-                &*database, data_id, dataset_id, name,
+            if let Err(e) = rollback::mark_pipeline_complete(
+                database.as_ref(),
+                data_id,
+                dataset_id,
+                name,
+                content_hashes.get(&data_id).map(String::as_str),
             )
             .await
             {
@@ -4675,6 +4685,7 @@ async fn cognify_in_scope(
             // The items this run is responsible for: what it marks complete on
             // success, and what its run record names.
             let processed_ids: Vec<Uuid> = data_items.iter().map(|item| item.id).collect();
+            let content_hashes = rollback::content_hashes(&data_items);
 
             // ── Per-document completion (SDK-1694 O5b) ──────────────────────
             // Under `FailedItems` each document is completed — saved and, with
@@ -4860,6 +4871,7 @@ async fn cognify_in_scope(
                     .as_ref()
                     .map(|log| log.completed())
                     .unwrap_or_default(),
+                content_hashes,
                 config: &effective_config,
             };
 

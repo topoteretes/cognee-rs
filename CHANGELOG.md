@@ -3633,6 +3633,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another requested id out. The limit is now the number of matching rows and
   each id keeps its nearest row, as Python's `score_by_ids` does.
 
+- **A failed cognify run no longer sweeps a document it had just marked
+  complete.** Under the `failed_items` rollback scope the document stage's
+  writer marks each document complete as soon as it is saved. When another
+  branch of the stage failed hard, the writer was dropped wherever it was:
+  after the marker `UPDATE` had committed but before the document was
+  recorded as completed, the failed run's rollback swept the saved document
+  and cleared its marker (and a marker write still in flight could land after
+  the sweep, leaving a swept document marked complete and skipped by every
+  later incremental run). The document is now recorded before its marker
+  write is awaited and un-recorded only when that write fails, so a writer
+  dropped mid-write keeps it. Seen under load on a SQLite file database; an
+  in-memory database's single connection hid it.
+
 - **Concurrent `pipeline_status` writes no longer drop a completion marker.**
   One cognify run writes two markers on the same `Data` row: the cognify
   marker and the early-indexing marker (`indexing_pipeline`). Both read the
@@ -3644,10 +3657,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write and the three clearers are now a compare-and-swap: the `UPDATE`
   applies only while the column still holds the value the edit was computed
   from, and retries on a fresh read otherwise. One statement, atomic on
-  SQLite and Postgres alike; the JSON written is unchanged. One full-row
-  writer remains: `update_data`, used by the ingest pinned-row refresh,
-  still writes back the `pipeline_status` it read (or `NULL` when the
-  content changed) without a compare-and-swap.
+  SQLite and Postgres alike; the JSON written is unchanged.
+
+- **A completion marker for replaced content no longer marks the new
+  content complete.** A pinned re-add of new content (`update()`, a re-added
+  code repository) resets `pipeline_status` in the statement that changes
+  `content_hash`. A cognify, early indexing or code-graph run still working
+  on the old content then hit the marker's compare-and-swap, re-read the
+  reset value and wrote its marker anyway, so the next incremental run
+  skipped content that was never processed. The markers those pipelines
+  write are now bound to the content hash the run read: the `UPDATE` also
+  requires `content_hash` to be unchanged, and a marker for replaced content
+  is dropped. `cognee-database`: new
+  `ops::data::mark_cognify_pipeline_status_complete_for_content` and
+  `mark_pipeline_status_complete_for_content`, and the matching
+  `ProvenanceDb` methods (required; implementors outside this repository
+  add them). The unbound markers are unchanged.
+
+- **A pinned re-add no longer rolls back a concurrent cognify's markers.**
+  The ingest pipeline's in-place refresh of a pinned row (`update()`, a
+  re-added code repository) wrote the whole `Data` row from the snapshot it
+  read, with no dataset lock held, so a completion marker, `token_count` or
+  `last_accessed` a concurrent cognify or search wrote in between was
+  overwritten, and a document re-added with unchanged content while it was
+  being cognified was cognified again. The refresh is now a targeted `UPDATE`
+  (`ops::data::refresh_pinned_data_row`) that leaves those columns and the
+  row's identity alone, and clears `pipeline_status` only when the content
+  changed. `cognee-database`: `IngestDb::update_data(Data)` is replaced by
+  `IngestDb::refresh_pinned_data_row(&Data, clear_pipeline_status)`, which
+  returns the `updated_at` written; implementors outside this repository
+  rename and narrow the method. The free function `ops::data::update_data`
+  (a whole-row write) is unchanged.
 
 - **pgGraph `count_relations` stops at `at_most` in every planner state
   (SDK-2126).** Hybrid search probes each entity hit with it. On a

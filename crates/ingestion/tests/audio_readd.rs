@@ -223,7 +223,9 @@ async fn impl_re_adding_audio_stored_raw_uses_the_stored_transcript(db_url: Opti
     );
     row.extension = "wav".to_string();
     row.mime_type = "audio/wav".to_string();
-    IngestDb::update_data(&*setup.db, row).await.unwrap();
+    cognee_database::ops::data::update_data(&setup.db, row)
+        .await
+        .unwrap();
 
     let repaired = setup.add(&pipeline, owner).await;
     assert_eq!(

@@ -82,11 +82,30 @@ pub trait IngestDb: Send + Sync {
 
     async fn create_data(&self, d: Data) -> Result<Data, DatabaseError>;
 
-    /// Write the whole row `d` (matched by `d.id`) and stamp `updated_at`.
-    /// Used by a pinned add (`update()`), which refreshes the row in place the
-    /// way Python's `ingest_data` merges it. A missing row is
+    /// Write the columns a pinned re-add describes from `row` (matched by
+    /// `row.id`) and stamp `updated_at`; with `clear_pipeline_status` (the
+    /// content changed) also set `pipeline_status` to `NULL`. Used by a pinned
+    /// add (`update()`, a re-added code repository), which refreshes the row
+    /// in place the way Python's `ingest_data` merges it.
+    ///
+    /// Implementations must leave the row's identity (`id`, `dataset_id`,
+    /// `legacy_id`, `created_at`) and the columns other writers own
+    /// (`token_count`, `last_accessed`, and `pipeline_status` unless cleared)
+    /// untouched: it replaced a full-row `update_data(Data)`, which wrote the
+    /// pipeline's earlier snapshot back over a completion marker, token count
+    /// or last access a concurrent cognify or search wrote in between. See
+    /// [`data::refresh_pinned_data_row`] for the column list.
+    ///
+    /// Returns the `updated_at` as written by this call. The caller's `row`
+    /// is otherwise the snapshot it read: its `pipeline_status`,
+    /// `token_count` and `last_accessed` are as of that read and may be stale
+    /// (this call does not write them). A missing row is
     /// [`DatabaseError::NotFound`].
-    async fn update_data(&self, d: Data) -> Result<Data, DatabaseError>;
+    async fn refresh_pinned_data_row(
+        &self,
+        row: &Data,
+        clear_pipeline_status: bool,
+    ) -> Result<DateTime<Utc>, DatabaseError>;
 
     /// Set the `node_set` and `external_metadata` columns of an existing Data
     /// record (and stamp `updated_at`), leaving every other column as it is.
@@ -210,8 +229,12 @@ impl IngestDb for DatabaseConnection {
         data::create_data(self, d).await
     }
 
-    async fn update_data(&self, d: Data) -> Result<Data, DatabaseError> {
-        data::update_data(self, d).await
+    async fn refresh_pinned_data_row(
+        &self,
+        row: &Data,
+        clear_pipeline_status: bool,
+    ) -> Result<DateTime<Utc>, DatabaseError> {
+        data::refresh_pinned_data_row(self, row, clear_pipeline_status).await
     }
 
     async fn update_data_node_set(
