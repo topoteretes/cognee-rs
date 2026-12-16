@@ -1013,7 +1013,7 @@ mod tests {
         let legacy = Uuid::new_v4();
         let mut forked = fx.row(old.id).await.expect("row");
         forked.legacy_id = Some(legacy);
-        cognee_database::IngestDb::update_data(fx.db.as_ref(), forked)
+        cognee_database::ops::data::update_data(fx.db.as_ref(), forked)
             .await
             .unwrap();
 

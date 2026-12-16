@@ -1476,10 +1476,18 @@ async fn persist_pinned_row(
         row.pipeline_status = None;
     }
 
-    let saved = database.update_data(row).await?;
-    info!(data_id = %saved.id, content_changed, "pinned row refreshed");
+    // A targeted write, not the whole row: the completion markers, token
+    // count and last access a concurrent cognify or search wrote since the
+    // read above survive (the dataset lock was released before this write,
+    // and it is in-process anyway). The markers are cleared only when the
+    // content changed.
+    let updated_at = database
+        .refresh_pinned_data_row(&row, content_changed)
+        .await?;
+    row.updated_at = Some(updated_at);
+    info!(data_id = %row.id, content_changed, "pinned row refreshed");
     release_replaced_files(storage, database, &replaced).await?;
-    Ok(saved)
+    Ok(row)
 }
 
 /// The files `row` points at now and will not once it holds `raw` and
@@ -5831,7 +5839,9 @@ mod tests {
             .unwrap();
         let legacy = Uuid::new_v4();
         forked.legacy_id = Some(legacy);
-        IngestDb::update_data(&db, forked.clone()).await.unwrap();
+        cognee_database::ops::data::update_data(&db, forked.clone())
+            .await
+            .unwrap();
 
         let refreshed = persist_text(&db, &storage, owner_id, "ds", "changed", Some(legacy))
             .await
@@ -6976,6 +6986,11 @@ mod tests {
     enum AfterRead {
         /// Write `token_count` and the cognify completion marker.
         WriteOtherColumns,
+        /// After a pinned add's read of its row (`get_data`), write
+        /// `token_count`, `last_accessed` and both completion markers (the
+        /// cognify one and early indexing's), as a cognify and a search
+        /// running beside the add would.
+        WriteOtherColumnsOnPinnedRead,
         /// Delete the row right after the pipeline's dedup lookup read it.
         DeleteRow,
         /// Track how many calls are between their read and their refresh at
@@ -7007,8 +7022,23 @@ mod tests {
         ) -> Result<Vec<cognee_models::Dataset>, cognee_database::DatabaseError> {
             IngestDb::list_datasets_by_owner(&*self.inner, owner_id).await
         }
+        /// A pinned add's read of its row.
         async fn get_data(&self, id: Uuid) -> Result<Option<Data>, cognee_database::DatabaseError> {
-            IngestDb::get_data(&*self.inner, id).await
+            let snapshot = IngestDb::get_data(&*self.inner, id).await?;
+            if snapshot.is_some() && matches!(self.hook, AfterRead::WriteOtherColumnsOnPinnedRead) {
+                ops::data::update_data_token_count(&self.inner, id, 42).await?;
+                ops::data::mark_cognify_pipeline_status_complete(&self.inner, id, self.dataset_id)
+                    .await?;
+                ops::data::mark_pipeline_status_complete(
+                    &self.inner,
+                    id,
+                    self.dataset_id,
+                    "indexing_pipeline",
+                )
+                .await?;
+                ops::data::update_last_accessed(&self.inner, &[id], pinned_read_access()).await?;
+            }
+            Ok(snapshot)
         }
         async fn count_data_location_references(
             &self,
@@ -7048,6 +7078,8 @@ mod tests {
                     AfterRead::DeleteRow => {
                         ops::data::delete_data(&self.inner, id).await?;
                     }
+                    // Writes on the pinned path's read (`get_data`) instead.
+                    AfterRead::WriteOtherColumnsOnPinnedRead => {}
                     AfterRead::CountOverlap {
                         in_flight,
                         max_in_flight,
@@ -7081,8 +7113,12 @@ mod tests {
             }
             written
         }
-        async fn update_data(&self, d: Data) -> Result<Data, cognee_database::DatabaseError> {
-            IngestDb::update_data(&*self.inner, d).await
+        async fn refresh_pinned_data_row(
+            &self,
+            row: &Data,
+            clear_pipeline_status: bool,
+        ) -> Result<chrono::DateTime<chrono::Utc>, cognee_database::DatabaseError> {
+            IngestDb::refresh_pinned_data_row(&*self.inner, row, clear_pipeline_status).await
         }
         async fn update_data_node_set(
             &self,
@@ -7190,6 +7226,96 @@ mod tests {
         assert!(refreshed.updated_at.is_some());
         assert_eq!(refreshed.updated_at, stored.updated_at);
         assert_eq!(refreshed.token_count, -1, "as of the read");
+    }
+
+    /// The access time [`AfterRead::WriteOtherColumnsOnPinnedRead`] writes.
+    fn pinned_read_access() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp")
+    }
+
+    /// A pinned re-add refreshes its row with a targeted write. It used to
+    /// write the whole row from the snapshot it read, so a completion marker,
+    /// token count or last access a concurrent cognify or search wrote in
+    /// between was rolled back — and a document that finished cognify while
+    /// it was re-added with unchanged content was cognified again. Changed
+    /// content still clears the markers (a reset), and nothing else.
+    #[tokio::test]
+    async fn a_pinned_refresh_keeps_columns_written_after_its_read() {
+        for content_changed in [false, true] {
+            let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+            initialize(&db).await.unwrap();
+            let storage = MockStorage::new();
+            let owner_id = Uuid::new_v4();
+            let first = persist_text(&db, &storage, owner_id, "pinned_ds", "content", None)
+                .await
+                .unwrap();
+            let dataset_id = generate_dataset_id("pinned_ds", owner_id, None);
+
+            let racing = WritesBetweenReadAndRefresh {
+                inner: db.clone(),
+                dataset_id,
+                hook: AfterRead::WriteOtherColumnsOnPinnedRead,
+            };
+            let text = if content_changed {
+                "changed"
+            } else {
+                "content"
+            };
+            let mut processed = process_input(
+                &DataInput::Text(text.into()),
+                &storage,
+                HashAlgorithm::Md5,
+                owner_id,
+                None,
+            )
+            .await
+            .unwrap();
+            processed.pinned_id = Some(first.id);
+            let refreshed =
+                persist_data(&processed, &storage, &racing, "pinned_ds", owner_id, None)
+                    .await
+                    .unwrap();
+            assert_eq!(refreshed.id, first.id);
+
+            let stored = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+            assert_eq!(
+                stored.content_hash, processed.content_hash,
+                "the refresh landed"
+            );
+            assert_eq!(
+                stored.token_count, 42,
+                "content_changed={content_changed}: a token count written after the read survives"
+            );
+            assert_eq!(
+                stored.last_accessed,
+                Some(pinned_read_access()),
+                "content_changed={content_changed}: and so does a last access"
+            );
+            assert_eq!(stored.created_at, first.created_at, "the identity stays");
+            assert_eq!(
+                refreshed.updated_at, stored.updated_at,
+                "the stamp returned is the stored one"
+            );
+            if content_changed {
+                assert_eq!(
+                    stored.pipeline_status, None,
+                    "changed content clears the markers"
+                );
+            } else {
+                let status: serde_json::Value =
+                    serde_json::from_str(stored.pipeline_status.as_deref().expect("markers kept"))
+                        .unwrap();
+                let key = ops::data::pipeline_status_dataset_key(dataset_id);
+                assert_eq!(
+                    status,
+                    serde_json::json!({
+                        "cognify_pipeline": { key.clone(): ops::data::DATA_ITEM_PROCESSING_COMPLETED },
+                        "indexing_pipeline": { key: ops::data::DATA_ITEM_PROCESSING_COMPLETED },
+                    }),
+                    "both markers written after the read survive a refresh of unchanged content"
+                );
+            }
+        }
     }
 
     /// Review finding (#306): a row deleted between the pipeline's read and

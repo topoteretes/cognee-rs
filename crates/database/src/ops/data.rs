@@ -268,6 +268,14 @@ pub async fn delete_data(db: &DatabaseConnection, id: Uuid) -> Result<(), Databa
     Ok(())
 }
 
+/// Write the whole row `d` (matched by `d.id`) and stamp `updated_at`.
+///
+/// Every column is written from `d`, including the ones other writers own
+/// (`pipeline_status`, `token_count`, `last_accessed`), so a write from a
+/// snapshot rolls back whatever a concurrent cognify or search wrote to the
+/// row since the snapshot was read. Not for a row a pipeline may be working
+/// on: the ingest pipeline uses the targeted [`refresh_pinned_data_row`],
+/// [`refresh_data_row`] and [`update_data_node_set`] instead.
 #[instrument(
     name = "cognee.db.relational.data.update_data",
     level = "info",
@@ -281,6 +289,116 @@ pub async fn update_data(db: &DatabaseConnection, d: Data) -> Result<Data, Datab
     model.updated_at = Set(Some(Utc::now()));
     model.update(db).await.map_err(map_sea_err)?;
     Ok(d)
+}
+
+/// Write the columns a pinned re-add describes from `row` (matched by
+/// `row.id`), stamping `updated_at`: the ingest pipeline's in-place refresh
+/// of a pinned row (`update()`, a re-added code repository).
+///
+/// Written: `name`, both locations, `extension`, `mime_type`, the original
+/// extension and MIME type, `loader_engine`, `owner_id`, `tenant_id`, both
+/// content hashes, `data_size`, `external_metadata`, `node_set`,
+/// `system_metadata`, `label` and `importance_weight`. Left as they are: the
+/// row's identity (`id`, `dataset_id`, `legacy_id`, `created_at`) and the
+/// columns other writers own — `token_count` (cognify), `last_accessed`
+/// (search) and `pipeline_status` (the completion markers). A whole-row write
+/// from the snapshot the pipeline read would roll back whatever a concurrent
+/// cognify or search wrote to those in between: the add holds no dataset lock
+/// while it writes the row, and the lock is in-process anyway.
+///
+/// `clear_pipeline_status` (the content changed) sets `pipeline_status` to
+/// `NULL` in the same statement, so the next cognify redoes the row. That is
+/// a reset, not a read-modify-write: a marker written before it is meant to
+/// go.
+///
+/// Returns the `updated_at` written, truncated to microseconds so it equals
+/// what a later read returns. A missing row is [`DatabaseError::NotFound`].
+#[instrument(
+    name = "cognee.db.relational.data.refresh_pinned_data_row",
+    level = "info",
+    skip_all,
+    fields(cognee.db.system = tracing::field::Empty),
+    err,
+)]
+pub async fn refresh_pinned_data_row(
+    db: &DatabaseConnection,
+    row: &Data,
+    clear_pipeline_status: bool,
+) -> Result<DateTime<Utc>, DatabaseError> {
+    Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
+    let updated_at = Utc::now().trunc_subsecs(6);
+    let mut update = data::Entity::update_many()
+        .col_expr(data::Column::Name, Expr::value(row.name.clone()))
+        .col_expr(
+            data::Column::RawDataLocation,
+            Expr::value(row.raw_data_location.clone()),
+        )
+        .col_expr(
+            data::Column::OriginalDataLocation,
+            Expr::value(row.original_data_location.clone()),
+        )
+        .col_expr(data::Column::Extension, Expr::value(row.extension.clone()))
+        .col_expr(data::Column::MimeType, Expr::value(row.mime_type.clone()))
+        .col_expr(
+            data::Column::OriginalExtension,
+            Expr::value(row.original_extension.clone()),
+        )
+        .col_expr(
+            data::Column::OriginalMimeType,
+            Expr::value(row.original_mime_type.clone()),
+        )
+        .col_expr(
+            data::Column::LoaderEngine,
+            Expr::value(row.loader_engine.clone()),
+        )
+        .col_expr(
+            data::Column::OwnerId,
+            Expr::value(uuid_hex::to_hex(row.owner_id)),
+        )
+        .col_expr(
+            data::Column::TenantId,
+            Expr::value(uuid_hex::to_hex_opt(row.tenant_id)),
+        )
+        .col_expr(
+            data::Column::ContentHash,
+            Expr::value(row.content_hash.clone()),
+        )
+        .col_expr(
+            data::Column::RawContentHash,
+            Expr::value(row.raw_content_hash.clone()),
+        )
+        .col_expr(data::Column::DataSize, Expr::value(row.data_size))
+        .col_expr(
+            data::Column::ExternalMetadata,
+            Expr::value(row.external_metadata.clone()),
+        )
+        .col_expr(data::Column::NodeSet, Expr::value(row.node_set.clone()))
+        .col_expr(
+            data::Column::SystemMetadata,
+            Expr::value(row.system_metadata.clone()),
+        )
+        .col_expr(data::Column::Label, Expr::value(row.label.clone()))
+        .col_expr(
+            data::Column::ImportanceWeight,
+            Expr::value(row.importance_weight),
+        )
+        .col_expr(data::Column::UpdatedAt, Expr::value(Some(updated_at)));
+    if clear_pipeline_status {
+        update = update.col_expr(data::Column::PipelineStatus, Expr::value(None::<String>));
+    }
+    let result = update
+        .filter(data::Column::Id.eq(uuid_hex::to_hex(row.id)))
+        .exec(db)
+        .await
+        .map_err(map_sea_err)?;
+
+    if result.rows_affected == 0 {
+        return Err(DatabaseError::NotFound(format!(
+            "Data {} not found",
+            row.id
+        )));
+    }
+    Ok(updated_at)
 }
 
 /// Update only the `node_set` and `external_metadata` columns of a Data

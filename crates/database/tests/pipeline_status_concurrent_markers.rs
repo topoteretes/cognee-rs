@@ -14,8 +14,11 @@
 //! dropped the earlier marker — and a document that finished cognify was
 //! cognified again on the next run.
 //!
-//! Each round races the two markers (plus a clear of a third pipeline's entry)
-//! on a fresh row and asserts every expected entry survived. Runs on a SQLite
+//! Each round races the two markers, a clear of a third pipeline's entry and
+//! a pinned re-add's refresh of the row (`refresh_pinned_data_row`, from a
+//! snapshot read before the race) on a fresh row, and asserts every expected
+//! entry survived. The refresh used to be a whole-row `update_data` that wrote
+//! the snapshot's `pipeline_status` back over the markers. Runs on a SQLite
 //! file database — two pooled connections, so the writers really interleave
 //! — and, when `TEST_POSTGRES_URL` is set, on a throwaway Postgres database.
 #![cfg(feature = "sqlite")]
@@ -25,7 +28,7 @@ use std::sync::Arc;
 use cognee_database::ops::data::{
     DATA_ITEM_PROCESSING_COMPLETED, clear_pipeline_status_for_data, create_data, get_data,
     mark_cognify_pipeline_status_complete, mark_pipeline_status_complete,
-    pipeline_status_dataset_key, update_data,
+    pipeline_status_dataset_key, refresh_pinned_data_row, update_data,
 };
 use cognee_database::ops::datasets::{attach_data_to_dataset, create_dataset};
 use cognee_database::{DatabaseConnection, connect, initialize};
@@ -90,7 +93,14 @@ async fn run_races(db: DatabaseConnection) {
         .await
         .unwrap();
 
-        let barrier = Arc::new(Barrier::new(3));
+        // The pinned re-add's snapshot, read before the markers land; content
+        // unchanged, so the refresh must leave `pipeline_status` alone.
+        let snapshot = Data {
+            name: format!("renamed-{round}.txt"),
+            ..get_data(&db, data_id).await.unwrap().unwrap()
+        };
+
+        let barrier = Arc::new(Barrier::new(4));
         let cognify = {
             let (db, barrier) = (Arc::clone(&db), Arc::clone(&barrier));
             tokio::spawn(async move {
@@ -112,19 +122,28 @@ async fn run_races(db: DatabaseConnection) {
                 clear_pipeline_status_for_data(&db, data_id, dataset_id, &[OTHER]).await
             })
         };
+        let refresh = {
+            let (db, barrier) = (Arc::clone(&db), Arc::clone(&barrier));
+            tokio::spawn(async move {
+                barrier.wait().await;
+                refresh_pinned_data_row(&db, &snapshot, false).await
+            })
+        };
         cognify.await.unwrap().unwrap();
+        refresh.await.unwrap().unwrap();
         indexing.await.unwrap().unwrap();
         assert!(
             clear.await.unwrap().unwrap(),
             "round {round}: the clear must find the {OTHER} marker it removes"
         );
 
-        let status = get_data(&db, data_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .pipeline_status
-            .expect("pipeline_status written");
+        let stored = get_data(&db, data_id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.name,
+            format!("renamed-{round}.txt"),
+            "round {round}: the refresh landed"
+        );
+        let status = stored.pipeline_status.expect("pipeline_status written");
         let status: serde_json::Value = serde_json::from_str(&status).unwrap();
         assert_eq!(
             status,

@@ -3657,10 +3657,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write and the three clearers are now a compare-and-swap: the `UPDATE`
   applies only while the column still holds the value the edit was computed
   from, and retries on a fresh read otherwise. One statement, atomic on
-  SQLite and Postgres alike; the JSON written is unchanged. One full-row
-  writer remains: `update_data`, used by the ingest pinned-row refresh,
-  still writes back the `pipeline_status` it read (or `NULL` when the
-  content changed) without a compare-and-swap.
+  SQLite and Postgres alike; the JSON written is unchanged.
+
+- **A pinned re-add no longer rolls back a concurrent cognify's markers.**
+  The ingest pipeline's in-place refresh of a pinned row (`update()`, a
+  re-added code repository) wrote the whole `Data` row from the snapshot it
+  read, with no dataset lock held, so a completion marker, `token_count` or
+  `last_accessed` a concurrent cognify or search wrote in between was
+  overwritten, and a document re-added with unchanged content while it was
+  being cognified was cognified again. The refresh is now a targeted `UPDATE`
+  (`ops::data::refresh_pinned_data_row`) that leaves those columns and the
+  row's identity alone, and clears `pipeline_status` only when the content
+  changed. `cognee-database`: `IngestDb::update_data(Data)` is replaced by
+  `IngestDb::refresh_pinned_data_row(&Data, clear_pipeline_status)`, which
+  returns the `updated_at` written; implementors outside this repository
+  rename and narrow the method. The free function `ops::data::update_data`
+  (a whole-row write) is unchanged.
 
 - **pgGraph `count_relations` stops at `at_most` in every planner state
   (SDK-2126).** Hybrid search probes each entity hit with it. On a

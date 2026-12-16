@@ -81,8 +81,12 @@ impl IngestDb for DefaultsOnly<'_> {
     async fn count_data_location_references(&self, location: &str) -> Result<usize, DatabaseError> {
         IngestDb::count_data_location_references(self.0, location).await
     }
-    async fn update_data(&self, d: Data) -> Result<Data, DatabaseError> {
-        IngestDb::update_data(self.0, d).await
+    async fn refresh_pinned_data_row(
+        &self,
+        row: &Data,
+        clear_pipeline_status: bool,
+    ) -> Result<chrono::DateTime<chrono::Utc>, DatabaseError> {
+        IngestDb::refresh_pinned_data_row(self.0, row, clear_pipeline_status).await
     }
     async fn update_data_node_set(
         &self,
