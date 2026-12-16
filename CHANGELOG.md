@@ -3633,6 +3633,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another requested id out. The limit is now the number of matching rows and
   each id keeps its nearest row, as Python's `score_by_ids` does.
 
+- **A failed cognify run no longer sweeps a document it had just marked
+  complete.** Under the `failed_items` rollback scope the document stage's
+  writer marks each document complete as soon as it is saved. When another
+  branch of the stage failed hard, the writer was dropped wherever it was:
+  after the marker `UPDATE` had committed but before the document was
+  recorded as completed, the failed run's rollback swept the saved document
+  and cleared its marker (and a marker write still in flight could land after
+  the sweep, leaving a swept document marked complete and skipped by every
+  later incremental run). The document is now recorded before its marker
+  write is awaited and un-recorded only when that write fails, so a writer
+  dropped mid-write keeps it. Seen under load on a SQLite file database; an
+  in-memory database's single connection hid it.
+
 - **Concurrent `pipeline_status` writes no longer drop a completion marker.**
   One cognify run writes two markers on the same `Data` row: the cognify
   marker and the early-indexing marker (`indexing_pipeline`). Both read the

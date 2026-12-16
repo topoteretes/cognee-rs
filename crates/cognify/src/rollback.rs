@@ -164,13 +164,24 @@ impl PipelineWatcher for RunIdCapturingWatcher {
 /// after its graph is loaded, and the post-run step completes nothing — a DLT
 /// document is completed at the end of the run, after its foreign-key edges.
 ///
-/// "Completed" means saved, and — with `incremental_loading` — marked: the
-/// marker is written first and the document is recorded only once it is in,
-/// so a document whose save or marker write never finished (an error, or the
-/// stage dropped mid-save) is not completed and the rollback treats it as
-/// unsaved. A marker write that fails is a warning, as at the end of a run:
-/// the document is then not completed, and a failed run sweeps it, as Python
-/// does with an unstamped item.
+/// "Completed" means saved, and — with `incremental_loading` — marked. A
+/// document whose save never finished (an error, or the stage dropped
+/// mid-save) is never handed to [`Self::complete`], so it is not completed and
+/// the rollback treats it as unsaved. A marker write that fails is a warning,
+/// as at the end of a run: the document is then not completed, and a failed
+/// run sweeps it, as Python does with an unstamped item.
+///
+/// A saved document is recorded *before* its marker write is awaited, and
+/// un-recorded if the write fails. The writer runs under the document stage's
+/// `try_join!`, which drops it wherever it is when another branch errors —
+/// including after the marker `UPDATE` committed but before the writer
+/// resumed. Recording only after the await then left a marked, saved document
+/// out of the log: the failed run's rollback swept it and cleared its marker,
+/// and a dropped write that had not reached the database yet could even land
+/// after the sweep, leaving a swept document marked complete. A write cut off
+/// that way has an unknown outcome, and the document stays completed: kept and
+/// marked if the write landed, kept and unmarked (redone by the next run) if
+/// it did not — never swept while marked.
 ///
 /// Only a `FailedItems` run has one. A `WholeRun` run sweeps everything when
 /// it fails, completion or not, so it marks its items at the end; a `Nothing`
@@ -180,6 +191,11 @@ pub(crate) struct CompletionLog {
     dataset_id: Uuid,
     write_markers: bool,
     completed: Mutex<BTreeSet<Uuid>>,
+    /// Test hook: awaited right after a marker write succeeds, before
+    /// [`Self::complete`] returns — the point where a dropped writer used to
+    /// lose the document.
+    #[cfg(test)]
+    after_marker_write: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl CompletionLog {
@@ -195,6 +211,8 @@ impl CompletionLog {
             dataset_id,
             write_markers,
             completed: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            after_marker_write: None,
         }
     }
 
@@ -206,17 +224,31 @@ impl CompletionLog {
         self.completed.lock().unwrap()
     }
 
-    /// Record `data_id` as completed: write its marker (with
-    /// `incremental_loading`), then remember it. `false` when the marker
-    /// write failed, in which case the document is not completed.
+    /// Record the saved document `data_id` as completed and, with
+    /// `incremental_loading`, write its marker. `false` when the marker write
+    /// failed, in which case the document is not completed.
+    ///
+    /// Calls for the same `data_id` must not overlap: a failed write
+    /// un-records the document only if this call recorded it, so a second
+    /// call racing the first could see it recorded, and keep it recorded,
+    /// while the first one's write fails. Every caller completes a document
+    /// once, from one sequential loop.
+    ///
+    /// Cancel-safe: the document is recorded before the write is awaited (see
+    /// the type's docs), so dropping this future mid-write leaves it
+    /// completed.
     pub(crate) async fn complete(&self, data_id: Uuid) -> bool {
-        if self.write_markers
-            && let Err(e) = cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete(
-                &*self.database,
-                data_id,
-                self.dataset_id,
-            )
-            .await
+        // Only a document the log did not hold yet is un-recorded on failure.
+        let newly_recorded = self.guard().insert(data_id);
+        if !self.write_markers {
+            return true;
+        }
+        if let Err(e) = cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete(
+            &*self.database,
+            data_id,
+            self.dataset_id,
+        )
+        .await
         {
             warn!(
                 data_id = %data_id,
@@ -224,9 +256,16 @@ impl CompletionLog {
                 "cognify: failed to write the completion marker (the document is not kept if \
                  the run fails, and the next run redoes it): {e}"
             );
+            if newly_recorded {
+                self.guard().remove(&data_id);
+            }
             return false;
         }
-        self.guard().insert(data_id);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_marker_write {
+            hook.notify_one();
+            std::future::pending::<()>().await;
+        }
         true
     }
 
@@ -247,7 +286,11 @@ pub(crate) enum RunEnding<'a> {
     /// and cancellation alike — all of them mean "this run did not finish".
     ///
     /// `completed` are the documents the run completed before it failed
-    /// ([`CompletionLog`]); only a `FailedItems` run has any.
+    /// ([`CompletionLog`]); only a `FailedItems` run has any. Completed means
+    /// saved; with `incremental_loading` it usually also means marked, but a
+    /// writer dropped while its marker write was still pending (waiting for
+    /// a pool connection, say) leaves a document completed and unmarked. It
+    /// is kept all the same, and the next run redoes it.
     ///
     /// Cancellation being in this list is a deliberate divergence: Python's
     /// rollback handler catches `Exception`, which excludes `CancelledError`,
@@ -359,7 +402,11 @@ pub(crate) struct RunContext<'a> {
     /// the ones an earlier run had already marked complete.
     pub(crate) processed: Vec<Uuid>,
     /// The documents the run completed as it went ([`CompletionLog`]): saved
-    /// and, with `incremental_loading`, already marked. Empty for a run that
+    /// and, with `incremental_loading`, normally marked — a writer dropped
+    /// before its marker write ran leaves one completed but unmarked, which
+    /// the rollback keeps and the next run redoes. The per-item outcome still
+    /// reports such a document `Completed` (it is kept, and its graph is in
+    /// place). Empty for a run that
     /// has no log (every scope but `FailedItems`).
     pub(crate) completed: BTreeSet<Uuid>,
     pub(crate) config: &'a CognifyConfig,
@@ -1046,6 +1093,89 @@ mod tests {
                 .expect("list runs")
                 .is_empty(),
             "nothing was appended over the executor's own row"
+        );
+    }
+
+    /// The writer is dropped (the document stage's `try_join!` dropping it
+    /// when the extraction fails) right after a document's marker write
+    /// committed, before `complete` returns. The document must stay completed:
+    /// it used to be recorded only after the await, so the failed run's
+    /// rollback swept the saved, marked document and cleared its marker (seen
+    /// under load on a SQLite file database, where the cut-off lands between
+    /// the commit and the writer's next poll).
+    #[tokio::test]
+    async fn a_writer_dropped_after_the_marker_write_keeps_the_document_completed() {
+        let conn = cognee_database::connect("sqlite::memory:")
+            .await
+            .expect("connect sqlite");
+        cognee_database::initialize(&conn)
+            .await
+            .expect("initialize");
+        let db = Arc::new(conn);
+        let owner = Uuid::new_v4();
+        let dataset_id = Uuid::new_v4();
+        cognee_database::ops::datasets::create_dataset(
+            &db,
+            cognee_models::Dataset::new("dropped".to_string(), owner, None, dataset_id),
+        )
+        .await
+        .expect("create dataset");
+        let document = seed_data_item(&db, owner, "saved.txt").await;
+
+        let written = Arc::new(tokio::sync::Notify::new());
+        let log = CompletionLog {
+            after_marker_write: Some(Arc::clone(&written)),
+            ..CompletionLog::new(Arc::clone(&db) as Arc<dyn RelationalDb>, dataset_id, true)
+        };
+        tokio::select! {
+            _ = log.complete(document) => panic!("the hook holds `complete` after the write"),
+            () = written.notified() => {}
+        }
+
+        assert_eq!(
+            cognee_database::ProvenanceDb::get_cognify_completed_data_ids(
+                &*db,
+                dataset_id,
+                &[document],
+            )
+            .await
+            .expect("read markers"),
+            BTreeSet::from([document]),
+            "the marker write committed"
+        );
+        assert_eq!(
+            log.completed(),
+            BTreeSet::from([document]),
+            "a document whose writer was dropped after its marker write is still completed"
+        );
+    }
+
+    /// A marker write that fails leaves the document out of the log: it was
+    /// recorded before the write, and is un-recorded on the error.
+    #[tokio::test]
+    async fn a_failed_marker_write_does_not_complete_the_document() {
+        let conn = cognee_database::connect("sqlite::memory:")
+            .await
+            .expect("connect sqlite");
+        cognee_database::initialize(&conn)
+            .await
+            .expect("initialize");
+        let db = Arc::new(conn);
+        let document = seed_data_item(&db, Uuid::new_v4(), "unmarked.txt").await;
+        cognee_database::close(&db).await.expect("close");
+
+        let log = CompletionLog::new(
+            Arc::clone(&db) as Arc<dyn RelationalDb>,
+            Uuid::new_v4(),
+            true,
+        );
+        assert!(
+            !log.complete(document).await,
+            "the write fails on a closed pool"
+        );
+        assert!(
+            log.completed().is_empty(),
+            "so the document is not completed"
         );
     }
 
