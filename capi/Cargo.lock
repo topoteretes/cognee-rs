@@ -1867,6 +1867,7 @@ dependencies = [
  "cognee-models",
  "cognee-utils",
  "futures",
+ "futures-util",
  "lancedb",
  "serde",
  "serde_json",

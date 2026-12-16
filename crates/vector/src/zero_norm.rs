@@ -112,13 +112,17 @@ pub(crate) fn warn_zero_norm_query(backend: &str, collection: &str, query_vector
 /// the single-query helper never runs for them. Counts rather than warning per
 /// vector, so a large batch of blanks cannot flood the log.
 ///
-/// Gated because pgvector is currently the only backend that overrides
-/// `batch_search_similar`; every other backend inherits the default, which
-/// loops `search_similar` and is therefore covered by the single-query helper.
-/// Without the gate this is dead code in any build without `pgvector` — a
-/// `-D warnings` failure that only appears in feature combinations the lint
-/// lanes do not happen to cover. Widen the gate if another backend overrides.
-#[cfg(feature = "pgvector")]
+/// Gated to the backends that call it: pgvector (its `batch_search_similar`
+/// and `score_by_ids_batch` overrides) and LanceDB (its `score_by_ids_batch`
+/// override); every other path loops a single-query method and is covered by
+/// the single-query helper. Without the gate this is dead code in a build
+/// with neither — a `-D warnings` failure that only appears in feature
+/// combinations the lint lanes do not happen to cover. Widen the gate if
+/// another backend calls it.
+#[cfg(any(
+    feature = "pgvector",
+    all(feature = "lancedb", not(target_os = "android"))
+))]
 pub(crate) fn warn_zero_norm_query_batch(
     backend: &str,
     collection: &str,

@@ -9,6 +9,11 @@
 //! (brute-force and the test mock) compute it here, so the two cannot drift.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use uuid::Uuid;
+
+use crate::models::{SearchResult, VectorPoint};
 
 /// Cosine similarity `cos(a, b)` in `[-1.0, 1.0]`, higher = closer: the
 /// quantity the in-memory stores rank by (see [`cmp_similarity_as_distance`])
@@ -73,6 +78,34 @@ pub fn cmp_distance(a: f32, b: f32) -> Ordering {
 /// non-decreasing in this order and any later stable re-sort by them keeps it.
 pub(crate) fn cmp_similarity_as_distance(a: f32, b: f32) -> Ordering {
     cmp_distance(-a, -b)
+}
+
+/// The in-memory stores' `score_by_ids` / `score_by_ids_batch`: the `points`
+/// whose id is in `ids`, scored by [`cosine_distance`] against each of
+/// `query_vectors` — one list per vector, in order, each in `points` order
+/// with the point's metadata. Shared so a batch is exactly the per-vector
+/// calls, and the brute-force store and the mock cannot drift. Widths are the
+/// caller's to check.
+pub(crate) fn score_points_by_ids<Q: AsRef<[f32]>>(
+    points: &[VectorPoint],
+    ids: &[Uuid],
+    query_vectors: &[Q],
+) -> Vec<Vec<SearchResult>> {
+    let ids: HashSet<&Uuid> = ids.iter().collect();
+    let matched: Vec<&VectorPoint> = points.iter().filter(|p| ids.contains(&p.id)).collect();
+    query_vectors
+        .iter()
+        .map(|query_vector| {
+            matched
+                .iter()
+                .map(|p| SearchResult {
+                    id: p.id,
+                    distance: cosine_distance(&p.vector, query_vector.as_ref()),
+                    metadata: p.metadata.clone(),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]

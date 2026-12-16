@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-use crate::distance::{cmp_similarity_as_distance, cosine_distance, cosine_similarity};
+use crate::distance::{cmp_similarity_as_distance, cosine_similarity, score_points_by_ids};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
 use crate::node_filter::metadata_matches_node_filter;
@@ -503,17 +503,35 @@ impl VectorDB for MockVectorDB {
         };
         collection.check_query_width(&key, query_vector)?;
         Ok(Some(
-            collection
-                .points
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .map(|p| SearchResult {
-                    id: p.id,
-                    distance: cosine_distance(&p.vector, query_vector),
-                    metadata: p.metadata.clone(),
-                })
-                .collect(),
+            score_points_by_ids(&collection.points, ids, &[query_vector])
+                .pop()
+                .unwrap_or_default(),
         ))
+    }
+
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        if ids.is_empty() || query_vectors.is_empty() {
+            return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+        }
+        let key = Self::collection_key(data_type, field_name);
+        let collections = self.collections.lock().unwrap(); // lock poison is unrecoverable
+        let Some(collection) = collections.get(&key) else {
+            return Ok(Some(vec![Vec::new(); query_vectors.len()]));
+        };
+        for query_vector in query_vectors {
+            collection.check_query_width(&key, query_vector)?;
+        }
+        Ok(Some(score_points_by_ids(
+            &collection.points,
+            ids,
+            query_vectors,
+        )))
     }
 
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {

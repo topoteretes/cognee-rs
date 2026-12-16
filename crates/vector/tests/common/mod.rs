@@ -692,6 +692,187 @@ pub async fn test_score_by_ids(db: &dyn VectorDB) {
     assert!(missing.is_empty(), "missing collection scores to []");
 }
 
+/// `score_by_ids_batch` is `score_by_ids` once per query vector: one list per
+/// vector, in the vectors' order, each with the ids, distances (within 1e-6:
+/// an adapter may compute the batch outside its engine) and metadata
+/// `score_by_ids` gives that vector. Missing ids are omitted; empty ids give
+/// one empty list per vector, no vectors give no lists, and a missing
+/// collection answers as `score_by_ids` does (one `[]` per vector). The ids
+/// span more than one 1 000-id chunk (LanceDB's `SCORE_ID_BATCH`), so a
+/// single-scan override is checked across the chunk boundary; an id repeated
+/// across two 20 000-id chunks is answered once by both methods, and 257
+/// vectors (past the 256 per statement of pgvector, Evokoa and Turso) get 257
+/// lists in order.
+///
+/// The order within a list is compared by id: `score_by_ids` does not
+/// guarantee one (Python: "result order is unspecified"), so the per-vector
+/// call and the batch need not return the same order.
+pub async fn test_score_by_ids_batch(db: &dyn VectorDB) {
+    db.create_collection("ScoreBatch", "f", 3).await.unwrap();
+    let points: Vec<VectorPoint> = (0..1050u32)
+        .map(|i| {
+            // Distinct, never zero-norm (the last component is 1).
+            let vector = vec![(i % 7) as f32 - 3.0, (i % 5) as f32 - 2.0, 1.0];
+            VectorPoint::new(Uuid::new_v4(), vector)
+                .with_metadata("dataset_id", json!(format!("ds-{}", i % 3)))
+                .with_metadata("i", json!(i))
+        })
+        .collect();
+    db.index_points("ScoreBatch", "f", &points).await.unwrap();
+
+    // Every stored id, one twice, and one that does not exist.
+    let mut ids: Vec<Uuid> = points.iter().map(|p| p.id).collect();
+    ids.push(points[3].id);
+    ids.push(Uuid::new_v4());
+    let queries = vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![-1.0, -1.0, 2.0],
+    ];
+
+    let batch = db
+        .score_by_ids_batch("ScoreBatch", "f", &ids, &queries)
+        .await
+        .unwrap()
+        .expect("this adapter implements score_by_ids_batch");
+    assert_eq!(batch.len(), queries.len(), "one list per query vector");
+    let by_id = |mut results: Vec<cognee_vector::SearchResult>| {
+        results.sort_by_key(|r| r.id);
+        results
+    };
+    for (index, (batch_list, query)) in batch.into_iter().zip(&queries).enumerate() {
+        let single = db
+            .score_by_ids("ScoreBatch", "f", &ids, query)
+            .await
+            .unwrap()
+            .expect("this adapter implements score_by_ids");
+        let (batch_list, single) = (by_id(batch_list), by_id(single));
+        assert_eq!(
+            batch_list.len(),
+            points.len(),
+            "query {index}: every stored id once, the missing one omitted"
+        );
+        assert_eq!(
+            batch_list.iter().map(|r| r.id).collect::<Vec<_>>(),
+            single.iter().map(|r| r.id).collect::<Vec<_>>(),
+            "query {index}: the ids score_by_ids returns"
+        );
+        for (b, s) in batch_list.iter().zip(&single) {
+            assert!(
+                (b.distance - s.distance).abs() < 1e-6,
+                "query {index}, id {}: batch {} vs score_by_ids {}",
+                b.id,
+                b.distance,
+                s.distance
+            );
+            assert_eq!(b.metadata, s.metadata, "query {index}, id {}", b.id);
+        }
+    }
+
+    // A known distance, so the comparison is not between two wrong answers:
+    // point 3 is [0, 1, 1], at cosine distance 1 from the first query.
+    let known = db
+        .score_by_ids_batch("ScoreBatch", "f", &[points[3].id], &queries[..1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].len(), 1);
+    assert!((known[0][0].distance - 1.0).abs() < 1e-5, "{known:?}");
+    assert_eq!(known[0][0].metadata.get("dataset_id"), Some(&json!("ds-0")));
+
+    let empty_ids = db
+        .score_by_ids_batch("ScoreBatch", "f", &[], &queries)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        empty_ids.len() == queries.len() && empty_ids.iter().all(Vec::is_empty),
+        "empty ids give one [] per vector: {empty_ids:?}"
+    );
+    let no_queries = db
+        .score_by_ids_batch("ScoreBatch", "f", &ids, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(no_queries.is_empty(), "no query vectors give no lists");
+
+    // An id repeated across two 20 000-id chunks (pgvector's and Evokoa's
+    // `ID_BATCH`) is still answered once, by both methods.
+    let mut spread: Vec<Uuid> = vec![points[0].id];
+    spread.extend((0..20_000).map(|_| Uuid::new_v4()));
+    spread.extend([points[0].id, points[1].id]);
+    let single_spread = db
+        .score_by_ids("ScoreBatch", "f", &spread, &queries[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let batch_spread = db
+        .score_by_ids_batch("ScoreBatch", "f", &spread, &queries[..1])
+        .await
+        .unwrap()
+        .unwrap();
+    for results in [&single_spread, &batch_spread[0]] {
+        let mut found: Vec<Uuid> = results.iter().map(|r| r.id).collect();
+        found.sort_unstable();
+        let mut expected = vec![points[0].id, points[1].id];
+        expected.sort_unstable();
+        assert_eq!(found, expected, "each stored id once across id chunks");
+    }
+
+    // More vectors than one statement scores (pgvector, Evokoa and Turso put
+    // at most 256 in one): every vector still gets its own list, in order.
+    let many: Vec<Vec<f32>> = (0..257u32)
+        .map(|i| vec![(i % 11) as f32 - 5.0, (i % 13) as f32 - 6.0, 1.0])
+        .collect();
+    let few = [points[3].id, points[10].id, points[500].id];
+    let lists = db
+        .score_by_ids_batch("ScoreBatch", "f", &few, &many)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lists.len(), many.len(), "one list per vector past 256");
+    for index in [0, 255, 256] {
+        let single = by_id(
+            db.score_by_ids("ScoreBatch", "f", &few, &many[index])
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let list = by_id(lists[index].clone());
+        assert_eq!(
+            list.iter().map(|r| r.id).collect::<Vec<_>>(),
+            single.iter().map(|r| r.id).collect::<Vec<_>>(),
+            "vector {index}"
+        );
+        for (b, s) in list.iter().zip(&single) {
+            assert!(
+                (b.distance - s.distance).abs() < 1e-6,
+                "vector {index}, id {}: batch {} vs score_by_ids {}",
+                b.id,
+                b.distance,
+                s.distance
+            );
+        }
+    }
+
+    let missing = db
+        .score_by_ids_batch("NoSuchScoreBatch", "f", &[points[0].id], &queries)
+        .await
+        .unwrap()
+        .unwrap();
+    let single_missing = db
+        .score_by_ids("NoSuchScoreBatch", "f", &[points[0].id], &queries[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(single_missing.is_empty());
+    assert!(
+        missing.len() == queries.len() && missing.iter().all(Vec::is_empty),
+        "a missing collection answers as score_by_ids, one [] per vector: {missing:?}"
+    );
+}
+
 pub async fn test_retrieve_missing_collection(db: &dyn VectorDB) {
     // Never created — must be Ok([]), not Err.
     let results = db
@@ -913,6 +1094,13 @@ pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
             n,
             "batch_search_similar",
         );
+        assert_width_refused(
+            db.score_by_ids_batch("Width", "f", &[id], &[vec![1.0, 0.0, 0.0], query.to_vec()])
+                .await,
+            3,
+            n,
+            "score_by_ids_batch",
+        );
     }
 
     // The stored width is the collection's, not its rows': an empty collection
@@ -950,6 +1138,13 @@ pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
         2,
         "batch_search_similar on an empty collection",
     );
+    assert_width_refused(
+        db.score_by_ids_batch("WidthEmpty", "f", &[id], &[narrow.to_vec()])
+            .await,
+        3,
+        2,
+        "score_by_ids_batch on an empty collection",
+    );
 
     // Unchanged answers: empty ids, and a missing collection.
     let empty = db
@@ -964,6 +1159,24 @@ pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
         .unwrap()
         .unwrap();
     assert!(missing.is_empty(), "a missing collection scores to []");
+    let empty = db
+        .score_by_ids_batch("Width", "f", &[], &[narrow.to_vec()])
+        .await
+        .unwrap()
+        .expect("this adapter implements score_by_ids_batch");
+    assert!(
+        empty.len() == 1 && empty[0].is_empty(),
+        "empty ids score to one [] per vector: {empty:?}"
+    );
+    let missing = db
+        .score_by_ids_batch("NoSuchWidth", "f", &[id], &[narrow.to_vec()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        missing.len() == 1 && missing[0].is_empty(),
+        "a missing collection scores to one [] per vector: {missing:?}"
+    );
 
     // A query of the stored width still searches.
     let hits = db

@@ -56,7 +56,8 @@ pub struct VectorIndexBackfill {
 /// Every search method ([`search_similar`](Self::search_similar),
 /// [`search_similar_filtered`](Self::search_similar_filtered),
 /// [`batch_search_similar`](Self::batch_search_similar),
-/// [`score_by_ids`](Self::score_by_ids)) reports
+/// [`score_by_ids`](Self::score_by_ids),
+/// [`score_by_ids_batch`](Self::score_by_ids_batch)) reports
 /// [`SearchResult::distance`]: the backend's **raw distance** to the query —
 /// cosine distance (`1 - cosine similarity`, nominally in `[0, 2]`) for every
 /// built-in adapter — so **lower is better**; it is not a similarity. It is
@@ -349,6 +350,55 @@ pub trait VectorDB: Send + Sync {
     ) -> VectorDBResult<Option<Vec<SearchResult>>> {
         let _ = (data_type, field_name, ids, query_vector);
         Ok(None)
+    }
+
+    /// [`score_by_ids`](Self::score_by_ids) for several query vectors over the
+    /// same `ids`: one result list per vector, in the order of
+    /// `query_vectors`, each holding what `score_by_ids` returns for that
+    /// vector (the same ids, raw distances and `metadata`). Port of Python's
+    /// `VectorDBInterface.score_by_ids_batch` (`vector_db_interface.py`).
+    ///
+    /// The default scores the vectors concurrently through `score_by_ids`, as
+    /// Python's does. Adapters whose cost is reaching the rows rather than
+    /// computing the distances override it to visit the rows once: LanceDB
+    /// fetches the requested rows with one filtered scan and scores every
+    /// vector locally; pgvector (and the closed Evokoa and Turso adapters)
+    /// runs one statement per id chunk with a distance per vector, at most 256
+    /// vectors per statement, so a larger batch takes several statements.
+    ///
+    /// # Semantics
+    /// * **`Ok(None)`** — the adapter does not support scoring by id: the
+    ///   default answers `None` when `score_by_ids` does.
+    /// * **No query vectors** → `Ok(Some(vec![]))`, on every adapter — even one
+    ///   whose `score_by_ids` answers `None`. An empty batch is therefore no
+    ///   capability probe: it says nothing about id scoring.
+    /// * A **repeated id** is answered once per list by the in-tree adapters
+    ///   (they de-duplicate `ids` before chunking, Python's `dict.fromkeys`;
+    ///   see [`unique_ids`](crate::unique_ids)).
+    /// * **Empty `ids`** or **unknown collection** → one empty list per
+    ///   vector.
+    /// * Any vector of another width than the collection stores →
+    ///   [`VectorDBError::DimensionMismatch`], as `score_by_ids`; empty `ids`
+    ///   and an unknown collection keep their empty lists above.
+    /// * **IDs not present** are silently absent from every list; **the order
+    ///   within a list is not guaranteed**, as for `score_by_ids`. A distance
+    ///   computed outside the engine may differ from `score_by_ids`'s in the
+    ///   last float bits.
+    /// * A collection dropped while a multi-statement batch reads it may leave
+    ///   the later vectors' lists empty, as `score_by_ids` keeps what the
+    ///   chunks before the drop found.
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        let scorings = query_vectors
+            .iter()
+            .map(|query_vector| self.score_by_ids(data_type, field_name, ids, query_vector));
+        let scored = futures_util::future::try_join_all(scorings).await?;
+        Ok(scored.into_iter().collect())
     }
 
     /// Get collection statistics

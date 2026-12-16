@@ -47,7 +47,7 @@ use cognee_utils::tracing_keys::{
 
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{
-    SearchResult, VectorPoint, dedup_points_by_id_cow, dedup_points_by_id_last_wins_cow,
+    SearchResult, VectorPoint, dedup_points_by_id_cow, dedup_points_by_id_last_wins_cow, unique_ids,
 };
 use crate::vector_db_trait::{VectorDB, VectorIndexBackfill};
 use crate::zero_norm::{warn_zero_norm_points, warn_zero_norm_query, warn_zero_norm_query_batch};
@@ -70,8 +70,15 @@ mod vector_index_tests;
 )]
 mod pinned_schema_tests;
 
-/// Ids per `= ANY($1::uuid[])` array parameter (retrieve, score_by_ids, delete).
+/// Ids per `= ANY($1::uuid[])` array parameter (retrieve, score_by_ids,
+/// score_by_ids_batch, delete).
 const ID_BATCH: usize = 20_000;
+
+/// Query vectors per `score_by_ids_batch` statement, each its own distance
+/// expression and bind parameter: bounds the statement text and keeps the
+/// parameters far below PostgreSQL's 65 535 for any batch the callers send
+/// (one per sub-question). A larger batch reads its rows once per group.
+const SCORE_QUERIES_PER_STATEMENT: usize = 256;
 
 /// Rows per multi-row upsert `INSERT` (three bind parameters per row, so
 /// 6 000 parameters — well under PostgreSQL's 65 535). Full batches share one
@@ -4027,19 +4034,23 @@ impl PgVectorAdapter {
         let distance: f64 = row
             .try_get("", "distance")
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
-        let metadata_val: serde_json::Value = row
-            .try_get("", "metadata")
-            .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
-        let metadata = match metadata_val {
-            serde_json::Value::Object(map) => map
-                .into_iter()
-                .collect::<HashMap<String, serde_json::Value>>(),
-            _ => HashMap::new(),
-        };
         Ok(SearchResult {
             id,
             distance: distance as f32,
-            metadata,
+            metadata: Self::row_metadata(row)?,
+        })
+    }
+
+    /// A row's `metadata` column as a map; anything but a JSON object is empty.
+    fn row_metadata(
+        row: &sea_orm::QueryResult,
+    ) -> VectorDBResult<HashMap<String, serde_json::Value>> {
+        let metadata_val: serde_json::Value = row
+            .try_get("", "metadata")
+            .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+        Ok(match metadata_val {
+            serde_json::Value::Object(map) => map.into_iter().collect(),
+            _ => HashMap::new(),
         })
     }
 
@@ -4780,6 +4791,8 @@ impl VectorDB for PgVectorAdapter {
             table = self.qualified(&coll),
         );
         let vec_str = Self::format_vector(query_vector);
+        // An id repeated across two chunks would be answered twice.
+        let ids = unique_ids(ids);
         let mut results = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(ID_BATCH) {
             let rows = match self
@@ -4806,6 +4819,118 @@ impl VectorDB for PgVectorAdapter {
         }
 
         Span::current().record(COGNEE_VECTOR_RESULT_COUNT, results.len() as i64);
+        Ok(Some(results))
+    }
+
+    /// Python's `PGVectorAdapter.score_by_ids_batch`: one statement per id
+    /// chunk with a distance per query vector, so the rows are visited once
+    /// and the distances are computed in Postgres, exactly as
+    /// [`score_by_ids`](VectorDB::score_by_ids) computes them (`vector <=>`,
+    /// `NaN` for a zero-norm row or query) — no vector leaves the database.
+    #[instrument(
+        name = "cognee.db.vector.score_by_ids_batch",
+        level = "info",
+        skip_all,
+        fields(
+            cognee.db.system = "pgvector",
+            cognee.vector.collection = tracing::field::Empty,
+            cognee.vector.result_count = tracing::field::Empty,
+        ),
+        err,
+    )]
+    async fn score_by_ids_batch(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+        query_vectors: &[Vec<f32>],
+    ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        let coll = Self::collection_name(data_type, field_name)?;
+        let mut results: Vec<Vec<SearchResult>> = vec![Vec::new(); query_vectors.len()];
+        if ids.is_empty() || query_vectors.is_empty() {
+            return Ok(Some(results));
+        }
+        Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
+        warn_zero_norm_query_batch("pgvector", &coll, query_vectors);
+        if !self.in_own_schema(data_type, field_name, &coll).await? {
+            return Ok(Some(results));
+        }
+        let queries: Vec<&[f32]> = query_vectors.iter().map(Vec::as_slice).collect();
+        self.require_query_width(&coll, &queries).await?;
+
+        let table = self.qualified(&coll);
+        // An id repeated across two chunks would be answered twice.
+        let ids = unique_ids(ids);
+        let mut offset = 0;
+        for group in query_vectors.chunks(SCORE_QUERIES_PER_STATEMENT) {
+            // Filter by primary key, then score, as `score_by_ids`: no ORDER BY
+            // on distance, so the HNSW index is never in play.
+            let distances = (1..=group.len())
+                .map(|param| format!("vector <=> ${param}::vector"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                r#"SELECT id, ARRAY[{distances}]::float8[] AS distances, metadata
+                   FROM {table}
+                   WHERE id = ANY(${ids_param}::uuid[])"#,
+                ids_param = group.len() + 1,
+            );
+            let vec_strs: Vec<sea_orm::Value> = group
+                .iter()
+                .map(|v| Self::format_vector(v).into())
+                .collect();
+            for chunk in ids.chunks(ID_BATCH) {
+                let mut values = vec_strs.clone();
+                values.push(chunk.to_vec().into());
+                let rows = match self
+                    .db
+                    .query_all(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        &sql,
+                        values,
+                    ))
+                    .await
+                    .map_err(|e| VectorDBError::StorageError(e.to_string()))
+                {
+                    Ok(rows) => rows,
+                    // Dropped mid-read: keep what the earlier statements found,
+                    // as `score_by_ids` does.
+                    Err(e) if self.forget_if_missing(&coll, &e) => {
+                        return Ok(Some(results));
+                    }
+                    Err(e) => return Err(e),
+                };
+                for row in &rows {
+                    let id: Uuid = row
+                        .try_get("", "id")
+                        .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+                    let row_distances: Vec<f64> = row
+                        .try_get("", "distances")
+                        .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+                    if row_distances.len() != group.len() {
+                        return Err(VectorDBError::StorageError(format!(
+                            "score_by_ids_batch: {} distances for {} query vectors",
+                            row_distances.len(),
+                            group.len()
+                        )));
+                    }
+                    let metadata = Self::row_metadata(row)?;
+                    for (list, distance) in results[offset..].iter_mut().zip(row_distances) {
+                        list.push(SearchResult {
+                            id,
+                            distance: distance as f32,
+                            metadata: metadata.clone(),
+                        });
+                    }
+                }
+            }
+            offset += group.len();
+        }
+
+        Span::current().record(
+            COGNEE_VECTOR_RESULT_COUNT,
+            results.iter().map(Vec::len).sum::<usize>() as i64,
+        );
         Ok(Some(results))
     }
 

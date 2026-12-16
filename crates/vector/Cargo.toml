@@ -22,7 +22,7 @@ workspace = true
 # `cognee-http-server` and every binding enable it in their own defaults, so a
 # plain build of those is unchanged.
 lancedb  = ["dep:lancedb", "dep:arrow-array", "dep:arrow-schema", "dep:futures"]
-pgvector = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures-util", "dep:cognee-config-core"]
+pgvector = ["dep:sea-orm", "dep:sea-orm-migration", "dep:cognee-config-core"]
 testing  = []
 
 [dependencies]
@@ -47,8 +47,9 @@ sea-orm = { version = "1.1", features = [
 sea-orm-migration = { version = "1.1", features = [
     "runtime-tokio-rustls",
 ], optional = true }
-# Concurrent upsert statements (`buffer_unordered`) in the pgvector adapter.
-futures-util = { workspace = true, optional = true }
+# Concurrent upsert statements (`buffer_unordered`) in the pgvector adapter, and
+# the concurrent per-vector scoring of `VectorDB::score_by_ids_batch`'s default.
+futures-util = { workspace = true }
 
 # Data structures
 uuid = { workspace = true }
