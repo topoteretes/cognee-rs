@@ -822,8 +822,8 @@ mod tests {
             Err(LlmError::ConfigError("not used in this test".to_string()))
         }
 
-        fn model(&self) -> &str {
-            "test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test")
         }
     }
 
@@ -1142,8 +1142,8 @@ mod tests {
             Err(LlmError::ConfigError("not used in this test".to_string()))
         }
 
-        fn model(&self) -> &str {
-            self.name
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from(self.name)
         }
     }
 

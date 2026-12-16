@@ -1226,8 +1226,8 @@ impl Llm for BedrockAdapter {
             .await
     }
 
-    fn model(&self) -> &str {
-        &self.model
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from(&self.model)
     }
 
     /// `false` — Converse streaming uses the binary `vnd.amazon.eventstream`

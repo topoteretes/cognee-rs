@@ -237,7 +237,7 @@ impl Llm for RecordingLlm {
         Ok(response)
     }
 
-    fn model(&self) -> &str {
+    fn model(&self) -> std::borrow::Cow<'_, str> {
         self.inner.model()
     }
 
@@ -353,8 +353,8 @@ mod tests {
                 .map_err(|e| LlmError::DeserializationError(format!("StubLlm: invalid JSON: {e}")))
         }
 
-        fn model(&self) -> &str {
-            "stub-llm"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("stub-llm")
         }
     }
 
@@ -479,8 +479,8 @@ mod tests {
             Ok(json!({"marker": "validated"}))
         }
 
-        fn model(&self) -> &str {
-            "marker"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("marker")
         }
     }
 

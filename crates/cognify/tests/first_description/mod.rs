@@ -76,8 +76,8 @@ impl Llm for CannedLlm {
         }))
     }
 
-    fn model(&self) -> &str {
-        "canned"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("canned")
     }
 }
 

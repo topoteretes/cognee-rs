@@ -704,8 +704,8 @@ mod tests {
             Err(LlmError::ConfigError("not implemented".to_string()))
         }
 
-        fn model(&self) -> &str {
-            "test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test")
         }
     }
 
@@ -857,8 +857,8 @@ mod tests {
             Err(LlmError::ConfigError("not implemented".to_string()))
         }
 
-        fn model(&self) -> &str {
-            "test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test")
         }
     }
 

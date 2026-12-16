@@ -144,8 +144,8 @@ impl cognee_llm::Llm for CountingLlm {
             .await
     }
 
-    fn model(&self) -> &str {
-        "mock-counting"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("mock-counting")
     }
 }
 
@@ -458,8 +458,8 @@ impl cognee_llm::Llm for SummarizationFailingLlm {
         Ok(json!({"summary": "Alice and Acme.", "description": "A description."}))
     }
 
-    fn model(&self) -> &str {
-        "mock-summarization-failing"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("mock-summarization-failing")
     }
 }
 

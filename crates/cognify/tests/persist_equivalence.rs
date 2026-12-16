@@ -224,8 +224,8 @@ impl Llm for MarkerLlm {
             .ok_or_else(|| LlmError::DeserializationError("no custom answer".to_string()))
     }
 
-    fn model(&self) -> &str {
-        "marker"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("marker")
     }
 }
 

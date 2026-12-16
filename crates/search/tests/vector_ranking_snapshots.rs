@@ -98,8 +98,8 @@ impl Llm for ScriptedLlm {
         }))
     }
 
-    fn model(&self) -> &str {
-        "scripted"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("scripted")
     }
 }
 

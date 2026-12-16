@@ -111,8 +111,8 @@ impl Llm for ScriptedLlm {
         Ok(json!({"summary": format!("{kind}[{}]", children.join("|"))}))
     }
 
-    fn model(&self) -> &str {
-        "scripted"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("scripted")
     }
 }
 

@@ -1493,8 +1493,8 @@ mod retriever_tests {
                 .unwrap_or_else(|| json!({ "ok": true })))
         }
 
-        fn model(&self) -> &str {
-            "test-model"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test-model")
         }
 
         fn max_context_length(&self) -> u32 {
@@ -3199,8 +3199,8 @@ mod truth_context_tests {
             Ok(json!({}))
         }
 
-        fn model(&self) -> &str {
-            "test-model"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test-model")
         }
     }
 

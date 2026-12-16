@@ -694,8 +694,8 @@ impl cognee_llm::Llm for RoutingLlm {
         Ok(self.analysis.clone())
     }
 
-    fn model(&self) -> &str {
-        "routing-test"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("routing-test")
     }
 }
 
@@ -1561,8 +1561,8 @@ impl cognee_llm::Llm for QueueLlm {
             .unwrap_or_else(no_signal_analysis))
     }
 
-    fn model(&self) -> &str {
-        "queue-test"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("queue-test")
     }
 }
 

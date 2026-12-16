@@ -55,8 +55,8 @@ impl Llm for CountingLlm {
         Err(LlmError::FeatureNotSupported("not expected".to_string()))
     }
 
-    fn model(&self) -> &str {
-        "counting"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("counting")
     }
 }
 

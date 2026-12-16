@@ -85,8 +85,8 @@ impl Llm for CascadeLlm {
         })
     }
 
-    fn model(&self) -> &str {
-        "cascade"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("cascade")
     }
 }
 

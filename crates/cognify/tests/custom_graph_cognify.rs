@@ -171,8 +171,8 @@ impl Llm for SchemaKeyedLlm {
         Ok(self.custom.clone())
     }
 
-    fn model(&self) -> &str {
-        "schema-keyed"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("schema-keyed")
     }
 }
 

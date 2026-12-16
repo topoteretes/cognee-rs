@@ -100,7 +100,13 @@ pub trait Llm: Send + Sync {
     }
 
     /// Get the model identifier.
-    fn model(&self) -> &str;
+    ///
+    /// A [`Cow`](std::borrow::Cow) rather than a `&str` so that an LLM whose
+    /// model can change while it is shared — a wrapper that swaps the client it
+    /// delegates to — can hand out the current name as an owned string. An
+    /// adapter with a fixed model returns `Cow::Borrowed`, which allocates
+    /// nothing.
+    fn model(&self) -> std::borrow::Cow<'_, str>;
 
     /// Whether this LLM can make calls at all — `false` only for the
     /// [`UnconfiguredLlm`](crate::UnconfiguredLlm) stand-in built when the
@@ -328,8 +334,8 @@ mod tests {
         ) -> LlmResult<Value> {
             unimplemented!()
         }
-        fn model(&self) -> &str {
-            "dummy"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("dummy")
         }
     }
 

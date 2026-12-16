@@ -82,8 +82,8 @@ impl Llm for NoLlm {
     ) -> LlmResult<Value> {
         unreachable!("get_context does not generate")
     }
-    fn model(&self) -> &str {
-        "none"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("none")
     }
 }
 

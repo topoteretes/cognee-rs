@@ -2727,8 +2727,8 @@ mod tests {
             Ok(self.0.clone())
         }
 
-        fn model(&self) -> &str {
-            "turn-analysis-test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("turn-analysis-test")
         }
     }
 
@@ -2974,8 +2974,8 @@ mod tests {
             Ok(self.analysis.clone())
         }
 
-        fn model(&self) -> &str {
-            "counting-analysis-test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("counting-analysis-test")
         }
     }
 
@@ -3390,8 +3390,8 @@ mod tests {
             true
         }
 
-        fn model(&self) -> &str {
-            "streaming-test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("streaming-test")
         }
     }
 
@@ -4557,8 +4557,8 @@ mod tests {
                 }))
             }
 
-            fn model(&self) -> &str {
-                "analysis-probe"
+            fn model(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::from("analysis-probe")
             }
         }
 

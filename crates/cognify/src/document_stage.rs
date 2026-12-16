@@ -1725,8 +1725,8 @@ mod tests {
             Ok(graph_from(&text))
         }
 
-        fn model(&self) -> &str {
-            "text"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("text")
         }
     }
 

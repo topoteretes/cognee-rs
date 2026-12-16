@@ -147,8 +147,8 @@ impl Llm for UpdateFixtureLlm {
         Ok(graph)
     }
 
-    fn model(&self) -> &str {
-        "update-fixture"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("update-fixture")
     }
 }
 

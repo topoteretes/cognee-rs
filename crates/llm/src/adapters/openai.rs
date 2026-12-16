@@ -2462,8 +2462,8 @@ impl Llm for OpenAIAdapter {
             .await
     }
 
-    fn model(&self) -> &str {
-        &self.model
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from(&self.model)
     }
 
     fn supports_streaming(&self) -> bool {

@@ -482,8 +482,8 @@ mod tests {
             Ok(self.0.clone())
         }
 
-        fn model(&self) -> &str {
-            "python-session-turn-fixture"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("python-session-turn-fixture")
         }
     }
 
@@ -508,8 +508,8 @@ mod tests {
             Err(LlmError::ConfigError("fixture failure".into()))
         }
 
-        fn model(&self) -> &str {
-            "failing-session-turn-fixture"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("failing-session-turn-fixture")
         }
     }
 
@@ -534,8 +534,8 @@ mod tests {
             std::future::pending().await
         }
 
-        fn model(&self) -> &str {
-            "hanging-session-turn-fixture"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("hanging-session-turn-fixture")
         }
     }
 

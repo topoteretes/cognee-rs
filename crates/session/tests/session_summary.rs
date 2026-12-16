@@ -90,8 +90,8 @@ impl Llm for ScriptedLlm {
         Ok(self.answer.lock().unwrap().clone())
     }
 
-    fn model(&self) -> &str {
-        "scripted"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("scripted")
     }
 }
 
