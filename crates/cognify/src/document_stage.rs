@@ -1214,6 +1214,11 @@ async fn write_documents(
             continue;
         }
         let completes = completes_when_saved(input, &document);
+        // The content the document was built from, which its marker is bound to.
+        let content_hash = document
+            .document
+            .as_ref()
+            .and_then(|doc| doc.base.source_content_hash.clone());
         let data_ids: BTreeSet<Uuid> = match document.document.as_ref() {
             Some(doc) => BTreeSet::from([doc.base.id]),
             None => document.chunks.iter().map(|c| c.document_id).collect(),
@@ -1226,7 +1231,7 @@ async fn write_documents(
                 // Only once the save is in: a document whose save failed, or
                 // was dropped half-way, is never completed.
                 if let (Some(log), Some(data_id)) = (completion, completes) {
-                    log.complete(data_id).await;
+                    log.complete(data_id, content_hash.as_deref()).await;
                 }
             }
             Err(error) if keeps_failed_saves => {
@@ -2184,6 +2189,7 @@ mod tests {
             pipeline_name: COGNIFY_PIPELINE_STAMP_NAME,
             processed,
             completed,
+            content_hashes: std::collections::HashMap::new(),
             config,
         }
     }

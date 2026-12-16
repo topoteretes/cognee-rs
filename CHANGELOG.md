@@ -3659,6 +3659,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from, and retries on a fresh read otherwise. One statement, atomic on
   SQLite and Postgres alike; the JSON written is unchanged.
 
+- **A completion marker for replaced content no longer marks the new
+  content complete.** A pinned re-add of new content (`update()`, a re-added
+  code repository) resets `pipeline_status` in the statement that changes
+  `content_hash`. A cognify, early indexing or code-graph run still working
+  on the old content then hit the marker's compare-and-swap, re-read the
+  reset value and wrote its marker anyway, so the next incremental run
+  skipped content that was never processed. The markers those pipelines
+  write are now bound to the content hash the run read: the `UPDATE` also
+  requires `content_hash` to be unchanged, and a marker for replaced content
+  is dropped. `cognee-database`: new
+  `ops::data::mark_cognify_pipeline_status_complete_for_content` and
+  `mark_pipeline_status_complete_for_content`, and the matching
+  `ProvenanceDb` methods (required; implementors outside this repository
+  add them). The unbound markers are unchanged.
+
 - **A pinned re-add no longer rolls back a concurrent cognify's markers.**
   The ingest pipeline's in-place refresh of a pinned row (`update()`, a
   re-added code repository) wrote the whole `Data` row from the snapshot it

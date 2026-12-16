@@ -125,6 +125,30 @@ pub trait ProvenanceDb: Send + Sync {
         pipeline_name: &str,
     ) -> Result<(), DatabaseError>;
 
+    /// [`Self::mark_cognify_pipeline_status_complete`] bound to the content
+    /// the run processed: the marker is written only while the row's
+    /// `content_hash` still equals `content_hash`, and dropped otherwise, so a
+    /// run over content that a pinned re-add has since replaced cannot mark the
+    /// new content complete. See
+    /// [`data::mark_cognify_pipeline_status_complete_for_content`].
+    async fn mark_cognify_pipeline_status_complete_for_content(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        content_hash: &str,
+    ) -> Result<(), DatabaseError>;
+
+    /// [`Self::mark_pipeline_status_complete`] bound to the content the
+    /// pipeline processed, as
+    /// [`Self::mark_cognify_pipeline_status_complete_for_content`] is.
+    async fn mark_pipeline_status_complete_for_content(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        pipeline_name: &str,
+        content_hash: &str,
+    ) -> Result<(), DatabaseError>;
+
     /// Clear the named pipelines' completion entries for the dataset from the
     /// data item's `pipeline_status` (Python `reset_data_pipeline_status(...,
     /// pipeline_names=...)`), so the next run of those pipelines processes it
@@ -275,6 +299,38 @@ impl ProvenanceDb for DatabaseConnection {
         pipeline_name: &str,
     ) -> Result<(), DatabaseError> {
         data::mark_pipeline_status_complete(self, data_id, dataset_id, pipeline_name).await
+    }
+
+    async fn mark_cognify_pipeline_status_complete_for_content(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        content_hash: &str,
+    ) -> Result<(), DatabaseError> {
+        data::mark_cognify_pipeline_status_complete_for_content(
+            self,
+            data_id,
+            dataset_id,
+            content_hash,
+        )
+        .await
+    }
+
+    async fn mark_pipeline_status_complete_for_content(
+        &self,
+        data_id: Uuid,
+        dataset_id: Uuid,
+        pipeline_name: &str,
+        content_hash: &str,
+    ) -> Result<(), DatabaseError> {
+        data::mark_pipeline_status_complete_for_content(
+            self,
+            data_id,
+            dataset_id,
+            pipeline_name,
+            content_hash,
+        )
+        .await
     }
 
     async fn clear_pipeline_status_for_data(

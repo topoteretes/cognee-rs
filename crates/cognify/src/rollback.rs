@@ -12,7 +12,7 @@
 //! cases an error the caller never asked about must not replace the outcome
 //! they did.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -237,16 +237,17 @@ impl CompletionLog {
     /// Cancel-safe: the document is recorded before the write is awaited (see
     /// the type's docs), so dropping this future mid-write leaves it
     /// completed.
-    pub(crate) async fn complete(&self, data_id: Uuid) -> bool {
+    pub(crate) async fn complete(&self, data_id: Uuid, content_hash: Option<&str>) -> bool {
         // Only a document the log did not hold yet is un-recorded on failure.
         let newly_recorded = self.guard().insert(data_id);
         if !self.write_markers {
             return true;
         }
-        if let Err(e) = cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete(
-            &*self.database,
+        if let Err(e) = mark_cognify_complete(
+            self.database.as_ref(),
             data_id,
             self.dataset_id,
+            content_hash,
         )
         .await
         {
@@ -272,6 +273,74 @@ impl CompletionLog {
     /// Every document completed so far.
     pub(crate) fn completed(&self) -> BTreeSet<Uuid> {
         self.guard().clone()
+    }
+}
+
+/// Each item's content hash as the run read it, for binding its markers to
+/// that content. Items with no hash are left out (their markers are unbound).
+pub(crate) fn content_hashes(items: &[Data]) -> HashMap<Uuid, String> {
+    items
+        .iter()
+        .filter(|item| !item.content_hash.is_empty())
+        .map(|item| (item.id, item.content_hash.clone()))
+        .collect()
+}
+
+/// Write `pipeline_name`'s completion marker on `data_id`, bound to
+/// `content_hash` when the caller knows it: a marker for content that a
+/// pinned re-add has since replaced is then dropped rather than marking the
+/// new content complete
+/// ([`cognee_database::ProvenanceDb::mark_pipeline_status_complete_for_content`]).
+pub(crate) async fn mark_pipeline_complete(
+    database: &dyn RelationalDb,
+    data_id: Uuid,
+    dataset_id: Uuid,
+    pipeline_name: &str,
+    content_hash: Option<&str>,
+) -> Result<(), cognee_database::DatabaseError> {
+    match content_hash {
+        Some(hash) => {
+            cognee_database::ProvenanceDb::mark_pipeline_status_complete_for_content(
+                database,
+                data_id,
+                dataset_id,
+                pipeline_name,
+                hash,
+            )
+            .await
+        }
+        None => {
+            cognee_database::ProvenanceDb::mark_pipeline_status_complete(
+                database,
+                data_id,
+                dataset_id,
+                pipeline_name,
+            )
+            .await
+        }
+    }
+}
+
+/// [`mark_pipeline_complete`] for the cognify marker.
+async fn mark_cognify_complete(
+    database: &dyn RelationalDb,
+    data_id: Uuid,
+    dataset_id: Uuid,
+    content_hash: Option<&str>,
+) -> Result<(), cognee_database::DatabaseError> {
+    match content_hash {
+        Some(hash) => {
+            cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete_for_content(
+                database, data_id, dataset_id, hash,
+            )
+            .await
+        }
+        None => {
+            cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete(
+                database, data_id, dataset_id,
+            )
+            .await
+        }
     }
 }
 
@@ -409,6 +478,10 @@ pub(crate) struct RunContext<'a> {
     /// place). Empty for a run that
     /// has no log (every scope but `FailedItems`).
     pub(crate) completed: BTreeSet<Uuid>,
+    /// The content hash each item had when the run read it
+    /// ([`content_hashes`]), which binds the markers the run writes to that
+    /// content. An item missing here is marked unbound.
+    pub(crate) content_hashes: HashMap<Uuid, String>,
     pub(crate) config: &'a CognifyConfig,
 }
 
@@ -484,10 +557,11 @@ impl RunContext<'_> {
             return;
         }
         for data_id in data_ids {
-            if let Err(e) = cognee_database::ProvenanceDb::mark_cognify_pipeline_status_complete(
-                &*self.database,
+            if let Err(e) = mark_cognify_complete(
+                self.database.as_ref(),
                 *data_id,
                 self.dataset_id,
+                self.content_hashes.get(data_id).map(String::as_str),
             )
             .await
             {
@@ -1017,6 +1091,7 @@ mod tests {
             pipeline_name: "cognify_pipeline",
             processed: processed.clone(),
             completed: BTreeSet::new(),
+            content_hashes: HashMap::new(),
             config: &config,
         };
 
@@ -1075,6 +1150,7 @@ mod tests {
             pipeline_name: "cognify_pipeline",
             processed: Vec::new(),
             completed: BTreeSet::new(),
+            content_hashes: HashMap::new(),
             config: &config,
         };
 
@@ -1128,7 +1204,7 @@ mod tests {
             ..CompletionLog::new(Arc::clone(&db) as Arc<dyn RelationalDb>, dataset_id, true)
         };
         tokio::select! {
-            _ = log.complete(document) => panic!("the hook holds `complete` after the write"),
+            _ = log.complete(document, None) => panic!("the hook holds `complete` after the write"),
             () = written.notified() => {}
         }
 
@@ -1170,7 +1246,7 @@ mod tests {
             true,
         );
         assert!(
-            !log.complete(document).await,
+            !log.complete(document, None).await,
             "the write fails on a closed pool"
         );
         assert!(
@@ -1303,6 +1379,7 @@ mod tests {
             pipeline_name: "cognify_pipeline",
             processed: vec![survivor, failed],
             completed: BTreeSet::from([survivor]),
+            content_hashes: HashMap::new(),
             config: &config,
         };
         on_run_failed(
@@ -1397,6 +1474,7 @@ mod tests {
             pipeline_name: "cognify_pipeline",
             processed: Vec::new(),
             completed: BTreeSet::new(),
+            content_hashes: HashMap::new(),
             config: &config,
         };
 
@@ -1419,6 +1497,7 @@ mod tests {
             pipeline_name: "cognify_pipeline",
             processed: Vec::new(),
             completed: BTreeSet::new(),
+            content_hashes: HashMap::new(),
             config: &config,
         };
 

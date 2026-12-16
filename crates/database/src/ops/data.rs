@@ -834,7 +834,7 @@ pub async fn mark_cognify_pipeline_status_complete(
     data_id: Uuid,
     dataset_id: Uuid,
 ) -> Result<(), DatabaseError> {
-    write_pipeline_status_complete(db, data_id, dataset_id, COGNIFY_PIPELINE_STATUS_KEY).await
+    write_pipeline_status_complete(db, data_id, dataset_id, COGNIFY_PIPELINE_STATUS_KEY, None).await
 }
 
 /// Mark `data_id` complete for `dataset_id` under the named pipeline's
@@ -860,7 +860,68 @@ pub async fn mark_pipeline_status_complete(
     dataset_id: Uuid,
     pipeline_name: &str,
 ) -> Result<(), DatabaseError> {
-    write_pipeline_status_complete(db, data_id, dataset_id, pipeline_name).await
+    write_pipeline_status_complete(db, data_id, dataset_id, pipeline_name, None).await
+}
+
+/// [`mark_cognify_pipeline_status_complete`] bound to the content the run
+/// processed: the marker lands only while the row's `content_hash` still
+/// equals `content_hash`.
+///
+/// A pinned re-add of new content (`update()`) resets `pipeline_status` in
+/// the statement that changes `content_hash`
+/// ([`refresh_pinned_data_row`]). A cognify of the old content that finishes
+/// after it must not mark the new content complete: the next incremental run
+/// would skip content that was never cognified. Here its marker is dropped
+/// instead (a debug log, not an error), and the next run cognifies the new
+/// content. Every pipeline that knows the content it processed uses this;
+/// the unbound form is for callers that do not.
+#[instrument(
+    name = "cognee.db.relational.data.mark_cognify_pipeline_status_complete",
+    level = "info",
+    skip_all,
+    fields(
+        cognee.db.system = tracing::field::Empty,
+        cognee.db.row_count = tracing::field::Empty,
+    ),
+    err,
+)]
+pub async fn mark_cognify_pipeline_status_complete_for_content(
+    db: &DatabaseConnection,
+    data_id: Uuid,
+    dataset_id: Uuid,
+    content_hash: &str,
+) -> Result<(), DatabaseError> {
+    write_pipeline_status_complete(
+        db,
+        data_id,
+        dataset_id,
+        COGNIFY_PIPELINE_STATUS_KEY,
+        Some(content_hash),
+    )
+    .await
+}
+
+/// [`mark_pipeline_status_complete`] bound to the content the pipeline
+/// processed, as [`mark_cognify_pipeline_status_complete_for_content`] is.
+#[instrument(
+    name = "cognee.db.relational.data.mark_pipeline_status_complete",
+    level = "info",
+    skip_all,
+    fields(
+        cognee.db.system = tracing::field::Empty,
+        cognee.db.row_count = tracing::field::Empty,
+        cognee.pipeline.name = pipeline_name,
+    ),
+    err,
+)]
+pub async fn mark_pipeline_status_complete_for_content(
+    db: &DatabaseConnection,
+    data_id: Uuid,
+    dataset_id: Uuid,
+    pipeline_name: &str,
+    content_hash: &str,
+) -> Result<(), DatabaseError> {
+    write_pipeline_status_complete(db, data_id, dataset_id, pipeline_name, Some(content_hash)).await
 }
 
 /// The body of both markers, recording on the caller's span.
@@ -873,12 +934,22 @@ async fn write_pipeline_status_complete(
     data_id: Uuid,
     dataset_id: Uuid,
     pipeline_name: &str,
+    content_hash: Option<&str>,
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
-    let written = swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+    let id = uuid_hex::to_hex(data_id);
+    let written = swap_pipeline_status(db, &id, None, content_hash, |current| {
         with_completion_marker(current, pipeline_name, dataset_id).map(Some)
     })
     .await?;
+    if !written && content_hash.is_some() {
+        tracing::debug!(
+            data_id = %data_id,
+            pipeline = pipeline_name,
+            "completion marker not written: the row is gone or its content changed since the \
+             pipeline read it"
+        );
+    }
     Span::current().record(COGNEE_DB_ROW_COUNT, i64::from(written));
     Ok(())
 }
@@ -918,12 +989,23 @@ const PIPELINE_STATUS_SWAP_ATTEMPTS: usize = 64;
 /// or `Some(new)` to write `new` (`Some(None)` writes `NULL`). `snapshot` is
 /// the value the caller already read, if any, to save the first read.
 ///
-/// Returns whether a write landed: `false` for a missing row or an `edit`
-/// that declined.
+/// `content_hash`, when set, binds the write to that content: the `UPDATE`
+/// also requires `content_hash` to still equal it, and a row whose content
+/// has changed is left alone. A completion marker passes the hash of the
+/// content its pipeline processed, so a marker computed for content that a
+/// pinned re-add has since replaced (which resets `pipeline_status` in the
+/// same statement that changes `content_hash`) cannot land on the new
+/// content — it would otherwise retry on the reset value and mark content
+/// complete that no pipeline ever processed. The same single statement keeps
+/// the check atomic on both backends.
+///
+/// Returns whether a write landed: `false` for a missing row, a row whose
+/// content no longer matches `content_hash`, or an `edit` that declined.
 async fn swap_pipeline_status<F>(
     db: &DatabaseConnection,
     id: &str,
     snapshot: Option<Option<String>>,
+    content_hash: Option<&str>,
     mut edit: F,
 ) -> Result<bool, DatabaseError>
 where
@@ -941,6 +1023,9 @@ where
                 let Some(model) = model else {
                     return Ok(false);
                 };
+                if content_hash.is_some_and(|hash| hash != model.content_hash) {
+                    return Ok(false);
+                }
                 model.pipeline_status
             }
         };
@@ -951,14 +1036,15 @@ where
             Some(current) => data::Column::PipelineStatus.eq(current),
             None => data::Column::PipelineStatus.is_null(),
         };
-        let result = data::Entity::update_many()
+        let mut update = data::Entity::update_many()
             .col_expr(data::Column::PipelineStatus, Expr::value(new_status))
             .col_expr(data::Column::UpdatedAt, Expr::value(Some(Utc::now())))
             .filter(data::Column::Id.eq(id.to_owned()))
-            .filter(unchanged)
-            .exec(db)
-            .await
-            .map_err(map_sea_err)?;
+            .filter(unchanged);
+        if let Some(hash) = content_hash {
+            update = update.filter(data::Column::ContentHash.eq(hash.to_owned()));
+        }
+        let result = update.exec(db).await.map_err(map_sea_err)?;
         if result.rows_affected > 0 {
             return Ok(true);
         }
@@ -1227,9 +1313,13 @@ pub async fn clear_pipeline_status_for_dataset(
         if model.pipeline_status.is_none() {
             continue;
         }
-        let written = swap_pipeline_status(db, &model.id, Some(model.pipeline_status), |current| {
-            without_dataset_entries(current, &dataset_keys, None)
-        })
+        let written = swap_pipeline_status(
+            db,
+            &model.id,
+            Some(model.pipeline_status),
+            None,
+            |current| without_dataset_entries(current, &dataset_keys, None),
+        )
         .await?;
         if written {
             updated_count += 1;
@@ -1270,7 +1360,7 @@ pub async fn clear_pipeline_status_for_data(
 ) -> Result<bool, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let dataset_keys = pipeline_status_dataset_key_variants(dataset_id);
-    let written = swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+    let written = swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, None, |current| {
         without_dataset_entries(current, &dataset_keys, Some(pipeline_names))
     })
     .await?;
@@ -1299,7 +1389,7 @@ pub async fn clear_cognify_pipeline_status_for_data(
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let dataset_keys = pipeline_status_dataset_key_variants(dataset_id);
-    swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, |current| {
+    swap_pipeline_status(db, &uuid_hex::to_hex(data_id), None, None, |current| {
         without_dataset_entries(current, &dataset_keys, Some(&[COGNIFY_PIPELINE_STATUS_KEY]))
     })
     .await?;

@@ -1219,8 +1219,9 @@ jobs:
             --test per_document_delete -- --nocapture 2>&1 | tee pg-per-document-delete.log
 
       # Same feature pair: concurrent `pipeline_status` marker writes on one
-      # row (cognify + indexing markers racing a clear) must all survive — a
-      # compare-and-swap whose `WHERE` re-check differs per backend.
+      # row (cognify + indexing markers racing a clear and a pinned refresh)
+      # must all survive, and a marker for content a refresh replaced must not
+      # land — a compare-and-swap whose `WHERE` re-check differs per backend.
       - name: Run pipeline_status concurrent-marker tests (Postgres case)
         run: |
           set -o pipefail
@@ -1272,7 +1273,7 @@ jobs:
             --log pg-structural-edges.log --min-tests 2 \
             --log pg-run-sweep-nil.log --min-tests 2 \
             --log pg-per-document-delete.log --min-tests 2 \
-            --log pg-pipeline-status-race.log --min-tests 2 \
+            --log pg-pipeline-status-race.log --min-tests 4 \
             --log pg-recent-sessions.log --min-tests 2 \
             --log pg-single-stack.log --min-tests 1 \
             --log pg-full-stack.log   --min-tests 1 \
@@ -1283,6 +1284,7 @@ jobs:
             --require-test run_sweep_nil_rows_postgres \
             --require-test per_document_delete_postgres \
             --require-test concurrent_pipeline_status_writes_survive_on_postgres \
+            --require-test stale_markers_do_not_survive_a_content_change_on_postgres \
             --require-test recent_session_ids_are_scoped_to_the_caller_and_dataset_on_postgres \
             --require-test temp_database_supports_back_to_back_initialize \
             --require-test relational_pgvector_pggraph_coexist_in_one_database \

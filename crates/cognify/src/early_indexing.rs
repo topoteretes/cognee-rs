@@ -309,14 +309,14 @@ pub(crate) async fn index_chunks(
                     .extend(chunks.iter().map(|chunk| chunk.base.id));
                 indexed.documents.push(data_id);
                 if config.incremental_loading
-                    && let Err(error) =
-                        cognee_database::ProvenanceDb::mark_pipeline_status_complete(
-                            stores.db.as_ref(),
-                            data_id,
-                            input.dataset_id,
-                            INDEXING_PIPELINE_NAME,
-                        )
-                        .await
+                    && let Err(error) = crate::rollback::mark_pipeline_complete(
+                        stores.db.as_ref(),
+                        data_id,
+                        input.dataset_id,
+                        INDEXING_PIPELINE_NAME,
+                        entry.document.base.source_content_hash.as_deref(),
+                    )
+                    .await
                 {
                     warn!(
                         data_id = %data_id,
