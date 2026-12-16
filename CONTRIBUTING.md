@@ -201,6 +201,14 @@ cargo update -p roaring@0.11.4 --precise 0.11.3         # one transitive dep
 # whichever one drifted (bindings/ covers both cdylibs at once).
 ```
 
+## Shared compile cache (optional)
+
+Fresh worktrees, fresh clones and the first build after `clean_all.sh` recompile every
+dependency. With sccache and the wrapper in `scripts/sccache-wrapper/`, all checkouts of this
+repo and of `cognee-cloud-rs` share one cache, and a fresh worktree's
+`cargo check --workspace --all-targets` drops from ~4 min to ~80 s. Setup, numbers and
+caveats: [docs/build/sccache.md](docs/build/sccache.md).
+
 ## Cleaning build artifacts
 
 This repo contains **three** Cargo workspaces, so a plain `cargo clean` at the root leaves

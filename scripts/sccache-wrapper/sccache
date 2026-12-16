@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# sccache wrapper that lets every checkout (git worktree, clone) of a Cargo
+# workspace share one cache. Setup and caveats: docs/build/sccache.md.
+#
+# Install as cargo's `build.rustc-wrapper`. Keep the file name `sccache`:
+# cc-rs then recognises the wrapper and routes the C/C++ compiles of build
+# scripts through it as well.
+#
+# Per compile it takes cargo's profile dir (<target>/<profile>, from OUT_DIR
+# or --out-dir) and runs sccache with
+#   SCCACHE_BASEDIRS=<profile dir>:<target dir>[:<checkout root>]
+# so the absolute paths that differ between checkouts drop out of the cache
+# keys. Base dirs are a per-server setting, so each distinct value gets its
+# own sccache server (socket named by its hash); all share SCCACHE_DIR.
+# A compile with no output dir (cargo's rustc probes) runs the compiler
+# directly. Manual commands (--show-stats, --stop-server) address the server
+# of the debug profile of the checkout in $PWD (or of $CARGO_TARGET_DIR).
+
+real=${SCCACHE_REAL:-}
+if [ -z "$real" ]; then
+  for c in "$HOME/.local/bin/sccache" "$HOME/.cargo/bin/sccache"; do
+    if [ -x "$c" ]; then real=$c; break; fi
+  done
+fi
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  echo "sccache wrapper: no sccache binary found; set SCCACHE_REAL" >&2
+  exit 127
+fi
+export SCCACHE_DIR=${SCCACHE_DIR:-$HOME/.cache/sccache}
+export SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-20G}
+
+p=${OUT_DIR:-}
+if [ -z "$p" ]; then
+  prev=
+  for a in "$@"; do
+    case $a in --out-dir=*) p=${a#--out-dir=} ;; esac
+    if [ "$prev" = --out-dir ]; then p=$a; fi
+    prev=$a
+  done
+fi
+case ${1:-} in -*) [ -z "$p" ] && p=${CARGO_TARGET_DIR:-$PWD/target}/debug/deps ;; esac
+
+# <target>[/<triple>]/<profile>/build/<crate>/<hash>/out  (cargo >= 1.100)
+# <target>[/<triple>]/<profile>/build/<crate>-<hash>/out  (older cargo)
+# <target>[/<triple>]/<profile>/{deps,examples}           (older cargo)
+case $p in
+  */build/*) q=${p%/build/*} ;;
+  */deps | */examples) q=${p%/*} ;;
+  *) q= ;;
+esac
+
+if [ -n "$q" ]; then
+  b=$q:${q%/*}
+  case $q in */target/*) b=$b:${q%/target/*} ;; esac
+  export SCCACHE_BASEDIRS=$b
+  export SCCACHE_SERVER_UDS=${XDG_RUNTIME_DIR:-/tmp}/sccache-wt-$(printf %s "$b" | md5sum | cut -c1-12).sock
+elif [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+  exec "$@"
+fi
+exec "$real" "$@"
