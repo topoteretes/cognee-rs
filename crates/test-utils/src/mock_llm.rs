@@ -175,8 +175,8 @@ impl Llm for MockLlm {
         })
     }
 
-    fn model(&self) -> &str {
-        &self.model_name
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from(&self.model_name)
     }
 
     async fn transcribe_image(

@@ -274,8 +274,8 @@ impl cognee_llm::Llm for CountingLlm {
         Ok(serde_json::json!({ "lessons": [] }))
     }
 
-    fn model(&self) -> &str {
-        "counting"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("counting")
     }
 }
 

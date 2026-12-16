@@ -512,8 +512,8 @@ impl Llm for UnusedLlm {
         unreachable!("the entity lane does not generate")
     }
 
-    fn model(&self) -> &str {
-        "unused"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("unused")
     }
 }
 

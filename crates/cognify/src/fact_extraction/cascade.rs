@@ -419,8 +419,8 @@ mod tests {
             })
         }
 
-        fn model(&self) -> &str {
-            "staged"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("staged")
         }
     }
 
@@ -454,8 +454,8 @@ mod tests {
             }))
         }
 
-        fn model(&self) -> &str {
-            "unnamed"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("unnamed")
         }
     }
 

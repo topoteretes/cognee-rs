@@ -222,8 +222,8 @@ impl Llm for ReplayLlm {
         }
     }
 
-    fn model(&self) -> &str {
-        &self.model
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from(&self.model)
     }
 }
 
@@ -296,8 +296,8 @@ mod tests {
                 .map_err(|e| LlmError::DeserializationError(format!("StubLlm: invalid JSON: {e}")))
         }
 
-        fn model(&self) -> &str {
-            "stub-llm"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("stub-llm")
         }
     }
 

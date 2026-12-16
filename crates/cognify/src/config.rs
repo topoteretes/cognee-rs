@@ -1460,8 +1460,8 @@ mod tests {
         ) -> cognee_llm::LlmResult<serde_json::Value> {
             unimplemented!()
         }
-        fn model(&self) -> &str {
-            "mock"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("mock")
         }
         fn max_context_length(&self) -> u32 {
             self.max_ctx

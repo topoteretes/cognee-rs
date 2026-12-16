@@ -78,8 +78,8 @@ impl cognee_llm::Llm for SchemaLlm {
         })
     }
 
-    fn model(&self) -> &str {
-        "schema"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("schema")
     }
 }
 

@@ -70,7 +70,7 @@ impl cognee_llm::Llm for TypesLlm {
         Ok(graph_from(&text))
     }
 
-    fn model(&self) -> &str {
-        "mock-types"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("mock-types")
     }
 }

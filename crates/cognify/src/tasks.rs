@@ -8601,8 +8601,8 @@ mod tests {
             Ok(answer)
         }
 
-        fn model(&self) -> &str {
-            "validating-dynamic-test"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("validating-dynamic-test")
         }
     }
 
@@ -13454,8 +13454,8 @@ mod tests {
                 })
             }
 
-            fn model(&self) -> &str {
-                "rendezvous-probe"
+            fn model(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::from("rendezvous-probe")
             }
         }
 
@@ -15337,8 +15337,8 @@ mod tests {
             outcome
         }
 
-        fn model(&self) -> &str {
-            "gated-llm"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("gated-llm")
         }
     }
 

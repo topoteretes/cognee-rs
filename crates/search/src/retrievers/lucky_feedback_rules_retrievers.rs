@@ -711,8 +711,8 @@ mod tests {
             serde_json::to_value(response).map_err(|error| LlmError::ConfigError(error.to_string()))
         }
 
-        fn model(&self) -> &str {
-            "test-model"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test-model")
         }
     }
 

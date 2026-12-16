@@ -421,8 +421,8 @@ impl cognee_llm::Llm for TypedLlm {
         Ok(json!({"nodes": nodes, "edges": edges}))
     }
 
-    fn model(&self) -> &str {
-        "typed"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("typed")
     }
 }
 

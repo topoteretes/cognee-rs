@@ -108,8 +108,8 @@ impl Llm for StubLlm {
         Ok(json!({ "ok": true }))
     }
 
-    fn model(&self) -> &str {
-        "stub"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("stub")
     }
 }
 

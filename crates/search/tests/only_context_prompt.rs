@@ -81,8 +81,8 @@ impl Llm for RecordingLlm {
         Err(LlmError::ConfigError("not used".to_string()))
     }
 
-    fn model(&self) -> &str {
-        "recording"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("recording")
     }
 }
 

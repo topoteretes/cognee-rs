@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
+  an LLM whose model can change while it is shared cannot return: a wrapper
+  that swaps the adapter it forwards to holds the current name behind a lock.
+  An adapter with a fixed model returns `Cow::Borrowed(&self.model)` (or
+  `Cow::from(...)` of what it returned before), which allocates nothing. Most
+  callers compile unchanged: `Cow<str>` derefs to `str`, displays, and compares
+  with `&str`; one that needs a `&str` it can keep writes `.into_owned()` or
+  binds the `Cow` first.
+
 - **Vector scores are raw distances, lower is better (SDK-1123).** Search
   results now report what Python's `VectorDBInterface` reports: the backend's
   raw distance — cosine distance (`1 - cosine similarity`, in `[0, 2]`) for

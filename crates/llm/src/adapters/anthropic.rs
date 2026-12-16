@@ -1018,8 +1018,8 @@ impl Llm for AnthropicAdapter {
             .await
     }
 
-    fn model(&self) -> &str {
-        &self.model
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from(&self.model)
     }
 
     fn supports_function_calling(&self) -> bool {

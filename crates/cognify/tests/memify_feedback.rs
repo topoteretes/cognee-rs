@@ -1386,8 +1386,8 @@ impl cognee_llm::Llm for AliceLlm {
         }))
     }
 
-    fn model(&self) -> &str {
-        "alice"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("alice")
     }
 }
 

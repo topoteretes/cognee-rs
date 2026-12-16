@@ -366,8 +366,8 @@ mod tests {
                 Ok(json!({ "summary": "s", "description": "d" }))
             }
 
-            fn model(&self) -> &str {
-                "mock-tracker"
+            fn model(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::from("mock-tracker")
             }
         }
 
@@ -458,8 +458,8 @@ mod tests {
             Ok(serde_json::json!({ "summary": "s", "description": "d" }))
         }
 
-        fn model(&self) -> &str {
-            "mock-marker"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("mock-marker")
         }
     }
 
@@ -701,8 +701,8 @@ mod tests {
                 Ok(json!({ "summary": "s", "description": "d" }))
             }
 
-            fn model(&self) -> &str {
-                "mock-fixed"
+            fn model(&self) -> std::borrow::Cow<'_, str> {
+                std::borrow::Cow::from("mock-fixed")
             }
         }
 
@@ -810,8 +810,8 @@ mod tests {
         ) -> cognee_llm::LlmResult<serde_json::Value> {
             unimplemented!()
         }
-        fn model(&self) -> &str {
-            "noop"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("noop")
         }
         fn max_context_length(&self) -> u32 {
             4096

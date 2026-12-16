@@ -227,7 +227,7 @@ impl Llm for RoutedLlm {
             .await
     }
 
-    fn model(&self) -> &str {
+    fn model(&self) -> std::borrow::Cow<'_, str> {
         self.base.model()
     }
 
@@ -404,8 +404,8 @@ mod tests {
             Ok(Value::String(self.name.to_string()))
         }
 
-        fn model(&self) -> &str {
-            self.name
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from(self.name)
         }
 
         fn is_configured(&self) -> bool {

@@ -68,8 +68,8 @@ impl Llm for TestMockLlm {
         }
     }
 
-    fn model(&self) -> &str {
-        "test-mock"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("test-mock")
     }
 }
 

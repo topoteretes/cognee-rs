@@ -47,8 +47,8 @@ impl Llm for UnconfiguredLlm {
         Err(self.key_not_set())
     }
 
-    fn model(&self) -> &str {
-        ""
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("")
     }
 
     fn is_configured(&self) -> bool {

@@ -69,8 +69,8 @@ impl cognee_llm::Llm for PanickingLlm {
         panic!("the code route must never call the LLM (structured output)")
     }
 
-    fn model(&self) -> &str {
-        "panicking"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("panicking")
     }
 }
 

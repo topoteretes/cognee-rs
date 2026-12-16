@@ -166,8 +166,8 @@ impl Llm for MarkerLlm {
         Ok((self.respond)(index))
     }
 
-    fn model(&self) -> &str {
-        "marker-llm"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("marker-llm")
     }
 }
 

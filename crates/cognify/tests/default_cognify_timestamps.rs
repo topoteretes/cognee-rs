@@ -88,8 +88,8 @@ impl Llm for DatedGraphLlm {
         }))
     }
 
-    fn model(&self) -> &str {
-        "dated-graph"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("dated-graph")
     }
 }
 

@@ -807,8 +807,8 @@ mod tests {
             }
         }
 
-        fn model(&self) -> &str {
-            "test-model"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("test-model")
         }
     }
 

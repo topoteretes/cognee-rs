@@ -131,8 +131,8 @@ impl cognee_llm::Llm for SchemaDispatchLlm {
         }
     }
 
-    fn model(&self) -> &str {
-        "schema-dispatch"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("schema-dispatch")
     }
 }
 
@@ -982,8 +982,8 @@ impl cognee_llm::Llm for FailingSummaryLlm {
             .await
     }
 
-    fn model(&self) -> &str {
-        "failing-summary"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("failing-summary")
     }
 }
 

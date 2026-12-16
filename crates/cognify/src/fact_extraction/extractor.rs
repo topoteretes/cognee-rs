@@ -542,8 +542,8 @@ mod tests {
             Ok(serde_json::to_value(&graph).unwrap())
         }
 
-        fn model(&self) -> &str {
-            "mock"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("mock")
         }
     }
 
@@ -607,8 +607,8 @@ mod tests {
             Ok(serde_json::to_value(&graph).unwrap())
         }
 
-        fn model(&self) -> &str {
-            "mock-empty-name"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("mock-empty-name")
         }
     }
 
@@ -668,8 +668,8 @@ mod tests {
             Ok(serde_json::to_value(&event).unwrap())
         }
 
-        fn model(&self) -> &str {
-            "mock-custom"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("mock-custom")
         }
     }
 
@@ -771,8 +771,8 @@ mod tests {
             Ok(serde_json::json!({"nodes": [], "edges": []}))
         }
 
-        fn model(&self) -> &str {
-            "prompt-recorder"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("prompt-recorder")
         }
     }
 
@@ -892,8 +892,8 @@ mod tests {
             Ok(serde_json::json!({ "nodes": [], "edges": [] }))
         }
 
-        fn model(&self) -> &str {
-            "adaptive-mock"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("adaptive-mock")
         }
     }
 
@@ -1037,8 +1037,8 @@ mod tests {
             Ok(serde_json::json!({ "nodes": [], "edges": [] }))
         }
 
-        fn model(&self) -> &str {
-            "rate-limit-batch-mock"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("rate-limit-batch-mock")
         }
     }
 

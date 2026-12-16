@@ -210,7 +210,7 @@ impl Llm for ThrottleLlm {
             .await
     }
 
-    fn model(&self) -> &str {
+    fn model(&self) -> std::borrow::Cow<'_, str> {
         self.inner.model()
     }
 
@@ -288,8 +288,8 @@ mod tests {
             Ok(json!({"nodes": [], "relationships": []}))
         }
 
-        fn model(&self) -> &str {
-            "ok-llm"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("ok-llm")
         }
     }
 
@@ -365,8 +365,8 @@ mod tests {
             Ok(json!({"marker": "validated"}))
         }
 
-        fn model(&self) -> &str {
-            "marker"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("marker")
         }
     }
 

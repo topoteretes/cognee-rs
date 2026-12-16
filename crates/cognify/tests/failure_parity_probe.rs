@@ -139,8 +139,8 @@ impl Llm for StageFailingLlm {
         serde_json::from_str(&raw).map_err(|e| LlmError::DeserializationError(e.to_string()))
     }
 
-    fn model(&self) -> &str {
-        "mock-stage-failing"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("mock-stage-failing")
     }
 }
 

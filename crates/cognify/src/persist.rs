@@ -1656,8 +1656,8 @@ pub(crate) mod tests {
             Ok(self.custom.clone().expect("a custom answer"))
         }
 
-        fn model(&self) -> &str {
-            "marker"
+        fn model(&self) -> std::borrow::Cow<'_, str> {
+            std::borrow::Cow::from("marker")
         }
     }
 

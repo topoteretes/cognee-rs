@@ -93,8 +93,8 @@ impl Llm for FixedGraphLlm {
         }))
     }
 
-    fn model(&self) -> &str {
-        "fixed-graph-fixture"
+    fn model(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::from("fixed-graph-fixture")
     }
 }
 
