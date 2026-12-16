@@ -16,8 +16,9 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-# Component-owned config sections (LadybugConfig).
-cognee-config-core = { path = "../config-core", version = "0.2.0" }
+# Component-owned config sections (LadybugConfig, ladybug.rs) — only the
+# Ladybug adapter declares one, so the dependency rides on that feature.
+cognee-config-core = { path = "../config-core", version = "0.2.0", optional = true }
 # Core async and serialization
 async-trait.workspace = true
 tokio.workspace = true
@@ -59,7 +60,13 @@ cognee-models = { path = "../models", version = "0.2.0" }
 cognee-utils = { path = "../utils", version = "0.2.0" }
 
 [features]
-ladybug = ["dep:lbug", "dep:dirs", "dep:libc", "dep:unicode-ident"]
+ladybug = [
+    "dep:lbug",
+    "dep:dirs",
+    "dep:libc",
+    "dep:unicode-ident",
+    "dep:cognee-config-core",
+]
 postgres = ["dep:sea-orm", "dep:sea-orm-migration", "dep:futures"]
 testing = []
 
