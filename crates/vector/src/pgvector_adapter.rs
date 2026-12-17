@@ -4905,7 +4905,7 @@ impl VectorDB for PgVectorAdapter {
                 values.push(chunk.to_vec().into());
                 let rows = match self
                     .db
-                    .query_all(Statement::from_sql_and_values(
+                    .query_all_raw(Statement::from_sql_and_values(
                         DatabaseBackend::Postgres,
                         &sql,
                         values,

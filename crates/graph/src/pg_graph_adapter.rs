@@ -4092,7 +4092,7 @@ mod session_tuning_tests {
                 assert_eq!(rows[0].try_get::<String>("", "echo").unwrap(), "probe");
 
                 let after = caller_pool
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         settings.to_string(),
                     ))
