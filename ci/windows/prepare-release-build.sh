@@ -25,8 +25,11 @@
 #    this step can go when ort is bumped.
 #
 # 2. lbug's prebuilt engine. lbug's own Windows downloaders fail on the
-#    runner (see ci/lbug/prefetch-cross.sh), so put the pinned release archive
-#    where build.rs looks first and point LBUG_PREBUILT_CACHE_DIR at it.
+#    runner, and the archive exports its bundled zstd/lz4/... symbols, which
+#    collide with zstd-sys at link time (LNK2005). ci/lbug/prefetch-cross.sh
+#    fetches the pinned release archive, renames those symbols, and puts it
+#    where build.rs looks first; LBUG_PREBUILT_CACHE_DIR points at it. It
+#    needs llvm-nm / llvm-objcopy, which the runner has in C:\Program Files\LLVM.
 #
 # 3. OpenSSL for lbug. Since lbug 0.22 the Ladybug engine calls OpenSSL
 #    (lbug.lib references EVP_*, SSL_*, OPENSSL_init_ssl), and on a static
@@ -60,6 +63,7 @@ echo "prepare-release-build: created $build_dir/{examples,deps} for ort-sys copy
 
 # 2. lbug prebuilt.
 mkdir -p "$TARGET_DIR/lbug-prebuilt"
+command -v llvm-objcopy >/dev/null || PATH="$PATH:/c/Program Files/LLVM/bin"
 bash ci/lbug/prefetch-cross.sh "$TARGET" "$TARGET_DIR/lbug-prebuilt"
 echo "LBUG_PREBUILT_CACHE_DIR=$(abs "$TARGET_DIR/lbug-prebuilt")" >>"$GITHUB_ENV"
 
