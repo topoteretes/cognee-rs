@@ -74,9 +74,10 @@ impl IngestDb for DefaultsOnly<'_> {
     async fn refresh_data_row(
         &self,
         data_id: Uuid,
+        expected: &cognee_database::ops::data::DataRowSnapshot,
         refresh: &cognee_database::ops::data::DataRowRefresh,
-    ) -> Result<chrono::DateTime<chrono::Utc>, DatabaseError> {
-        IngestDb::refresh_data_row(self.0, data_id, refresh).await
+    ) -> Result<cognee_database::ops::data::RowRefresh, DatabaseError> {
+        IngestDb::refresh_data_row(self.0, data_id, expected, refresh).await
     }
     async fn count_data_location_references(&self, location: &str) -> Result<usize, DatabaseError> {
         IngestDb::count_data_location_references(self.0, location).await
@@ -84,9 +85,10 @@ impl IngestDb for DefaultsOnly<'_> {
     async fn refresh_pinned_data_row(
         &self,
         row: &Data,
+        expected: &cognee_database::ops::data::DataRowSnapshot,
         clear_pipeline_status: bool,
-    ) -> Result<chrono::DateTime<chrono::Utc>, DatabaseError> {
-        IngestDb::refresh_pinned_data_row(self.0, row, clear_pipeline_status).await
+    ) -> Result<cognee_database::ops::data::RowRefresh, DatabaseError> {
+        IngestDb::refresh_pinned_data_row(self.0, row, expected, clear_pipeline_status).await
     }
     async fn update_data_node_set(
         &self,

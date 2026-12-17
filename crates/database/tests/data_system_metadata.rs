@@ -12,7 +12,8 @@
 #![cfg(feature = "sqlite")]
 
 use cognee_database::ops::data::{
-    DataRowRefresh, create_data, get_data, refresh_data_row, update_data_system_metadata,
+    DataRowRefresh, DataRowSnapshot, RowRefresh, create_data, get_data, refresh_data_row,
+    refresh_pinned_data_row, update_data_node_set, update_data_system_metadata,
     update_data_token_count,
 };
 use cognee_database::{DatabaseError, connect, initialize};
@@ -150,9 +151,15 @@ async fn refresh_data_row_writes_system_metadata() {
     let db = db().await;
     let d = data(Some(STAMP));
     create_data(&db, d.clone()).await.unwrap();
-    refresh_data_row(&db, d.id, &refresh_of(&d, Some(r#"{"source":"code"}"#)))
-        .await
-        .unwrap();
+    let written = refresh_data_row(
+        &db,
+        d.id,
+        &DataRowSnapshot::from(&d),
+        &refresh_of(&d, Some(r#"{"source":"code"}"#)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(written, RowRefresh::Written(_)), "got {written:?}");
     let row = get_data(&db, d.id).await.unwrap().unwrap();
     assert_eq!(row.system_metadata.as_deref(), Some(r#"{"source":"code"}"#));
 }
@@ -165,16 +172,88 @@ async fn refresh_data_row_without_system_metadata_leaves_the_column() {
     let db = db().await;
     let d = data(None);
     create_data(&db, d.clone()).await.unwrap();
-    // Written after the caller's snapshot: the refresh must not clobber it.
+    // Stamped by another writer, then read by the caller: the refresh must
+    // not clear it.
     update_data_system_metadata(&db, d.id, Some(STAMP))
         .await
         .unwrap();
+    let snapshot = get_data(&db, d.id).await.unwrap().unwrap();
 
-    let written = refresh_data_row(&db, d.id, &refresh_of(&d, None))
-        .await
-        .unwrap();
+    let written = refresh_data_row(
+        &db,
+        d.id,
+        &DataRowSnapshot::from(&snapshot),
+        &refresh_of(&d, None),
+    )
+    .await
+    .unwrap();
+    let RowRefresh::Written(written) = written else {
+        panic!("the row did not change since the read: {written:?}");
+    };
     let row = get_data(&db, d.id).await.unwrap().unwrap();
     assert_eq!(row.system_metadata.as_deref(), Some(STAMP));
     assert_eq!(row.label.as_deref(), Some("relabelled"));
     assert_eq!(row.updated_at, Some(written));
+}
+
+/// Both re-add refreshes are a compare-and-swap on the caller's read: once
+/// a column they merge from (here the metadata and node set) changed since
+/// that read, they write nothing and report the row stale — the caller
+/// re-reads and re-merges. A missing row is still `NotFound`.
+#[tokio::test]
+async fn a_refresh_from_a_stale_read_writes_nothing() {
+    let db = db().await;
+    let d = data(None);
+    create_data(&db, d.clone()).await.unwrap();
+    let snapshot = DataRowSnapshot::from(&d);
+    // Another re-add tags the row after the caller's read.
+    update_data_node_set(&db, d.id, Some(r#"["x"]"#), Some(r#"{"node_set":["x"]}"#))
+        .await
+        .unwrap();
+
+    let dedup = refresh_data_row(&db, d.id, &snapshot, &refresh_of(&d, None))
+        .await
+        .unwrap();
+    assert_eq!(dedup, RowRefresh::Stale);
+    let pinned = refresh_pinned_data_row(
+        &db,
+        &Data {
+            label: Some("relabelled".to_string()),
+            ..d.clone()
+        },
+        &snapshot,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pinned, RowRefresh::Stale);
+    let row = get_data(&db, d.id).await.unwrap().unwrap();
+    assert_eq!(
+        row.node_set.as_deref(),
+        Some(r#"["x"]"#),
+        "the tag survives"
+    );
+    assert_eq!(row.label, None, "neither refresh wrote");
+
+    // Re-read, the same refreshes land.
+    let fresh = DataRowSnapshot::from(&row);
+    assert!(matches!(
+        refresh_data_row(&db, d.id, &fresh, &refresh_of(&d, None))
+            .await
+            .unwrap(),
+        RowRefresh::Written(_)
+    ));
+
+    let missing = Data {
+        id: Uuid::new_v4(),
+        ..d.clone()
+    };
+    let err = refresh_data_row(&db, missing.id, &fresh, &refresh_of(&d, None))
+        .await
+        .expect_err("no row");
+    assert!(matches!(err, DatabaseError::NotFound(_)), "got {err:?}");
+    let err = refresh_pinned_data_row(&db, &missing, &fresh, false)
+        .await
+        .expect_err("no row");
+    assert!(matches!(err, DatabaseError::NotFound(_)), "got {err:?}");
 }

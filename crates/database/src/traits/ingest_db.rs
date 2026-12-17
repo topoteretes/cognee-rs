@@ -4,7 +4,7 @@ use cognee_models::{Data, Dataset};
 use sea_orm::DatabaseConnection;
 use uuid::Uuid;
 
-use crate::ops::data::DataRowRefresh;
+use crate::ops::data::{DataRowRefresh, DataRowSnapshot, RowRefresh};
 use crate::ops::{data, datasets, pipeline_runs};
 use crate::types::{DatabaseError, PipelineRunStatus};
 
@@ -96,6 +96,14 @@ pub trait IngestDb: Send + Sync {
     /// or last access a concurrent cognify or search wrote in between. See
     /// [`data::refresh_pinned_data_row`] for the column list.
     ///
+    /// A compare-and-swap on `expected`, the row as the caller read it before
+    /// merging `row` from it: the write lands only while the row still holds
+    /// every [`DataRowSnapshot`] column as read, and otherwise returns
+    /// [`RowRefresh::Stale`] without writing, for the caller to re-read and
+    /// re-merge. Implementations must keep that check and the write atomic
+    /// (one conditional `UPDATE`): a concurrent re-add of the same row is
+    /// not serialized with this one by any lock.
+    ///
     /// Returns the `updated_at` as written by this call. The caller's `row`
     /// is otherwise the snapshot it read: its `pipeline_status`,
     /// `token_count` and `last_accessed` are as of that read and may be stale
@@ -104,8 +112,9 @@ pub trait IngestDb: Send + Sync {
     async fn refresh_pinned_data_row(
         &self,
         row: &Data,
+        expected: &DataRowSnapshot,
         clear_pipeline_status: bool,
-    ) -> Result<DateTime<Utc>, DatabaseError>;
+    ) -> Result<RowRefresh, DatabaseError>;
 
     /// Set the `node_set` and `external_metadata` columns of an existing Data
     /// record (and stamp `updated_at`), leaving every other column as it is.
@@ -133,13 +142,18 @@ pub trait IngestDb: Send + Sync {
     /// re-add of an existing row: name, locations, extensions, mime types,
     /// loader engine, hashes, size, label (only when given), `node_set` and
     /// `external_metadata`; stamps `updated_at`. Every other column, notably
-    /// `pipeline_status`, is left as it is. Returns the `updated_at` written.
-    /// A missing row is [`DatabaseError::NotFound`].
+    /// `pipeline_status`, is left as it is.
+    ///
+    /// A compare-and-swap on `expected`, as
+    /// [`Self::refresh_pinned_data_row`] is: a row changed since the caller's
+    /// read returns [`RowRefresh::Stale`] and nothing is written. Returns the
+    /// `updated_at` written. A missing row is [`DatabaseError::NotFound`].
     async fn refresh_data_row(
         &self,
         data_id: Uuid,
+        expected: &DataRowSnapshot,
         refresh: &DataRowRefresh,
-    ) -> Result<DateTime<Utc>, DatabaseError>;
+    ) -> Result<RowRefresh, DatabaseError>;
 
     /// How many `Data` rows reference `location` as their raw or original
     /// data location, in any dataset. A re-add that moves a row on to new
@@ -232,9 +246,10 @@ impl IngestDb for DatabaseConnection {
     async fn refresh_pinned_data_row(
         &self,
         row: &Data,
+        expected: &DataRowSnapshot,
         clear_pipeline_status: bool,
-    ) -> Result<DateTime<Utc>, DatabaseError> {
-        data::refresh_pinned_data_row(self, row, clear_pipeline_status).await
+    ) -> Result<RowRefresh, DatabaseError> {
+        data::refresh_pinned_data_row(self, row, expected, clear_pipeline_status).await
     }
 
     async fn update_data_node_set(
@@ -249,9 +264,10 @@ impl IngestDb for DatabaseConnection {
     async fn refresh_data_row(
         &self,
         data_id: Uuid,
+        expected: &DataRowSnapshot,
         refresh: &DataRowRefresh,
-    ) -> Result<DateTime<Utc>, DatabaseError> {
-        data::refresh_data_row(self, data_id, refresh).await
+    ) -> Result<RowRefresh, DatabaseError> {
+        data::refresh_data_row(self, data_id, expected, refresh).await
     }
 
     async fn count_data_location_references(&self, location: &str) -> Result<usize, DatabaseError> {
