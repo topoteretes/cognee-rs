@@ -140,7 +140,7 @@ cassettes back to the branch. Each new cassette must also replay offline
 keeps its committed cassette; the ones that recorded are still committed, and
 the run ends red.
 
-## Actions cache budget (why Lint sometimes goes cold)
+## Actions cache budget (why Clippy sometimes goes cold)
 
 GitHub allows **10 GB of Actions cache per repo** and evicts least-recently-used
 entries past that. The steady-state working set here is healthy — roughly
@@ -156,11 +156,11 @@ It blows past 10 GB during **bursts of rapid pushes**: each change to a
 `Swatinem/rust-cache` writes a *new* cache version and keeps the old ones until
 they age out (7 days) or are evicted. A dozen pushes in a day can leave 3–5
 stale versions of each key (≈ 11 GB), and the LRU eviction then drops whichever
-working cache ran longest ago — usually `workspace-lint-v7` — so the next Lint
-job rebuilds cold (observed climbing 3 → 36 min over one afternoon). Caches from
-other branches count toward the same 10 GB, so this is partly repo-wide.
+working cache ran longest ago — usually `workspace-lint-v7` — so the next Clippy
+job (formerly part of Lint; it kept the key) rebuilds cold (observed climbing
+3 → 36 min over one afternoon). Caches from other branches count toward the same 10 GB, so this is partly repo-wide.
 
-**If Lint (or any job) is unexpectedly cold:** check usage and prune stale
+**If Clippy (or any job) is unexpectedly cold:** check usage and prune stale
 duplicate versions (keep the newest per key — that one matches the current dep
 state and will be restored):
 
@@ -171,7 +171,7 @@ gh api -X DELETE repos/<owner>/<repo>/actions/caches/<id>   # delete stale ones
 ```
 
 Avoid "fixing" this by dropping a job's cache save — every cache here is
-load-bearing (a cold `capi-check` is ~40 min, a cold `msrv`/`lint` ~20–36 min).
+load-bearing (a cold `capi-check` is ~40 min, a cold `msrv`/`clippy` ~20–36 min).
 The accumulation is self-correcting once a churn of Cargo.toml edits settles.
 
 ### What E delivered

@@ -194,8 +194,9 @@ Stale agent worktrees each hold a 13–18 GB target dir; remove with
 
 - GitHub Actions (`ci.yml`): every job runs `hendrikmuhs/ccache-action`,
   which installs ccache (the committed launcher picks it up automatically)
-  and persists the cache via actions/cache. Only the `lint` job — the root
-  of the job DAG — saves; the five downstream jobs restore-only, so each run
+  and persists the cache via actions/cache. Only the `clippy` job saves; the
+  other jobs restore-only (the previous main run's save, since they run
+  alongside it), so each run
   pushes one ccache blob instead of six near-identical ones into the 10 GB
   repo cache quota. This matters more in CI than locally: no lockfile is
   committed, so a `cc`/`cmake` release on crates.io invalidates the Swatinem
