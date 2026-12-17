@@ -1613,6 +1613,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The `telemetry` feature uses OpenTelemetry 0.33 (GHSA-w9wp-h8wv-79jx).**
+  `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`,
+  `opentelemetry-semantic-conventions` and `opentelemetry-proto` move from 0.31
+  to 0.33, and `tracing-opentelemetry` from 0.32 to 0.34. `opentelemetry_sdk`
+  up to 0.32.0 parses an inbound W3C `baggage` header without a size limit.
+  cognee installs no propagator, so only an embedder that installs
+  `BaggagePropagator` was exposed. What OTLP export does differently: a failed
+  export is retried up to 3 times with backoff on transient errors (HTTP
+  429/502/503/504, gRPC `Unavailable` and similar). A gRPC `https://` endpoint
+  now fails `init_telemetry` with `TelemetryInitError::ExporterBuild`. Before,
+  init succeeded and then every export failed, because gRPC has no TLS in this
+  build. The OTLP/HTTP exporter's client is now reqwest 0.13 with rustls,
+  which trusts the operating system's root certificates instead of the
+  bundled Mozilla roots.
+  `TelemetryInitError::ExporterBuild` wraps the 0.33 `ExporterBuildError`,
+  whose variants are now `InvalidConfiguration` and `InternalFailure`.
+
 - **A query vector of another width than its collection is refused on every
   store (SDK-2076, port of Python's `CollectionVectorLengthMismatchError`).**
   `search_similar`, `search_similar_filtered`, `score_by_ids` and

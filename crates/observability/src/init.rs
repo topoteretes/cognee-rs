@@ -46,10 +46,10 @@ pub fn is_tracing_enabled(settings: &dyn SettingsView) -> bool {
 /// SDK provider via `opentelemetry::global::set_tracer_provider`, and
 /// `false` otherwise. The semantic shifted at OTEL 0.31 from the older
 /// "has SOMETHING installed OTEL?" host-detection heuristic to "have we
-/// installed it?". The OTEL 0.31 API does not expose a stable way to
-/// distinguish the default noop provider from an SDK provider installed
-/// by an external auto-instrumentation tool (Datadog, Dash0, etc.), so
-/// we instead track our own installation site explicitly.
+/// installed it?". The OTEL API (still true at 0.33) does not expose a
+/// stable way to distinguish the default noop provider from an SDK
+/// provider installed by an external auto-instrumentation tool (Datadog,
+/// Dash0, etc.), so we instead track our own installation site explicitly.
 ///
 /// The legitimate use of this predicate is **idempotency**: a second
 /// `init_telemetry` call within the same process must not overwrite the
@@ -166,14 +166,11 @@ mod telemetry_real {
         use opentelemetry_sdk::Resource;
         use opentelemetry_semantic_conventions::resource as semres;
 
-        // `deployment.environment.name` is gated behind the
-        // `semconv_experimental` feature in 0.31; spell it out as a
-        // literal so we don't have to enable that feature workspace-wide.
         Resource::builder()
             .with_attributes([
                 KeyValue::new(semres::SERVICE_NAME, service_name.to_string()),
                 KeyValue::new(semres::SERVICE_VERSION, env!("CARGO_PKG_VERSION")),
-                KeyValue::new("deployment.environment.name", environment.to_string()),
+                KeyValue::new(semres::DEPLOYMENT_ENVIRONMENT_NAME, environment.to_string()),
             ])
             .build()
     }
