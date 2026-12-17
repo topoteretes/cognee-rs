@@ -247,6 +247,16 @@ jobs:
         shell: bash
         run: ci/ort/prefetch.sh "${{ matrix.target }}" "${{ github.workspace }}/capi/target/ort-cache"
 
+      # Windows only: pre-creates the dirs ort-sys's copy-dylibs expects under
+      # cargo 1.100's build-dir layout, puts lbug's prebuilt engine where its
+      # build.rs looks (its own Windows downloaders fail on the runner), and
+      # installs a static OpenSSL for that engine. Why each is needed:
+      # ci/windows/prepare-release-build.sh.
+      - name: Prepare native deps (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/prepare-release-build.sh capi/target ${{ matrix.target }}
+
       # NO `shell: bash` here. On Windows that selects Git Bash, which prepends
       # C:\Program Files\Git\usr\bin to PATH — and that directory ships GNU
       # coreutils' `link.exe` (the Unix hard-link tool), which SHADOWS the MSVC
@@ -263,6 +273,12 @@ jobs:
         env:
           ORT_CACHE_DIR: ${{ github.workspace }}/capi/target/ort-cache
         run: cargo build --release --manifest-path capi/Cargo.toml --target ${{ matrix.target }}
+
+      # The library must not need OpenSSL DLLs (see the script).
+      - name: Check the DLL imports (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/check-dll-imports.sh capi/target/${{ matrix.target }}/release/cognee_capi.dll
 
       - name: Build release library (cross)
         if: matrix.cross

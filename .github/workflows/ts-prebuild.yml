@@ -268,6 +268,16 @@ jobs:
         shell: bash
         run: ci/ort/prefetch.sh "${{ matrix.rust-target }}" "${{ github.workspace }}/bindings/target/ort-cache"
 
+      # Windows only: pre-creates the dirs ort-sys's copy-dylibs expects under
+      # cargo 1.100's build-dir layout, puts lbug's prebuilt engine where its
+      # build.rs looks (its own Windows downloaders fail on the runner), and
+      # installs a static OpenSSL for that engine. Why each is needed:
+      # ci/windows/prepare-release-build.sh.
+      - name: Prepare native deps (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/prepare-release-build.sh bindings/target ${{ matrix.rust-target }}
+
       # Build the Neon cdylib for the target platform.
       #
       # Run from the workspace root (bindings/) with an explicit `-p`, not from
@@ -280,6 +290,12 @@ jobs:
         env:
           ORT_CACHE_DIR: ${{ github.workspace }}/bindings/target/ort-cache
         run: cargo build --release -p cognee-ts-neon --target ${{ matrix.rust-target }}
+
+      # The library must not need OpenSSL DLLs (see the script).
+      - name: Check the DLL imports (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/check-dll-imports.sh bindings/target/${{ matrix.rust-target }}/release/cognee_ts_neon.dll
 
       - name: Build Neon addon (cross)
         if: matrix.cross
