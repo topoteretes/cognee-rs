@@ -724,14 +724,24 @@ jobs:
             --log retrieval-smoke.log --min-tests 1 \
             --require-test search_live_smoke
 
-  # ── Stage 2.5: Docs + feature-variant lanes (depends on lint, parallel with `test`) ──
+  # ── Stage 2.5: Docs + feature-variant lanes (depend on lint, parallel with `test`) ──
   # Moved out of the `test` job so they run concurrently with it instead of
-  # serially after the workspace test run. Together these were ~14 min of the
-  # test job's wall time (the two `cargo doc` builds ≈ 11 min, the telemetry /
-  # no-default test lanes ≈ 3 min); off the test critical path they no longer
-  # gate the downstream binding jobs. None of these need OpenAI credentials.
-  docs-and-extras:
-    name: Docs + feature lanes
+  # serially after the workspace test run. They used to be one
+  # `docs-and-extras` job, which at 32-40 min was the whole PR's critical path
+  # once `lint` stopped gating on clippy; now three jobs of roughly `test`'s
+  # length, split along target dirs so no two jobs build the same tree:
+  #   - `feature-lanes`   lancedb + PDF lanes (target/, test-cache restore)
+  #   - `docs`            `cargo doc` + config-key golden lane (target/, ditto)
+  #   - `telemetry-lanes` telemetry / no-default lanes + telemetry docs
+  #                       (target/telemetry, target/no-default: nothing cached)
+  # The `-p` lanes resolve features per package, so each rebuilds part of the
+  # tree whatever job it runs in; the config-golden and `cargo doc` feature sets
+  # match the workspace test build (which the cache holds), not the lancedb
+  # lane's, so splitting them apart costs no extra compilation. None of these
+  # need OpenAI credentials. All restore-only: no new cache key, since the repo
+  # is already at its 10 GB Actions-cache quota (docs/build/ci-test-parallelism.md).
+  feature-lanes:
+    name: Feature lanes (lancedb + PDF)
     needs: lint
     runs-on: ubuntu-24.04
 
@@ -773,7 +783,7 @@ jobs:
           save: false
 
       # Restore the test job's cache read-only (it has the compiled rlibs the
-      # doc/feature builds reuse). save-if:false so this parallel job never races
+      # feature builds reuse). save-if:false so this parallel job never races
       # the `test` job's save of the same key.
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -796,39 +806,14 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # Telemetry-feature test lane. The integration test from task 01-10
-      # spawns an in-process tonic gRPC server on 127.0.0.1:0; no external
-      # OTLP collector is needed. Covers both the OTEL crate
-      # (cognee-observability) and the product-analytics crate
-      # (cognee-telemetry, gap 02). TELEMETRY_DISABLED=1 is set globally
-      # for belt-and-braces network isolation: the mockito-driven
-      # integration tests (byte_parity, dispatch_with_mockito) explicitly
-      # opt back in via COGNEE_TELEMETRY_INTEGRATION_TEST and inject the
-      # mockito URL, while every other code path stays disabled so no
-      # accidental egress to the live test.prometh.ai proxy can occur.
-      - name: Test (telemetry feature, observability + telemetry crates)
-        env:
-          CARGO_TARGET_DIR: target/telemetry
-          TELEMETRY_DISABLED: "1"
-        run: |
-          cargo test -p cognee-observability --features telemetry -- --nocapture
-          cargo test -p cognee-telemetry --features telemetry -- --nocapture
-
-      # Noop-fallback test lane for the cognee-telemetry crate. Exercises
-      # crates/telemetry/tests/noop_fallback.rs (task 02-08) so we catch
-      # cfg(not(feature = "telemetry")) drift at *runtime*, not just at
-      # compile time.
-      - name: Test (no default features, telemetry crate noop fallback)
-        env:
-          CARGO_TARGET_DIR: target/no-default
-        run: cargo test -p cognee-telemetry --no-default-features -- --nocapture
-
-      # The three test lanes below used to run in `lint` (now `clippy`), which
-      # restores a check-only cache (.rmeta, no .rlib), so they compiled their
-      # whole tree from scratch there -- 18-30 min of a cold lint run, then on
-      # the critical path of every job that `needs: lint`. Here they partially reuse the test
-      # cache's rlibs (`-p` resolves features per package, so some deps still
-      # rebuild) and run off the critical path, in parallel with `test`.
+      # This lane and the config-key golden one (in `docs`) used to run in
+      # `lint` (now `clippy`), which restores a check-only cache (.rmeta, no
+      # .rlib), so they compiled their whole tree from scratch there -- 18-30
+      # min of a cold lint run, then on the critical path of every job that
+      # `needs: lint`. Here they partially reuse the test cache's rlibs (`-p`
+      # resolves features per package, so some deps still rebuild: this lane
+      # recompiles ~260 crates, arrow/datafusion/lance included) and run off
+      # the critical path, in parallel with `test`.
       - name: Test (cognee-vector lancedb lane)
         run: cargo test -p cognee-vector --features lancedb
 
@@ -840,6 +825,8 @@ jobs:
       # the only lane that reads a real PDF with the backend the Python, TS and
       # Java bindings actually ship. The `--lib` run covers the inline tests of
       # `loaders::pdf::{pure_rust,startxref}`, which compile nowhere else.
+      # Kept after the lancedb lane: its no-default feature set shares a few
+      # units with that lane that the workspace cache does not hold.
       # Mirrored in scripts/check_all.sh.
       - name: Test (PDF pure-rust backend lane)
         run: |
@@ -847,6 +834,62 @@ jobs:
             --features pdf-pure-rust --test pdf_pure_rust_fixture_extraction
           cargo test -p cognee-ingestion --no-default-features \
             --features pdf-pure-rust --lib loaders::pdf::
+
+  docs:
+    name: Docs + config-key golden lane
+    needs: lint
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install mold linker
+        uses: rui314/setup-mold@v1
+        with:
+          make-default: true
+
+      # cmake / protoc: see the same step in `feature-lanes`.
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+          docker-images: true
+
+      - name: ccache (lbug bundled C++, restore-only)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: lbug-cxx
+          max-size: 1G
+          save: false
+
+      # Restore-only, as in `feature-lanes`.
+      - name: Cache cargo/target (test, restore-only)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: workspace-test-v7
+          save-if: "false"
+
+      - name: Cache ORT binary
+        uses: actions/cache@v4
+        with:
+          path: target/ort-cache
+          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+      # See the same step in `feature-lanes` (and ci/ort/ensure-cache-usable.sh).
+      - name: Ensure the restored ORT cache is usable
+        shell: bash
+        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
       # The `session.fs` / `session.redis` config sections exist only when
       # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
@@ -874,8 +917,89 @@ jobs:
           RUSTDOCFLAGS: -W missing_docs --cfg docsrs
         run: cargo doc --no-deps
 
+  # Everything here builds in its own CARGO_TARGET_DIR, which no cache holds,
+  # so this job skips the workspace-test-v7 restore (~1 min and ~2 GB of
+  # target/ it would never read; crates download from the registry instead).
+  telemetry-lanes:
+    name: Telemetry lanes + telemetry docs
+    needs: lint
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install mold linker
+        uses: rui314/setup-mold@v1
+        with:
+          make-default: true
+
+      # cmake / protoc: see the same step in `feature-lanes`.
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: false
+          docker-images: true
+
+      # The telemetry doc build compiles lbug's C++ into target/telemetry.
+      - name: ccache (lbug bundled C++, restore-only)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: lbug-cxx
+          max-size: 1G
+          save: false
+
+      - name: Cache ORT binary
+        uses: actions/cache@v4
+        with:
+          path: target/ort-cache
+          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+      # See the same step in `feature-lanes` (and ci/ort/ensure-cache-usable.sh).
+      - name: Ensure the restored ORT cache is usable
+        shell: bash
+        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+
+      # Telemetry-feature test lane. The integration test from task 01-10
+      # spawns an in-process tonic gRPC server on 127.0.0.1:0; no external
+      # OTLP collector is needed. Covers both the OTEL crate
+      # (cognee-observability) and the product-analytics crate
+      # (cognee-telemetry, gap 02). TELEMETRY_DISABLED=1 is set globally
+      # for belt-and-braces network isolation: the mockito-driven
+      # integration tests (byte_parity, dispatch_with_mockito) explicitly
+      # opt back in via COGNEE_TELEMETRY_INTEGRATION_TEST and inject the
+      # mockito URL, while every other code path stays disabled so no
+      # accidental egress to the live test.prometh.ai proxy can occur.
+      - name: Test (telemetry feature, observability + telemetry crates)
+        env:
+          CARGO_TARGET_DIR: target/telemetry
+          TELEMETRY_DISABLED: "1"
+        run: |
+          cargo test -p cognee-observability --features telemetry -- --nocapture
+          cargo test -p cognee-telemetry --features telemetry -- --nocapture
+
+      # Noop-fallback test lane for the cognee-telemetry crate. Exercises
+      # crates/telemetry/tests/noop_fallback.rs (task 02-08) so we catch
+      # cfg(not(feature = "telemetry")) drift at *runtime*, not just at
+      # compile time. The only CI lane that runs that file (.claude/CLAUDE.md).
+      - name: Test (no default features, telemetry crate noop fallback)
+        env:
+          CARGO_TARGET_DIR: target/no-default
+        run: cargo test -p cognee-telemetry --no-default-features -- --nocapture
+
       # Optional: rustdoc with the telemetry feature on, to catch
       # cfg(feature = "telemetry") doc-link breakage from task 01-11.
+      # RUSTDOCFLAGS: see `Build docs` in the `docs` job.
       - name: Build docs (telemetry feature)
         env:
           CARGO_TARGET_DIR: target/telemetry
@@ -1950,7 +2074,7 @@ jobs:
   # cognee `notify` aggregator.
   notify:
     name: Test Suite Status
-    needs: [ lint, clippy, msrv, wasm, test, docs-and-extras, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, ts-check, java-check ]
+    needs: [ lint, clippy, msrv, wasm, test, feature-lanes, docs, telemetry-lanes, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, ts-check, java-check ]
     runs-on: ubuntu-24.04
     if: >-
       !cancelled() &&
@@ -1964,7 +2088,9 @@ jobs:
                 "${{ needs.msrv.result }}" == "success" &&
                 "${{ needs.wasm.result }}" == "success" &&
                 "${{ needs.test.result }}" == "success" &&
-                "${{ needs.docs-and-extras.result }}" == "success" &&
+                "${{ needs.feature-lanes.result }}" == "success" &&
+                "${{ needs.docs.result }}" == "success" &&
+                "${{ needs.telemetry-lanes.result }}" == "success" &&
                 "${{ needs.pgvector-postgres.result }}" == "success" &&
                 "${{ needs.pg-single-db-postgres.result }}" == "success" &&
                 "${{ needs.pggraph-postgres.result }}" == "success" &&

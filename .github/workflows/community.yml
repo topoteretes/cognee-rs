@@ -58,7 +58,7 @@ jobs:
     name: Lint (fmt + clippy)
     runs-on: ubuntu-24.04
     # Forks only, like the Postgres/Redis/C API lanes below: on an in-repo PR
-    # ci.yml (lint + docs-and-extras) covers every step here, so this copy was a
+    # ci.yml (lint, clippy, docs) covers every step here, so this copy was a
     # second ~15 min cold build of the same tree. `test-no-secrets` stays
     # ungated on purpose -- on in-repo PRs it is the only lane proving the suite
     # passes without credentials (cassette replay, graceful skips).
@@ -157,7 +157,7 @@ jobs:
       # compiles them out. This is the only lane that pins their env vars and
       # keys. `config_key_golden_session_stores` declares required-features, so
       # dropping `--features` here fails loudly instead of running zero tests.
-      # Mirror of the step of the same name in ci.yml (docs-and-extras).
+      # Mirror of the step of the same name in ci.yml (`docs`).
       - name: Test (config key golden, feature-gated session stores)
         run: |
           cargo test -p cognee --features session-fs,session-redis \

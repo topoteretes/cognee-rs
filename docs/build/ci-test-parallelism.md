@@ -180,4 +180,12 @@ Removing the live-API dependency from 8 tests makes them deterministic, free,
 and network-flake-free (CI flakiness dropped to zero). Its **wall-time** impact
 is modest — the run phase moved 452s → ~420s — because the uncassettable
 real-API tests still dominate it. The `test` job's larger costs are compilation
-and `cargo doc`, addressed by separate workflow restructuring.
+and `cargo doc`, addressed by separate workflow restructuring: `cargo doc` and
+the feature-variant test lanes run beside `test`, split into `feature-lanes`
+(lancedb + PDF), `docs` (`cargo doc` + the config-key golden lane) and
+`telemetry-lanes` (telemetry / no-default lanes + the telemetry-feature rustdoc).
+They were one `docs-and-extras` job that ran 32–40 min and set the PR wall
+clock; the split follows target dirs, so no tree is built twice, and keeps each
+job near `test`'s length. None saves a cache (the first two restore
+`workspace-test-v7` read-only, `telemetry-lanes` builds only in target dirs no
+cache holds), so the split adds nothing to the 10 GB budget above.
