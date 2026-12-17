@@ -9,24 +9,39 @@ REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$REPO_ROOT"
 
 # Route Rust compilation through sccache when it is installed. Set here rather
-# than as `build.rustc-wrapper` in .cargo/config.toml, and pointed at the
-# sccache binary rather than at a wrapper script, because both alternatives are
-# broken in ways that only show up off this developer's machine:
+# than as `build.rustc-wrapper` in the committed .cargo/config.toml, and pointed
+# at the sccache binary rather than at a wrapper script, because a committed
+# wrapper breaks off this developer's machine:
 #
 #   * A `#!/bin/sh` wrapper drops every environment variable whose name is not
 #     a valid shell identifier. On Linux /bin/sh is dash, which discards
 #     CARGO_BIN_EXE_cognee-cli before exec'ing rustc, so crates/cli/tests
 #     fails to compile. macOS /bin/sh is bash and keeps it, so the breakage is
-#     invisible locally and red on every Linux runner.
+#     invisible locally and red on every Linux runner. (A bash wrapper, such as
+#     scripts/sccache-wrapper/sccache, keeps them.)
 #   * A committed config.toml entry applies to Windows too, where CreateProcess
 #     cannot launch a .sh at all — that would break every Windows release leg.
 #     (capi-release.yml already resets the CMake launcher vars on Windows for
 #     exactly this reason.)
 #
-# Exec'ing the sccache binary directly has neither problem, and a caller-set
-# RUSTC_WRAPPER still wins.
-if command -v sccache > /dev/null 2>&1; then
-    export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+# A wrapper the developer configured wins: RUSTC_WRAPPER in the environment
+# (even empty, which disables wrapping), CARGO_BUILD_RUSTC_WRAPPER, or a
+# `rustc-wrapper` in a cargo config file — e.g. the per-checkout-basedirs
+# wrapper from docs/build/sccache.md in ~/.cargo/config.toml. Exporting
+# RUSTC_WRAPPER=sccache over it would bypass that wrapper (env beats config).
+rustc_wrapper_configured() {
+    [ -n "${RUSTC_WRAPPER+set}" ] || [ -n "${CARGO_BUILD_RUSTC_WRAPPER:-}" ] && return 0
+    local re='^[[:space:]]*(build\.)?rustc-wrapper[[:space:]]*='
+    local d="$REPO_ROOT" home="${CARGO_HOME:-$HOME/.cargo}"
+    while :; do
+        grep -qsE "$re" "$d/.cargo/config.toml" "$d/.cargo/config" && return 0
+        [ "$d" = / ] && break
+        d="$(dirname "$d")"
+    done
+    grep -qsE "$re" "$home/config.toml" "$home/config"
+}
+if command -v sccache > /dev/null 2>&1 && ! rustc_wrapper_configured; then
+    export RUSTC_WRAPPER=sccache
 fi
 
 # Native build tools. Unlike the sccache probe above -- which degrades
