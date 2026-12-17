@@ -101,16 +101,115 @@ jobs:
   # `runs-on:` / matrix runner under .github/workflows/ at once and bumps every
   # rust-cache shared-key (the key does not include the image, so a target dir
   # built on the old image would otherwise be restored on the new).
-  # ── Stage 1: Quick lints (fast fail) ──────────────────────────────────
+  # ── Stage 1: Fast gate (fmt + static checks, no compilation) ──────────
+  # Everything here is a formatter, a script over the sources, or a dependency
+  # resolution (Cargo.lock freshness, `cargo tree`, `cargo metadata`) — no
+  # rustc, so the job finishes in about a minute. Every other job `needs` it,
+  # so a formatting or lockfile slip still fails fast without starting the
+  # heavy builds. Clippy and the check-only feature canaries live in `clippy`,
+  # which runs in parallel with `test` instead of gating it.
   lint:
-    name: Lint (fmt + check + clippy)
+    name: Lint (fmt + static checks)
     runs-on: ubuntu-24.04
     # In-repo only: fork PRs get no secrets and are covered by the
-    # `Community Checks (No Secrets)` workflow. `test`, the Postgres lanes and
-    # the binding-check jobs cascade off this gate via `needs`.
+    # `Community Checks (No Secrets)` workflow. `clippy`, `test`, the Postgres
+    # lanes and the binding-check jobs cascade off this gate via `needs`.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: rustfmt (check)
+        run: cargo fmt --all -- --check
+
+      # Sub-second path-contract check for the bindings/ workspace. Lives in the
+      # lint job rather than its own, because ts-prebuild.yml and
+      # java-prebuild.yml run on PRs only when their build environment changes
+      # and a dedicated job would cost a runner to assert a handful of paths.
+      - name: Check bindings layout contract
+        run: bash ci/assert-bindings-layout.sh
+
+      # Self-test of the glibc-floor assertion the Linux prebuild legs run on
+      # their artifacts. Those legs only run on PRs that touch their build
+      # environment, so without this a broken script or floor file would
+      # first show up on a release tag. Sub-second; mirrored in community.yml.
+      - name: Self-test the glibc floor assertion
+        run: bash ci/assert-glibc-floor.test.sh
+
+      # Config-boundary ratchet: direct process-env reads in production code may only
+      # decrease (docs/configuration.md § "Configuration model").
+      - name: config-boundary ratchet
+        run: bash scripts/check_env_boundary.sh
+
+      # Most crates compile their integration tests as modules of one
+      # aggregated `tests/it.rs` binary with auto-discovery off, so a test file
+      # nobody declares would never build. Fail on any such file
+      # (CONTRIBUTING.md § "Integration-test layout").
+      - name: integration-test module check
+        run: bash scripts/check_test_modules.sh
+
+      # The three workspaces' Cargo.lock files are committed; fail when one
+      # no longer matches its manifests (scripts/check_lockfiles.sh).
+      - name: Cargo.lock freshness check
+        run: bash scripts/check_lockfiles.sh
+
+      # The slim-CLI compile check (in `clippy`) cannot tell a slim tree from a
+      # fat one, so assert the profile's actual contract: android-default excludes pdfium,
+      # tiktoken, lancedb and the AWS stack. It also excludes `postgres`, but
+      # that one is NOT asserted below and no marker can assert it:
+      # `sqlx-postgres` is in the android tree unconditionally, pulled by
+      # sea-orm via cognee-search. Marker crates beat a package-count
+      # ceiling -- a count is host-dependent: the pre-fix fat tree measured 690
+      # packages on the Linux runner but only 523 for aarch64-linux-android,
+      # where lancedb is already target-gated away. A ceiling loose enough for
+      # one is blind for the other -- 520 would have missed the real Android
+      # regression by 3 packages. `lbug` and `ort` are sentinels: android-default
+      # genuinely pulls both, so their absence means the measurement broke
+      # rather than the profile being clean. Mirrors scripts/check_all.sh.
+      - name: Feature-subtraction contract (android-default CLI profile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree -p cognee-cli --no-default-features \
+              --features cognee-cli/android-default -e normal --prefix none \
+              --format '{p}' | sed 's/ (\*)//' | awk '{print $1}' | sort -u)
+          for sentinel in lbug ort; do
+            if ! grep -qx "$sentinel" <<<"$tree"; then
+              echo "::error::'$sentinel' missing from the android-default tree. Expected it to be present, so this measurement is broken -- not a clean profile."
+              exit 1
+            fi
+          done
+          for forbidden in lancedb pdfium-render tiktoken-rs aws-config; do
+            if grep -qx "$forbidden" <<<"$tree"; then
+              echo "::error::'$forbidden' leaked into cognee-cli/android-default, which is defined to exclude it. A feature forward has stopped subtracting -- check that crates/cli/Cargo.toml still declares 'default-features = false' on the cognee dependency."
+              exit 1
+            fi
+          done
+          echo "android-default excludes lancedb/pdfium/tiktoken/aws (sentinels lbug, ort present)"
+
+      - name: License presence (every published crate)
+        run: |
+          cargo metadata --no-deps --format-version 1 \
+          | python3 -c 'import sys,json;\
+            p=json.load(sys.stdin)["packages"];\
+            bad=[x["name"] for x in p if not x.get("license") and not x.get("license_file")];\
+            print("missing license:",bad); sys.exit(1 if bad else 0)'
+
+  # ── Stage 2: Clippy + check-only feature canaries (parallel with `test`) ──
+  # Split out of `lint` so the ~15 min clippy build no longer sits on the
+  # critical path of every job. Trade-off: a clippy failure no longer stops
+  # `test` and the binding jobs from starting, so a red-clippy push spends
+  # their runner minutes anyway; on green runs it saves the clippy duration.
+  clippy:
+    name: Clippy + feature canaries
+    needs: lint
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
@@ -147,26 +246,27 @@ jobs:
       # cxx-build, …) shifts in a fresh resolution — no lockfile is committed —
       # which otherwise forces a from-scratch C++ rebuild in every job at
       # once. See docs/build/lbug-rebuilds.md.
-      # Only this job saves the cache: it is the root of the job DAG and
-      # compiles the same objects the downstream jobs need (ccache keys on
-      # compiler+flags+source content, not on cargo's unit hash, so even the
-      # capi/js workspaces' independent resolutions hit the same entries).
-      # Downstream jobs restore-only to avoid pushing six near-identical
-      # caches per run into the 10 GB repo cache quota.
+      # Only this job saves the cache: it compiles the same objects the other
+      # jobs need (ccache keys on compiler+flags+source content, not on cargo's
+      # unit hash, so even the capi/js workspaces' independent resolutions hit
+      # the same entries). The other jobs restore-only to avoid pushing six
+      # near-identical caches per run into the 10 GB repo cache quota. Since
+      # they now start alongside this job rather than after it, they restore
+      # the previous main run's save, not this run's.
       - name: ccache (lbug bundled C++)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: lbug-cxx
           max-size: 1G
 
-      # Lint has its own Swatinem key (workspace-lint-v7) separate from the
-      # test job (workspace-test-v7). The lint job runs only `cargo check` /
-      # `cargo clippy`, which produce .rmeta but NOT .rlib files. Sharing a
-      # key with the test job would cause the test job to inherit a cache full
-      # of .rmeta stubs and have to rebuild everything from scratch on every
+      # Clippy keeps the key it had while it ran in `lint` (workspace-lint-v7),
+      # separate from the test job (workspace-test-v7). This job runs only
+      # `cargo check` / `cargo clippy`, which produce .rmeta but NOT .rlib
+      # files. Sharing a key with the test job would cause the test job to
+      # inherit a cache full of .rmeta stubs and have to rebuild everything from scratch on every
       # run — including re-running the ort-sys build script that fetches the
       # ONNX Runtime static library.
-      - name: Cache cargo/target (lint)
+      - name: Cache cargo/target (clippy)
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace-lint-v7
@@ -198,23 +298,6 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      - name: rustfmt (check)
-        run: cargo fmt --all -- --check
-
-      # Sub-second path-contract check for the bindings/ workspace. Lives in the
-      # lint job rather than its own, because ts-prebuild.yml and
-      # java-prebuild.yml run on PRs only when their build environment changes
-      # and a dedicated job would cost a runner to assert a handful of paths.
-      - name: Check bindings layout contract
-        run: bash ci/assert-bindings-layout.sh
-
-      # Self-test of the glibc-floor assertion the Linux prebuild legs run on
-      # their artifacts. Those legs only run on PRs that touch their build
-      # environment, so without this a broken script or floor file would
-      # first show up on a release tag. Sub-second; mirrored in community.yml.
-      - name: Self-test the glibc floor assertion
-        run: bash ci/assert-glibc-floor.test.sh
-
       # No separate `cargo check --all-targets` step: clippy performs the same
       # type-check of the same targets (and fails on any compile error), so a
       # check step right before it only re-did the first-party crates.
@@ -231,23 +314,6 @@ jobs:
       # no longer defines either feature.
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      # Config-boundary ratchet: direct process-env reads in production code may only
-      # decrease (docs/configuration.md § "Configuration model").
-      - name: config-boundary ratchet
-        run: bash scripts/check_env_boundary.sh
-
-      # Most crates compile their integration tests as modules of one
-      # aggregated `tests/it.rs` binary with auto-discovery off, so a test file
-      # nobody declares would never build. Fail on any such file
-      # (CONTRIBUTING.md § "Integration-test layout").
-      - name: integration-test module check
-        run: bash scripts/check_test_modules.sh
-
-      # The three workspaces' Cargo.lock files are committed; fail when one
-      # no longer matches its manifests (scripts/check_lockfiles.sh).
-      - name: Cargo.lock freshness check
-        run: bash scripts/check_lockfiles.sh
 
       # Telemetry feature is OFF by default per design decision 1, so the
       # default clippy run above only covers the noop arm. This step type-checks
@@ -315,50 +381,6 @@ jobs:
           cargo check -p cognee-cli --no-default-features \
             --features cognee-cli/android-default
 
-      # A compile check alone cannot tell a slim tree from a fat one, so assert
-      # the profile's actual contract: android-default excludes pdfium,
-      # tiktoken, lancedb and the AWS stack. It also excludes `postgres`, but
-      # that one is NOT asserted below and no marker can assert it:
-      # `sqlx-postgres` is in the android tree unconditionally, pulled by
-      # sea-orm via cognee-search. Marker crates beat a package-count
-      # ceiling -- a count is host-dependent: the pre-fix fat tree measured 690
-      # packages on the Linux runner but only 523 for aarch64-linux-android,
-      # where lancedb is already target-gated away. A ceiling loose enough for
-      # one is blind for the other -- 520 would have missed the real Android
-      # regression by 3 packages. `lbug` and `ort` are sentinels: android-default
-      # genuinely pulls both, so their absence means the measurement broke
-      # rather than the profile being clean. Mirrors scripts/check_all.sh.
-      - name: Feature-subtraction contract (android-default CLI profile)
-        env:
-          CARGO_TARGET_DIR: target/no-default
-        shell: bash
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree -p cognee-cli --no-default-features \
-              --features cognee-cli/android-default -e normal --prefix none \
-              --format '{p}' | sed 's/ (\*)//' | awk '{print $1}' | sort -u)
-          for sentinel in lbug ort; do
-            if ! grep -qx "$sentinel" <<<"$tree"; then
-              echo "::error::'$sentinel' missing from the android-default tree. Expected it to be present, so this measurement is broken -- not a clean profile."
-              exit 1
-            fi
-          done
-          for forbidden in lancedb pdfium-render tiktoken-rs aws-config; do
-            if grep -qx "$forbidden" <<<"$tree"; then
-              echo "::error::'$forbidden' leaked into cognee-cli/android-default, which is defined to exclude it. A feature forward has stopped subtracting -- check that crates/cli/Cargo.toml still declares 'default-features = false' on the cognee dependency."
-              exit 1
-            fi
-          done
-          echo "android-default excludes lancedb/pdfium/tiktoken/aws (sentinels lbug, ort present)"
-
-      - name: License presence (every published crate)
-        run: |
-          cargo metadata --no-deps --format-version 1 \
-          | python3 -c 'import sys,json;\
-            p=json.load(sys.stdin)["packages"];\
-            bad=[x["name"] for x in p if not x.get("license") and not x.get("license_file")];\
-            print("missing license:",bad); sys.exit(1 if bad else 0)'
-
   # ── MSRV floor: build against the declared rust-version (T2.3) ─────────
   # rust-toolchain.toml pins the toolchain repo-wide (it takes precedence over
   # @stable), so every lane already builds on the floor; this lane additionally
@@ -382,7 +404,7 @@ jobs:
         uses: actions/checkout@v4
 
       # While rust-toolchain.toml pins the same version as `rust-version`, every
-      # other lane already builds on the MSRV and this job would repeat lint's
+      # other lane already builds on the MSRV and this job would repeat clippy's
       # check (8-10 min, plus its own 0.5 GB cache entry). It only adds coverage
       # once the pin moves ahead of the floor, so it skips itself until then and
       # re-arms automatically the moment the two diverge.
@@ -443,7 +465,7 @@ jobs:
         with:
           shared-key: workspace-msrv-v2
           cache-on-failure: true
-          # main-only save — see the note in the lint job.
+          # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache ORT binary
@@ -510,7 +532,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: wasm-v2
-          # main-only save — see the note in the lint job.
+          # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The wasm-bindgen runner below is pinned to the version in the
@@ -606,7 +628,7 @@ jobs:
           swap-storage: true
           docker-images: true
 
-      # Restore-only: the lint job saves the shared lbug C++ ccache (see the
+      # Restore-only: the clippy job saves the shared lbug C++ ccache (see the
       # comment there).
       - name: ccache (lbug bundled C++, restore-only)
         uses: hendrikmuhs/ccache-action@v1.2
@@ -616,7 +638,7 @@ jobs:
           save: false
 
       # The test job has its own Swatinem key (workspace-test-v7) separate from
-      # lint (workspace-lint-v7). The test job runs `cargo nextest` which
+      # clippy (workspace-lint-v7). The test job runs `cargo nextest` which
       # compiles everything to .rlib for linking. On the first run this is a
       # cold build (~15 min), but workspace-test-v7 is then populated with
       # .rlib files and subsequent runs are fast. cache-on-failure=true ensures
@@ -626,7 +648,7 @@ jobs:
         with:
           shared-key: workspace-test-v7
           cache-on-failure: true
-          # main-only save — see the note in the lint job.
+          # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache ORT binary
@@ -801,10 +823,10 @@ jobs:
           CARGO_TARGET_DIR: target/no-default
         run: cargo test -p cognee-telemetry --no-default-features -- --nocapture
 
-      # The three test lanes below used to run in `lint`. Lint restores a
-      # check-only cache (.rmeta, no .rlib), so they compiled their whole tree
-      # from scratch there -- 18-30 min of a cold lint run, on the critical path
-      # of every job that `needs: lint`. Here they partially reuse the test
+      # The three test lanes below used to run in `lint` (now `clippy`), which
+      # restores a check-only cache (.rmeta, no .rlib), so they compiled their
+      # whole tree from scratch there -- 18-30 min of a cold lint run, then on
+      # the critical path of every job that `needs: lint`. Here they partially reuse the test
       # cache's rlibs (`-p` resolves features per package, so some deps still
       # rebuild) and run off the critical path, in parallel with `test`.
       - name: Test (cognee-vector lancedb lane)
@@ -1594,12 +1616,13 @@ jobs:
             --require-test the_redis_session_store_applies_the_session_ttl
 
   # ── Stage 3: Language binding checks (depend on lint, parallel with `test`) ──
-  # Gated on `lint` (not `test`) so the binding builds run concurrently with the
-  # workspace test run instead of serially after it — the C API job in particular
-  # is a long pole (~13–40 min) that previously started only once `test` finished.
-  # `lint` already proves the workspace compiles; these jobs validate the binding
-  # layers, a separate concern from the test result. Trade-off: they still run if
-  # a test later fails, but on green runs the wall-clock saving is large.
+  # Gated on the fast `lint` gate (not `test` or `clippy`) so the binding builds
+  # run concurrently with the workspace test run instead of serially after it —
+  # the C API job in particular is a long pole (~13–40 min) that previously
+  # started only once `test` finished. `clippy` proves the workspace compiles;
+  # these jobs validate the binding layers, a separate concern. Trade-off: they
+  # still run if clippy or a test later fails, but on green runs the wall-clock
+  # saving is large.
   capi-check:
     name: C API Check
     needs: lint
@@ -1631,7 +1654,7 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-      # Restore-only: the lint job saves the shared lbug C++ ccache. The capi
+      # Restore-only: the clippy job saves the shared lbug C++ ccache. The capi
       # workspace resolves its own dep graph, but ccache keys on
       # compiler+flags+source content, so it hits the same entries.
       - name: ccache (lbug bundled C++, restore-only)
@@ -1755,7 +1778,7 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-      # Restore-only: the lint job saves the shared lbug C++ ccache.
+      # Restore-only: the clippy job saves the shared lbug C++ ccache.
       - name: ccache (lbug bundled C++, restore-only)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -1823,7 +1846,7 @@ jobs:
       # cmake is required by the `lbug` crate (pulled in via cognee's
       # `ladybug` feature), whose build.rs compiles bundled C++ with CMake.
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
-      # Restore-only: the lint job saves the shared lbug C++ ccache. The
+      # Restore-only: the clippy job saves the shared lbug C++ ccache. The
       # bindings/ workspace resolves its own dep graph separately from the root
       # one, but ccache keys on compiler+flags+source content, so it hits the
       # same entries.
@@ -1843,7 +1866,7 @@ jobs:
             . -> target
             bindings -> target
           cache-on-failure: true
-          # main-only save — see the note in the lint job.
+          # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@v4
         with:
@@ -1901,7 +1924,7 @@ jobs:
             . -> target
             bindings -> target
           cache-on-failure: true
-          # main-only save — see the note in the lint job.
+          # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@v4
         with:
@@ -1927,7 +1950,7 @@ jobs:
   # cognee `notify` aggregator.
   notify:
     name: Test Suite Status
-    needs: [ lint, msrv, wasm, test, docs-and-extras, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, ts-check, java-check ]
+    needs: [ lint, clippy, msrv, wasm, test, docs-and-extras, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, ts-check, java-check ]
     runs-on: ubuntu-24.04
     if: >-
       !cancelled() &&
@@ -1937,6 +1960,7 @@ jobs:
       - name: Check status
         run: |
           if [[ "${{ needs.lint.result }}" == "success" &&
+                "${{ needs.clippy.result }}" == "success" &&
                 "${{ needs.msrv.result }}" == "success" &&
                 "${{ needs.wasm.result }}" == "success" &&
                 "${{ needs.test.result }}" == "success" &&

@@ -89,7 +89,7 @@ jobs:
           swap-storage: false
           docker-images: true
 
-      # Restore-only: the keyed CI `lint` job owns the lbug C++ ccache save.
+      # Restore-only: the keyed CI `clippy` job owns the lbug C++ ccache save.
       - name: ccache (lbug bundled C++, restore-only)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
