@@ -1261,7 +1261,7 @@ async fn a_failing_marker_clear_does_not_abandon_the_remaining_items() {
 
     // Break every read of `data`, and only that: the sweep's first four phases
     // touch the provenance tables alone, so it gets all the way to phase 5.
-    f.db.execute(Statement::from_string(
+    f.db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "ALTER TABLE data RENAME COLUMN pipeline_status TO pipeline_status_gone",
     ))
@@ -1329,7 +1329,7 @@ async fn a_failed_tenant_lookup_fails_the_sweep_before_anything_goes() {
 
     // Break every read of `datasets`: the sweep's selection reads the
     // provenance tables alone, so the tenant lookup is the first to fail.
-    f.db.execute(Statement::from_string(
+    f.db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "ALTER TABLE datasets RENAME COLUMN name TO name_gone",
     ))

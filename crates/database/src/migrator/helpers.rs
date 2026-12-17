@@ -70,10 +70,8 @@ async fn ensure_column_matches(
 
 /// Does `column` declare `NOT NULL`, directly or as a primary key?
 fn declares_not_null(column: &ColumnDef) -> bool {
-    column
-        .get_column_spec()
-        .iter()
-        .any(|spec| matches!(spec, ColumnSpec::NotNull | ColumnSpec::PrimaryKey))
+    let spec = column.get_column_spec();
+    spec.nullable == Some(false) || spec.primary_key
 }
 
 /// Is `table`'s existing `column` declared `NOT NULL`?
@@ -110,7 +108,7 @@ async fn probe_row(
     let statement = Statement::from_sql_and_values(manager.get_database_backend(), sql, values);
     manager
         .get_connection()
-        .query_one(statement)
+        .query_one_raw(statement)
         .await?
         .ok_or_else(|| DbErr::Custom(format!("schema probe returned no row: {sql}")))
 }
@@ -209,7 +207,7 @@ mod tests {
             .await
             .expect("in-memory sqlite always connects");
         let sql = "CREATE TABLE t (id TEXT)".to_string();
-        db.execute(Statement::from_string(db.get_database_backend(), sql))
+        db.execute_raw(Statement::from_string(db.get_database_backend(), sql))
             .await
             .expect("creating the test table must succeed");
         db

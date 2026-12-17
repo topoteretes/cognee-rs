@@ -39,7 +39,7 @@ impl MigrationTrait for Migration {
             && table_exists(conn, backend, "datasets").await?
         {
             let rows = conn
-                .query_all(Statement::from_string(
+                .query_all_raw(Statement::from_string(
                     backend,
                     "SELECT key, ts FROM graph_sync_checkpoints ORDER BY key",
                 ))
@@ -100,7 +100,7 @@ async fn move_stamp(
     let ts: DateTime<Utc> = row.try_get("", "ts")?;
     let dataset_hex = dataset_id.simple().to_string();
     let exists = conn
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             match backend {
                 DbBackend::Postgres => "SELECT COUNT(*) AS cnt FROM datasets WHERE id = $1",
@@ -148,7 +148,7 @@ async fn move_stamp(
             Value::Json(Some(Box::new(run_info))).into(),
         ])
         .to_owned();
-    conn.execute(backend.build(&insert)).await?;
+    conn.execute_raw(backend.build(&insert)).await?;
     Ok(())
 }
 
@@ -176,7 +176,7 @@ async fn table_exists(
         }
     };
     Ok(conn
-        .query_one(Statement::from_sql_and_values(backend, sql, [bind.into()]))
+        .query_one_raw(Statement::from_sql_and_values(backend, sql, [bind.into()]))
         .await?
         .map(|row| row.try_get::<i64>("", "cnt"))
         .transpose()?

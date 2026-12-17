@@ -99,7 +99,7 @@ impl MigrationTrait for Migration {
         // `LIMIT 1` rather than `COUNT(*)`: emptiness is the whole question, the
         // answer needs no decoding, and it does not scan a large table.
         let existing = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT 1 FROM edges LIMIT 1",
             ))
@@ -138,7 +138,7 @@ mod tests {
              destination_node_id, relationship_name, created_at) \
              VALUES ('e1', 's1', 'u1', 'd1', 'ds1', 'n1', 'n2', 'contains', '2026-01-01')",
         ] {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 sql.to_string(),
             ))
@@ -162,7 +162,7 @@ mod tests {
             .await
             .expect("a fresh database migrates cleanly");
         insert_provenance_edge(&db).await;
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "DELETE FROM seaql_migrations WHERE version = '{}'",

@@ -350,7 +350,7 @@ async fn user_id_migration_tolerates_python_first_and_round_trips() {
         "ALTER TABLE pipeline_runs ADD COLUMN user_id CHAR(32)",
         "CREATE INDEX ix_pipeline_runs_user_id ON pipeline_runs (user_id)",
     ] {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -364,7 +364,7 @@ async fn user_id_migration_tolerates_python_first_and_round_trips() {
     let has_column = |db: &DatabaseConnection| {
         let db = db.clone();
         async move {
-            db.query_one(Statement::from_string(
+            db.query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT COUNT(*) AS cnt FROM pragma_table_info('pipeline_runs') WHERE name = 'user_id'"
                     .to_string(),

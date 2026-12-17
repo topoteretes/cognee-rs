@@ -25,6 +25,8 @@ pub(crate) fn connection_system_label<C: sea_orm::ConnectionTrait>(db: &C) -> &'
         DatabaseBackend::Sqlite => "sqlite",
         DatabaseBackend::Postgres => "postgres",
         DatabaseBackend::MySql => "mysql",
+        // `DatabaseBackend` is `#[non_exhaustive]` since SeaORM 2.0.
+        _ => "unknown",
     }
 }
 

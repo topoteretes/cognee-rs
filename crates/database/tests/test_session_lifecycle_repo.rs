@@ -88,7 +88,7 @@ async fn test_ensure_and_touch_session_upserts() {
     assert_eq!(r2.record.status, "running");
     // No double-row.
     let count_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) AS n FROM session_records".to_string(),
         ))
@@ -214,7 +214,7 @@ async fn test_accumulate_usage_increments() {
     // Per-model rows: gpt-4o has the sum of both calls; gpt-4o-mini has
     // only the third.
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT model, tokens_in, tokens_out, cost_usd \
              FROM session_model_usage ORDER BY model"
@@ -239,7 +239,7 @@ async fn test_accumulate_usage_increments() {
 
     // Terminal-session gate: flip to completed, attempt another
     // accumulate, verify no change. Mirrors Python `metrics.py:172-181`.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "UPDATE session_records SET status = 'completed' \
@@ -363,7 +363,7 @@ async fn test_list_session_rows_status_filter_with_abandoned() {
         let now = Utc::now();
         let old_ts = now - Duration::seconds(60);
 
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "INSERT INTO session_records (\
@@ -534,7 +534,7 @@ async fn test_aggregate_stats_buckets() {
             Some(e) => format!("'{}'", e.to_rfc3339()),
             None => "NULL".to_string(),
         };
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "INSERT INTO session_records (\
@@ -916,7 +916,7 @@ async fn row_of(db: &DatabaseConnection, sid: &str, user: Uuid) -> session_recor
 }
 
 async fn mark_completed(db: &DatabaseConnection, sid: &str, user: Uuid) {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "UPDATE session_records SET status = 'completed' \
@@ -1090,7 +1090,7 @@ async fn test_accumulate_usage_embedding_never_touches_llm_counters() {
     );
 
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT model, tokens_in, tokens_out, cost_usd \
              FROM session_model_usage ORDER BY model"
@@ -1190,7 +1190,7 @@ async fn test_accumulate_usage_shortcut_accounts_for_embedding_args() {
     assert!((r.embedding_cost_usd - 0.25).abs() < 1e-9);
     assert_eq!(r.last_model, None);
     let n: i64 = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT COUNT(*) AS n FROM session_model_usage".to_string(),
         ))

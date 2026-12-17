@@ -35,7 +35,7 @@ tokio       = { workspace = true }
 async-trait = { workspace = true }
 
 # PGVector / SeaORM (feature-gated)
-sea-orm = { version = "1.1", features = [
+sea-orm = { version = "2.0.4", features = [
     "runtime-tokio-rustls",
     "sqlx-postgres",
     "with-uuid",
@@ -44,7 +44,7 @@ sea-orm = { version = "1.1", features = [
     # `text[]` parameters (bulk upserts, `= ANY($1)` id lists).
     "postgres-array",
 ], optional = true }
-sea-orm-migration = { version = "1.1", features = [
+sea-orm-migration = { version = "2.0.4", features = [
     "runtime-tokio-rustls",
 ], optional = true }
 # Concurrent upsert statements (`buffer_unordered`) in the pgvector adapter, and
@@ -109,7 +109,7 @@ cognee-test-utils = { path = "../test-utils" }
 # default features, and `cognee-test-utils` pulls it in bare, so the driver would
 # otherwise arrive only by feature unification with this crate's own `pgvector`
 # feature (which enables `sea-orm/sqlx-postgres`). That happens to hold today (one
-# shared sea-orm 1.1), but it is invisible and would break the moment the two
+# shared sea-orm 2.0), but it is invisible and would break the moment the two
 # crates resolve to different sea-orm versions, with a runtime error rather than a
 # compile one. Spell it out instead — same reasoning, same helper, as
 # `crates/graph/Cargo.toml`.

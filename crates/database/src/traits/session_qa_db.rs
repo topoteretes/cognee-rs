@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
-use sea_orm_migration::MigratorTrait;
 use uuid::Uuid;
 
 use chrono::{DateTime, Utc};
@@ -241,7 +240,7 @@ pub trait SessionQaDb: Send + Sync {
 #[async_trait]
 impl SessionQaDb for DatabaseConnection {
     async fn ensure_session_schema(&self) -> Result<(), DatabaseError> {
-        SessionMigrator::up(self, None)
+        crate::migrator::up_all::<SessionMigrator>(self)
             .await
             .map_err(|e| DatabaseError::QueryError(format!("session migration failed: {e}")))
     }

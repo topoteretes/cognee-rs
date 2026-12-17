@@ -112,7 +112,7 @@ fn key(event: Uuid) -> CaptureKey {
 
 async fn count(conn: &DatabaseConnection, table: &str) -> i64 {
     let row = conn
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             conn.get_database_backend(),
             format!("SELECT COUNT(*) AS n FROM {table}"),
         ))
@@ -123,7 +123,7 @@ async fn count(conn: &DatabaseConnection, table: &str) -> i64 {
 }
 
 async fn exec(conn: &DatabaseConnection, sql: &str) {
-    conn.execute(Statement::from_string(conn.get_database_backend(), sql))
+    conn.execute_raw(Statement::from_string(conn.get_database_backend(), sql))
         .await
         .unwrap();
 }
@@ -593,7 +593,7 @@ async fn the_retention_sweep_keeps_recent_receipts_and_active_leases() {
     .await;
     assert_eq!(store.sweep_capture_receipts().await.unwrap(), 1);
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             conn.get_database_backend(),
             "SELECT client_event_id FROM session_capture_receipts",
         ))
@@ -638,7 +638,7 @@ async fn account_cleanup_removes_only_that_users_receipts() {
         1
     );
     let rows = conn
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             conn.get_database_backend(),
             "SELECT user_id FROM session_capture_receipts",
         ))

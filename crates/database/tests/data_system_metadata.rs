@@ -77,7 +77,7 @@ async fn reads_values_python_wrote() {
     create_data(&db, a.clone()).await.unwrap();
     create_data(&db, b.clone()).await.unwrap();
     for (id, value) in [(a.id, r#"{"source": "code"}"#), (b.id, "null")] {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             "UPDATE data SET system_metadata = ? WHERE id = ?",
             [value.into(), cognee_database::uuid_hex::to_hex(id).into()],

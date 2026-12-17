@@ -340,7 +340,7 @@ mod first_description {
     /// The `updated_at` column, which a kept row does not move.
     async fn updated_column(db: &PgGraphAdapter, id: &str) -> String {
         db.connection()
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT updated_at::text AS u FROM graph_node WHERE id = $1",
                 [id.into()],
@@ -802,7 +802,7 @@ mod hub_reads {
             conn.execute_unprepared("ANALYZE graph_node").await.unwrap();
         }
         let never_analysed: bool = conn
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 "SELECT reltuples < 0 AS never FROM pg_class WHERE oid = 'graph_edge'::regclass",
             ))
@@ -818,7 +818,7 @@ mod hub_reads {
         );
         if let PlannerState::StaleStatistics = state {
             let analysed_rows: f32 = conn
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT reltuples FROM pg_class WHERE oid = 'graph_edge'::regclass",
                 ))
@@ -844,7 +844,7 @@ mod hub_reads {
         let mut steady = 0;
         loop {
             let row = observer
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
                     "SELECT (SELECT count(*) FROM pg_stat_activity \
                              WHERE datname = current_database() AND pid <> pg_backend_pid()) \

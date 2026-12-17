@@ -138,14 +138,14 @@ pub async fn ensure_and_touch_session(
                 agent_id = COALESCE(session_records.agent_id, $5) \
              WHERE session_records.status = 'running'"
         }
-        DatabaseBackend::MySql => {
+        _ => {
             return Err(DatabaseError::QueryError(
                 "ensure_and_touch_session: MySQL backend not supported".to_string(),
             ));
         }
     };
 
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         sql,
         [
@@ -183,7 +183,7 @@ pub async fn set_session_agent(
 ) -> Result<(), DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let backend = db.get_database_backend();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         "UPDATE session_records SET agent_id = $1 \
          WHERE session_id = $2 AND user_id = $3 AND agent_id IS NULL",
@@ -318,7 +318,7 @@ pub async fn accumulate_usage(
             set_clause = set_parts.join(", "),
         );
 
-        db.execute(Statement::from_sql_and_values(backend, sql, params))
+        db.execute_raw(Statement::from_sql_and_values(backend, sql, params))
             .await
             .map_err(map_sea_err)?;
     }
@@ -353,14 +353,14 @@ pub async fn accumulate_usage(
                     cost_usd = session_model_usage.cost_usd + $6, \
                     updated_at = $7"
             }
-            DatabaseBackend::MySql => {
+            _ => {
                 return Err(DatabaseError::QueryError(
                     "accumulate_usage: MySQL backend not supported".to_string(),
                 ));
             }
         };
 
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             sql,
             [

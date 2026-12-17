@@ -29,13 +29,14 @@ use sea_orm::sea_query::{
     Alias, Asterisk, Expr, Func, Iden, IntoTableRef, OnConflict, Order, PostgresQueryBuilder,
     Query, Table, TableRef,
 };
+// `sea_orm::ExprTrait` is called by path, not imported: its blanket impl covers
+// every `Into<Expr>` type, so importing it makes integer `.max()` ambiguous.
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
     TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::RwLock;
 use tracing::{Span, debug, instrument, warn};
 use uuid::Uuid;
@@ -657,7 +658,7 @@ struct PgVectorFeatures {
 /// loudly beats erroring on every search.
 async fn probe_pgvector_features(db: &DatabaseConnection) -> PgVectorFeatures {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
         ))
@@ -1452,23 +1453,14 @@ enum VColl {
 }
 
 impl Iden for VColl {
-    #[allow(
-        clippy::expect_used,
-        reason = "writing a static &str into the fmt::Write sink is infallible"
-    )]
-    fn unquoted(&self, s: &mut dyn fmt::Write) {
-        write!(
-            s,
-            "{}",
-            match self {
-                Self::Table => "_vector_collections",
-                Self::CollectionName => "collection_name",
-                Self::DataType => "data_type",
-                Self::FieldName => "field_name",
-                Self::Dimension => "dimension",
-            }
-        )
-        .expect("write to string cannot fail");
+    fn unquoted(&self) -> &str {
+        match self {
+            Self::Table => "_vector_collections",
+            Self::CollectionName => "collection_name",
+            Self::DataType => "data_type",
+            Self::FieldName => "field_name",
+            Self::Dimension => "dimension",
+        }
     }
 }
 
@@ -1560,7 +1552,7 @@ async fn own_schema(db: &DatabaseConnection) -> VectorDBResult<Option<String>> {
         VectorDBError::StorageError(format!("PGVector schema probe failed: {e}"))
     };
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
             "SELECT current_schema() AS schema",
         ))
@@ -1586,6 +1578,22 @@ async fn own_schema(db: &DatabaseConnection) -> VectorDBResult<Option<String>> {
 /// `name` as a double-quoted SQL identifier, with embedded quotes doubled.
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Close a pool's idle connections now and mark it closed, without waiting for
+/// a query still in flight: how `close_by_ref` behaved before sqlx 0.9.
+///
+/// sqlx 0.9's `Pool::close` future closes the idle connections only once every
+/// checked-out one is back, so awaiting it would wait out the in-flight query
+/// and keep the idle backends open meanwhile. A connection checked out of a
+/// closed pool is closed when it is dropped (sqlx documents this), so nothing is
+/// left behind; the running query finishes normally.
+async fn close_pool_now(pool: &sea_orm::sqlx::PgPool) {
+    while let Some(idle) = pool.try_acquire() {
+        let _ = idle.close().await;
+    }
+    // Calling `close` marks the pool closed; its future is only the wait.
+    drop(pool.close());
 }
 
 /// Vector database backed by PostgreSQL + pgvector extension.
@@ -1900,6 +1908,13 @@ impl PgVectorAdapter {
             debug!("PgVectorAdapter::close is a no-op for a caller-owned connection");
             return Ok(());
         }
+        if matches!(
+            self.db.inner,
+            sea_orm::DatabaseConnectionType::SqlxPostgresPoolConnection(_)
+        ) {
+            close_pool_now(self.db.get_postgres_connection_pool()).await;
+            return maintained;
+        }
         let closed =
             self.db.close_by_ref().await.map_err(|e| {
                 VectorDBError::StorageError(format!("PGVector pool close failed: {e}"))
@@ -2052,7 +2067,7 @@ impl PgVectorAdapter {
             let res: VectorDBResult<()> = async {
                 let rows = self
                     .db
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DatabaseBackend::Postgres,
                         format!("SELECT count(*) AS n FROM {}", self.qualified(&coll)),
                     ))
@@ -2194,7 +2209,7 @@ impl PgVectorAdapter {
     ) -> VectorDBResult<Option<BulkDefer>> {
         let rows = self
             .db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 format!("SELECT count(*) AS n FROM {}", self.qualified(coll)),
             ))
@@ -2441,7 +2456,7 @@ impl PgVectorAdapter {
         values.extend(schema);
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 sql,
                 values,
@@ -2562,11 +2577,14 @@ impl PgVectorAdapter {
         let query = Query::select()
             .column(VColl::Dimension)
             .from(self.registry())
-            .and_where(Expr::col(VColl::CollectionName).eq(coll))
+            .and_where(sea_orm::ExprTrait::eq(
+                Expr::col(VColl::CollectionName),
+                coll,
+            ))
             .to_owned();
         let Some(row) = self
             .db
-            .query_one(self.build(&query))
+            .query_one_raw(self.build(&query))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?
         else {
@@ -2960,7 +2978,7 @@ impl PgVectorAdapter {
             Some(locals) => self.query_all_with_locals(&locals, stmt).await,
             None => self
                 .db
-                .query_all(stmt)
+                .query_all_raw(stmt)
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string())),
         }
@@ -3204,7 +3222,7 @@ impl PgVectorAdapter {
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
         let rows = txn
-            .query_all(stmt)
+            .query_all_raw(stmt)
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
         txn.commit()
@@ -3376,7 +3394,7 @@ impl PgVectorAdapter {
         values: Vec<sea_orm::Value>,
     ) -> VectorDBResult<Option<bool>> {
         let row = db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
                     "SELECT i.indisvalid AS valid
@@ -3431,7 +3449,7 @@ impl PgVectorAdapter {
 
         let rows = self
             .db
-            .query_all(self.build(&query))
+            .query_all_raw(self.build(&query))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
@@ -3811,7 +3829,7 @@ impl PgVectorAdapter {
         let ids: Vec<Uuid> = points.iter().map(|p| p.id).collect();
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
                     "SELECT (SELECT count(*) FROM {table}) AS total,
@@ -3895,7 +3913,7 @@ impl PgVectorAdapter {
         merge_membership: bool,
     ) -> VectorDBResult<()> {
         for stmt in Self::upsert_statements(table, points, merge_membership, WRITE_BATCH) {
-            conn.execute(stmt)
+            conn.execute_raw(stmt)
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
         }
@@ -3927,14 +3945,14 @@ impl PgVectorAdapter {
         if stmts.len() <= 1 {
             for stmt in stmts {
                 self.db
-                    .execute(stmt)
+                    .execute_raw(stmt)
                     .await
                     .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
             }
             return Ok(());
         }
         let results: Vec<Result<sea_orm::ExecResult, sea_orm::DbErr>> =
-            futures_util::stream::iter(stmts.into_iter().map(|stmt| self.db.execute(stmt)))
+            futures_util::stream::iter(stmts.into_iter().map(|stmt| self.db.execute_raw(stmt)))
                 .buffer_unordered(HNSW_INSERT_WRITERS)
                 .collect()
                 .await;
@@ -4305,7 +4323,7 @@ impl VectorDB for PgVectorAdapter {
             .to_owned();
 
         self.db
-            .execute(self.build(&insert))
+            .execute_raw(self.build(&insert))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
@@ -4324,7 +4342,10 @@ impl VectorDB for PgVectorAdapter {
         let inner = Query::select()
             .expr(Expr::val(1))
             .from(self.registry())
-            .and_where(Expr::col(VColl::CollectionName).eq(coll.clone()))
+            .and_where(sea_orm::ExprTrait::eq(
+                Expr::col(VColl::CollectionName),
+                coll.clone(),
+            ))
             .to_owned();
 
         let query = Query::select()
@@ -4333,7 +4354,7 @@ impl VectorDB for PgVectorAdapter {
 
         let row = self
             .db
-            .query_one(self.build(&query))
+            .query_one_raw(self.build(&query))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
@@ -4723,7 +4744,7 @@ impl VectorDB for PgVectorAdapter {
             let values: Vec<sea_orm::Value> = vec![chunk.to_vec().into()];
             let rows = match self
                 .db
-                .query_all(Statement::from_sql_and_values(
+                .query_all_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     &sql,
                     values,
@@ -4797,7 +4818,7 @@ impl VectorDB for PgVectorAdapter {
         for chunk in ids.chunks(ID_BATCH) {
             let rows = match self
                 .db
-                .query_all(Statement::from_sql_and_values(
+                .query_all_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     &sql,
                     [vec_str.clone().into(), chunk.to_vec().into()],
@@ -4884,7 +4905,7 @@ impl VectorDB for PgVectorAdapter {
                 values.push(chunk.to_vec().into());
                 let rows = match self
                     .db
-                    .query_all(Statement::from_sql_and_values(
+                    .query_all_raw(Statement::from_sql_and_values(
                         DatabaseBackend::Postgres,
                         &sql,
                         values,
@@ -5087,11 +5108,14 @@ impl VectorDB for PgVectorAdapter {
 
             let delete = Query::delete()
                 .from_table(self.registry())
-                .and_where(Expr::col(VColl::CollectionName).eq(&coll))
+                .and_where(sea_orm::ExprTrait::eq(
+                    Expr::col(VColl::CollectionName),
+                    &coll,
+                ))
                 .to_owned();
 
             self.db
-                .execute(self.build(&delete))
+                .execute_raw(self.build(&delete))
                 .await
                 .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
             Ok(())
@@ -5145,7 +5169,7 @@ impl VectorDB for PgVectorAdapter {
         // parameter per id, which failed past PostgreSQL's 65 535.
         for chunk in point_ids.chunks(ID_BATCH) {
             self.db
-                .execute(Statement::from_sql_and_values(
+                .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     format!(
                         "DELETE FROM {} WHERE id = ANY($1::uuid[])",
@@ -5181,7 +5205,7 @@ impl VectorDB for PgVectorAdapter {
 
         let row = self
             .db
-            .query_one(self.build(&query))
+            .query_one_raw(self.build(&query))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
@@ -5205,7 +5229,7 @@ impl VectorDB for PgVectorAdapter {
 
         let rows = self
             .db
-            .query_all(self.build(&query))
+            .query_all_raw(self.build(&query))
             .await
             .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
 
@@ -5472,7 +5496,7 @@ mod shared_db_migration_tests {
     /// interpolating it carries no injection risk).
     async fn version_count(db: &sea_orm::DatabaseConnection, table: &str) -> i64 {
         let exists = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 format!("SELECT to_regclass('{table}') IS NOT NULL AS present"),
             ))
@@ -5484,7 +5508,7 @@ mod shared_db_migration_tests {
             return 0;
         }
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 db.get_database_backend(),
                 format!("SELECT count(*) AS c FROM {table}"),
             ))
@@ -5541,13 +5565,13 @@ mod shared_db_migration_tests {
 
             // Simulate an older build that recorded the pgvector version into the
             // DEFAULT `seaql_migrations` table (aux-ran-before-core ordering).
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 "CREATE TABLE seaql_migrations (version VARCHAR PRIMARY KEY, applied_at BIGINT NOT NULL)",
             ))
             .await
             .unwrap();
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 db.get_database_backend(),
                 "INSERT INTO seaql_migrations (version, applied_at) \
                  VALUES ('m20250101_000001_create_pgvector_extension', 0)",

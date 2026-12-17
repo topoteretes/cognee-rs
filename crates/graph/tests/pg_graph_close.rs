@@ -90,7 +90,7 @@ async fn backend_count(obs: &DatabaseConnection, tag: &str) -> i64 {
         "SELECT count(*)::bigint FROM pg_stat_activity WHERE application_name = $1",
         [tag.into()],
     );
-    obs.query_one(stmt)
+    obs.query_one_raw(stmt)
         .await
         .expect("pg_stat_activity query")
         .expect("count() always returns a row")
@@ -334,7 +334,7 @@ async fn close_does_not_touch_a_caller_owned_connection() {
 
     let stmt = Statement::from_string(caller_owned.get_database_backend(), "SELECT 1");
     caller_owned
-        .query_one(stmt)
+        .query_one_raw(stmt)
         .await
         .expect("the caller's connection must survive the adapter's close");
     assert!(

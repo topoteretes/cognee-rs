@@ -99,6 +99,6 @@ required-features = ["fs"]
 [dev-dependencies]
 cognee-database = { path = "../database", features = ["sqlite"] }
 # Raw SQL in the capture tests (simulated crashed workers, aged receipts).
-sea-orm = { version = "1.1", default-features = false }
+sea-orm = { version = "2.0.4", default-features = false }
 tokio.workspace = true
 tempfile.workspace = true
