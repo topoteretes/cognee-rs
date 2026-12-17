@@ -56,7 +56,11 @@ version="$(sed -nE 's/^LBUG_VERSION *= *\{ *value *= *"([^"]+)".*/\1/p' "$ROOT/.
 [ -n "$version" ] || { echo "lbug-prefetch: LBUG_VERSION not found in .cargo/config.toml" >&2; exit 1; }
 
 dest="$CACHE_DIR/version-$version$key_suffix/lib"
-if [ -f "$dest/$lib" ] && [ -f "$dest/lbug.hpp" ]; then
+# On Windows the archive must also have been renamed (see below), which the
+# marker records.
+marker=
+[ "$lib" = lbug.lib ] && marker=lbug.lib.bundled-symbols-renamed
+if [ -f "$dest/$lib" ] && [ -f "$dest/lbug.hpp" ] && { [ -z "$marker" ] || [ -f "$dest/$marker" ]; }; then
 	echo "lbug-prefetch: $dest already holds $lib; nothing to do"
 	exit 0
 fi
@@ -85,6 +89,48 @@ esac
 if [ -n "$machine" ] && command -v readelf >/dev/null; then
 	readelf -h "$tmp/x/liblbug.a" | grep -q "Machine: *$machine" ||
 		{ echo "lbug-prefetch: $asset is not a $machine archive" >&2; exit 1; }
+fi
+
+# Windows: rename the bundled C libraries' symbols inside lbug.lib.
+#
+# The Linux release archives keep zstd/lz4/brotli/simsimd/yyjson/CRoaring
+# symbols local (see LBUG_VERSION in .cargo/config.toml); the Windows lbug.lib
+# exports them under their ordinary names. lbug links it whole-archive, so the
+# MSVC link of any binary that also links the Rust crates for those libraries
+# fails, e.g. with zstd-sys (zstd 1.6.0 vs lbug's bundled 1.5.x):
+#     libzstd_sys-*.rlib(zstd_compress.o) : error LNK2005: ZSTD_CCtxParams_init
+#     already defined in lbug.lib(zstd_compress.cpp.obj)        (LNK1169)
+# COFF has no "make local", so give every unmangled external symbol defined by
+# those libraries' objects an `lbug_bundled_` prefix, across all members
+# (definitions and references alike): lbug keeps calling its own copies and the
+# Rust crates keep theirs, as on Linux. Only the bundled libraries are touched;
+# the lbug C/C++ API is unchanged.
+if [ "$lib" = lbug.lib ]; then
+	for tool in llvm-nm llvm-objcopy; do
+		command -v "$tool" >/dev/null ||
+			{ echo "lbug-prefetch: $tool not found (needed to rename lbug.lib's bundled symbols)" >&2; exit 1; }
+	done
+	llvm-nm -A --defined-only --extern-only "$tmp/x/lbug.lib" 2>/dev/null |
+		tr -d '\r' |
+		awk '
+			$0 ~ /third_party\\(zstd|lz4|brotli|simsimd|yyjson|roaring_bitmap)\\/ {
+				sym = $NF
+				if (sym !~ /^[?]/ && sym !~ /^__(real|xmm|ymm|zmm)@/) print sym " lbug_bundled_" sym
+			}' |
+		sort -u >"$tmp/redefine.txt"
+	n="$(wc -l <"$tmp/redefine.txt" | tr -d ' ')"
+	# lbug 0.23.0 defines ~970 such symbols; a handful means the filter broke.
+	[ "$n" -ge 100 ] ||
+		{ echo "lbug-prefetch: found only $n bundled symbols to rename in lbug.lib" >&2; exit 1; }
+	llvm-objcopy --redefine-syms="$tmp/redefine.txt" "$tmp/x/lbug.lib" "$tmp/x/lbug.renamed.lib"
+	mv "$tmp/x/lbug.renamed.lib" "$tmp/x/lbug.lib"
+	llvm-nm --defined-only --extern-only "$tmp/x/lbug.lib" 2>/dev/null | awk '{print $NF}' >"$tmp/defined.txt"
+	if grep -qx 'ZSTD_compress' "$tmp/defined.txt" || ! grep -qx 'lbug_bundled_ZSTD_compress' "$tmp/defined.txt"; then
+		echo "lbug-prefetch: ZSTD_compress was not renamed in lbug.lib" >&2
+		exit 1
+	fi
+	echo "lbug-prefetch: renamed $n bundled C symbols in lbug.lib (prefix lbug_bundled_)"
+	cp "$tmp/redefine.txt" "$tmp/x/$marker"
 fi
 
 mkdir -p "$dest"
