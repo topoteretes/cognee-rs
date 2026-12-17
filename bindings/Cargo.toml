@@ -18,14 +18,14 @@
 #
 # The second cdylib compiles 7 crates — its own binding glue — instead of ~710.
 #
-# It does NOT help `scripts/check_all.sh`, and that is worth knowing before
-# reaching for this: ts/scripts/check.sh builds the Neon addon `--release`
-# (via `npm run build`) while java/scripts/check.sh builds the JNI one in dev.
-# Release and dev artifacts live in disjoint subtrees of one target/, so there
-# is nothing to share. Measured: 6.170 GiB across two workspaces, 6.169 GiB
-# here. Aligning the two check scripts on one profile is what would turn the
-# 2.78 GiB above into a check_all saving; it would also change which build the
-# ts jest suite exercises, so it is a separate decision.
+# Both check scripts build dev — ts/scripts/check.sh via `npm run
+# build:rust:debug`, java/scripts/check.sh via a plain `cargo build` — so the
+# saving above applies to `scripts/check_all.sh` and to CI, where one
+# `bindings-check` job and one cache serve both. (Until that alignment the TS
+# check built the addon `--release`, a disjoint subtree of target/: measured
+# 6.170 GiB across two workspaces vs 6.169 GiB here, i.e. no saving at all.)
+# The jest suite therefore exercises a dev addon; the release one is what
+# `npm run build` and ts-prebuild.yml produce.
 #
 # Merging is only safe because the two resolve the engine identically. Verified
 # with `cargo tree -e normal,build,features` before the merge: of the 714

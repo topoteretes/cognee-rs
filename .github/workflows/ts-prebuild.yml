@@ -208,7 +208,8 @@ jobs:
         with:
           key: lbug-cxx-${{ matrix.platform }}
           max-size: 1G
-          save: true
+          # main-only, for the same reason as the rust-cache save below.
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       # cognee-ts-neon is a member of the bindings/ workspace (shared with
       # cognee-java-jni), so its build output lands in bindings/target.
@@ -221,6 +222,11 @@ jobs:
           shared-key: ts-neon-${{ matrix.platform }}-v4
           workspaces: bindings -> target
           cache-on-failure: true
+          # main-only: tag and PR runs save into a ref-scoped entry no later
+          # run can restore (each tag is new), and at several GB per platform
+          # those evict main's working set. A workflow_dispatch from main still
+          # saves, and every ref can restore that.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache ORT binary
         uses: actions/cache@v4
