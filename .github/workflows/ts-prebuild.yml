@@ -50,6 +50,8 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   ORT_CACHE_DIR: ${{ github.workspace }}/target/ort-cache
+  # Kept only because Swatinem/rust-cache hashes CC* env vars into its key
+  # (see ci.yml); removing it would re-key every rust cache.
   CCACHE_COMPILERCHECK: content
 
 jobs:
@@ -199,17 +201,6 @@ jobs:
           echo "CMAKE_CXX_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
           echo "CFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
           echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
-
-      # macOS only: the Linux legs compile in cross containers, which cannot
-      # see the runner's ccache (scripts/ccache-launcher.sh passes through).
-      - name: ccache (lbug bundled C++)
-        if: runner.os == 'macOS'
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx-${{ matrix.platform }}
-          max-size: 1G
-          # main-only, for the same reason as the rust-cache save below.
-          save: ${{ github.ref == 'refs/heads/main' }}
 
       # cognee-ts-neon is a member of the bindings/ workspace (shared with
       # cognee-java-jni), so its build output lands in bindings/target.

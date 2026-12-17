@@ -31,6 +31,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   ORT_CACHE_DIR: ${{ github.workspace }}/target/ort-cache
+  # Kept only because Swatinem/rust-cache hashes CC* env vars into its key
+  # (see ci.yml); removing it would re-key every rust cache.
   CCACHE_COMPILERCHECK: content
   # No workflow-wide PYO3_PYTHON pin: PyO3 0.29 supports CPython 3.8-3.15, so
   # pyo3-build-config accepts whatever `python3` the runner image ships (3.12
@@ -81,6 +83,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -88,14 +91,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      # Restore-only: the keyed CI `clippy` job owns the lbug C++ ccache save.
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Share the keyed CI lint cache key so fork runs restore the warm
       # main-branch cache (forks can read base-repo caches, write to their own).
@@ -202,6 +197,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -209,13 +205,6 @@ jobs:
           large-packages: true
           swap-storage: true
           docker-images: true
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache cargo/target (test)
         uses: Swatinem/rust-cache@v2
@@ -311,13 +300,6 @@ jobs:
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -481,13 +463,6 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
-
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
         with:
@@ -605,13 +580,6 @@ jobs:
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -821,7 +789,7 @@ jobs:
   # ── C API Rust unit tests (fork-PR copy of ci.yml's `capi-check` step) ──
   # Needs no secrets, network or models. Fork PRs only: capi-check lives in
   # ci.yml, which fork PRs skip wholesale, and on an in-repo PR it already runs
-  # the identical script. Slim feature set, so no lbug ccache / ORT / disk
+  # the identical script. Slim feature set, so no ORT / disk
   # freeing / rust-cache is needed. `notify` accepts `skipped` for it. The
   # count/name guard lives in capi/scripts/test.sh, so it cannot drift.
   capi-rust-tests:

@@ -35,12 +35,15 @@ jobs:
 
       - name: Resolve version from branch
         id: v
+        # Via env, never `${{ }}` in the script: a branch name is
+        # contributor-chosen text and must not be spliced into shell source.
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          version="${{ github.head_ref }}"
-          version="${version#release/}"
+          version="${HEAD_REF#release/}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::release branch '${{ github.head_ref }}' does not encode a bare X.Y.Z version"
+            echo "::error::release branch '${HEAD_REF}' does not encode a bare X.Y.Z version"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"

@@ -218,5 +218,5 @@ exits after 10 idle minutes. Local crates and compiles without an output dir
 - **Do not export `CARGO_INCREMENTAL=1`.** It makes every crate incremental,
   and sccache 0.20 then fails the build ("incremental compilation is
   prohibited"). Unset it, or turn the wrapper off for that command.
-- **Not for CI.** CI runners are fresh machines; `Swatinem/rust-cache` and the
-  ccache action already restore their caches.
+- **Not for CI.** CI runners are fresh machines; `Swatinem/rust-cache` already
+  restores their caches.

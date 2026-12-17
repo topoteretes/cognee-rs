@@ -116,11 +116,14 @@ jobs:
           fi
           echo "ok: $d/Dockerfile.dockerignore present, no inert .dockerignore beside it"
 
-      # The ubuntu-24.04 runner ships with ~14 GB free; the release build plus the cargo
-      # registry and target cache needs more headroom. Mirror ci.yml.
+      # The release build plus the cargo registry and target cache needs more
+      # headroom than the older ubuntu-24.04 runners had (~14 GB free). Runners
+      # now start with ~85 GB free, so min-free-gb skips the deletions there.
+      # Mirror ci.yml.
       - name: Free disk space
         uses: ./cognee-rust/.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -180,16 +183,35 @@ jobs:
           shared-key: http-parity-release-v4
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      # Restore-only, from the entry ci.yml's root-workspace jobs keep on main.
+      # actions/cache folds the literal path into the entry's version, so the
+      # path has to be exactly `target/ort-cache` to match it; with this job's
+      # checkout under cognee-rust/, that restores to $GITHUB_WORKSPACE/target,
+      # and the next step moves it to where ORT_CACHE_DIR points. (The old
+      # read-write `cognee-rust/target/ort-cache` entry was never saved on a
+      # warm main run -- ort-sys is not rebuilt, so the dir never exists -- and
+      # PR refs could not read anyone else's copy.) Moving rather than
+      # re-pointing ORT_CACHE_DIR keeps the path baked into the cached ort-sys
+      # build output, so http-parity-release-v4 stays valid.
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
-          path: cognee-rust/target/ort-cache
+          path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+      - name: Move the restored ORT binary under the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d target/ort-cache ]; then
+            mkdir -p cognee-rust/target
+            rm -rf cognee-rust/target/ort-cache
+            mv target/ort-cache cognee-rust/target/ort-cache
+            rmdir target
+          fi
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash

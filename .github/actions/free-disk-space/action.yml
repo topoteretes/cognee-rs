@@ -30,6 +30,13 @@ inputs:
   extra-packages:
     description: Extra whitespace-separated apt patterns to remove, tolerantly, in their own apt call (beyond large-packages).
     default: ''
+  min-free-gb:
+    description: >-
+      Skip every deletion when / already has at least this many GB free
+      (0 = always delete). Deleting costs minutes of apt/rm time, so a job
+      sized for a larger runner keeps the step as insurance and pays for it
+      only when it lands on a small-disk one.
+    default: '0'
   extra-paths:
     description: Extra whitespace-separated paths (globs allowed) to rm -rf. Only for paths no dpkg package owns.
     default: ''
@@ -49,8 +56,15 @@ runs:
         IN_SWAP_STORAGE: ${{ inputs.swap-storage }}
         IN_EXTRA_PACKAGES: ${{ inputs.extra-packages }}
         IN_EXTRA_PATHS: ${{ inputs.extra-paths }}
+        IN_MIN_FREE_GB: ${{ inputs.min-free-gb }}
       run: |
         echo '--- disk before ---'; df -h /
+
+        avail_gb=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+        if [ "${IN_MIN_FREE_GB:-0}" -gt 0 ] && [ "${avail_gb:-0}" -ge "$IN_MIN_FREE_GB" ]; then
+          echo "${avail_gb} GB free on / >= min-free-gb ${IN_MIN_FREE_GB}: nothing to free"
+          exit 0
+        fi
 
         if [ "$IN_DOTNET" = true ]; then sudo rm -rf /usr/share/dotnet || true; fi
         if [ "$IN_ANDROID" = true ]; then sudo rm -rf /usr/local/lib/android || true; fi
