@@ -258,6 +258,8 @@ jobs:
         with:
           key: lbug-cxx
           max-size: 1G
+          # main-only, like every other save here (see the rust-cache note below).
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       # Clippy keeps the key it had while it ran in `lint` (workspace-lint-v7),
       # separate from the test job (workspace-test-v7). This job runs only
@@ -1806,10 +1808,12 @@ jobs:
       #      until their 7-day expiry — PR #127's caches alone were still
       #      holding 4.61 GB of a 10.35 GB quota hours after it merged.
       # Key bumped to v2: the tree no longer contains the check-slim target dir
-      # (removed with the redundant cargo check passes).
+      # (removed with the redundant cargo check passes). v4: first-party
+      # artifacts are pruned before the save (last step of this job), which took
+      # the entry from ~4 GB, the largest in the repo, to ~0.8 GB.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: capi-check-v3
+          shared-key: capi-check-v4
           workspaces: |
             . -> target
             capi -> target
@@ -1865,6 +1869,16 @@ jobs:
       - name: Assert the x86_64 glibc floor on the C API build
         run: bash ci/assert-glibc-floor.sh --target x86_64-unknown-linux-gnu capi/target/debug/libcognee_capi.so
 
+      # Last step, so it runs before rust-cache's post-step saves capi/target.
+      # rust-cache keeps every crate outside capi/ — i.e. all of crates/*, here
+      # as full-DWARF builds — although a fresh checkout rebuilds each of them
+      # anyway. See ci/prune-first-party-artifacts.sh.
+      - name: Prune first-party artifacts from the cached target dir
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/prune-first-party-artifacts.sh capi/Cargo.toml capi/target
+
   python-check:
     name: Python Bindings Check (${{ matrix.python-version }})
     needs: lint
@@ -1913,17 +1927,19 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
-      # Restore-only share of workspace-test-v7: `maturin develop` (python/scripts/
-      # check.sh) builds in DEBUG, so it reuses the test job's debug dep rlibs —
-      # maturin then only compiles the PyO3 extension + workspace crates. A
-      # dedicated key was tried (assuming a release build) but it just added a
-      # ~3 GB cache that pushed the repo over GitHub's 10 GB quota and got evicted.
-      # restore-only (save:false) so it benefits from the cache without writing a
-      # divergent copy (the `test` job is the sole writer).
+      # Own key, saved by the 3.14 leg only (the legs differ in nothing but the
+      # pyo3 chain, which PYO3_PYTHON rebuilds per interpreter anyway). This job
+      # used to restore workspace-test-v7 read-only on the theory that the debug
+      # dep rlibs carry over, but they mostly do not: `maturin develop` builds
+      # the one cognee-python package, whose feature resolution differs from the
+      # whole-workspace test build, so 278 crates (arrow, aws-*, lance, syn, …)
+      # recompiled on every run, ~11 min per leg. An earlier dedicated key
+      # weighed ~3 GB because it held a release tree; this is the debug one.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-test-v7
-          save-if: "false"
+          shared-key: python-v1
+          # main-only save — see the note in the clippy job.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.14' }}
       - uses: actions/cache@v4
         with:
           path: target/ort-cache
@@ -1960,8 +1976,13 @@ jobs:
           source .venv/bin/activate
           bash python/scripts/check.sh
 
-  ts-check:
-    name: JS/TS Bindings Check
+  # One job for both cdylibs of the bindings/ workspace (cognee-ts-neon +
+  # cognee-java-jni). It replaced `ts-check` and `java-check`, which built the
+  # same ~700-crate engine twice — TS `--release`, Java dev — into two ~1.1 GB
+  # caches. Both check scripts now build dev, so the second cdylib compiles only
+  # its own glue (bindings/Cargo.toml has the numbers), and one cache serves both.
+  bindings-check:
+    name: JS/TS + Java Bindings Check
     needs: lint
     runs-on: ubuntu-24.04
 
@@ -1974,6 +1995,17 @@ jobs:
       # cmake is required by the `lbug` crate (pulled in via cognee's
       # `ladybug` feature), whose build.rs compiles bundled C++ with CMake.
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
+      - name: Set up JDK (Temurin 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "ts/package.json"
       # Restore-only: the clippy job saves the shared lbug C++ ccache. The
       # bindings/ workspace resolves its own dep graph separately from the root
       # one, but ccache keys on compiler+flags+source content, so it hits the
@@ -1984,12 +2016,12 @@ jobs:
           key: lbug-cxx
           max-size: 1G
           save: false
-      # Dedicated key, NOT shared workspace-test-v7: the Neon module build
-      # differs from the debug test cache, so sharing churned/polluted it. Its
-      # own key caches the binding build across runs.
+      # Not shared with workspace-test-v7: a different workspace, lockfile and
+      # feature resolution. `. -> target` is listed so the root manifests feed
+      # the key (crates/* are path deps of both cdylibs).
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-ts-v2
+          shared-key: bindings-dev-v1
           workspaces: |
             . -> target
             bindings -> target
@@ -2010,65 +2042,25 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: "ts/package.json"
-      - run: bash ts/scripts/check.sh
+      # Java first: its script also clippy-lints the Neon crate, and its dev
+      # build leaves the engine compiled for the TS build that follows.
+      - name: Java check
+        run: bash java/scripts/check.sh
+      # Runs even when the Java check failed, so one red binding does not hide
+      # the other's result.
+      - name: JS/TS check
+        if: ${{ !cancelled() }}
+        run: bash ts/scripts/check.sh
 
-  java-check:
-    name: Java Bindings Check
-    needs: lint
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: rui314/setup-mold@v1
-        with:
-          make-default: true
-      # cmake is required by the lbug crate (via cognee's ladybug feature).
-      - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
-      - name: Set up JDK (Temurin 17)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
-      # Dedicated cache key for the bindings/ workspace (mirrors ts-check).
-      # Same workspace, different key on purpose: ts-check builds it --release
-      # and java-check builds it dev, so the two caches hold disjoint trees.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: workspace-java-v2
-          workspaces: |
-            . -> target
-            bindings -> target
-          cache-on-failure: true
-          # main-only save — see the note in the clippy job.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@v4
-        with:
-          path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
-      # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
-      # skip the download; the failure then surfaces minutes later as the bare
-      # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
-      # ci/ort/ensure-cache-usable.sh.
-      - name: Ensure the restored ORT cache is usable
-        shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
-
-      - run: bash java/scripts/check.sh
+      # Last step, so it runs before rust-cache's post-step saves
+      # bindings/target: crates/* and the ts/ + java/ glue sit outside
+      # bindings/, so rust-cache would keep them, although a fresh checkout
+      # rebuilds every one. See ci/prune-first-party-artifacts.sh.
+      - name: Prune first-party artifacts from the cached target dir
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/prune-first-party-artifacts.sh bindings/Cargo.toml bindings/target
 
   # ── Aggregate status (single required check for branch protection) ────
   # Gated to in-repo like the rest of the suite, so it does not run — and does
@@ -2078,7 +2070,7 @@ jobs:
   # cognee `notify` aggregator.
   notify:
     name: Test Suite Status
-    needs: [ lint, clippy, msrv, wasm, test, feature-lanes, docs, telemetry-lanes, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, ts-check, java-check ]
+    needs: [ lint, clippy, msrv, wasm, test, feature-lanes, docs, telemetry-lanes, pgvector-postgres, pg-single-db-postgres, pggraph-postgres, redis-session, capi-check, python-check, bindings-check ]
     runs-on: ubuntu-24.04
     if: >-
       !cancelled() &&
@@ -2101,8 +2093,7 @@ jobs:
                 "${{ needs.redis-session.result }}" == "success" &&
                 "${{ needs.capi-check.result }}" == "success" &&
                 "${{ needs.python-check.result }}" == "success" &&
-                "${{ needs.ts-check.result }}" == "success" &&
-                "${{ needs.java-check.result }}" == "success" ]]; then
+                "${{ needs.bindings-check.result }}" == "success" ]]; then
             echo "All keyed test-suite jobs passed!"
           else
             echo "One or more keyed test-suite jobs failed."

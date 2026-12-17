@@ -58,8 +58,12 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
           components: rustfmt,clippy
 
-      - name: Cache Cargo registry + git sources
-        uses: actions/cache@v6
+      # Restore here, save at the end of the job on main only: a plain
+      # actions/cache saved a fresh ~90 MB entry from every PR that touched a
+      # lockfile, into a PR-scoped slot no other ref can restore.
+      - name: Restore Cargo registry + git sources
+        id: cargo-registry
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -166,3 +170,13 @@ jobs:
         run: |
           swiftc -parse \
             ios/Tests/CogneeSDKTests/PipelineTests.swift
+
+      - name: Save Cargo registry + git sources
+        if: github.ref == 'refs/heads/main' && steps.cargo-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-registry.outputs.cache-primary-key }}

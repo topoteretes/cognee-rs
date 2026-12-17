@@ -210,7 +210,8 @@ jobs:
         with:
           key: java-lbug-cxx-${{ matrix.platform }}
           max-size: 1G
-          save: true
+          # main-only, for the same reason as the rust-cache save below.
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       # cognee-java-jni is a member of the bindings/ workspace (shared with
       # cognee-ts-neon), so its build output lands in bindings/target.
@@ -223,6 +224,11 @@ jobs:
           shared-key: java-jni-${{ matrix.platform }}-v4
           workspaces: bindings -> target
           cache-on-failure: true
+          # main-only: tag and PR runs save into a ref-scoped entry no later
+          # run can restore (each tag is new), and at several GB per platform
+          # those evict main's working set. A workflow_dispatch from main still
+          # saves, and every ref can restore that.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Same key as ts-prebuild.yml on purpose. Both workflows now point
       # ORT_CACHE_DIR at bindings/target/ort-cache, and their platform matrices

@@ -46,7 +46,13 @@ echo "================================================================"
 echo "=== TS: Building Rust (Neon) and TypeScript ==="
 echo "================================================================"
 
-npm run build
+# Dev profile, the same one java/scripts/check.sh builds the JNI cdylib in:
+# both live in the bindings/ workspace, so after either build the other
+# compiles only its own glue crates instead of a second, release copy of the
+# ~700-crate engine (bindings/Cargo.toml has the numbers). `npm run build`
+# (release) stays the packaged build — ts-prebuild.yml ships that one.
+npm run build:rust:debug
+npm run build:ts
 
 echo ""
 echo "================================================================"

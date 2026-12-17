@@ -32,8 +32,8 @@ commits, pushes, and opens a PR labelled `autorelease:pending`. The PAT (not
 `GITHUB_TOKEN`) is required so the PR triggers CI.
 
 ### Phase 1 verification — the PR checks (all pre-existing, plus one)
-- `ci.yml` — workspace build/test + `capi-check` (C library) + `ts-check` (Neon
-  addon) + `python-check`. Runs on same-repo PRs, so the release branch qualifies.
+- `ci.yml` — workspace build/test + `capi-check` (C library) + `bindings-check` (Neon
+  addon + JNI library) + `python-check`. Runs on same-repo PRs, so the release branch qualifies.
 - `publish-dry-run.yml` — `cargo publish --dry-run` over every crate. **Note it
   deliberately SKIPS on `release/*` PRs**, so it is not part of this barrier: a
   release branch bumps every internal `cognee-* = "^X.Y.Z"` requirement to a

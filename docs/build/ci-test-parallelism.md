@@ -143,13 +143,41 @@ the run ends red.
 ## Actions cache budget (why Clippy sometimes goes cold)
 
 GitHub allows **10 GB of Actions cache per repo** and evicts least-recently-used
-entries past that. The steady-state working set here is healthy — roughly
-`capi-check` 3 GB + `workspace-test-v7` ~1 GB + `workspace-lint-v7` ~1 GB +
-`workspace-msrv-v2` 0.5 GB + small (ort, ccache, node) ≈ 6–7 GB. The C API
-unit tests (`capi/scripts/test.sh`, a `capi-check` step) add nothing to this
-budget: they build a slim `panic = "unwind"` tree that cannot share
+entries past that. Every save is main-only (`save-if:` / `save:` on
+`refs/heads/main`, including the release and prebuild workflows, whose tag- and
+PR-scoped saves no later run could restore), so the budget is main's working
+set. Measured in PR #593 (compressed, as `actions/cache` stores it):
+
+| Key | Size | Saved by | Restored by |
+|---|---|---|---|
+| `workspace-test-v7` | 2.3 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
+| `workspace-lint-v7` | 1.1 GB | `clippy` | community `lint` |
+| `http-parity-release-v4` | 0.9 GB | `http-parity.yml` | itself |
+| `capi-check-v4` | ~0.8 GB | `capi-check` | itself |
+| `bindings-dev-v1` | ~0.7 GB | `bindings-check` | itself |
+| `python-v1` | ~0.6 GB | `python-check` (3.14 leg) | both legs |
+| `wasm-v2`, `publish-dry-run-v2` | 0.3 + 0.2 GB | their jobs | themselves |
+| ort, npm, maven, ios registry | ~0.3 GB | | |
+| **total** | **≈ 7.2 GB** | | |
+
+Before PR #593 the same set was ≈ 11.3 GB — `capi-check-v3` alone was 4.0 GB, and
+`workspace-ts-v2` + `workspace-java-v2` held the bindings engine twice (release
+and dev) — so main's own caches evicted each other. Two rules keep it down:
+
+* **Prune what cannot be reused.** rust-cache drops a workspace's members
+  before saving, but decides membership by path, so for `capi/` and
+  `bindings/` it kept all of `crates/*` (full-DWARF in capi: 18 GB of the 26 GB
+  tree). A fresh checkout rebuilds every path crate anyway, so those jobs run
+  `ci/prune-first-party-artifacts.sh` as their last step.
+* **One profile per workspace.** `ts/scripts/check.sh` and
+  `java/scripts/check.sh` both build dev, so `bindings-check` compiles the
+  engine once and the second cdylib only its glue.
+
+The C API unit tests (`capi/scripts/test.sh`, a `capi-check` step) add nothing
+to this budget: they build a slim `panic = "unwind"` tree that cannot share
 `capi-check`'s `panic = "abort"` artifacts, so CI points it at `$RUNNER_TEMP`,
-outside every cached directory, and rebuilds it cold each run.
+outside every cached directory, and rebuilds it cold each run. `msrv` saves
+`workspace-msrv-v2` (~0.5 GB) only while it is not skipping itself.
 
 It blows past 10 GB during **bursts of rapid pushes**: each change to a
 `Cargo.toml` (or the lockfile) shifts the dependency resolution, so

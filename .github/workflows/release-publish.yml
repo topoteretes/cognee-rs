@@ -122,6 +122,9 @@ jobs:
         with:
           shared-key: release-publish-v2
           cache-on-failure: true
+          # Runs on a merged release PR, whose ref (refs/pull/N/merge) no later
+          # run can restore from; saving there only evicts main's caches.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # ── 0. Credential preflight — fail before ANY irreversible action ──────
       - name: Preflight — crates.io token

@@ -79,6 +79,9 @@ jobs:
         with:
           shared-key: publish-dry-run-v2
           cache-on-failure: true
+          # main-only (push + the nightly cron): PR-scoped copies count against
+          # the repo's 10 GB cache quota and evict main's working set.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Generate lockfile if missing
         run: |

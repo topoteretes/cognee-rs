@@ -188,6 +188,11 @@ jobs:
           shared-key: capi-release-${{ matrix.archive_suffix }}-v4
           workspaces: capi -> target
           cache-on-failure: true
+          # main-only: tag and PR runs save into a ref-scoped entry no later
+          # run can restore (each tag is new), and at several GB per platform
+          # those evict main's working set. A workflow_dispatch from main still
+          # saves, and every ref can restore that.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # ort-sys downloads the ONNX Runtime binary into ORT_CACHE_DIR
       # (capi/target/ort-cache; the cross build sees it at /target/ort-cache via
