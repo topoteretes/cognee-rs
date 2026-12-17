@@ -60,13 +60,15 @@ mkdir -p "$target_dir"
 # features per-subgraph and build duplicate variants of shared deps (that once
 # cost 44 min in CI). HOME points at a scratch dir: the host HOME is not
 # mounted, and nothing the build needs lives there (cargo/rustup homes are
-# passed explicitly).
+# passed explicitly). RUSTC_WRAPPER is emptied because the mounted cargo home
+# may carry a per-user `build.rustc-wrapper` (e.g. docs/build/sccache.md) that
+# points at a host path the container does not have; empty disables it.
 docker run --rm \
     --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e CARGO_HOME="$cargo_home" -e RUSTUP_HOME="$rustup_home" \
     -e PATH="$cargo_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    -e CARGO_TARGET_DIR="$target_dir" \
+    -e CARGO_TARGET_DIR="$target_dir" -e RUSTC_WRAPPER= \
     -e ORT_CACHE_DIR -e CARGO_INCREMENTAL -e CARGO_PROFILE_RELEASE_DEBUG -e CARGO_TERM_COLOR \
     -v "$cargo_home:$cargo_home" -v "$rustup_home:$rustup_home" \
     -v "$repo:$repo" -v "$target_dir:$target_dir" \

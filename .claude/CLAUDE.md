@@ -92,6 +92,10 @@ their own are separate `[[test]]` targets:
   prefer `cargo check --workspace --all-targets` for type-checking.
 - Need full debug info (a debugger)? `CARGO_PROFILE_DEV_DEBUG=2 cargo …` — the dev profile
   only emits line tables (see root `Cargo.toml`).
+- A fresh worktree's first build is mostly dependencies. If the machine has the shared sccache
+  set up ([docs/build/sccache.md](../docs/build/sccache.md)), they come from cache (~3x faster
+  `cargo check`); `~/.local/lib/sccache-wt/sccache --show-stats` in the worktree shows hits.
+  Never export `CARGO_INCREMENTAL=1` — sccache then fails the build.
 
 ```bash
 # After making changes, run the full check suite:

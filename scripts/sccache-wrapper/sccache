@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# sccache wrapper that lets every checkout (git worktree, clone) of a Cargo
+# workspace share one cache. Setup and caveats: docs/build/sccache.md.
+#
+# Install as cargo's `build.rustc-wrapper`. Keep the file name `sccache`:
+# cc-rs then recognises the wrapper and routes the C/C++ compiles of build
+# scripts through it as well.
+#
+# Only crates from the registry or git sources ($CARGO_HOME/registry, /git)
+# go through sccache; local (workspace, path) crates are compiled directly, so
+# no checkout is ever handed an artifact that embeds another checkout's paths.
+# For the rest it takes cargo's profile dir (<target>[/<triple>]/<profile>,
+# from OUT_DIR or --out-dir) and runs sccache with
+#   SCCACHE_BASEDIRS=<profile dir>:<its parent>[:<checkout root>]
+# so the absolute paths that differ between checkouts drop out of the cache
+# keys. Base dirs are a per-server setting, so each distinct value gets its
+# own sccache server (socket named by its hash); all share SCCACHE_DIR.
+# Manual commands (--show-stats, --stop-server) address the debug-profile
+# server of the checkout containing $PWD (or of $CARGO_TARGET_DIR).
+
+real=${SCCACHE_REAL:-}
+if [ -z "$real" ]; then
+  IFS=: read -ra dirs <<< "$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  for d in "${dirs[@]}"; do
+    c=$d/sccache
+    if [ -x "$c" ] && [ ! "$c" -ef "$0" ]; then real=$c; break; fi
+  done
+fi
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  echo "sccache wrapper: no sccache binary found; set SCCACHE_REAL" >&2
+  exit 127
+fi
+export SCCACHE_DIR=${SCCACHE_DIR:-$HOME/.cache/sccache}
+export SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-20G}
+
+# A local crate: compile it directly.
+m=${CARGO_MANIFEST_DIR:-}
+ch=${CARGO_HOME:-$HOME/.cargo}
+case $m in
+  "" | "$ch"/registry/* | "$ch"/git/*) ;;
+  *) exec "$@" ;;
+esac
+
+p=${OUT_DIR:-}
+if [ -z "$p" ]; then
+  prev=
+  for a in "$@"; do
+    case $a in --out-dir=*) p=${a#--out-dir=} ;; esac
+    if [ "$prev" = --out-dir ]; then p=$a; fi
+    prev=$a
+  done
+fi
+case ${1:-} in -*)
+  if [ -z "$p" ]; then
+    r=$(git rev-parse --show-superproject-working-tree --show-toplevel 2>/dev/null | head -n1)
+    p=${CARGO_TARGET_DIR:-${r:-$PWD}/target}/debug/deps
+  fi ;;
+esac
+
+# Profile dir from <profile>/{deps,examples}, <profile>/build/<crate>-<hash>/out
+# (cargo < 1.100) or <profile>/build/<crate>/<hash>/out (cargo >= 1.100).
+q=
+case $p in
+  */deps | */examples) q=${p%/*} ;;
+  */out)
+    r=${p%/out}; r=${r%/*}
+    case $r in */build) q=${r%/build} ;; *) r=${r%/*}; case $r in */build) q=${r%/build} ;; esac ;; esac ;;
+esac
+
+if [ -n "$q" ]; then
+  b=$q:${q%/*}
+  root=${q%/target/*}
+  if [ "$root" != "$q" ] && [ -f "$root/Cargo.toml" ]; then b=$b:$root; fi
+  h=
+  for c in md5sum "md5 -q" shasum cksum; do
+    if command -v "${c%% *}" > /dev/null 2>&1; then
+      h=$(printf %s "$b" | $c | tr -dc '0-9a-f' | cut -c1-12); break
+    fi
+  done
+  [ -n "$h" ] || { echo "sccache wrapper: no md5sum/md5/shasum/cksum" >&2; exit 1; }
+  s=${XDG_RUNTIME_DIR:-}
+  if [ -z "$s" ] || [ ! -d "$s" ]; then
+    s=${TMPDIR:-/tmp}/sccache-wt-$(id -u)
+    mkdir -p -m 700 "$s" 2> /dev/null
+    if [ -L "$s" ] || [ ! -d "$s" ] || [ ! -O "$s" ]; then
+      echo "sccache wrapper: $s is not a directory owned by $(id -un)" >&2
+      exit 1
+    fi
+    chmod 700 "$s"
+  fi
+  export SCCACHE_BASEDIRS=$b
+  export SCCACHE_SERVER_UDS=$s/sccache-wt-$h.sock
+elif [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+  exec "$@"
+fi
+exec "$real" "$@"
