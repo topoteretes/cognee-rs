@@ -18,6 +18,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **The relational and Postgres stores use sea-orm 2.0 and sqlx 0.9
+  (GHSA-c38w-74pg-36hr, #577).** `sea-orm` and `sea-orm-migration` move from
+  1.1 to 2.0.4. The old `sqlx-mysql` 0.8 put `rsa` 0.9 (the Marvin timing side
+  channel) in every lockfile that depends on these crates. cognee never
+  compiled it, and it is now gone from the lockfiles. Public APIs expose
+  sea-orm types (`cognee_database::DatabaseConnection`, `ExtraMigrations` /
+  `set_extra_migrations`, `RelationalDb::as_sea_orm`), so a crate that uses
+  them must move to sea-orm and sea-orm-migration 2.0 together with this
+  release. What to change there:
+  - `execute`, `query_one` and `query_all` with a raw `Statement` become
+    `execute_raw`, `query_one_raw` and `query_all_raw`.
+  - `Expr` methods (`eq`, `and`, `is_in`, …) need `ExprTrait` in scope.
+  - `DatabaseConnection` is a struct: match on its `inner`
+    (`DatabaseConnectionType`). `DatabaseBackend` is `#[non_exhaustive]`.
+  - SQLite inserts now use `RETURNING`, so a unique violation arrives as
+    `DbErr::Query`, not `DbErr::Exec`. cognee's own error mapping covers both.
+  - `Migrator::up(db, None)` on Postgres commits each migration separately.
+    cognee's own migrations still run in one transaction; a migrator you run
+    yourself needs its own transaction to keep that.
+
+  Existing databases need no migration for this.
+
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
   that swaps the adapter it forwards to holds the current name behind a lock.
