@@ -8,14 +8,16 @@ name: Cache cleanup
 # resulting LRU eviction is what kept the working caches cold.
 #
 # Three ref shapes accumulate here, and all three are handled below:
-#   refs/pull/<n>/merge  — PR runs (ci.yml, community.yml, http-parity.yml, …)
-#   refs/heads/<branch>  — workflow_dispatch runs and pushes to non-PR branches
+#   refs/pull/<n>/merge  — PR runs (ci.yml, community.yml, http-parity.yml, …),
+#                          reclaimed by the SWEEP once PR <n> is closed
+#   refs/heads/<branch>  — workflow_dispatch runs and pushes to non-PR branches,
+#                          reclaimed on the branch's `delete` event
 #   refs/tags/<tag>      — capi-release.yml, ts-prebuild.yml, java-prebuild.yml
-#                          all run on `push: tags:` with unrestricted
-#                          rust-cache across a platform matrix
+#                          run on `push: tags:`, reclaimed on the tag's `delete`
 #
 # How safe is deleting? It differs per shape, and it is worth being exact:
-#   - refs/pull/<n>/merge is genuinely unreachable once the PR closes.
+#   - refs/pull/<n>/merge is genuinely unreachable once the PR closes. (A
+#     reopened PR repopulates on its next run, at the cost of a cold build.)
 #   - refs/heads/<branch> CAN come back — GitHub's "Restore branch" button, or
 #     the same name re-pushed. So can a still-open stacked PR whose base was
 #     the deleted branch. In those cases the cost is a cold rebuild, not lost
@@ -24,47 +26,60 @@ name: Cache cleanup
 #   - refs/tags/<tag> comes back if a release tag is re-pushed, with the same
 #     cold-rebuild cost.
 #
-# This is the other half of the main-only `save-if` policy in ci.yml — that
-# stops branches *writing* duplicates, this reclaims what runs already wrote.
+# This is the other half of the main-only save policy in ci.yml — that stops
+# branches *writing* duplicates, this reclaims what runs already wrote.
 
 on:
-  # pull_request_target, NOT pull_request. A `pull_request` run for a PR from a
-  # fork gets a read-only GITHUB_TOKEN no matter what the permissions block
-  # says, so the delete below would silently fail for exactly the PRs that most
-  # need it — community.yml (the fork lane) saves workspace-lint-v7 and
-  # workspace-test-v7 unrestricted, so a fork PR writes ~2 GB of its own.
-  #
-  # The usual pull_request_target hazard is running untrusted head code with a
-  # writable token. That does not apply here: this workflow has no checkout and
-  # executes nothing from the PR — it reads only the PR *number* from the event
-  # and calls the cache API.
-  pull_request_target:
-    types: [ closed ]
-  # Branch and tag deletion, which the PR path does not cover. During this
-  # repo's CI work these had to be deleted by hand twice, including a 0.92 GB
-  # release tree. Not fork-triggerable: deleting a ref requires push access.
+  # Branch and tag deletion. During this repo's CI work these had to be deleted
+  # by hand twice, including a 0.92 GB release tree. Not fork-triggerable:
+  # deleting a ref requires push access.
   delete:
+  # The closed-PR SWEEP. This replaces a `pull_request_target: [closed]`
+  # trigger, which reclaimed one PR the moment it closed. GitHub now refuses
+  # to start `pull_request_target` runs on a public repo that has no Actions
+  # event policy, and this one has none: every such run since 2026-12-03 ended
+  # in `startup_failure`, so merged PRs' caches sat until their 7-day expiry.
+  # A sweep needs no PR event at all:
+  #   - `push` to main fires on every merge, so the PR that just merged is
+  #     reclaimed within a minute or two, as before;
+  #   - `schedule` catches what the push misses: PRs closed without merging,
+  #     fork PRs, and a PR run whose post-job save lands after the sweep that
+  #     followed its merge.
+  # Only the cache and PR APIs are called — no checkout, nothing from any PR
+  # is executed — so neither trigger runs untrusted code.
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: "23 4 * * *"
   # Manual escape hatch. The `delete` event fires exactly once per ref and
   # cannot be replayed, so anything it misses would otherwise be unreachable:
   # a run whose post-job cache save lands seconds AFTER the cleanup listed the
   # ref, a ref deleted by an action using GITHUB_TOKEN (which GitHub does not
   # turn into a workflow run), or a ref deleted before this workflow existed.
-  # Hence `ref` accepts any shape, not just a PR number.
+  # Hence `ref` accepts any shape, not just a PR number. With neither `ref` nor
+  # `pr_number` it runs the closed-PR sweep.
   workflow_dispatch:
     inputs:
       ref:
-        description: "Full ref to reclaim, e.g. refs/heads/my-branch or refs/tags/v0.2.0"
+        description: "Full ref to reclaim, e.g. refs/heads/my-branch or refs/tags/v0.2.0 (empty with no pr_number = closed-PR sweep)"
         required: false
         type: string
       pr_number:
         description: "PR number to reclaim (shorthand for refs/pull/<n>/merge)"
         required: false
         type: string
+      dry_run:
+        description: "Only list what would be deleted; delete nothing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  # actions: write is what the cache delete API requires. contents: read has to
-  # be restated because naming any permission resets the rest to none.
+  # actions: write is what the cache delete API requires; pull-requests: read
+  # lets the sweep look up each PR's state. contents: read has to be restated
+  # because naming any permission resets the rest to none.
   actions: write
+  pull-requests: read
   contents: read
 
 concurrency:
@@ -80,23 +95,27 @@ concurrency:
   # is not the deleted ref (it no longer exists), so it would collapse every
   # deletion into a single group, and per the note above most of a batch would
   # then be cancelled rather than queued.
+  # Sweeps share one group: a sweep that is replaced by a newer pending one
+  # loses nothing, since the newer one lists every cache again.
   group: >-
-    cache-cleanup-${{ github.event.pull_request.number || inputs.ref || inputs.pr_number
-    || format('{0}/{1}', github.event.ref_type, github.event.ref) }}
+    cache-cleanup-${{ inputs.ref || inputs.pr_number
+    || (github.event_name == 'delete' && format('{0}/{1}', github.event.ref_type, github.event.ref))
+    || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
   cleanup:
-    name: Reclaim caches for a closed PR, deleted branch or tag
+    name: Reclaim caches of closed PRs, deleted branches and tags
     runs-on: ubuntu-24.04
     steps:
-      - name: Delete caches scoped to the ref
+      - name: Delete caches scoped to dead refs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PR: ${{ inputs.pr_number }}
           INPUT_REF: ${{ inputs.ref }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
           DELETED_REF: ${{ github.event.ref }}
           DELETED_REF_TYPE: ${{ github.event.ref_type }}
           # A secondary rate limit is transient; give it a few chances before
@@ -106,7 +125,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          # ── Which ref are we reclaiming? ───────────────────────────────────
+          # ── Which ref(s) are we reclaiming? ────────────────────────────────
+          # REF set = one named ref; REF empty = closed-PR sweep.
+          REF=""
           case "${EVENT}" in
             delete)
               # `github.event.ref` on a delete event is the UNQUALIFIED short
@@ -120,8 +141,8 @@ jobs:
                   ;;
               esac
               ;;
-            pull_request_target)
-              REF="refs/pull/${PR}/merge"; LABEL="PR #${PR}"
+            push|schedule)
+              LABEL="closed PRs (sweep)"
               ;;
             workflow_dispatch)
               if [ -n "${INPUT_REF}" ]; then
@@ -136,6 +157,10 @@ jobs:
                     exit 1
                     ;;
                 esac
+                if [ "${INPUT_REF}" = "refs/heads/main" ]; then
+                  echo "error: refusing to reclaim refs/heads/main, the working set every ref restores" >&2
+                  exit 1
+                fi
                 REF="${INPUT_REF}"; LABEL="ref ${INPUT_REF}"
               elif [ -n "${PR}" ]; then
                 # Digits-only. This used to be interpolated straight into a jq
@@ -148,8 +173,7 @@ jobs:
                 fi
                 REF="refs/pull/${PR}/merge"; LABEL="PR #${PR}"
               else
-                echo "error: provide either 'ref' or 'pr_number'" >&2
-                exit 1
+                LABEL="closed PRs (sweep)"
               fi
               ;;
             *)
@@ -157,29 +181,62 @@ jobs:
               exit 1
               ;;
           esac
-          echo "Reclaiming caches for ${REF}"
+          if [ "${DRY_RUN}" = true ]; then
+            echo "DRY RUN: listing only, nothing will be deleted"
+          fi
 
-          # ── List: server-side ref filter, paginated ────────────────────────
-          # `GET /actions/caches` lists every cache in the repo, so filtering
-          # client-side over a single 100-item page could miss this ref's
-          # entries entirely — the endpoint sorts by last_accessed_at desc, so
-          # the least recently used page out first. Passing the ref via `-f`
+          # ── List, paginated ────────────────────────────────────────────────
+          # `GET /actions/caches` returns at most 100 entries per page, sorted
+          # by last_accessed_at desc, so the least recently used page out
+          # first: always paginate. A named ref is filtered server-side (`-f`
           # also means gh URL-encodes it and nothing is interpolated into a jq
-          # program.
+          # program).
           #
           # Written to a file with the status checked, NOT read from a process
           # substitution: bash does not check a process substitution's status
           # and `pipefail` does not cover `< <(…)`, so a 403, a rate limit, a
           # 5xx or a jq error produced zero lines and was reported as "nothing
           # to do" on a green run.
+          ALL="$(mktemp)"
           CACHES="$(mktemp)"
+          list_args=(-f per_page=100)
+          if [ -n "${REF}" ]; then list_args+=(-f ref="${REF}"); fi
           if ! gh api --paginate -X GET "repos/${GH_REPO}/actions/caches" \
-                -f per_page=100 -f ref="${REF}" \
-                --jq '.actions_caches[] | [.id, .size_in_bytes, .key] | @tsv' \
-                > "${CACHES}"; then
-            echo "error: failed to list caches for ${REF} (see the API error above)" >&2
+                "${list_args[@]}" \
+                --jq '.actions_caches[] | [.id, .size_in_bytes, .key, .ref] | @tsv' \
+                > "${ALL}"; then
+            echo "error: failed to list caches (see the API error above)" >&2
             exit 1
           fi
+
+          if [ -n "${REF}" ]; then
+            echo "Reclaiming caches for ${REF}"
+            cp "${ALL}" "${CACHES}"
+          else
+            # ── Sweep: keep only entries of PRs that are no longer open ──────
+            # The PR number comes from the ref via a digits-only match, and
+            # each PR is looked up once. A lookup failure is fatal rather than
+            # read as "open" or "closed": guessing either way is wrong.
+            echo "Sweeping caches of closed PRs ($(wc -l < "${ALL}") cache entries in the repo)"
+            declare -A STATE=()
+            while IFS=$'\t' read -r id size key ref; do
+              [ -n "${id:-}" ] || continue
+              if [[ "${ref}" =~ ^refs/pull/([0-9]+)/(merge|head)$ ]]; then
+                n="${BASH_REMATCH[1]}"
+                if [ -z "${STATE[$n]:-}" ]; then
+                  if ! STATE[$n]="$(gh api "repos/${GH_REPO}/pulls/${n}" --jq .state)"; then
+                    echo "error: failed to look up PR #${n}" >&2
+                    exit 1
+                  fi
+                  echo "  PR #${n}: ${STATE[$n]}"
+                fi
+                if [ "${STATE[$n]}" = closed ]; then
+                  printf '%s\t%s\t%s\t%s\n' "${id}" "${size}" "${key}" "${ref}" >> "${CACHES}"
+                fi
+              fi
+            done < "${ALL}"
+          fi
+          rm -f "${ALL}"
 
           # ── Delete, retrying the transient failures ────────────────────────
           # 0 = deleted, 1 = already gone (404), 2 = real failure.
@@ -208,38 +265,52 @@ jobs:
           FREED=0
           COUNT=0
           FAILED=0
-          while IFS=$'\t' read -r id size key; do
+          while IFS=$'\t' read -r id size key ref; do
             [ -n "${id:-}" ] || continue
             COUNT=$((COUNT + 1))
             size="${size:-0}"
+            if [ "${DRY_RUN}" = true ]; then
+              echo "  would delete ${ref} ${key} ($((size / 1024 / 1024)) MiB)"
+              FREED=$((FREED + size))
+              continue
+            fi
             rc=0
             delete_cache "${id}" || rc=$?
             case "${rc}" in
-              0) echo "  deleted ${key} ($((size / 1024 / 1024)) MiB)"; FREED=$((FREED + size)) ;;
-              1) echo "  gone already ${key} (404 — concurrent eviction)" ;;
-              *) echo "  FAILED ${key}: ${DELETE_ERR}" >&2; FAILED=$((FAILED + 1)) ;;
+              0) echo "  deleted ${ref} ${key} ($((size / 1024 / 1024)) MiB)"; FREED=$((FREED + size)) ;;
+              1) echo "  gone already ${ref} ${key} (404 — concurrent eviction)" ;;
+              *) echo "  FAILED ${ref} ${key}: ${DELETE_ERR}" >&2; FAILED=$((FAILED + 1)) ;;
             esac
           done < "${CACHES}"
           rm -f "${CACHES}"
 
           if [ "${COUNT}" -eq 0 ]; then
-            echo "No caches found for ${REF} — nothing to do."
+            echo "No caches found for ${LABEL} — nothing to do."
             exit 0
           fi
 
-          echo "Reclaimed $((FREED / 1024 / 1024)) MiB for ${REF}"
+          if [ "${DRY_RUN}" = true ]; then
+            VERB="Would reclaim"
+          else
+            VERB="Reclaimed"
+          fi
+          echo "${VERB} $((FREED / 1024 / 1024)) MiB for ${LABEL}"
           {
             echo "### Cache cleanup for ${LABEL}"
-            echo "Reclaimed **$((FREED / 1024 / 1024)) MiB** across ${COUNT} cache entries."
+            echo "${VERB} **$((FREED / 1024 / 1024)) MiB** across ${COUNT} cache entries."
             if [ "${FAILED}" -gt 0 ]; then
               echo ""
               echo ":warning: **${FAILED}** delete(s) failed after ${DELETE_RETRIES} attempts — see the job log."
-              echo "Re-run this workflow manually with \`ref: ${REF}\` to retry."
+              echo "Re-run this workflow manually to retry (with \`ref\` for a deleted branch or tag)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "${FAILED}" -gt 0 ]; then
-            echo "error: ${FAILED} cache delete(s) failed for ${REF}" >&2
-            echo "       retry with: gh workflow run cache-cleanup.yml -f ref='${REF}'" >&2
+            echo "error: ${FAILED} cache delete(s) failed for ${LABEL}" >&2
+            if [ -n "${REF}" ]; then
+              echo "       retry with: gh workflow run cache-cleanup.yml -f ref=${REF}" >&2
+            else
+              echo "       retry with: gh workflow run cache-cleanup.yml" >&2
+            fi
             exit 1
           fi

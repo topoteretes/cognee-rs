@@ -225,8 +225,9 @@ jobs:
           # saves, and every ref can restore that.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        id: ort-cache
+        uses: actions/cache/restore@v4
         with:
           path: bindings/target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-${{ matrix.platform }}
@@ -236,7 +237,7 @@ jobs:
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
+      # empty dist dir so ort-sys re-downloads -- and so the save step
       # cannot persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
@@ -338,6 +339,20 @@ jobs:
             echo "error: could not find Neon cdylib in $TARGET_DIR" >&2
             exit 1
           fi
+
+      # main-only, like the rust-cache save above: a tag or PR run would save
+      # into a ref-scoped entry no later run can restore (each tag is new).
+      # Tag runs restore what a workflow_dispatch from main saved; on a miss
+      # the mirror prefetch above still seeds the dir.
+      - name: Save ORT binary (main only)
+        if: >-
+          github.ref == 'refs/heads/main'
+          && steps.ort-cache.outputs.cache-hit != 'true'
+          && hashFiles('bindings/target/ort-cache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: bindings/target/ort-cache
+          key: ${{ steps.ort-cache.outputs.cache-primary-key }}
 
       # The promised glibc / libstdc++ floor for this target
       # (ci/linux-glibc-floor.txt), checked on the artifact itself, so a build
