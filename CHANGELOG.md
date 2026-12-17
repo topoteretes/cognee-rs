@@ -3689,6 +3689,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rename and narrow the method. The free function `ops::data::update_data`
   (a whole-row write) is unchanged.
 
+- **Concurrent re-adds of one row no longer lose each other's metadata.**
+  A re-add's refresh merges the item into the row it read — `node_set` and
+  `external_metadata` are a PATCH, an absent label, importance weight or
+  route stamp keeps the stored one — and wrote the merge unconditionally. A
+  pinned re-add (`update()`, a re-added code repository) locks its pin and an
+  unpinned add of the same content locks the content, so the two overlapped
+  in one process (and any two re-adds did across processes): a node set the
+  unpinned add wrote and reported as stored was dropped by the pinned add's
+  write, or the other way round; an unpinned add that had looked up the row
+  by its old content wrote that content's file locations onto a row a pinned
+  re-add had just moved to new content; and one whose row another user's
+  pinned re-add had just taken over refreshed that user's row and returned it
+  as its own. Both refreshes are now a compare-and-swap on the row as read
+  (content hash, locations, metadata, node set, route stamp, label, weight,
+  owner, tenant) in one `UPDATE`, on SQLite and Postgres alike; a refresh
+  whose row changed re-reads and re-merges, and an unpinned add whose
+  content moved away, or out of its owner's scope, adds a row of its own.
+  Merge results are unchanged. `cognee-database`: `IngestDb::refresh_data_row`
+  and `IngestDb::refresh_pinned_data_row` (and the `ops::data` functions)
+  take the read as a new `ops::data::DataRowSnapshot` and return
+  `ops::data::RowRefresh` (`Written(updated_at)` or `Stale`) instead of the
+  `updated_at`; implementors outside this repository forward the new
+  argument. New `ops::data::DATA_ROW_REFRESH_ATTEMPTS` is the retry bound.
+
+- **A re-add of a row deleted mid-add adds it again instead of failing.**
+  A row deleted between the re-add's read and its refresh failed the add with
+  `NotFound` (since #306). Like Python, whose merge re-inserts the row, the
+  add now reads again, finds nothing and creates the row: an unpinned add
+  under a new id, a pinned add under its pinned id, from the item and with
+  no completion marker carried over.
+
 - **pgGraph `count_relations` stops at `at_most` in every planner state
   (SDK-2126).** Hybrid search probes each entity hit with it. On a
   `graph_edge` that was never analysed, or analysed but not yet vacuumed,

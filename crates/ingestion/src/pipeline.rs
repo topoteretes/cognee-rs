@@ -20,8 +20,8 @@ use cognee_core::pipeline::DataIdFn;
 use cognee_core::pipeline_run_registry::DbPipelineWatcher;
 use cognee_core::task::{TaskError, Value};
 use cognee_core::{Pipeline, PipelineBuilder, PipelineContext, TaskContextBuilder, TypedTask};
-use cognee_database::ops::data::DataRowRefresh;
-use cognee_database::{AclDb, IngestDb, PipelineRunRepository, RelationalDb};
+use cognee_database::ops::data::{DataRowRefresh, DataRowSnapshot, RowRefresh};
+use cognee_database::{AclDb, DatabaseError, IngestDb, PipelineRunRepository, RelationalDb};
 use cognee_graph::GraphDBTrait;
 use cognee_models::{Data, DataInput, DataPoint, Dataset, Document};
 use cognee_storage::{ClaimScope, StorageTrait};
@@ -1123,24 +1123,17 @@ async fn persist_data_granting(
     // the same dataset (and owner, tenant) in this process. Without it two
     // concurrent adds of the same content could both miss the lookup and
     // create two rows. The re-add refresh below also derives the
-    // `external_metadata` it writes from the row it read here; without the
-    // lock two concurrent re-adds with different node sets could interleave
-    // read-read-write-write, so the later write would merge into a stale
-    // snapshot — dropping whatever the other wrote to the metadata — and the
-    // two calls would each return a row the store no longer holds. Under the
-    // lock every refresh reads the row the previous one wrote, and the
-    // `node_set` column and the metadata key it writes are always derived
-    // from that one read.
+    // `external_metadata` and `node_set` it writes from the row it read here;
+    // under the lock two re-adds of the same content in this process refresh
+    // one after the other, each from the row the previous one wrote.
     //
-    // In-process only, like `DatasetLocks` (and keyed the same way): two
-    // processes re-adding the same content to a shared database can still
-    // race, and the last writer wins on `external_metadata` — a whole-value
-    // write, so the column and the key still agree with each other, but a
-    // metadata change the other process made between this read and this write
-    // is lost. Closing that needs a row lock (`SELECT ... FOR UPDATE`) or a
-    // compare-and-swap on `updated_at`, which neither SQLite nor the
-    // `IngestDb` trait offers today; it is not worth a cross-process lock for
-    // a refresh whose inputs are the caller's own re-add.
+    // The lock is not what keeps those merges from losing each other,
+    // though: it is in-process only, like `DatasetLocks` (and keyed the same
+    // way), so two processes re-adding the same content to a shared database
+    // still overlap, and a pinned re-add of the same row locks its pin, not
+    // this content. Both refreshes are therefore a compare-and-swap on the row
+    // as read (`DataRowSnapshot`): a refresh whose row changed since its read
+    // writes nothing, and the row is read and merged again.
     //
     // A code repository's manifest is pinned to (user, dataset, repo path),
     // as Python pins it in `resolve_code_repository`: a re-add of a changed
@@ -1182,164 +1175,57 @@ async fn persist_data_granting(
             .resolve_data_id(dataset.id, pin)
             .await?
             .unwrap_or(pin);
-        if let Some(row) = database.get_data(resolved).await? {
-            return persist_pinned_row(processed, storage, database, dataset.id, row).await;
+        // The refresh is a compare-and-swap on the row as read here: a write
+        // to it since (an unpinned add of the same content locks its content
+        // key, not this pin, and another process locks nothing) makes it
+        // stale, and the row is read and merged again.
+        let mut attempts = 0;
+        while let Some(row) = database.get_data(resolved).await? {
+            if let Some(saved) =
+                persist_pinned_row(processed, storage, database, dataset.id, row).await?
+            {
+                return Ok(saved);
+            }
+            attempts += 1;
+            if attempts == ROW_REFRESH_ATTEMPTS {
+                return Err(row_kept_changing(resolved));
+            }
         }
         new_row_id = resolved;
     }
 
     // Dedup is a lookup, not an identity (Python `identify_many`): the row
     // holding this content in this dataset for this owner and tenant, if any.
-    // The same content in another dataset is another row.
-    let existing = if pinned_id.is_some() {
-        None
-    } else {
-        database
+    // The same content in another dataset is another row. A refresh that finds
+    // the row changed since this lookup (see `refresh_deduplicated_row`) looks
+    // it up again: a pinned re-add may have merged into it, or moved it on to
+    // other content. A row deleted since the lookup is looked up again too: it
+    // is not found, and the content gets a new row below (Python's merge
+    // re-inserts it).
+    if pinned_id.is_none() {
+        let mut attempts = 0;
+        while let Some(existing) = database
             .find_data_in_dataset(dataset.id, &processed.content_hash, owner_id, tenant_id)
             .await?
-    };
-    if let Some(mut existing_data) = existing {
-        let data_id = existing_data.id;
-        // Python's `ingest_data` update branch rewrites the existing row from
-        // the re-add (`ingest_data.py` ~470-545): name, raw / original
-        // locations, extensions and mime types, loader engine, hashes, size,
-        // the label when the item carries one, and `external_metadata` and
-        // `node_set` through `merge_existing_row_metadata` (a PATCH: absent
-        // keeps the stored value, a value replaces it). `pipeline_status` is
-        // reset only when the content changed, which a dedup hit by content
-        // hash never is. A re-add without a node set leaves the stored tags
-        // alone. The write is skipped when the row already carries every one
-        // of these values, which is the common re-add (improve's session
-        // persist re-adds under one fixed set). "Carries" is decided on the
-        // parsed JSON for the two JSON columns, not the stored text: a row
-        // Python wrote spells the same set `["a", "b"]` (json.dumps spacing)
-        // and may order metadata keys differently, and must not be rewritten
-        // on every re-add.
-        //
-        // The write is a targeted update of these columns, not a full-row
-        // write of the snapshot read above: a `token_count`, `last_accessed`
-        // or `pipeline_status` a concurrent cognify or search wrote in between
-        // has to survive.
-        //
-        // The cognify completion marker is deliberately left in place, so an
-        // incremental cognify will not re-process the item and the graph keeps
-        // the tags it was built with — the same as Python, where a plain
-        // `add()` skips already-added content (`run_tasks_data_item_incremental`)
-        // and `ingest_data` resets `pipeline_status` only when the content
-        // changed. Clearing the marker here would not be a clean re-tag
-        // either: the next cognify would run a full LLM re-extraction of the
-        // item on top of its existing memory, and whatever the old extraction
-        // produced that the new one does not reproduce (entities, edges,
-        // summaries) would stay in the graph and vector stores. In both SDKs
-        // `update()` is the way to re-tag cognified content: it drops the
-        // item's memory and completion marker, re-adds it pinned to the same
-        // id and re-cognifies it.
-        // PATCH rule for the node set (Python `requested_node_set`,
-        // `ingest_data.py:551-555`): absent keeps the stored set, an explicit
-        // empty list clears it, a list replaces it.
-        let clears_node_set = processed
-            .node_set
-            .as_ref()
-            .is_some_and(|names| names.is_empty());
-        let requested_node_set: Option<&[String]> =
-            if clears_node_set { Some(&[]) } else { node_set };
-        let node_set_column_to_write = match requested_node_set {
-            Some(_) => node_set_column.clone(),
-            None => existing_data.node_set.clone(),
-        };
-        let external_metadata = merge_existing_row_metadata(
-            existing_data.external_metadata.as_deref(),
-            existing_data.node_set.as_deref(),
-            processed.item_external_metadata.as_deref(),
-            processed.source_uri.as_deref(),
-            requested_node_set,
-        )
-        .map_err(|e| format!("Failed to merge external_metadata on re-add: {e}"))?;
-        let refresh = DataRowRefresh {
-            name: processed.name.clone(),
-            raw_data_location: processed.raw_data_uri.clone(),
-            original_data_location: processed.original_location.clone(),
-            extension: processed.stored_extension.clone(),
-            mime_type: processed.stored_mime_type.clone(),
-            original_extension: Some(processed.original_extension.clone()),
-            original_mime_type: Some(processed.original_mime_type.clone()),
-            loader_engine: Some(processed.loader_engine.clone()),
-            raw_content_hash: Some(processed.raw_content_hash.clone()),
-            data_size: processed.data_size,
-            label: processed.label.clone(),
-            node_set: node_set_column_to_write,
-            external_metadata,
-            // A dedup hit is the same content (`content_changed` is false), so
-            // the column is written only when the item carries its own stamp
-            // (Python `ingest_data.py:589-590`: `if item_system_metadata is
-            // not None or content_changed`). `None` leaves the stored stamp
-            // untouched in the database, not rewritten from this snapshot,
-            // so a stamp written since the read above survives.
-            system_metadata: processed.system_metadata.clone(),
-        };
-        let unchanged = existing_data.name == refresh.name
-            && existing_data.raw_data_location == refresh.raw_data_location
-            && existing_data.original_data_location == refresh.original_data_location
-            && existing_data.extension == refresh.extension
-            && existing_data.mime_type == refresh.mime_type
-            && existing_data.original_extension == refresh.original_extension
-            && existing_data.original_mime_type == refresh.original_mime_type
-            && existing_data.loader_engine == refresh.loader_engine
-            && existing_data.raw_content_hash == refresh.raw_content_hash
-            && existing_data.data_size == refresh.data_size
-            && refresh
-                .label
-                .as_ref()
-                .is_none_or(|l| existing_data.label.as_ref() == Some(l))
-            && same_json(
-                existing_data.node_set.as_deref(),
-                refresh.node_set.as_deref(),
-            )
-            && same_json(
-                existing_data.external_metadata.as_deref(),
-                refresh.external_metadata.as_deref(),
-            )
-            && refresh.system_metadata.as_deref().is_none_or(|stamp| {
-                same_json(existing_data.system_metadata.as_deref(), Some(stamp))
-            });
-        if !unchanged {
-            let replaced = replaced_locations(
+        {
+            let existing_id = existing.id;
+            if let Some(saved) = refresh_deduplicated_row(
+                processed,
                 storage,
-                &existing_data,
-                &refresh.raw_data_location,
-                &refresh.original_data_location,
-            );
-            // A row deleted since the read above fails the write with
-            // `DatabaseError::NotFound`, which propagates: the call does
-            // not report a row that no longer exists.
-            let updated_at = database.refresh_data_row(data_id, &refresh).await?;
-            info!(data_id = %data_id, "row refreshed on re-add");
-            // Patch the snapshot with exactly what was written rather than
-            // reading the row back: these are the only columns the refresh
-            // touches, and `updated_at` is the value stored.
-            existing_data.name = refresh.name;
-            existing_data.raw_data_location = refresh.raw_data_location;
-            existing_data.original_data_location = refresh.original_data_location;
-            existing_data.extension = refresh.extension;
-            existing_data.mime_type = refresh.mime_type;
-            existing_data.original_extension = refresh.original_extension;
-            existing_data.original_mime_type = refresh.original_mime_type;
-            existing_data.loader_engine = refresh.loader_engine;
-            existing_data.raw_content_hash = refresh.raw_content_hash;
-            existing_data.data_size = refresh.data_size;
-            if refresh.label.is_some() {
-                existing_data.label = refresh.label;
+                database,
+                existing,
+                node_set,
+                node_set_column.as_deref(),
+            )
+            .await?
+            {
+                return Ok(saved);
             }
-            existing_data.node_set = refresh.node_set;
-            existing_data.external_metadata = refresh.external_metadata;
-            if refresh.system_metadata.is_some() {
-                existing_data.system_metadata = refresh.system_metadata;
+            attempts += 1;
+            if attempts == ROW_REFRESH_ATTEMPTS {
+                return Err(row_kept_changing(existing_id));
             }
-            existing_data.updated_at = Some(updated_at);
-            release_replaced_files(storage, database, &replaced).await?;
         }
-        info!(data_id = %data_id, is_duplicate = true, "input processed");
-        return Ok(existing_data);
     }
 
     let data_id = new_row_id;
@@ -1397,6 +1283,188 @@ async fn persist_data_granting(
 // Private helpers
 // ---------------------------------------------------------------------------
 
+/// Refresh `existing_data`, the row an unpinned add's dedup lookup found
+/// holding its content, from the re-added item — the update branch of
+/// Python's `ingest_data`. Returns the row as stored, or `None` when the row
+/// changed since the lookup read it: the refresh is a compare-and-swap on that
+/// read ([`DataRowSnapshot`]), since what it writes is merged from it, and the
+/// caller looks the row up again.
+async fn refresh_deduplicated_row(
+    processed: &ProcessedInput,
+    storage: &dyn StorageTrait,
+    database: &dyn IngestDb,
+    mut existing_data: Data,
+    node_set: Option<&[String]>,
+    node_set_column: Option<&str>,
+) -> Result<Option<Data>, Box<dyn std::error::Error>> {
+    let data_id = existing_data.id;
+    // Python's `ingest_data` update branch rewrites the existing row from
+    // the re-add (`ingest_data.py` ~470-545): name, raw / original
+    // locations, extensions and mime types, loader engine, hashes, size,
+    // the label when the item carries one, and `external_metadata` and
+    // `node_set` through `merge_existing_row_metadata` (a PATCH: absent
+    // keeps the stored value, a value replaces it). `pipeline_status` is
+    // reset only when the content changed, which a dedup hit by content
+    // hash never is. A re-add without a node set leaves the stored tags
+    // alone. The write is skipped when the row already carries every one
+    // of these values, which is the common re-add (improve's session
+    // persist re-adds under one fixed set). "Carries" is decided on the
+    // parsed JSON for the two JSON columns, not the stored text: a row
+    // Python wrote spells the same set `["a", "b"]` (json.dumps spacing)
+    // and may order metadata keys differently, and must not be rewritten
+    // on every re-add.
+    //
+    // The write is a targeted update of these columns, not a full-row
+    // write of the snapshot read above: a `token_count`, `last_accessed`
+    // or `pipeline_status` a concurrent cognify or search wrote in between
+    // has to survive.
+    //
+    // The cognify completion marker is deliberately left in place, so an
+    // incremental cognify will not re-process the item and the graph keeps
+    // the tags it was built with — the same as Python, where a plain
+    // `add()` skips already-added content (`run_tasks_data_item_incremental`)
+    // and `ingest_data` resets `pipeline_status` only when the content
+    // changed. Clearing the marker here would not be a clean re-tag
+    // either: the next cognify would run a full LLM re-extraction of the
+    // item on top of its existing memory, and whatever the old extraction
+    // produced that the new one does not reproduce (entities, edges,
+    // summaries) would stay in the graph and vector stores. In both SDKs
+    // `update()` is the way to re-tag cognified content: it drops the
+    // item's memory and completion marker, re-adds it pinned to the same
+    // id and re-cognifies it.
+    // PATCH rule for the node set (Python `requested_node_set`,
+    // `ingest_data.py:551-555`): absent keeps the stored set, an explicit
+    // empty list clears it, a list replaces it.
+    let clears_node_set = processed
+        .node_set
+        .as_ref()
+        .is_some_and(|names| names.is_empty());
+    let requested_node_set: Option<&[String]> = if clears_node_set { Some(&[]) } else { node_set };
+    let node_set_column_to_write = match requested_node_set {
+        Some(_) => node_set_column.map(str::to_owned),
+        None => existing_data.node_set.clone(),
+    };
+    let external_metadata = merge_existing_row_metadata(
+        existing_data.external_metadata.as_deref(),
+        existing_data.node_set.as_deref(),
+        processed.item_external_metadata.as_deref(),
+        processed.source_uri.as_deref(),
+        requested_node_set,
+    )
+    .map_err(|e| format!("Failed to merge external_metadata on re-add: {e}"))?;
+    let refresh = DataRowRefresh {
+        name: processed.name.clone(),
+        raw_data_location: processed.raw_data_uri.clone(),
+        original_data_location: processed.original_location.clone(),
+        extension: processed.stored_extension.clone(),
+        mime_type: processed.stored_mime_type.clone(),
+        original_extension: Some(processed.original_extension.clone()),
+        original_mime_type: Some(processed.original_mime_type.clone()),
+        loader_engine: Some(processed.loader_engine.clone()),
+        raw_content_hash: Some(processed.raw_content_hash.clone()),
+        data_size: processed.data_size,
+        label: processed.label.clone(),
+        node_set: node_set_column_to_write,
+        external_metadata,
+        // A dedup hit is the same content (`content_changed` is false), so
+        // the column is written only when the item carries its own stamp
+        // (Python `ingest_data.py:589-590`: `if item_system_metadata is
+        // not None or content_changed`). `None` leaves the stored stamp
+        // untouched in the database, not rewritten from this snapshot,
+        // so a stamp written since the read above survives.
+        system_metadata: processed.system_metadata.clone(),
+    };
+    let unchanged = existing_data.name == refresh.name
+        && existing_data.raw_data_location == refresh.raw_data_location
+        && existing_data.original_data_location == refresh.original_data_location
+        && existing_data.extension == refresh.extension
+        && existing_data.mime_type == refresh.mime_type
+        && existing_data.original_extension == refresh.original_extension
+        && existing_data.original_mime_type == refresh.original_mime_type
+        && existing_data.loader_engine == refresh.loader_engine
+        && existing_data.raw_content_hash == refresh.raw_content_hash
+        && existing_data.data_size == refresh.data_size
+        && refresh
+            .label
+            .as_ref()
+            .is_none_or(|l| existing_data.label.as_ref() == Some(l))
+        && same_json(
+            existing_data.node_set.as_deref(),
+            refresh.node_set.as_deref(),
+        )
+        && same_json(
+            existing_data.external_metadata.as_deref(),
+            refresh.external_metadata.as_deref(),
+        )
+        && refresh
+            .system_metadata
+            .as_deref()
+            .is_none_or(|stamp| same_json(existing_data.system_metadata.as_deref(), Some(stamp)));
+    if !unchanged {
+        let replaced = replaced_locations(
+            storage,
+            &existing_data,
+            &refresh.raw_data_location,
+            &refresh.original_data_location,
+        );
+        // A row changed since the read above writes nothing and is looked up
+        // again; so is one deleted since (`NotFound`), which the caller then
+        // adds anew rather than report a row that no longer exists.
+        let expected = DataRowSnapshot::from(&existing_data);
+        let updated_at = match database
+            .refresh_data_row(data_id, &expected, &refresh)
+            .await
+        {
+            Ok(RowRefresh::Written(updated_at)) => updated_at,
+            Ok(RowRefresh::Stale) | Err(DatabaseError::NotFound(_)) => {
+                info!(data_id = %data_id, "row changed or gone since its lookup, looking it up again");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        info!(data_id = %data_id, "row refreshed on re-add");
+        // Patch the snapshot with exactly what was written rather than
+        // reading the row back: these are the only columns the refresh
+        // touches, and `updated_at` is the value stored.
+        existing_data.name = refresh.name;
+        existing_data.raw_data_location = refresh.raw_data_location;
+        existing_data.original_data_location = refresh.original_data_location;
+        existing_data.extension = refresh.extension;
+        existing_data.mime_type = refresh.mime_type;
+        existing_data.original_extension = refresh.original_extension;
+        existing_data.original_mime_type = refresh.original_mime_type;
+        existing_data.loader_engine = refresh.loader_engine;
+        existing_data.raw_content_hash = refresh.raw_content_hash;
+        existing_data.data_size = refresh.data_size;
+        if refresh.label.is_some() {
+            existing_data.label = refresh.label;
+        }
+        existing_data.node_set = refresh.node_set;
+        existing_data.external_metadata = refresh.external_metadata;
+        if refresh.system_metadata.is_some() {
+            existing_data.system_metadata = refresh.system_metadata;
+        }
+        existing_data.updated_at = Some(updated_at);
+        release_replaced_files(storage, database, &replaced).await?;
+    }
+    info!(data_id = %data_id, is_duplicate = true, "input processed");
+    Ok(Some(existing_data))
+}
+
+/// How many times a re-add re-reads and re-merges a row whose guarded refresh
+/// found it changed ([`RowRefresh::Stale`]) before giving up.
+const ROW_REFRESH_ATTEMPTS: usize = cognee_database::ops::data::DATA_ROW_REFRESH_ATTEMPTS;
+
+/// The error of a re-add whose refresh of `data_id` stayed stale for
+/// [`ROW_REFRESH_ATTEMPTS`] reads.
+fn row_kept_changing(data_id: Uuid) -> Box<dyn std::error::Error> {
+    format!(
+        "Data {data_id} kept changing under {ROW_REFRESH_ATTEMPTS} attempts to refresh it on \
+         re-add"
+    )
+    .into()
+}
+
 /// Refresh the pinned row `row` in place with the re-ingested item — the
 /// existing-row branch of Python's `ingest_data` for a pinned `DataItem`
 /// (`ingest_data.py:517-581`).
@@ -1407,13 +1475,17 @@ async fn persist_data_granting(
 /// ([`merge_pinned_row_metadata`]); `label` and `importance_weight` follow the
 /// same rule (absent keeps the stored value). The cognify completion marker is
 /// cleared only when the content changed.
+///
+/// Returns the row as stored, or `None` when it changed since `row` was read:
+/// the write is a compare-and-swap on that read ([`DataRowSnapshot`]), since
+/// what it writes is merged from it, and the caller reads the row again.
 async fn persist_pinned_row(
     processed: &ProcessedInput,
     storage: &dyn StorageTrait,
     database: &dyn IngestDb,
     dataset_id: Uuid,
     mut row: Data,
-) -> Result<Data, Box<dyn std::error::Error>> {
+) -> Result<Option<Data>, Box<dyn std::error::Error>> {
     if row.dataset_id != Some(dataset_id) {
         info!(
             data_id = %row.id,
@@ -1428,6 +1500,7 @@ async fn persist_pinned_row(
         .into());
     }
 
+    let expected = DataRowSnapshot::from(&row);
     let content_changed = row.content_hash != processed.content_hash;
     let requested_node_set = processed.node_set.as_deref();
     let (external_metadata, row_node_set) = merge_pinned_row_metadata(
@@ -1480,14 +1553,27 @@ async fn persist_pinned_row(
     // count and last access a concurrent cognify or search wrote since the
     // read above survive (the dataset lock was released before this write,
     // and it is in-process anyway). The markers are cleared only when the
-    // content changed.
-    let updated_at = database
-        .refresh_pinned_data_row(&row, content_changed)
-        .await?;
+    // content changed. And a guarded one: an unpinned add of the same
+    // content (which locks its content, not this pin) or another process
+    // that refreshed the row since the read makes it stale rather than lose
+    // its write under this merge.
+    // A row deleted since the read (`NotFound`) is read again as well: it is
+    // not found, and the caller creates the row under the pinned id.
+    let updated_at = match database
+        .refresh_pinned_data_row(&row, &expected, content_changed)
+        .await
+    {
+        Ok(RowRefresh::Written(updated_at)) => updated_at,
+        Ok(RowRefresh::Stale) | Err(DatabaseError::NotFound(_)) => {
+            info!(data_id = %row.id, "pinned row changed or gone since its read, reading it again");
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
     row.updated_at = Some(updated_at);
     info!(data_id = %row.id, content_changed, "pinned row refreshed");
     release_replaced_files(storage, database, &replaced).await?;
-    Ok(row)
+    Ok(Some(row))
 }
 
 /// The files `row` points at now and will not once it holds `raw` and
@@ -3446,6 +3532,7 @@ mod tests {
         );
         assert!(loader_names(None).is_empty());
     }
+    use cognee_database::ops::data::{DataRowSnapshot, RowRefresh};
     use cognee_database::{connect, initialize, ops};
     use cognee_graph::MockGraphDB;
     #[cfg(feature = "html-loader")]
@@ -6993,6 +7080,15 @@ mod tests {
         WriteOtherColumnsOnPinnedRead,
         /// Delete the row right after the pipeline's dedup lookup read it.
         DeleteRow,
+        /// Delete the row right after a pinned add's read of it (`get_data`).
+        DeleteRowOnPinnedRead,
+        /// After a pinned add's read of its row (`get_data`), run a whole
+        /// unpinned add of the same content to completion — the add that
+        /// dedups to the same row under another lock key — once.
+        PlainAddOnPinnedRead(Box<RacingAdd>),
+        /// After an unpinned add's dedup lookup, run a whole pinned add of
+        /// the row it found to completion, once.
+        PinnedAddOnDedupRead(Box<RacingAdd>),
         /// Track how many calls are between their read and their refresh at
         /// once, yielding after the read so an unserialized second call would
         /// get its own read in first.
@@ -7038,6 +7134,14 @@ mod tests {
                 .await?;
                 ops::data::update_last_accessed(&self.inner, &[id], pinned_read_access()).await?;
             }
+            if snapshot.is_some()
+                && let AfterRead::PlainAddOnPinnedRead(racing) = &self.hook
+            {
+                racing.run_once(&self.inner).await?;
+            }
+            if snapshot.is_some() && matches!(self.hook, AfterRead::DeleteRowOnPinnedRead) {
+                ops::data::delete_data(&self.inner, id).await?;
+            }
             Ok(snapshot)
         }
         async fn count_data_location_references(
@@ -7079,7 +7183,12 @@ mod tests {
                         ops::data::delete_data(&self.inner, id).await?;
                     }
                     // Writes on the pinned path's read (`get_data`) instead.
-                    AfterRead::WriteOtherColumnsOnPinnedRead => {}
+                    AfterRead::WriteOtherColumnsOnPinnedRead
+                    | AfterRead::PlainAddOnPinnedRead(_)
+                    | AfterRead::DeleteRowOnPinnedRead => {}
+                    AfterRead::PinnedAddOnDedupRead(racing) => {
+                        racing.run_once(&self.inner).await?;
+                    }
                     AfterRead::CountOverlap {
                         in_flight,
                         max_in_flight,
@@ -7105,9 +7214,11 @@ mod tests {
         async fn refresh_data_row(
             &self,
             data_id: Uuid,
+            expected: &DataRowSnapshot,
             refresh: &cognee_database::ops::data::DataRowRefresh,
-        ) -> Result<chrono::DateTime<chrono::Utc>, cognee_database::DatabaseError> {
-            let written = IngestDb::refresh_data_row(&*self.inner, data_id, refresh).await;
+        ) -> Result<RowRefresh, cognee_database::DatabaseError> {
+            let written =
+                IngestDb::refresh_data_row(&*self.inner, data_id, expected, refresh).await;
             if let AfterRead::CountOverlap { in_flight, .. } = &self.hook {
                 in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -7116,9 +7227,11 @@ mod tests {
         async fn refresh_pinned_data_row(
             &self,
             row: &Data,
+            expected: &DataRowSnapshot,
             clear_pipeline_status: bool,
-        ) -> Result<chrono::DateTime<chrono::Utc>, cognee_database::DatabaseError> {
-            IngestDb::refresh_pinned_data_row(&*self.inner, row, clear_pipeline_status).await
+        ) -> Result<RowRefresh, cognee_database::DatabaseError> {
+            IngestDb::refresh_pinned_data_row(&*self.inner, row, expected, clear_pipeline_status)
+                .await
         }
         async fn update_data_node_set(
             &self,
@@ -7228,6 +7341,384 @@ mod tests {
         assert_eq!(refreshed.token_count, -1, "as of the read");
     }
 
+    /// A whole add run by an [`AfterRead`] hook between another add's read of
+    /// a row and its refresh, at most once.
+    struct RacingAdd {
+        processed: ProcessedInput,
+        storage: Arc<dyn StorageTrait>,
+        dataset_name: &'static str,
+        owner_id: Uuid,
+        /// The dataset to add into by id (another owner's), if not by name.
+        target_dataset_id: Option<Uuid>,
+        fired: std::sync::atomic::AtomicBool,
+        /// The row the add returned.
+        returned: std::sync::Mutex<Option<Data>>,
+    }
+
+    impl RacingAdd {
+        fn new(
+            processed: ProcessedInput,
+            storage: Arc<dyn StorageTrait>,
+            dataset_name: &'static str,
+            owner_id: Uuid,
+            target_dataset_id: Option<Uuid>,
+        ) -> Box<Self> {
+            Box::new(Self {
+                processed,
+                storage,
+                dataset_name,
+                owner_id,
+                target_dataset_id,
+                fired: std::sync::atomic::AtomicBool::new(false),
+                returned: std::sync::Mutex::new(None),
+            })
+        }
+
+        async fn run_once(
+            &self,
+            db: &cognee_database::DatabaseConnection,
+        ) -> Result<(), cognee_database::DatabaseError> {
+            if self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            let saved = persist_data_with_acl(
+                &self.processed,
+                &*self.storage,
+                db,
+                self.dataset_name,
+                self.owner_id,
+                None,
+                None,
+                self.target_dataset_id,
+            )
+            .await
+            .map_err(|e| cognee_database::DatabaseError::QueryError(e.to_string()))?;
+            // lock poison is unrecoverable
+            *self.returned.lock().unwrap() = Some(saved);
+            Ok(())
+        }
+
+        fn returned(&self) -> Data {
+            // lock poison is unrecoverable
+            self.returned
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the racing add ran")
+        }
+    }
+
+    async fn processed_text(
+        storage: &dyn StorageTrait,
+        owner_id: Uuid,
+        text: &str,
+        pinned_id: Option<Uuid>,
+        node_set: Option<&[&str]>,
+        label: Option<&str>,
+    ) -> ProcessedInput {
+        let mut processed = process_input(
+            &DataInput::Text(text.into()),
+            storage,
+            HashAlgorithm::Md5,
+            owner_id,
+            None,
+        )
+        .await
+        .unwrap();
+        processed.pinned_id = pinned_id;
+        processed.node_set = node_set.map(|names| names.iter().map(|n| n.to_string()).collect());
+        processed.label = label.map(str::to_string);
+        processed
+    }
+
+    /// Content-addressed storage in a fresh directory, so a re-add of the
+    /// same content stores it at the same location — the interleaving tests
+    /// must go stale on the column the racing add really changed, not on a
+    /// location a mock minted anew.
+    fn local_storage(dir: &tempfile::TempDir) -> Arc<cognee_storage::LocalStorage> {
+        Arc::new(cognee_storage::LocalStorage::new(dir.path().to_path_buf()))
+    }
+
+    /// A first add of `text` by `owner_id` into `dataset`.
+    async fn first_add(
+        db: &cognee_database::DatabaseConnection,
+        storage: &dyn StorageTrait,
+        owner_id: Uuid,
+        dataset: &str,
+        text: &str,
+    ) -> Data {
+        let processed = processed_text(storage, owner_id, text, None, None, None).await;
+        persist_data(&processed, storage, db, dataset, owner_id, None)
+            .await
+            .unwrap()
+    }
+
+    /// A pinned re-add and an unpinned add of the same content take different
+    /// in-process locks (the pin, the content), so they overlap. Here the
+    /// unpinned add tags the row `x` between the pinned add's read and its
+    /// refresh; the pinned add passes no node set (keep the stored one). Its
+    /// refresh used to write the node set and metadata it merged from its
+    /// read, dropping `x` though the unpinned add had returned it as stored.
+    #[tokio::test]
+    async fn a_pinned_refresh_keeps_a_node_set_a_concurrent_add_wrote() {
+        let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+        initialize(&db).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = local_storage(&dir);
+        let owner_id = Uuid::new_v4();
+        let first = first_add(&db, &*storage, owner_id, "race_ds", "content").await;
+        let dataset_id = generate_dataset_id("race_ds", owner_id, None);
+
+        let plain = processed_text(&*storage, owner_id, "content", None, Some(&["x"]), None).await;
+        let racing = WritesBetweenReadAndRefresh {
+            inner: db.clone(),
+            dataset_id,
+            hook: AfterRead::PlainAddOnPinnedRead(RacingAdd::new(
+                plain,
+                storage.clone(),
+                "race_ds",
+                owner_id,
+                None,
+            )),
+        };
+        let pinned = processed_text(
+            &*storage,
+            owner_id,
+            "content",
+            Some(first.id),
+            None,
+            Some("relabelled"),
+        )
+        .await;
+        let refreshed = persist_data(&pinned, &*storage, &racing, "race_ds", owner_id, None)
+            .await
+            .unwrap();
+        let AfterRead::PlainAddOnPinnedRead(plain_add) = &racing.hook else {
+            unreachable!()
+        };
+        let tagged = plain_add.returned();
+        assert_eq!(
+            tagged.node_set.as_deref(),
+            Some(r#"["x"]"#),
+            "the unpinned add reported its tag as stored"
+        );
+        assert_eq!(
+            tagged.raw_data_location, first.raw_data_location,
+            "the same location: only the tag changed under the pinned add"
+        );
+
+        let stored = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.label.as_deref(),
+            Some("relabelled"),
+            "the pinned refresh landed"
+        );
+        assert_eq!(
+            stored.node_set.as_deref(),
+            Some(r#"["x"]"#),
+            "the tag the unpinned add wrote after the pinned read survives"
+        );
+        assert_eq!(metadata_json(&stored)["node_set"], serde_json::json!(["x"]));
+        assert_eq!(
+            refreshed.node_set, stored.node_set,
+            "and is what the pinned add returned"
+        );
+        assert_eq!(refreshed.external_metadata, stored.external_metadata);
+        assert_eq!(refreshed.updated_at, stored.updated_at);
+    }
+
+    /// The other order: a pinned re-add tags the row `p` between an unpinned
+    /// re-add's dedup lookup and its refresh. The unpinned add passes no node
+    /// set, and used to write back the one it read.
+    #[tokio::test]
+    async fn a_dedup_refresh_keeps_a_node_set_a_concurrent_pinned_add_wrote() {
+        let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+        initialize(&db).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = local_storage(&dir);
+        let owner_id = Uuid::new_v4();
+        let first = first_add(&db, &*storage, owner_id, "race_ds", "content").await;
+        let dataset_id = generate_dataset_id("race_ds", owner_id, None);
+
+        let pinned = processed_text(
+            &*storage,
+            owner_id,
+            "content",
+            Some(first.id),
+            Some(&["p"]),
+            None,
+        )
+        .await;
+        let racing = WritesBetweenReadAndRefresh {
+            inner: db.clone(),
+            dataset_id,
+            hook: AfterRead::PinnedAddOnDedupRead(RacingAdd::new(
+                pinned,
+                storage.clone(),
+                "race_ds",
+                owner_id,
+                None,
+            )),
+        };
+        let plain = processed_text(&*storage, owner_id, "content", None, None, Some("plain")).await;
+        let refreshed = persist_data(&plain, &*storage, &racing, "race_ds", owner_id, None)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.id, first.id);
+        let AfterRead::PinnedAddOnDedupRead(pinned_add) = &racing.hook else {
+            unreachable!()
+        };
+        assert_eq!(
+            pinned_add.returned().raw_data_location,
+            first.raw_data_location,
+            "the same location: only the tag changed under the unpinned add"
+        );
+
+        let stored = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.label.as_deref(),
+            Some("plain"),
+            "the dedup refresh landed"
+        );
+        assert_eq!(
+            stored.node_set.as_deref(),
+            Some(r#"["p"]"#),
+            "the tag the pinned add wrote after the dedup lookup survives"
+        );
+        assert_eq!(metadata_json(&stored)["node_set"], serde_json::json!(["p"]));
+        assert_eq!(refreshed.node_set, stored.node_set);
+        assert_eq!(refreshed.updated_at, stored.updated_at);
+    }
+
+    /// A pinned re-add replaces the row's content between an unpinned add's
+    /// dedup lookup (which found the row by its old content) and its refresh.
+    /// The refresh used to write the old content's locations onto the row,
+    /// which now holds the new content's hash. Now the unpinned add finds the
+    /// row changed, looks its content up again and, as the row no longer holds
+    /// it, adds a row of its own — whose file is still there: the pinned add's
+    /// release of the old file skips it while this add's claim on it is held.
+    #[tokio::test]
+    async fn a_dedup_refresh_does_not_land_on_content_a_pinned_add_replaced() {
+        let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+        initialize(&db).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = local_storage(&dir);
+        let owner_id = Uuid::new_v4();
+        let first = first_add(&db, &*storage, owner_id, "race_ds", "content").await;
+        let dataset_id = generate_dataset_id("race_ds", owner_id, None);
+
+        let replacing =
+            processed_text(&*storage, owner_id, "changed", Some(first.id), None, None).await;
+        let racing = WritesBetweenReadAndRefresh {
+            inner: db.clone(),
+            dataset_id,
+            hook: AfterRead::PinnedAddOnDedupRead(RacingAdd::new(
+                replacing,
+                storage.clone(),
+                "race_ds",
+                owner_id,
+                None,
+            )),
+        };
+        let plain = processed_text(&*storage, owner_id, "content", None, None, Some("plain")).await;
+        let added = persist_data(&plain, &*storage, &racing, "race_ds", owner_id, None)
+            .await
+            .unwrap();
+        let AfterRead::PinnedAddOnDedupRead(pinned_add) = &racing.hook else {
+            unreachable!()
+        };
+        let replaced = pinned_add.returned();
+
+        let pinned_row = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+        assert_eq!(pinned_row.content_hash, replaced.content_hash);
+        assert_eq!(
+            pinned_row.raw_data_location, replaced.raw_data_location,
+            "the replaced row keeps the new content's file"
+        );
+        assert_eq!(
+            pinned_row.label, None,
+            "and the unpinned add did not refresh it"
+        );
+        assert_ne!(added.id, first.id, "the unpinned add got a row of its own");
+        assert_eq!(added.content_hash, plain.content_hash);
+        let own = IngestDb::get_data(&*db, added.id).await.unwrap().unwrap();
+        assert_eq!(own.raw_data_location, plain.raw_data_uri);
+        assert_eq!(own.label.as_deref(), Some("plain"));
+        let own_file = uri_to_storage_location(storage.base_path(), &own.raw_data_location);
+        assert!(
+            storage.exists(&own_file).await.unwrap(),
+            "the new row's file survived the pinned add's release of the old content"
+        );
+    }
+
+    /// Another user's pinned re-add of the same content moves the row out of
+    /// an unpinned add's dedup scope (owner and tenant) between its lookup and
+    /// its refresh, leaving every other guarded column byte for byte as it
+    /// was. The refresh used to land on the other user's row and report it as
+    /// the caller's; now it goes stale, the lookup misses, and the caller gets
+    /// a row of its own (Python: two users, two rows).
+    #[tokio::test]
+    async fn a_dedup_refresh_does_not_land_on_a_row_another_owner_took() {
+        let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+        initialize(&db).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = local_storage(&dir);
+        let (owner, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = first_add(&db, &*storage, owner, "race_ds", "content").await;
+        let dataset_id = generate_dataset_id("race_ds", owner, None);
+        // A pinned re-add by the owner first, so the metadata text is the one
+        // the other owner's pinned refresh writes back unchanged.
+        let settle = processed_text(&*storage, owner, "content", Some(first.id), None, None).await;
+        persist_data(&settle, &*storage, &*db, "race_ds", owner, None)
+            .await
+            .unwrap();
+        let settled = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+
+        let taking = processed_text(&*storage, other, "content", Some(first.id), None, None).await;
+        let racing = WritesBetweenReadAndRefresh {
+            inner: db.clone(),
+            dataset_id,
+            hook: AfterRead::PinnedAddOnDedupRead(RacingAdd::new(
+                taking,
+                storage.clone(),
+                "race_ds",
+                other,
+                Some(dataset_id),
+            )),
+        };
+        let plain = processed_text(&*storage, owner, "content", None, None, Some("plain")).await;
+        let added = persist_data(&plain, &*storage, &racing, "race_ds", owner, None)
+            .await
+            .unwrap();
+
+        let taken = IngestDb::get_data(&*db, first.id).await.unwrap().unwrap();
+        assert_eq!(
+            taken.owner_id, other,
+            "the other owner's pinned refresh landed"
+        );
+        assert_eq!(
+            DataRowSnapshot {
+                owner_id: owner,
+                ..DataRowSnapshot::from(&taken)
+            },
+            DataRowSnapshot::from(&settled),
+            "only the owner moved"
+        );
+        assert_eq!(
+            taken.label, None,
+            "the caller did not refresh the other owner's row"
+        );
+        assert_ne!(added.id, first.id, "the caller got a row of its own");
+        assert_eq!(added.owner_id, owner);
+        let found =
+            IngestDb::find_data_in_dataset(&*db, dataset_id, &plain.content_hash, owner, None)
+                .await
+                .unwrap()
+                .expect("the caller's content is stored under the caller");
+        assert_eq!(found.id, added.id);
+        assert_eq!(found.label.as_deref(), Some("plain"));
+    }
+
     /// The access time [`AfterRead::WriteOtherColumnsOnPinnedRead`] writes.
     fn pinned_read_access() -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp")
@@ -7318,15 +7809,19 @@ mod tests {
         }
     }
 
-    /// Review finding (#306): a row deleted between the pipeline's read and
-    /// its refresh used to be reported from the stale snapshot as a success.
-    /// The refresh's `NotFound` now propagates instead.
+    /// A row deleted between the pipeline's dedup lookup and its refresh.
+    /// Review finding #306 once reported it from the stale snapshot as a
+    /// success; it then failed the add with `NotFound`. Python's merge
+    /// re-inserts the row instead, and so does this: the lookup runs again,
+    /// misses, and the content gets a new row — from the item, with no
+    /// completion marker carried over from the deleted one.
     #[tokio::test]
-    async fn re_add_refresh_of_a_row_deleted_after_the_read_is_an_error() {
+    async fn re_add_refresh_of_a_row_deleted_after_the_read_adds_it_again() {
         let db = Arc::new(connect("sqlite::memory:").await.unwrap());
         initialize(&db).await.unwrap();
         let storage = MockStorage::new();
         let owner_id = Uuid::new_v4();
+        let dataset_id = generate_dataset_id("vanish_ds", owner_id, None);
 
         let mut processed = process_input(
             &DataInput::Text("Vanishing row".into()),
@@ -7337,26 +7832,72 @@ mod tests {
         )
         .await
         .unwrap();
-        persist_data(&processed, &storage, &*db, "vanish_ds", owner_id, None)
+        let first = persist_data(&processed, &storage, &*db, "vanish_ds", owner_id, None)
+            .await
+            .unwrap();
+        ops::data::mark_cognify_pipeline_status_complete(&db, first.id, dataset_id)
             .await
             .unwrap();
 
         let racing = WritesBetweenReadAndRefresh {
             inner: db.clone(),
-            dataset_id: generate_dataset_id("vanish_ds", owner_id, None),
+            dataset_id,
             hook: AfterRead::DeleteRow,
         };
         processed.node_set = Some(vec!["alpha".into()]);
-        let err = persist_data(&processed, &storage, &racing, "vanish_ds", owner_id, None)
+        let added = persist_data(&processed, &storage, &racing, "vanish_ds", owner_id, None)
             .await
-            .expect_err("a vanished row is not reported as refreshed");
-        assert!(err.to_string().contains("not found"), "got {err}");
-        assert!(
-            cognee_database::IngestDb::get_data(&*db, processed.data_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .expect("a vanished row is added again");
+        let stored = IngestDb::get_data(&*db, added.id)
+            .await
+            .unwrap()
+            .expect("the returned row is stored");
+        assert_eq!(stored.node_set.as_deref(), Some(r#"["alpha"]"#));
+        assert_eq!(stored.dataset_id, Some(dataset_id));
+        assert_eq!(stored.pipeline_status, None, "no marker carried over");
+    }
+
+    /// The pinned twin: a pinned row deleted between the pinned add's read and
+    /// its refresh is created again under the pinned id, from the item.
+    #[tokio::test]
+    async fn pinned_refresh_of_a_row_deleted_after_the_read_adds_it_again() {
+        let db = Arc::new(connect("sqlite::memory:").await.unwrap());
+        initialize(&db).await.unwrap();
+        let storage = MockStorage::new();
+        let owner_id = Uuid::new_v4();
+        let dataset_id = generate_dataset_id("vanish_ds", owner_id, None);
+        let first = persist_text(&db, &storage, owner_id, "vanish_ds", "content", None)
+            .await
+            .unwrap();
+        ops::data::mark_cognify_pipeline_status_complete(&db, first.id, dataset_id)
+            .await
+            .unwrap();
+
+        let racing = WritesBetweenReadAndRefresh {
+            inner: db.clone(),
+            dataset_id,
+            hook: AfterRead::DeleteRowOnPinnedRead,
+        };
+        let pinned = processed_text(
+            &storage,
+            owner_id,
+            "content",
+            Some(first.id),
+            Some(&["alpha"]),
+            None,
+        )
+        .await;
+        let added = persist_data(&pinned, &storage, &racing, "vanish_ds", owner_id, None)
+            .await
+            .expect("a vanished pinned row is added again");
+        assert_eq!(added.id, first.id, "under the pinned id");
+        let stored = IngestDb::get_data(&*db, first.id)
+            .await
+            .unwrap()
+            .expect("the returned row is stored");
+        assert_eq!(stored.node_set.as_deref(), Some(r#"["alpha"]"#));
+        assert_eq!(stored.dataset_id, Some(dataset_id));
+        assert_eq!(stored.pipeline_status, None, "no marker carried over");
     }
 
     /// Review finding (#306): two concurrent re-adds of the same content used

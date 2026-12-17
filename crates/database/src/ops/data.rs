@@ -311,6 +311,16 @@ pub async fn update_data(db: &DatabaseConnection, d: Data) -> Result<Data, Datab
 /// a reset, not a read-modify-write: a marker written before it is meant to
 /// go.
 ///
+/// Several written columns are merged from the row the caller read (the
+/// metadata and node set are a PATCH, an absent label or weight keeps the
+/// stored one, the content hash decides the reset). So the write is a
+/// compare-and-swap on `expected`, that read: it lands only while the row
+/// still holds every column of [`DataRowSnapshot`] as read, and otherwise
+/// returns [`RowRefresh::Stale`] for the caller to re-read and re-merge. A
+/// concurrent re-add of the same row (an unpinned add of the same content
+/// takes another in-process lock, and another process takes none) therefore
+/// cannot have its write lost under one merged from an older read.
+///
 /// Returns the `updated_at` written, truncated to microseconds so it equals
 /// what a later read returns. A missing row is [`DatabaseError::NotFound`].
 #[instrument(
@@ -323,8 +333,9 @@ pub async fn update_data(db: &DatabaseConnection, d: Data) -> Result<Data, Datab
 pub async fn refresh_pinned_data_row(
     db: &DatabaseConnection,
     row: &Data,
+    expected: &DataRowSnapshot,
     clear_pipeline_status: bool,
-) -> Result<DateTime<Utc>, DatabaseError> {
+) -> Result<RowRefresh, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let updated_at = Utc::now().trunc_subsecs(6);
     let mut update = data::Entity::update_many()
@@ -386,27 +397,154 @@ pub async fn refresh_pinned_data_row(
     if clear_pipeline_status {
         update = update.col_expr(data::Column::PipelineStatus, Expr::value(None::<String>));
     }
+    let id = uuid_hex::to_hex(row.id);
     let result = update
-        .filter(data::Column::Id.eq(uuid_hex::to_hex(row.id)))
+        .filter(data::Column::Id.eq(id.clone()))
+        .filter(expected.unchanged())
         .exec(db)
         .await
         .map_err(map_sea_err)?;
+    refresh_outcome(db, &id, row.id, result.rows_affected, updated_at).await
+}
 
-    if result.rows_affected == 0 {
-        return Err(DatabaseError::NotFound(format!(
-            "Data {} not found",
-            row.id
-        )));
+/// The columns of a `Data` row that a re-add's refresh merges into what it
+/// writes, as the refresh read them: the guard of [`refresh_data_row`] and
+/// [`refresh_pinned_data_row`].
+///
+/// A re-add reads the row, merges the item into it (the metadata and node set
+/// are a PATCH; an absent label, weight or route stamp keeps the stored one;
+/// the content hash decides whether the content changed; the locations decide
+/// which files the row lets go of; the owner and tenant are the dedup scope
+/// the row was found in, which a pinned re-add by another user moves) and
+/// writes the result. Two re-adds of one
+/// row that interleave read-read-write-write would lose the first write under
+/// the second, merged from the older read. The refresh therefore applies only
+/// while the row still holds these values (`IS NULL` for an absent one), in
+/// the same `UPDATE`, which is atomic on both backends: SQLite runs it under
+/// its writer lock, and Postgres re-checks the `WHERE` on the newest row
+/// version after waiting on a concurrent writer (READ COMMITTED). A refresh
+/// that misses returns [`RowRefresh::Stale`]; the caller re-reads and
+/// re-merges, like [`swap_pipeline_status`].
+///
+/// The columns other writers own (`pipeline_status`, `token_count`,
+/// `last_accessed`) are not in the guard: the refresh does not write them
+/// from its read (a content change resets `pipeline_status` outright), so a
+/// marker or access written in between neither blocks it nor is lost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataRowSnapshot {
+    pub content_hash: String,
+    pub raw_data_location: String,
+    pub original_data_location: String,
+    pub external_metadata: Option<String>,
+    pub node_set: Option<String>,
+    pub system_metadata: Option<String>,
+    pub label: Option<String>,
+    pub importance_weight: Option<f64>,
+    pub owner_id: Uuid,
+    pub tenant_id: Option<Uuid>,
+}
+
+impl From<&Data> for DataRowSnapshot {
+    fn from(row: &Data) -> Self {
+        Self {
+            content_hash: row.content_hash.clone(),
+            raw_data_location: row.raw_data_location.clone(),
+            original_data_location: row.original_data_location.clone(),
+            external_metadata: row.external_metadata.clone(),
+            node_set: row.node_set.clone(),
+            system_metadata: row.system_metadata.clone(),
+            label: row.label.clone(),
+            importance_weight: row.importance_weight,
+            owner_id: row.owner_id,
+            tenant_id: row.tenant_id,
+        }
     }
-    Ok(updated_at)
+}
+
+impl DataRowSnapshot {
+    /// The `WHERE` that holds while the row still has these values. The
+    /// weight is compared exactly: it is the stored `f64` read back, which
+    /// both backends return bit for bit.
+    fn unchanged(&self) -> Condition {
+        fn text_eq(column: data::Column, value: &Option<String>) -> Condition {
+            Condition::all().add(match value {
+                Some(value) => column.eq(value.clone()),
+                None => column.is_null(),
+            })
+        }
+        Condition::all()
+            .add(data::Column::ContentHash.eq(self.content_hash.clone()))
+            .add(data::Column::RawDataLocation.eq(self.raw_data_location.clone()))
+            .add(data::Column::OriginalDataLocation.eq(self.original_data_location.clone()))
+            .add(text_eq(
+                data::Column::ExternalMetadata,
+                &self.external_metadata,
+            ))
+            .add(text_eq(data::Column::NodeSet, &self.node_set))
+            .add(text_eq(data::Column::SystemMetadata, &self.system_metadata))
+            .add(text_eq(data::Column::Label, &self.label))
+            .add(match self.importance_weight {
+                Some(weight) => data::Column::ImportanceWeight.eq(weight),
+                None => data::Column::ImportanceWeight.is_null(),
+            })
+            .add(data::Column::OwnerId.eq(uuid_hex::to_hex(self.owner_id)))
+            .add(text_eq(
+                data::Column::TenantId,
+                &uuid_hex::to_hex_opt(self.tenant_id),
+            ))
+    }
+}
+
+/// How many times a re-add re-reads and re-merges a row whose guarded refresh
+/// found it changed ([`RowRefresh::Stale`]) before giving up: the ingest
+/// pipeline's bound. Only re-adds of the same row contend, and each lands
+/// once, so a bound this high is reached only by a row that never stops
+/// changing.
+pub const DATA_ROW_REFRESH_ATTEMPTS: usize = 16;
+
+/// What a guarded re-add refresh ([`refresh_data_row`],
+/// [`refresh_pinned_data_row`]) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowRefresh {
+    /// The refresh landed; the `updated_at` it wrote, as a later read returns
+    /// it.
+    Written(DateTime<Utc>),
+    /// The row changed since the caller's read (see [`DataRowSnapshot`]):
+    /// nothing was written. Re-read the row, re-merge and retry.
+    Stale,
+}
+
+/// Turn a guarded refresh's row count into its outcome: one row is
+/// [`RowRefresh::Written`]; none is [`RowRefresh::Stale`] while the row
+/// exists and [`DatabaseError::NotFound`] once it is gone.
+async fn refresh_outcome(
+    db: &DatabaseConnection,
+    id: &str,
+    data_id: Uuid,
+    rows_affected: u64,
+    updated_at: DateTime<Utc>,
+) -> Result<RowRefresh, DatabaseError> {
+    if rows_affected > 0 {
+        return Ok(RowRefresh::Written(updated_at));
+    }
+    let exists = data::Entity::find_by_id(id.to_owned())
+        .count(db)
+        .await
+        .map_err(map_sea_err)?
+        > 0;
+    if exists {
+        Ok(RowRefresh::Stale)
+    } else {
+        Err(DatabaseError::NotFound(format!("Data {data_id} not found")))
+    }
 }
 
 /// Update only the `node_set` and `external_metadata` columns of a Data
 /// record, stamping `updated_at`.
 ///
-/// This is the re-add refresh of the ingest pipeline (Python's `ingest_data`
-/// update branch rewrites those two fields on a re-add of stored content). It
-/// is one targeted `UPDATE` rather than a full-row write from a snapshot so a
+/// It was the re-add refresh of the ingest pipeline (Python's `ingest_data`
+/// update branch rewrites those two fields on a re-add of stored content),
+/// now [`refresh_data_row`]. It is one targeted `UPDATE` rather than a full-row write from a snapshot so a
 /// `token_count`, `last_accessed` or `pipeline_status` written by a concurrent
 /// cognify or search between the pipeline's read and this write survives.
 ///
@@ -421,6 +559,11 @@ pub async fn refresh_pinned_data_row(
 ///
 /// Returns [`DatabaseError::NotFound`] when no row has `data_id`, like
 /// [`update_data_token_count`].
+///
+/// Unguarded: the two columns are written whatever the row holds. A caller
+/// that merges what it writes from an earlier read of the row (as the ingest
+/// pipeline's re-add does) uses [`refresh_data_row`], whose write is a
+/// compare-and-swap on that read, so a concurrent re-add is not lost.
 #[instrument(
     name = "cognee.db.relational.data.update_data_node_set",
     level = "info",
@@ -529,6 +672,11 @@ pub struct DataRowRefresh {
 /// `pipeline_status`, ...) as it is: a targeted update, like
 /// [`update_data_node_set`], so a concurrent cognify or search write survives.
 ///
+/// The `node_set` and `external_metadata` written are merged from the row the
+/// caller read, so the write is a compare-and-swap on `expected`, that read
+/// (see [`DataRowSnapshot`]): a row changed since returns
+/// [`RowRefresh::Stale`] and nothing is written.
+///
 /// Returns the `updated_at` written. A missing row is
 /// [`DatabaseError::NotFound`].
 #[instrument(
@@ -541,8 +689,9 @@ pub struct DataRowRefresh {
 pub async fn refresh_data_row(
     db: &DatabaseConnection,
     data_id: Uuid,
+    expected: &DataRowSnapshot,
     refresh: &DataRowRefresh,
-) -> Result<DateTime<Utc>, DatabaseError> {
+) -> Result<RowRefresh, DatabaseError> {
     Span::current().record(COGNEE_DB_SYSTEM, database_system_label(db));
     let updated_at = Utc::now().trunc_subsecs(6);
     let mut update = data::Entity::update_many()
@@ -595,16 +744,14 @@ pub async fn refresh_data_row(
             Expr::value(Some(system_metadata.clone())),
         );
     }
+    let id = uuid_hex::to_hex(data_id);
     let result = update
-        .filter(data::Column::Id.eq(uuid_hex::to_hex(data_id)))
+        .filter(data::Column::Id.eq(id.clone()))
+        .filter(expected.unchanged())
         .exec(db)
         .await
         .map_err(map_sea_err)?;
-
-    if result.rows_affected == 0 {
-        return Err(DatabaseError::NotFound(format!("Data {data_id} not found")));
-    }
-    Ok(updated_at)
+    refresh_outcome(db, &id, data_id, result.rows_affected, updated_at).await
 }
 
 #[instrument(

@@ -1220,8 +1220,10 @@ jobs:
 
       # Same feature pair: concurrent `pipeline_status` marker writes on one
       # row (cognify + indexing markers racing a clear and a pinned refresh)
-      # must all survive, and a marker for content a refresh replaced must not
-      # land — a compare-and-swap whose `WHERE` re-check differs per backend.
+      # must all survive, a marker for content a refresh replaced must not
+      # land, and re-adds merging into one row's metadata must not lose each
+      # other (each guarded column alone makes a refresh stale) —
+      # compare-and-swaps whose `WHERE` re-check differs per backend.
       - name: Run pipeline_status concurrent-marker tests (Postgres case)
         run: |
           set -o pipefail
@@ -1273,7 +1275,7 @@ jobs:
             --log pg-structural-edges.log --min-tests 2 \
             --log pg-run-sweep-nil.log --min-tests 2 \
             --log pg-per-document-delete.log --min-tests 2 \
-            --log pg-pipeline-status-race.log --min-tests 4 \
+            --log pg-pipeline-status-race.log --min-tests 8 \
             --log pg-recent-sessions.log --min-tests 2 \
             --log pg-single-stack.log --min-tests 1 \
             --log pg-full-stack.log   --min-tests 1 \
@@ -1285,6 +1287,8 @@ jobs:
             --require-test per_document_delete_postgres \
             --require-test concurrent_pipeline_status_writes_survive_on_postgres \
             --require-test stale_markers_do_not_survive_a_content_change_on_postgres \
+            --require-test concurrent_metadata_refreshes_survive_on_postgres \
+            --require-test every_guarded_column_makes_a_refresh_stale_on_postgres \
             --require-test recent_session_ids_are_scoped_to_the_caller_and_dataset_on_postgres \
             --require-test temp_database_supports_back_to_back_initialize \
             --require-test relational_pgvector_pggraph_coexist_in_one_database \
