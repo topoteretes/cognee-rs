@@ -176,7 +176,7 @@ jobs:
         with:
           arch: x64
 
-      # Two Windows-only build-env fixes:
+      # Three Windows-only build-env fixes:
       #
       # 1. .cargo/config.toml routes the bundled CMake C/C++ build through
       #    scripts/ccache-launcher.sh, a POSIX sh script. Ninja can't
@@ -191,6 +191,12 @@ jobs:
       #    cc-built C++ deps via target-scoped CXXFLAGS/CFLAGS (cc appends env
       #    flags last, so /MD wins over esaxx's /MT at cl.exe). Target-scoped so
       #    host build-script compiles are untouched.
+      #
+      # 3. lbug's cxx bridge (src/lbug_rs.cpp, compiled by cc even when the
+      #    prebuilt engine is linked) includes windows.h, whose min/max macros
+      #    break `std::numeric_limits<uint64_t>::max()` (C2589 at line 97):
+      #    /DNOMINMAX. cc passes no /EHsc for it either (C4530), so a C++
+      #    exception crossing the bridge would skip destructors: /EHsc.
       - name: Configure Windows C/C++ build env
         if: runner.os == 'Windows'
         shell: bash
@@ -198,7 +204,7 @@ jobs:
           echo "CMAKE_C_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
           echo "CFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD /DNOMINMAX /EHsc" >> "$GITHUB_ENV"
 
       # macOS only: the Linux legs compile in cross containers, which cannot
       # see the runner's ccache (scripts/ccache-launcher.sh passes through).
