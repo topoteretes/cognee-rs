@@ -102,16 +102,16 @@ jobs:
           # ~2 GB copy that evicts main's caches from the 10 GB repo quota.
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -214,16 +214,16 @@ jobs:
           # key, and PR-scoped copies of it were evicting main's caches.
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -469,16 +469,16 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -590,16 +590,16 @@ jobs:
       # Needed here (unlike the graph lane): `cognee`'s default features include
       # `onnx`, so `ort-sys` is in the dep graph and the link step needs the
       # downloaded runtime.
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash

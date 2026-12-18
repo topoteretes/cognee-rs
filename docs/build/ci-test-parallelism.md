@@ -184,6 +184,28 @@ and dev) — so main's own caches evicted each other. Two rules keep it down:
   `java/scripts/check.sh` both build dev, so `bindings-check` compiles the
   engine once and the second cdylib only its glue.
 
+How "main-only" is spelled: rust-cache takes `save-if:`; every other cache is
+an explicit `actions/cache/restore` + `actions/cache/save` pair whose save step
+is gated on `github.ref == 'refs/heads/main'` (the pattern `ios.yml` started).
+Never a plain `actions/cache@v4` or a `setup-java` / `setup-node` `cache:`
+input: both save from whatever ref the run is on and take no save-if. The
+shared ORT entry (`ort-…-cpu-linux-x86_64`, path `target/ort-cache`) has one
+writer, the end of `telemetry-lanes`: that job restores no target cache, so
+ort-sys's build script runs cold there on every run and, on an ORT miss,
+downloads into the shared dir (a job with a warm target cache never rebuilds
+ort-sys and would have nothing to save). It saves only on main, on a miss, after
+a successful run, and when `libonnxruntime.a` is really there; every other job
+and workflow restores it. The release / prebuild workflows (`capi-release`,
+`ts-prebuild`, `java-prebuild`) save their ORT and rust-cache entries only from
+a `workflow_dispatch` on main, which tag runs can restore. (On an ORT miss
+ort-sys downloads the runtime; `ci/ort/prefetch.sh` can seed it from the cognee
+mirror only while `ci/ort/runtime.lock` matches the locked ort-sys version.)
+What runs on other refs did write anyway is reclaimed by `cache-cleanup.yml`:
+on a branch or tag `delete`, and by a closed-PR sweep on every push to main
+plus a daily schedule (it used to fire on `pull_request_target: closed`, which
+GitHub stopped starting on this repo in December 2026). `gh workflow run
+cache-cleanup.yml -f dry_run=true` lists what a sweep would delete.
+
 The C API unit tests (`capi/scripts/test.sh`, a `capi-check` step) add nothing
 to this budget: they build a slim `panic = "unwind"` tree that cannot share
 `capi-check`'s `panic = "abort"` artifacts, so CI points it at `$RUNNER_TEMP`,

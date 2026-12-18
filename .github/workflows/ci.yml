@@ -264,16 +264,18 @@ jobs:
       # (target/ort-cache) during its build script. We cache it separately so
       # the first cold build of any job doesn't need to re-download it.
       # Key uses "cpu" to distinguish from a potential CUDA-enabled build.
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      # Every job restores it; its only writer is the main-only save at the
+      # end of `telemetry-lanes` (see there).
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -442,17 +444,17 @@ jobs:
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache ORT binary
+      - name: Restore ORT binary
         if: steps.floor.outputs.distinct == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         if: steps.floor.outputs.distinct == 'true'
@@ -617,16 +619,16 @@ jobs:
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -761,16 +763,16 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -855,8 +857,8 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
@@ -937,8 +939,10 @@ jobs:
           swap-storage: false
           docker-images: true
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      # `id` for the main-only save at the end of this job.
+      - name: Restore ORT binary
+        id: ort
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
@@ -982,6 +986,27 @@ jobs:
           CARGO_TARGET_DIR: target/telemetry
           RUSTDOCFLAGS: -W missing_docs --cfg docsrs
         run: cargo doc --no-deps --features telemetry
+
+      # The one writer of the shared ORT entry (ort-…-cpu-linux-x86_64). This
+      # job is the one that can always fill it: it restores no target cache and
+      # builds in target/telemetry + target/no-default, so ort-sys's build
+      # script runs cold on every run and, on an ORT miss, downloads into
+      # ORT_CACHE_DIR -- the workflow-wide target/ort-cache, whatever
+      # CARGO_TARGET_DIR says. (A job with a warm rust-cache, e.g. clippy, does
+      # not rebuild ort-sys, so it would have nothing to save.) The path must
+      # stay exactly `target/ort-cache`: actions/cache folds it into the entry
+      # version every restore step computes. Main only (a PR-scoped copy is
+      # readable by nobody else), only on a miss, only after a successful run,
+      # and only when the library is really there.
+      - name: Save ORT binary (main only)
+        if: >-
+          github.ref == 'refs/heads/main'
+          && steps.ort.outputs.cache-hit != 'true'
+          && hashFiles('target/ort-cache/**/libonnxruntime.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/ort-cache
+          key: ${{ steps.ort.outputs.cache-primary-key }}
 
   # ── Stage 2.5: pgvector adapter tests (depends on lint, runs in parallel with `test`) ──
   # Everything in `cognee-vector` that needs a live Postgres with the `vector`
@@ -1082,16 +1107,16 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -1256,16 +1281,16 @@ jobs:
       # Unlike the pggraph lane, this one DOES need the ORT cache: `cognee`'s
       # default features include `onnx`, so `ort-sys` is in the dep graph and the
       # link step needs the downloaded runtime. Same key as the `test` lane.
-      - name: Cache ORT binary
-        uses: actions/cache@v4
+      - name: Restore ORT binary
+        uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -1887,15 +1912,15 @@ jobs:
           shared-key: python-v1
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.14' }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -1947,12 +1972,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: "ts/package.json"
       # Not shared with workspace-test-v7: a different workspace, lockfile and
       # feature resolution. `. -> target` is listed so the root manifests feed
       # the key (crates/* are path deps of both cdylibs).
@@ -1965,15 +1987,28 @@ jobs:
           cache-on-failure: true
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@v4
+      # Maven + npm download caches. setup-java's / setup-node's `cache:` input
+      # saves on every ref and has no save-if, so a PR that touched pom.xml or
+      # package.json minted a copy only that PR could read. Restore everywhere,
+      # save on main only (the step before the prune below).
+      - name: Restore Maven + npm caches
+        id: pkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.npm
+          key: bindings-pkgs-${{ runner.os }}-${{ hashFiles('java/pom.xml', 'ts/package.json') }}
+          restore-keys: bindings-pkgs-${{ runner.os }}-
+      - uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
@@ -1988,6 +2023,15 @@ jobs:
       - name: JS/TS check
         if: ${{ !cancelled() }}
         run: bash ts/scripts/check.sh
+
+      - name: Save Maven + npm caches (main only)
+        if: github.ref == 'refs/heads/main' && steps.pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.npm
+          key: ${{ steps.pkg-cache.outputs.cache-primary-key }}
 
       # Last step, so it runs before rust-cache's post-step saves
       # bindings/target: crates/* and the ts/ + java/ glue sit outside
