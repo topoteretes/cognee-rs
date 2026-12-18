@@ -1151,6 +1151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`cognee_vector::raw_batch_width` and `raw_vector_size_error` are public
+  (SDK-2076, port of Python's `validate_raw_vector_points`).** An out-of-tree
+  `VectorDB` checks an `upsert_raw_vectors` batch with the rule the built-in
+  stores use, before it creates the collection: a batch of another width than
+  the collection is a `VectorDBError::DimensionMismatch`, and a batch that
+  disagrees with itself the `StorageError` with Python's `Raw vector size <n>
+  does not match expected size <m>` text. No behaviour changes.
+
 - **`VectorDB::score_by_ids_batch` (SDK-2143, port of Python's
   `VectorDBInterface.score_by_ids_batch`).** `score_by_ids` for several query
   vectors over the same ids: one list per vector, in their order, each with

@@ -20,7 +20,9 @@
 //! (Matryoshka representation learning).
 //!
 //! LanceDB and pgvector apply the setting; any other vector store refuses to
-//! start while it is set ([`require_collection_lengths_apply`]).
+//! start while it is set ([`require_collection_lengths_apply`]). A store that
+//! does not apply it, an out-of-tree one included, checks a raw batch's width
+//! with [`raw_batch_width`].
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -470,14 +472,23 @@ impl CollectionDimensions {
     }
 }
 
-/// A point of one batch whose length is neither `vector_size` (the length
-/// the batch's vectors have) nor `collection_length` (the destination
-/// collection's shorter length, for a vector copied from a collection cut the
-/// same way): the batch disagrees with itself. Python's
-/// `validate_raw_vector_points` raises `ValueError` with this text. A
-/// comparison against a stored or set length stays
-/// [`VectorDBError::DimensionMismatch`].
-pub(crate) fn raw_vector_size_error(
+/// The error for a point of one batch whose length, `actual`, is neither
+/// `vector_size` (the length the batch's vectors have) nor
+/// `collection_length` (the destination collection's shorter length, for a
+/// vector copied from a collection cut the same way): the batch disagrees
+/// with itself.
+///
+/// It is a [`VectorDBError::StorageError`] with the text Python's
+/// `validate_raw_vector_points` (`vector_db_interface.py`) raises as
+/// `ValueError`: `Raw vector size <actual> does not match expected size
+/// <vector_size>`, or `<vector_size> or <collection_length>` when the
+/// collection's length is given and differs. A comparison against a stored
+/// or set length is not this error but [`VectorDBError::DimensionMismatch`].
+///
+/// An out-of-tree [`VectorDB`](crate::VectorDB) uses it to word its own
+/// raw-batch refusals as the built-in stores do; [`raw_batch_width`] already
+/// returns it where it applies.
+pub fn raw_vector_size_error(
     actual: usize,
     vector_size: usize,
     collection_length: Option<usize>,
@@ -491,13 +502,31 @@ pub(crate) fn raw_vector_size_error(
     ))
 }
 
-/// The width a raw batch is written at, for a store that does not apply the
-/// setting (brute-force, mock): `stored` when the collection exists, else the
-/// longest point's, which creates it. Checked as [`CollectionDimensions::points_for`]
-/// does with an empty setting: the longest point against the stored width is a
-/// [`VectorDBError::DimensionMismatch`]; a shorter point than the longest — a
-/// batch that disagrees with itself — is [`raw_vector_size_error`].
-pub(crate) fn raw_batch_width(
+/// The width a raw batch (`VectorDB::upsert_raw_vectors`) is written at, for
+/// a store that does not apply `VECTOR_COLLECTION_DIMENSIONS` (the
+/// brute-force and mock stores, or an out-of-tree
+/// [`VectorDB`](crate::VectorDB)): `stored` when `collection` exists, else
+/// the longest point's length, at which the caller creates it.
+///
+/// This is the width rule of Python's `validate_raw_vector_points`
+/// (`vector_db_interface.py`), checked as [`CollectionDimensions::points_for`]
+/// checks it with an empty setting:
+///
+/// - the longest point against `stored` is refused with
+///   [`VectorDBError::DimensionMismatch`] (`expected` = `stored`, `actual` =
+///   the longest point's length), which
+///   [`VectorDBError::collection_length_mismatch`] reads back as the typed
+///   [`CollectionVectorLengthMismatch`];
+/// - a point shorter than the longest — a batch that disagrees with itself,
+///   for a new collection too — is refused with the
+///   [`VectorDBError::StorageError`] of [`raw_vector_size_error`].
+///
+/// Run it on the whole batch before the collection is created and before
+/// anything is written, so a refused call leaves nothing behind, as Python's
+/// adapters do. An empty batch has no width: skip it before calling, as the
+/// built-in stores do (with `stored` given it is refused as a
+/// `DimensionMismatch` with `actual` 0; without it the width is 0).
+pub fn raw_batch_width(
     collection: &str,
     points: &[VectorPoint],
     stored: Option<usize>,

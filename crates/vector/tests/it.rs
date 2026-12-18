@@ -13,4 +13,5 @@ mod cross_dataset_dedup;
 mod nan_ranks_last;
 mod provenance_payload;
 mod query_width_contract;
+mod raw_batch_width;
 mod score_by_ids_batch_contract;

@@ -42,7 +42,7 @@ pub mod mock_vector_db;
 pub use brute_force_vector_db::BruteForceVectorDB;
 pub use collection_vector_length::{
     CollectionDimensions, CollectionDimensionsError, CollectionVectorLengthMismatch, ShortenError,
-    require_collection_lengths_apply, shorten_vector,
+    raw_batch_width, raw_vector_size_error, require_collection_lengths_apply, shorten_vector,
 };
 pub use dataset_routed::{DatasetRoutedVectorDB, DatasetVectorResolver};
 pub use distance::{cmp_distance, cosine_distance};
