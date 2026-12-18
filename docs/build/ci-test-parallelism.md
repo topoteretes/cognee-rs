@@ -148,41 +148,79 @@ entries past that. Every save is main-only (`save-if:` on rust-cache, else an
 including the release and prebuild workflows, whose tag- and
 PR-scoped saves no later run could restore), so the budget is main's working
 set. Measured on main after PR #593 settled (2026-12-17, compressed, as
-`actions/cache` stores it; `gh api repos/<owner>/<repo>/actions/caches`):
+`actions/cache` stores it; `gh api repos/<owner>/<repo>/actions/caches`), and
+the expected size of each entry once `ci/cache-sweep.sh` (PR #603) has run
+before its next save:
 
-| Key | Size | Saved by | Restored by |
-|---|---|---|---|
-| `workspace-test-v7` | 3.02 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
-| `workspace-lint-v7` | 1.40 GB | `clippy` | community `lint` |
-| `capi-check-v5` | ~1.08 GB | `capi-check` | itself |
-| `bindings-dev-v1` | 0.97 GB | `bindings-check` | itself |
-| `http-parity-release-v4` | 0.95 GB | `http-parity.yml` | itself |
-| `python-v1` | 0.83 GB | `python-check` (3.14 leg) | both legs |
-| `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | their jobs | themselves |
-| npm, ios registry, maven, ORT | 0.14 + 0.10 + 0.04 + 0.03 GB | | |
-| **total** | **≈ 9.06 GB** | | |
+| Key | Before #603 | After (est.) | Saved by | Restored by |
+|---|---|---|---|---|
+| `workspace-test-v7` | 3.02 GB | ≈ 1.0 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
+| `workspace-lint-v8` (was `-v7`) | 1.40 GB | ≈ 0.6 GB | `clippy` | community `lint` |
+| `capi-check-v5` | ~1.08 GB | ≈ 0.9 GB | `capi-check` | itself |
+| `bindings-dev-v1` | 0.97 GB | ≈ 0.8 GB | `bindings-check` | itself |
+| `http-parity-release-v4` | 0.95 GB | ≈ 0.8 GB | `http-parity.yml` | itself |
+| `python-v1` | 0.83 GB | ≈ 0.65 GB | `python-check` (3.14 leg) | both legs |
+| `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | unchanged | their jobs | themselves |
+| npm, ios registry, maven, ORT, bindings pkgs | 0.14 + 0.10 + 0.04 + 0.03 + 0.17 GB | unchanged | | |
+| **total** | **≈ 9.2 GB** | **≈ 5.7 GB** | | |
 
 (`capi-check-v5` was measured as `capi-check-v4`; the bump only moved its ORT
-path.) That leaves **~0.6–0.9 GB of headroom**, less than any one Rust entry.
-A push that changes the lockfile (or any `Cargo.toml`) re-keys every
+path.) Before #603 that left **under 1 GB of headroom**, less than any one Rust
+entry. A push that changes the lockfile (or any `Cargo.toml`) re-keys every
 dependency-hashed rust-cache entry at once — about 7.6 GB of new saves next to
-the old ones — so main's own working set briefly evicts itself; the same
+the old ones then, ≈ 4.5 GB now — so main's own working set evicted itself
+(observed on 2026-12-18: the ort rc.15 bump, #600, evicted `workspace-lint-v7`
+and `http-parity-release-v4` while the new entries were saved); the same
 happens on a rust-cache key bump. There is no longer a ccache entry: lbug 0.23
 links a prebuilt engine, so there is no C++ compile to cache (see
 [lbug-rebuilds.md § CI and Docker](lbug-rebuilds.md#ci-and-docker)).
 
 Before PR #593 the same set was ≈ 11.3 GB — `capi-check-v3` alone was 4.0 GB, and
 `workspace-ts-v2` + `workspace-java-v2` held the bindings engine twice (release
-and dev) — so main's own caches evicted each other. Two rules keep it down:
+and dev) — so main's own caches evicted each other. These rules keep it down:
 
 * **Prune what cannot be reused.** rust-cache drops a workspace's members
   before saving, but decides membership by path, so for `capi/` and
   `bindings/` it kept all of `crates/*` (full-DWARF in capi: 18 GB of the 26 GB
   tree). A fresh checkout rebuilds every path crate anyway, so those jobs run
   `ci/prune-first-party-artifacts.sh` as their last step.
+* **Save only the units the saving job used.** rust-cache keeps every build
+  unit of a dependency *package*, whatever its hash. A lockfile change restores
+  the previous entry through the restore-key fallback, cargo builds the changed
+  units under new hashes beside the old ones, and both are saved; nothing ever
+  removed the old ones, so the entries only grew. Measured on PR #603: 9.4 GB
+  of the 14 GB `workspace-test-v7` restores (995 of 2,369 unit dirs) were units
+  the `test` job never looked at — and none of the restore-only jobs
+  (feature-lanes, the Postgres and Redis lanes) used one of them either; `docs`
+  used 18 (93 MiB of arrow-* variants it will now rebuild). Every rust-cache job
+  that saves in `ci.yml` and `http-parity.yml` therefore runs
+  `ci/cache-sweep.sh mark` right after the restore and `ci/cache-sweep.sh sweep`
+  as its last step: mark ages the atime of every restored fingerprint file, and
+  sweep deletes each `build/<pkg>/<hash>/` unit dir whose fingerprint cargo
+  neither read nor wrote in between (cargo reads it for every unit of the build
+  graph, fresh or not). It takes 2–20 s.
+* **Do not cache the crate archives.** rust-cache saves every `.crate` the
+  build used (~170 MB per root-workspace entry, already gzipped, so it does not
+  compress), and every Rust entry carried its own copy. The sweep deletes them;
+  a run that restores an entry without them downloads them again, which for the
+  whole root lockfile takes ~5 s on a hosted runner (measured) against ~2 s to
+  restore the same bytes. The unpacked `-sys` sources rust-cache keeps, so their
+  build scripts do not rerun, stay in the entry.
+* **One target dir per job.** `clippy`'s telemetry and no-default lanes used to
+  check into `target/telemetry` and `target/no-default`, and rust-cache saved
+  all three trees: each dependency those lanes build with unchanged features
+  was cached three times (4.3 GB raw, of which ~2.1 GB is needed). They now
+  share `target/`, where a unit with the same features has one hash.
 * **One profile per workspace.** `ts/scripts/check.sh` and
   `java/scripts/check.sh` both build dev, so `bindings-check` compiles the
   engine once and the second cdylib only its glue.
+
+A sweep only shrinks an entry the next time the job *saves*, and rust-cache
+never saves on an exact key hit: an existing entry keeps its old contents until
+the next lockfile change re-keys it (or until it is deleted, which costs one
+cold run). `workspace-lint` was bumped to `-v8` for that reason — its layout
+changed, and v7 restored into the new layout would have rebuilt the
+no-default lanes cold on every run.
 
 How "main-only" is spelled: rust-cache takes `save-if:`; every other cache is
 an explicit `actions/cache/restore` + `actions/cache/save` pair whose save step
@@ -217,7 +255,7 @@ It blows past 10 GB during **bursts of rapid pushes**: each change to a
 `Swatinem/rust-cache` writes a *new* cache version and keeps the old ones until
 they age out (7 days) or are evicted. A dozen pushes in a day can leave 3–5
 stale versions of each key (≈ 11 GB), and the LRU eviction then drops whichever
-working cache ran longest ago — usually `workspace-lint-v7` — so the next Clippy
+working cache ran longest ago — usually `workspace-lint-v7` (now `-v8`) — so the next Clippy
 job (formerly part of Lint; it kept the key) rebuilds cold (observed climbing
 3 → 36 min over one afternoon). Caches from other branches count toward the same 10 GB, so this is partly repo-wide.
 

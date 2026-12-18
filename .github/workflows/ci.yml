@@ -240,17 +240,27 @@ jobs:
           swap-storage: false
           docker-images: true
 
-      # Clippy keeps the key it had while it ran in `lint` (workspace-lint-v7),
+      # Clippy keeps the key it had while it ran in `lint` (workspace-lint-v8),
       # separate from the test job (workspace-test-v7). This job runs only
       # `cargo check` / `cargo clippy`, which produce .rmeta but NOT .rlib
       # files. Sharing a key with the test job would cause the test job to
       # inherit a cache full of .rmeta stubs and have to rebuild everything from scratch on every
       # run — including re-running the ort-sys build script that fetches the
       # ONNX Runtime static library.
+      #
+      # Every step of this job checks into the one target/. The telemetry and
+      # no-default lanes used to have target/telemetry and target/no-default,
+      # and rust-cache saved all three trees, so each dependency whose features
+      # those lanes do not change was cached two or three times over. In one
+      # dir a unit with the same features is shared (one hash), and a feature
+      # variant gets a hash of its own next to it, so no lane rebuilds another's.
+      # (v8 = that layout. Bumped, not reused: rust-cache never re-saves on an
+      # exact key hit, so v7 would have kept the three-dir tree until the next
+      # lockfile change, and the telemetry lanes would have rebuilt cold here.)
       - name: Cache cargo/target (clippy)
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-lint-v7
+          shared-key: workspace-lint-v8
           # Save only on main. Branch-scoped copies are what pushed the repo
           # over GitHub's 10 GB cache quota and kept the LRU rotating (see the
           # capi-check note below). Branches still *restore* main's caches;
@@ -259,6 +269,10 @@ jobs:
           # entirely on an exact key hit, so dependency-neutral PRs already
           # wrote nothing.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        run: bash ci/cache-sweep.sh mark target
 
       # ort-sys downloads the ONNX Runtime static library to ORT_CACHE_DIR
       # (target/ort-cache) during its build script. We cache it separately so
@@ -305,8 +319,6 @@ jobs:
       # combo a downstream user would enable via `cargo build --features
       # telemetry`. (It replaced a separate `cargo check` of the same combo.)
       - name: clippy (telemetry feature)
-        env:
-          CARGO_TARGET_DIR: target/telemetry
         run: cargo clippy --all-targets --features telemetry -- -D warnings
 
       # Canary for cfg(not(feature = "telemetry")) drift: ensures the noop
@@ -315,17 +327,12 @@ jobs:
       # Scoped to `-p cognee` to keep the build small (no rebuild of
       # the full workspace's binaries).
       - name: Compilation check (no default features)
-        env:
-          CARGO_TARGET_DIR: target/no-default
         run: cargo check -p cognee --no-default-features
 
       # Canary for the backend feature seams: a consumer that runs every store on
       # Postgres drops ort (onnx), the bundled ladybug C++ and the Arrow + lance
       # stack this way. Without this lane the `#[cfg(feature = ...)]` paths behind
-      # those features rot and the seam silently stops building. Uses the
-      # no-default target dir to keep these odd feature sets out of the main cache
-      # (it shares little with the `-p cognee` lane above — different package and
-      # features — but both are small check-only trees).
+      # those features rot and the seam silently stops building.
       #
       # This lane used to be spelled `-p cognee-http-server`. That crate moved
       # out of this repository. The seams the lane actually guards live in
@@ -342,8 +349,6 @@ jobs:
       # neither: this repo has already been burned by the local gate and CI
       # silently disagreeing about what they grade.
       - name: Compilation check (Postgres-only backends)
-        env:
-          CARGO_TARGET_DIR: target/no-default
         run: |
           cargo check -p cognee-components --no-default-features --all-targets \
             --features pgvector,pggraph
@@ -357,12 +362,17 @@ jobs:
       # silently built the full desktop stack for as long as the CLI manifest
       # was missing the flag. Mirrors the slim-CLI lane in scripts/check_all.sh.
       - name: Compilation check (slim CLI facade)
-        env:
-          CARGO_TARGET_DIR: target/no-default
         run: |
           cargo check -p cognee-cli --no-default-features
           cargo check -p cognee-cli --no-default-features \
             --features cognee-cli/android-default
+
+      # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep target
 
   # ── MSRV floor: build against the declared rust-version (T2.3) ─────────
   # rust-toolchain.toml pins the toolchain repo-wide (it takes precedence over
@@ -606,7 +616,7 @@ jobs:
           docker-images: true
 
       # The test job has its own Swatinem key (workspace-test-v7) separate from
-      # clippy (workspace-lint-v7). The test job runs `cargo nextest` which
+      # clippy (workspace-lint-v8). The test job runs `cargo nextest` which
       # compiles everything to .rlib for linking. On the first run this is a
       # cold build (~15 min), but workspace-test-v7 is then populated with
       # .rlib files and subsequent runs are fast. cache-on-failure=true ensures
@@ -618,6 +628,10 @@ jobs:
           cache-on-failure: true
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        run: bash ci/cache-sweep.sh mark target
 
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
@@ -691,6 +705,14 @@ jobs:
           bash scripts/ci/assert_pg_suite_ran.sh --label "CLI retrieval" \
             --log retrieval-smoke.log --min-tests 1 \
             --require-test search_live_smoke
+
+      # Before rust-cache's post-step saves target/ (and before the disk report,
+      # which then shows what is saved). See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep target
 
       # Diagnostics only: the job's end-of-run disk usage (close to its peak),
       # so the min-free-gb threshold on Free disk space can be checked against
@@ -1793,6 +1815,9 @@ jobs:
             . -> target
             capi -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        run: bash ci/cache-sweep.sh mark capi/target
       # Keyed on the ort-sys version in the committed `capi/Cargo.lock` (the
       # same rc as the other workspaces' locks): the rc lines ship different
       # ONNX Runtime builds and ort-sys keys its extracted-binaries dir on the
@@ -1845,6 +1870,13 @@ jobs:
       # from release; a dependency that newly needs a symbol shows up in both.)
       - name: Assert the x86_64 glibc floor on the C API build
         run: bash ci/assert-glibc-floor.sh --target x86_64-unknown-linux-gnu capi/target/debug/libcognee_capi.so
+
+      # Before rust-cache's post-step saves capi/target. See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep capi/target
 
       # Last step, so it runs before rust-cache's post-step saves capi/target.
       # rust-cache keeps every crate outside capi/ — i.e. all of crates/*, here
@@ -1912,6 +1944,9 @@ jobs:
           shared-key: python-v1
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.14' }}
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        run: bash ci/cache-sweep.sh mark target
       - uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
@@ -1947,6 +1982,13 @@ jobs:
         run: |
           source .venv/bin/activate
           bash python/scripts/check.sh
+
+      # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep target
 
   # One job for both cdylibs of the bindings/ workspace (cognee-ts-neon +
   # cognee-java-jni). It replaced `ts-check` and `java-check`, which built the
@@ -1987,6 +2029,9 @@ jobs:
           cache-on-failure: true
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        run: bash ci/cache-sweep.sh mark bindings/target
       # Maven + npm download caches. setup-java's / setup-node's `cache:` input
       # saves on every ref and has no save-if, so a PR that touched pom.xml or
       # package.json minted a copy only that PR could read. Restore everywhere,
@@ -2032,6 +2077,13 @@ jobs:
             ~/.m2/repository
             ~/.npm
           key: ${{ steps.pkg-cache.outputs.cache-primary-key }}
+
+      # Before rust-cache's post-step saves bindings/target. See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        if: ${{ !cancelled() }}
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep bindings/target
 
       # Last step, so it runs before rust-cache's post-step saves
       # bindings/target: crates/* and the ts/ + java/ glue sit outside
