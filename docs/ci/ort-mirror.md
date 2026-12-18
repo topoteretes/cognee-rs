@@ -42,7 +42,8 @@ directory before `cargo build` runs.
   `java-prebuild.yml` and `capi-release.yml` before their build steps
   (non-Windows legs).
 - **`.github/workflows/ort-mirror.yml` (producer)** — a `workflow_dispatch`
-  maintenance job. On each platform runner it does a real build so `ort-sys`
+  maintenance job. On each platform runner it builds just `ort-sys` (from the
+  `bindings/` workspace, `cargo build -p ort-sys`) so its build script
   downloads and decodes the pyke archive (the `.tar.lzma2` is a raw LZMA2
   stream that only `ort-sys`'s bundled decoder reads), then repackages the
   extracted cache directory as a plain `ort-<target>.tar.gz` and uploads it to
