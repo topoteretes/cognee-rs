@@ -8,19 +8,31 @@
 # build never depends on pyke's CDN being reachable.
 #
 # The `<sha256>` column is the hash of the pyke `.tar.lzma2` archive, taken
-# verbatim from the ort-sys build manifest (`ort-sys/build/download/dist.txt`,
-# the `none` / CPU feature-set row for each target). ort-sys extracts each
-# archive into `<ort-cache>/dfbin/<target>/<sha256>/` and skips the download
-# when that directory already exists — so this hash IS the cache directory name
-# the mirror must populate. It is NOT the hash of our repackaged .tar.gz asset.
+# verbatim from the ort-sys build manifest (`ort-sys/build/download/dist.tsv`;
+# `dist.txt` before rc.13). ort-sys extracts each archive into
+# `<ort-cache>/dfbin/<target>/<sha256>/` and skips the download when that
+# directory already exists — so this hash IS the cache directory name the
+# mirror must populate. It is NOT the hash of our repackaged .tar.gz asset.
+#
+# Which row: the one ort-sys resolves for our feature set, which enables no
+# execution provider. Where the manifest has a `none` row (both Linux targets)
+# that is it. rc.13 ships no `none` row for aarch64-apple-darwin or
+# x86_64-pc-windows-msvc; ort-sys then takes the target's FIRST row
+# (`coreml` and `directml` respectively — see resolve_dist() in
+# ort-sys/build/download/resolve.rs). ort-mirror.yml fails loudly if a hash
+# here is not the dir ort-sys actually created.
+#
+# prefetch.sh seeds nothing when the crate version on the VERSION line differs
+# from the ort-sys version in Cargo.lock: a stale lock would seed a dir ort-sys
+# never reads.
 #
 # Refresh procedure when the `ort` dependency is bumped: docs/ci/ort-mirror.md.
 #
 # Format:
 #   VERSION <ort-crate-version> <onnxruntime-version> <mirror-release-tag>
 #   <rust-target> <sha256>
-VERSION 2.0.0-rc.12 1.24.2 ort-runtime-1.24.2
-x86_64-unknown-linux-gnu   acc1cba79c337594ead1d88ca72516147aa60054c84217b53399a31caa5ba671
-aarch64-unknown-linux-gnu  7e4f5fec4494cbf578c4e28082b0229c42f735523f584259028dde96acf3b092
-aarch64-apple-darwin       612739f75438dc0a075461e1fb454226b4a1eb175e60a7271ba966bbbb972cd4
-x86_64-pc-windows-msvc     b685bfc8d336e0ba95c066a7a982c03aa6dedd528a492eb99ca4ccb7f3af9e7a
+VERSION 2.0.0-rc.13 1.28.0 ort-runtime-1.28.0
+x86_64-unknown-linux-gnu   e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68
+aarch64-unknown-linux-gnu  06a050ab9137ccb32421d0cb49e9ccf72d9e18ab0aeb8f8d038d1b5cc844b35a
+aarch64-apple-darwin       6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7
+x86_64-pc-windows-msvc     f7c654b3729cb9e5ad2a36a0c38e5b48e63bf4eed22968931aed33a0ad0b527d

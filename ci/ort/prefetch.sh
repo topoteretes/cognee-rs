@@ -29,6 +29,20 @@ skip() { echo "ort-prefetch: $1; build will download from pyke" >&2; exit 0; }
 [ -f "$LOCK" ] || skip "lock file $LOCK not found"
 
 mirror_tag="$(awk '/^VERSION/ {print $4}' "$LOCK")"
+lock_ort="$(awk '/^VERSION/ {print $2}' "$LOCK")"
+
+# The lock is only valid for the ort-sys it was written for: the per-target
+# hash names the dir THAT ort-sys version reads. Seeding a stale one is not
+# harmless-but-useless -- it costs a download and leaves a dir nothing links.
+# All three workspaces' lockfiles pin the same ort-sys (bumped together), so
+# the root one stands for them; ORT_SYS_LOCKFILE overrides it.
+cargo_lock="${ORT_SYS_LOCKFILE:-$SCRIPT_DIR/../../Cargo.lock}"
+[ -f "$cargo_lock" ] || skip "no Cargo.lock at $cargo_lock to check the lock against"
+locked_ort="$(awk '$0 == "name = \"ort-sys\"" {getline; gsub(/version = |"/, ""); print; exit}' "$cargo_lock")"
+[ -n "$locked_ort" ] || skip "no ort-sys package in $cargo_lock"
+if [ "$lock_ort" != "$locked_ort" ]; then
+	skip "runtime.lock is for ort-sys $lock_ort but $cargo_lock pins $locked_ort (refresh ci/ort/runtime.lock, see docs/ci/ort-mirror.md)"
+fi
 hash="$(awk -v t="$TARGET" '$1==t {print $2}' "$LOCK")"
 [ -n "$mirror_tag" ] && [ -n "$hash" ] || skip "no mirror entry for target '$TARGET'"
 

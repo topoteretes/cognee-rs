@@ -32,6 +32,7 @@ on:
       - ".cargo/config.toml"
       - "ci/cross/**"
       - "ci/lbug/**"
+      - "ci/ort/**"
       - "ci/assert-glibc-floor.sh"
       - "ci/linux-glibc-floor.txt"
 
