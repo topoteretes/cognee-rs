@@ -105,6 +105,11 @@ fi
 # (definitions and references alike): lbug keeps calling its own copies and the
 # Rust crates keep theirs, as on Linux. Only the bundled libraries are touched;
 # the lbug C/C++ API is unchanged.
+#
+# simsimd is left alone: its objects are compiled with __declspec(dllexport),
+# so they carry /EXPORT:simsimd_* linker directives that a rename leaves
+# dangling (LNK2001 in the .dll.exp, LNK1120), and no Rust crate in this tree
+# provides simsimd, so there is nothing for it to collide with.
 if [ "$lib" = lbug.lib ]; then
 	for tool in llvm-nm llvm-objcopy; do
 		command -v "$tool" >/dev/null ||
@@ -113,13 +118,13 @@ if [ "$lib" = lbug.lib ]; then
 	llvm-nm -A --defined-only --extern-only "$tmp/x/lbug.lib" 2>/dev/null |
 		tr -d '\r' |
 		awk '
-			$0 ~ /third_party\\(zstd|lz4|brotli|simsimd|yyjson|roaring_bitmap)\\/ {
+			$0 ~ /third_party\\(zstd|lz4|brotli|yyjson|roaring_bitmap)\\/ {
 				sym = $NF
 				if (sym !~ /^[?]/ && sym !~ /^__(real|xmm|ymm|zmm)@/) print sym " lbug_bundled_" sym
 			}' |
 		sort -u >"$tmp/redefine.txt"
 	n="$(wc -l <"$tmp/redefine.txt" | tr -d ' ')"
-	# lbug 0.23.0 defines ~970 such symbols; a handful means the filter broke.
+	# lbug 0.23.0 defines ~880 such symbols; a handful means the filter broke.
 	[ "$n" -ge 100 ] ||
 		{ echo "lbug-prefetch: found only $n bundled symbols to rename in lbug.lib" >&2; exit 1; }
 	llvm-objcopy --redefine-syms="$tmp/redefine.txt" "$tmp/x/lbug.lib" "$tmp/x/lbug.renamed.lib"
