@@ -54,6 +54,17 @@ pub trait VectorDbFactory: Send + Sync {
     fn store_fingerprint(&self, ctx: &BackendBuildContext) -> String {
         ctx.fingerprint()
     }
+    /// Whether the store [`build`](Self::build) makes from `ctx` applies
+    /// `vector.collection_dimensions` (`VECTOR_COLLECTION_DIMENSIONS`):
+    /// shorter vectors for the collections it names. While the setting names
+    /// a collection, the registry refuses to build a store that does not.
+    ///
+    /// The default is `false`, as Python refuses an adapter registered from
+    /// outside cognee.
+    fn supports_collection_dimensions(&self, ctx: &BackendBuildContext) -> bool {
+        let _ = ctx;
+        false
+    }
 }
 
 /// Builds a knowledge-graph database backend for one provider id.

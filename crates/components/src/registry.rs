@@ -290,6 +290,8 @@ impl ComponentRegistry {
         let mut base = ctx.clone();
         base.graph_provider = graph_key;
         base.vector_provider = vector_key;
+        // Before any dataset's store is built, as `build_vector` does.
+        require_collection_dimensions_apply(vector_factory.as_ref(), ctx, &base)?;
         let graph_handler = non_empty_or(
             &ctx.section::<crate::sections::GraphConfig>()
                 .dataset_database_handler,
@@ -546,6 +548,7 @@ impl ComponentRegistry {
                 &self.vector_providers(),
             ))
         })?;
+        require_collection_dimensions_apply(factory.as_ref(), ctx, ctx)?;
         factory.build(ctx).await
     }
 
@@ -1098,6 +1101,35 @@ pub fn default_graph_provider() -> &'static str {
                 .unwrap_or_else(|_| GRAPH_PROVIDER_FALLBACK.to_string())
         })
         .as_str()
+}
+
+/// Refuse to build a vector store that cannot apply
+/// `vector.collection_dimensions` as it is set (Python's
+/// `require_collection_lengths_apply`, called by `create_vector_engine`): a
+/// malformed setting, a store `factory` does not apply it to (the factory
+/// decides from `build_ctx`, the context it will build from), or a length
+/// longer than the embedding model's. An empty setting is never checked
+/// further. `ctx` names the provider as configured.
+fn require_collection_dimensions_apply(
+    factory: &dyn VectorDbFactory,
+    ctx: &BackendBuildContext,
+    build_ctx: &BackendBuildContext,
+) -> Result<(), ComponentError> {
+    let refused = |error: cognee_vector::CollectionDimensionsError| {
+        ComponentError::Config(error.full_message())
+    };
+    let lengths = ctx
+        .section::<crate::sections::VectorConfig>()
+        .collection_dimensions
+        .dimensions()
+        .map_err(refused)?;
+    cognee_vector::require_collection_lengths_apply(
+        &lengths,
+        &ctx.vector_provider,
+        factory.supports_collection_dimensions(build_ctx),
+        || build_ctx.embedding_dimensions,
+    )
+    .map_err(refused)
 }
 
 /// Canonicalize a vector-provider string, collapsing the historical
@@ -2502,6 +2534,111 @@ pub(crate) mod tests {
             .await
             .expect("write");
         assert!(std::fs::read_dir(dir.path()).expect("dir").next().is_some());
+    }
+
+    /// `ctx` with `vector.collection_dimensions` set to `value`.
+    fn with_collection_dimensions(
+        mut ctx: BackendBuildContext,
+        value: serde_json::Value,
+    ) -> BackendBuildContext {
+        ctx.sections
+            .insert("vector.collection_dimensions".to_string(), value);
+        ctx
+    }
+
+    async fn build_vector_error(reg: &ComponentRegistry, ctx: &BackendBuildContext) -> String {
+        match reg.build_vector(ctx).await {
+            Ok(_) => panic!("{} must be refused", ctx.vector_provider),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_dimensions_are_refused_on_a_store_that_cannot_apply_them() {
+        let reg = ComponentRegistry::with_builtins();
+        let ctx = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+        let msg = build_vector_error(&reg, &ctx).await;
+        assert_eq!(
+            msg,
+            "Configuration error: VECTOR_COLLECTION_DIMENSIONS is set, but the 'brute-force' \
+             vector store does not support shorter vectors per collection; only LanceDB and \
+             pgvector do. [CollectionVectorLengthSettingError] Fix: Correct \
+             VECTOR_COLLECTION_DIMENSIONS: a JSON object from collection names \
+             (<Class>_<field>, such as \"Entity_name\") to a vector length between 1 and the \
+             embedding model's length, on the LanceDB or pgvector vector store."
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn collection_dimensions_are_refused_on_the_mock_store() {
+        let reg = ComponentRegistry::with_builtins();
+        let mut ctx = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+        ctx.vector_provider = "mock".to_string();
+        let msg = build_vector_error(&reg, &ctx).await;
+        assert!(
+            msg.contains("the 'mock' vector store does not support"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(feature = "lancedb")]
+    #[tokio::test]
+    async fn collection_dimensions_are_refused_on_in_memory_lancedb() {
+        let reg = ComponentRegistry::with_builtins();
+        let mut ctx = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+        ctx.vector_provider = "lancedb".to_string();
+        ctx.vector_db_url = ":memory:".to_string();
+        let msg = build_vector_error(&reg, &ctx).await;
+        assert!(
+            msg.contains("the 'lancedb' vector store does not support"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_collection_dimensions_setting_is_refused() {
+        let reg = ComponentRegistry::with_builtins();
+        for (value, expected) in [
+            (serde_json::json!("not json"), "must be a JSON object"),
+            (serde_json::json!({"Entity": 8}), "not a collection name"),
+            (
+                serde_json::json!({"Entity_name": 0}),
+                "a vector length is at least 1",
+            ),
+        ] {
+            let ctx = with_collection_dimensions(test_ctx(), value);
+            let msg = build_vector_error(&reg, &ctx).await;
+            assert!(msg.contains(expected), "{msg}");
+            assert!(
+                msg.contains("[CollectionVectorLengthSettingError]"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_collection_dimensions_setting_builds_any_store() {
+        let reg = ComponentRegistry::with_builtins();
+        for value in [serde_json::json!({}), serde_json::Value::Null] {
+            let mut ctx = with_collection_dimensions(test_ctx(), value);
+            // Not asked: even a model length no entry could fit builds.
+            ctx.embedding_dimensions = 0;
+            reg.build_vector(&ctx)
+                .await
+                .expect("an empty setting applies anywhere");
+        }
+    }
+
+    #[test]
+    fn the_collection_dimensions_setting_is_part_of_the_vector_fingerprint() {
+        let reg = ComponentRegistry::with_builtins();
+        let plain = test_ctx();
+        let set = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+        assert_ne!(
+            reg.vector_store_fingerprint(&plain),
+            reg.vector_store_fingerprint(&set)
+        );
     }
 
     pub(crate) fn test_ctx() -> BackendBuildContext {

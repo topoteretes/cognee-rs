@@ -18121,6 +18121,72 @@
     "err": "TypeMismatch",
     "key": "transcription_model"
   },
+  "vector.collection_dimensions <- \"\"": {
+    "ok": {
+      "vector.collection_dimensions": ""
+    }
+  },
+  "vector.collection_dimensions <- \"1\"": {
+    "ok": {
+      "vector.collection_dimensions": "1"
+    }
+  },
+  "vector.collection_dimensions <- \"s\"": {
+    "ok": {
+      "vector.collection_dimensions": "s"
+    }
+  },
+  "vector.collection_dimensions <- \"true\"": {
+    "ok": {
+      "vector.collection_dimensions": "true"
+    }
+  },
+  "vector.collection_dimensions <- -1": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- 0": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- 1": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- 70000": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- [1]": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- false": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- null": {
+    "ok": {}
+  },
+  "vector.collection_dimensions <- true": {
+    "err": "TypeMismatch",
+    "key": "vector.collection_dimensions"
+  },
+  "vector.collection_dimensions <- {\"a\":1}": {
+    "ok": {
+      "vector.collection_dimensions": {
+        "a": 1
+      }
+    }
+  },
   "vector.dataset_database_handler <- \"\"": {
     "ok": {}
   },
@@ -18935,6 +19001,72 @@
   "vector.username <- {\"a\":1}": {
     "err": "TypeMismatch",
     "key": "vector.username"
+  },
+  "vector_collection_dimensions <- \"\"": {
+    "ok": {
+      "vector.collection_dimensions": ""
+    }
+  },
+  "vector_collection_dimensions <- \"1\"": {
+    "ok": {
+      "vector.collection_dimensions": "1"
+    }
+  },
+  "vector_collection_dimensions <- \"s\"": {
+    "ok": {
+      "vector.collection_dimensions": "s"
+    }
+  },
+  "vector_collection_dimensions <- \"true\"": {
+    "ok": {
+      "vector.collection_dimensions": "true"
+    }
+  },
+  "vector_collection_dimensions <- -1": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- 0": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- 1": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- 1.5": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- 5000000000": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- 70000": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- [1]": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- false": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- null": {
+    "ok": {}
+  },
+  "vector_collection_dimensions <- true": {
+    "err": "TypeMismatch",
+    "key": "vector_collection_dimensions"
+  },
+  "vector_collection_dimensions <- {\"a\":1}": {
+    "ok": {
+      "vector.collection_dimensions": {
+        "a": 1
+      }
+    }
   },
   "vector_dataset_database_handler <- \"\"": {
     "ok": {}

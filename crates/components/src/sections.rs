@@ -488,6 +488,71 @@ fn default_vector_provider() -> String {
     }
 }
 
+/// `vector.collection_dimensions` (`VECTOR_COLLECTION_DIMENSIONS`) as it was
+/// given: a JSON object from collection names to vector lengths, or, from the
+/// env var, the raw text when it is not one.
+///
+/// It is checked when a vector engine is built ([`Self::dimensions`], called
+/// by [`ComponentRegistry::build_vector`](crate::ComponentRegistry::build_vector)
+/// and `build_dataset_storage`), not when it is read, so a malformed value is
+/// never dropped: the generic `ConfigValue` of a JSON object ignores a
+/// malformed env value with a warning, and a section built from values keeps
+/// its default for a value that does not convert. Python refuses such a value
+/// at start-up (`CollectionVectorLengthSettingError`), and so does this.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionDimensionsSetting(Value);
+
+impl Default for CollectionDimensionsSetting {
+    fn default() -> Self {
+        Self(Value::Object(Map::new()))
+    }
+}
+
+impl CollectionDimensionsSetting {
+    /// The setting, checked: every name a collection's, every length at
+    /// least 1. Whether the lengths fit the model and the store is checked
+    /// by [`cognee_vector::require_collection_lengths_apply`].
+    pub fn dimensions(
+        &self,
+    ) -> Result<cognee_vector::CollectionDimensions, cognee_vector::CollectionDimensionsError> {
+        cognee_vector::CollectionDimensions::from_json(&self.0)
+    }
+
+    /// The value as it was given.
+    pub fn raw(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl From<Map<String, Value>> for CollectionDimensionsSetting {
+    fn from(entries: Map<String, Value>) -> Self {
+        Self(Value::Object(entries))
+    }
+}
+
+impl cognee_config_core::ConfigValue for CollectionDimensionsSetting {
+    /// A JSON object is kept as one; any other text is kept as it is, to be
+    /// refused when a vector engine is built.
+    fn parse_env(raw: &str) -> Option<Self> {
+        Some(match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(entries)) => Self(Value::Object(entries)),
+            _ => Self(Value::String(raw.to_string())),
+        })
+    }
+    /// An object, or a string (the env var's text, refused later when it
+    /// does not hold an object); `null` is the empty setting.
+    fn from_json(value: &Value) -> Result<Self, String> {
+        match value {
+            Value::Null => Ok(Self::default()),
+            Value::Object(_) | Value::String(_) => Ok(Self(value.clone())),
+            _ => Err("expected a JSON object from collection names to vector lengths".to_string()),
+        }
+    }
+    fn to_json(&self) -> Value {
+        self.0.clone()
+    }
+}
+
 config_section! {
     /// Settings shared by every vector database backend. Registered by the
     /// vector kind.
@@ -533,6 +598,19 @@ config_section! {
         /// the provider (`default_vector_handler`).
         pub dataset_database_handler: String = String::new() => {
             env: ["VECTOR_DATASET_DATABASE_HANDLER"], alias: ["vector_dataset_database_handler"], secret: false,
+        },
+        /// Shorter vectors for chosen collections: a JSON object from
+        /// collection names (`<Class>_<field>`, such as `Entity_name`) to a
+        /// vector length between 1 and the embedding model's. Such a
+        /// collection keeps the first numbers of each vector, made unit length
+        /// again; only right for a Matryoshka embedding model. Empty: every
+        /// collection keeps the model's length. Applied only by a vector store
+        /// whose factory opts in
+        /// (`VectorDbFactory::supports_collection_dimensions`); any other
+        /// vector store, and a malformed value, is refused when the vector
+        /// engine is built.
+        pub collection_dimensions: CollectionDimensionsSetting = CollectionDimensionsSetting::default() => {
+            env: ["VECTOR_COLLECTION_DIMENSIONS"], alias: ["vector_collection_dimensions"], secret: false,
         },
     }
 }
@@ -1016,5 +1094,88 @@ config_section! {
         pub overflow_summary_file: String = String::new() => {
             env: ["COGNEE_HYBRID_OVERFLOW_SUMMARY_FILE"], alias: [], secret: false,
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code — panics are acceptable failures"
+)]
+mod tests {
+    use cognee_config_core::{ConfigSchema, ConfigSection, ConfigValues, MapEnv};
+    use serde_json::json;
+
+    use super::*;
+
+    fn vector_from_env(raw: &str) -> VectorConfig {
+        let mut schema = ConfigSchema::new();
+        schema.add(VectorConfig::schema()).unwrap();
+        let mut values = ConfigValues::new();
+        schema.overlay_env(
+            &mut values,
+            &MapEnv::new().with("VECTOR_COLLECTION_DIMENSIONS", raw),
+        );
+        VectorConfig::from_values(&values)
+    }
+
+    #[test]
+    fn collection_dimensions_are_empty_by_default() {
+        let config = VectorConfig::default();
+        assert!(
+            config
+                .collection_dimensions
+                .dimensions()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(config.collection_dimensions.raw(), &json!({}));
+    }
+
+    #[test]
+    fn collection_dimensions_are_read_from_env_json() {
+        let config = vector_from_env(r#"{"Entity_name": 512, "EntityType_name": 256}"#);
+        let lengths = config.collection_dimensions.dimensions().unwrap();
+        assert_eq!(lengths.get("Entity_name"), Some(512));
+        assert_eq!(lengths.get("EntityType_name"), Some(256));
+    }
+
+    /// A malformed value is kept, not ignored, so the build refuses it.
+    #[test]
+    fn a_malformed_env_value_is_kept_to_be_refused() {
+        for raw in ["not json", "[1, 2]", "512", r#"{"Entity": 512}"#] {
+            let config = vector_from_env(raw);
+            assert!(
+                config.collection_dimensions.dimensions().is_err(),
+                "{raw} is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn collection_dimensions_are_set_under_the_python_alias() {
+        let mut schema = ConfigSchema::new();
+        schema.add(VectorConfig::schema()).unwrap();
+        let mut values = ConfigValues::new();
+        let key = schema
+            .set(
+                &mut values,
+                "vector_collection_dimensions",
+                &json!({"Entity_name": 8}),
+            )
+            .unwrap();
+        assert_eq!(key, "vector.collection_dimensions");
+        let lengths = VectorConfig::from_values(&values)
+            .collection_dimensions
+            .dimensions()
+            .unwrap();
+        assert_eq!(lengths.get("Entity_name"), Some(8));
+        // Only a JSON object (or text holding one) can be the setting.
+        assert!(
+            schema
+                .set(&mut values, "vector.collection_dimensions", &json!(7))
+                .is_err()
+        );
     }
 }

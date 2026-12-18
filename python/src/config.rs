@@ -116,7 +116,8 @@ impl PyCogneeConfig {
     ///
     /// ``values`` must be a ``dict`` whose keys are any subset of:
     /// ``vector_db_provider``, ``vector_db_url``, ``vector_db_key``,
-    /// ``vector_db_host``, ``vector_db_port``, ``vector_db_name``.
+    /// ``vector_db_host``, ``vector_db_port``, ``vector_db_name``,
+    /// ``vector_collection_dimensions``.
     fn set_vector_db_config(&self, values: &Bound<'_, PyAny>) -> PyResult<()> {
         let map = py_to_serde_map(values)?;
         self.inner

@@ -63,11 +63,11 @@ pub use registry::{
     keyless_extractor_unavailable, resolve_graph_extractor_kind, vector_store_inputs,
 };
 pub use sections::{
-    AnthropicConfig, AwsConfig, CognifySettings, EmbeddingConfig, FsSessionConfig, GraphConfig,
-    GraphExtractionConfig, HybridSearchSettings, ImproveSettings, LOCAL_EMBEDDING, LlmConfig,
-    OllamaEmbeddingConfig, OnnxEmbeddingConfig, OntologyConfig, OpenAiCompatibleConfig,
-    OpenAiCompatibleEmbeddingConfig, RecallSettings, RedisSessionConfig, RelationalConfig,
-    SearchSettings, SessionConfig, StorageConfig, VectorConfig,
+    AnthropicConfig, AwsConfig, CognifySettings, CollectionDimensionsSetting, EmbeddingConfig,
+    FsSessionConfig, GraphConfig, GraphExtractionConfig, HybridSearchSettings, ImproveSettings,
+    LOCAL_EMBEDDING, LlmConfig, OllamaEmbeddingConfig, OnnxEmbeddingConfig, OntologyConfig,
+    OpenAiCompatibleConfig, OpenAiCompatibleEmbeddingConfig, RecallSettings, RedisSessionConfig,
+    RelationalConfig, SearchSettings, SessionConfig, StorageConfig, VectorConfig,
 };
 pub use traits::{
     EmbeddingFactory, GraphDbFactory, GraphExtractorFactory, LlmFactory, OntologyResolverFactory,

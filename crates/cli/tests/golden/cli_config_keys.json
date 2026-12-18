@@ -183,6 +183,7 @@
     "strict_config",
     "summarization_model",
     "system_root_directory",
+    "vector.collection_dimensions",
     "vector.dataset_database_handler",
     "vector.host",
     "vector.key",
@@ -296,6 +297,7 @@
     "vector.password",
     "vector.host",
     "vector.dataset_database_handler",
+    "vector.collection_dimensions",
     "graph.provider",
     "graph.url",
     "graph.name",
@@ -15223,6 +15225,63 @@
   "set transcription_model <- {\"a\":1}": {
     "err": true
   },
+  "set vector.collection_dimensions <- \"\"": {
+    "ok": {
+      "vector.collection_dimensions": ""
+    }
+  },
+  "set vector.collection_dimensions <- \"1\"": {
+    "ok": {
+      "vector.collection_dimensions": "1"
+    }
+  },
+  "set vector.collection_dimensions <- \"s\"": {
+    "ok": {
+      "vector.collection_dimensions": "s"
+    }
+  },
+  "set vector.collection_dimensions <- \"true\"": {
+    "ok": {
+      "vector.collection_dimensions": "true"
+    }
+  },
+  "set vector.collection_dimensions <- -1": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- 0": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- 1": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- 1.5": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- 5000000000": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- 70000": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- [1]": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- false": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- null": {
+    "ok": {}
+  },
+  "set vector.collection_dimensions <- true": {
+    "err": true
+  },
+  "set vector.collection_dimensions <- {\"a\":1}": {
+    "ok": {
+      "vector.collection_dimensions": {
+        "a": 1
+      }
+    }
+  },
   "set vector.dataset_database_handler <- \"\"": {
     "ok": {}
   },
@@ -15893,6 +15952,63 @@
   },
   "set vector.username <- {\"a\":1}": {
     "err": true
+  },
+  "set vector_collection_dimensions <- \"\"": {
+    "ok": {
+      "vector.collection_dimensions": ""
+    }
+  },
+  "set vector_collection_dimensions <- \"1\"": {
+    "ok": {
+      "vector.collection_dimensions": "1"
+    }
+  },
+  "set vector_collection_dimensions <- \"s\"": {
+    "ok": {
+      "vector.collection_dimensions": "s"
+    }
+  },
+  "set vector_collection_dimensions <- \"true\"": {
+    "ok": {
+      "vector.collection_dimensions": "true"
+    }
+  },
+  "set vector_collection_dimensions <- -1": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- 0": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- 1": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- 1.5": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- 5000000000": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- 70000": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- [1]": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- false": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- null": {
+    "ok": {}
+  },
+  "set vector_collection_dimensions <- true": {
+    "err": true
+  },
+  "set vector_collection_dimensions <- {\"a\":1}": {
+    "ok": {
+      "vector.collection_dimensions": {
+        "a": 1
+      }
+    }
   },
   "set vector_dataset_database_handler <- \"\"": {
     "ok": {}
@@ -18374,6 +18490,13 @@
       "relational.port": 1
     }
   },
+  "unset vector.collection_dimensions": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
   "unset vector.dataset_database_handler": {
     "ok": {
       "chunk_size": 7,
@@ -18459,6 +18582,13 @@
     }
   },
   "unset vector.username": {
+    "ok": {
+      "chunk_size": 7,
+      "llm.model": "changed",
+      "relational.port": 1
+    }
+  },
+  "unset vector_collection_dimensions": {
     "ok": {
       "chunk_size": 7,
       "llm.model": "changed",

@@ -740,8 +740,14 @@ fn storage_fingerprint(ctx: &BackendBuildContext) -> String {
             &ctx.system_root_directory,
             ctx.embedding_dimensions,
             &ctx.embedding.model,
-            graph.dataset_database_handler,
-            vector.dataset_database_handler,
+            (
+                graph.dataset_database_handler,
+                vector.dataset_database_handler,
+                // Not a tuning option: whether the storage may be built at
+                // all (`require_collection_dimensions_apply`), and the length
+                // each dataset's collections take.
+                vector.collection_dimensions.raw(),
+            ),
         )
     )
 }
@@ -1030,6 +1036,45 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("384 dimensions"), "{message}");
         assert!(message.contains("text-embedding-3-small"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn collection_dimensions_are_refused_before_any_dataset_store() {
+        let mut fx = fixture("brute-force").await;
+        let built = storage(&fx);
+        fx.ctx.sections.insert(
+            "vector.collection_dimensions".to_string(),
+            json!({"Entity_name": 8}),
+        );
+        assert!(
+            !built.serves(&fx.ctx),
+            "the setting is part of the storage fingerprint"
+        );
+        let message = fx
+            .registry
+            .build_dataset_storage(&fx.ctx, Arc::clone(&fx.database))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.contains("the 'brute-force' vector store does not support"),
+            "{message}"
+        );
+        assert!(
+            message.contains("[CollectionVectorLengthSettingError]"),
+            "{message}"
+        );
+
+        fx.ctx
+            .sections
+            .insert("vector.collection_dimensions".to_string(), json!("{oops"));
+        let message = fx
+            .registry
+            .build_dataset_storage(&fx.ctx, Arc::clone(&fx.database))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("must be a JSON object"), "{message}");
     }
 
     #[tokio::test]

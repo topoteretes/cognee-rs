@@ -58,6 +58,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ApiError` needs the new arm; `VectorDBError::collection_length_mismatch()`
   reads the error from a `DimensionMismatch`.
 
+- **`VECTOR_COLLECTION_DIMENSIONS` (`vector.collection_dimensions`) (SDK-2076).**
+  `VectorConfig` gains the public field `collection_dimensions`
+  (`CollectionDimensionsSetting`), so a struct literal of it needs the field
+  or `..Default::default()`. While the setting names a collection, building a
+  vector store that does not apply it fails with a configuration error
+  carrying Python's `CollectionVectorLengthSettingError` message and
+  remediation, as do a malformed value, a name that is not `<Class>_<field>`
+  and a length below 1 or above the embedding model's. A `VectorDbFactory`
+  opts in with the new `supports_collection_dimensions` (default `false`).
+  With the setting empty, the default, nothing changes.
+
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
   that swaps the adapter it forwards to holds the current name behind a lock.
