@@ -116,15 +116,18 @@ opentelemetry = { version = "=0.33", default-features = false, features = ["trac
 opentelemetry-otlp = { version = "=0.33", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-client", "reqwest-rustls"] }
 opentelemetry-semantic-conventions = "=0.33"
 opentelemetry_sdk = { version = "=0.33", default-features = false, features = ["trace", "rt-tokio"] }
-# PINNED, not a range. `ort` is a pre-release line, so a `2.0.0-rc.11`
-# requirement admits every later rc -- and rc.14 (2026-10-13) shipped a
-# breaking API change together with an MSRV bump to 1.92, which took out
-# both this repo and cognee-cloud-rs: `ort::init().commit()` in
-# crates/embedding/src/onnx.rs no longer compiles (E0599), and the MSRV
-# alone also exceeded the 1.91.1 this workspace pins. rc.13 declares MSRV
-# 1.88 and builds clean. Raise this deliberately, with the call sites
-# updated in the same change.
-ort = { version = "=2.0.0-rc.13", features = ["ndarray"] }
+# PINNED, not a range. `ort` is a pre-release line, so a `2.0.0-rc.N`
+# requirement admits every later rc, and rcs break the API: rc.14 replaced the
+# global `ort::init().commit()` with an explicit `Environment` every
+# `Session::builder` takes (and raised MSRV to 1.92); rc.15 changed
+# `run_async`, `ValueRefMut` and `InMemorySession`. An unpinned rc.14 once took
+# out both this repo and cognee-cloud-rs (E0599 in crates/embedding/src/onnx.rs).
+# rc.14+ is also required by cargo 1.100's build-dir layout: older ort-sys
+# `copy-dylibs` derived the target dir from OUT_DIR's old shape and panicked on
+# Windows. Raise this deliberately, with the call sites updated in the same
+# change, and refresh ci/ort/runtime.lock + the `ort-v…` CI cache keys with it
+# (docs/ci/ort-mirror.md).
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
 pbkdf2 = { version = "0.12", default-features = false }
 pdf-extract = "0.12"
 quick-xml = "0.39"

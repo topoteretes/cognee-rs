@@ -231,7 +231,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: bindings/target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-${{ matrix.platform }}
+          key: ort-v2.0.0-rc.15-cpu-${{ matrix.platform }}
         env:
           # Point ort-sys at the bindings workspace's target dir.
           ORT_CACHE_DIR: ${{ github.workspace }}/bindings/target/ort-cache

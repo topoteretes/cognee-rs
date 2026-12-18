@@ -85,7 +85,7 @@ When bumping `ort`:
 matches the enabled execution-provider features; this repo enables none. If
 the target has a `none` row, that is the one. If it does not, `resolve_dist()`
 (`ort-sys/build/download/resolve.rs`) falls back to the target's **first**
-row. In rc.13 that is the case for `aarch64-apple-darwin` (first row `coreml`)
+row. In rc.13 and rc.15 that is the case for `aarch64-apple-darwin` (first row `coreml`)
 and `x86_64-pc-windows-msvc` (first row `directml`); both Linux targets have a
 `none` row.
 

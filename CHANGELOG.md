@@ -1635,6 +1635,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The `onnx` embedding backend uses `ort` 2.0.0-rc.15 and ONNX Runtime
+  1.31.0.** `ort` moves from 2.0.0-rc.13 (ONNX Runtime 1.28.0). rc.15 fixes
+  over 30 cases of undefined behaviour, memory leaks among them, and rc.14+
+  builds on cargo 1.100's new build-dir layout: with rc.13 the Windows release
+  builds needed a workaround in CI, which is removed. Since rc.14 every ONNX
+  Runtime session is built from an explicit `ort::environment::Environment`,
+  and `ort` allows one per process, for the life of the process. The
+  embedding engine now creates it once and keeps it, and exposes it as
+  `cognee_embedding::ort_environment()`. A binary that links another `ort`
+  consumer next to cognee's must build that consumer's sessions from this
+  environment instead of calling `ort::init().build()` itself; whichever
+  builds second otherwise fails with "only one environment is allowed per
+  process".
+
 - **The `telemetry` feature uses OpenTelemetry 0.33 (GHSA-w9wp-h8wv-79jx).**
   `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`,
   `opentelemetry-semantic-conventions` and `opentelemetry-proto` move from 0.31

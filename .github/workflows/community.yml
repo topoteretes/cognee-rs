@@ -106,7 +106,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
@@ -218,7 +218,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
@@ -363,7 +363,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
       - name: Ensure the restored ORT cache is usable
         shell: bash
         run: |
@@ -473,7 +473,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
@@ -594,7 +594,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-linux-x86_64
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any

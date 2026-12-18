@@ -53,4 +53,4 @@ pub use config::{
 #[cfg(feature = "onnx")]
 pub use download::{ModelUrls, download_model, ensure_model_exists, ensure_tokenizer_exists};
 #[cfg(feature = "onnx")]
-pub use onnx::OnnxEmbeddingEngine;
+pub use onnx::{OnnxEmbeddingEngine, ort_environment};

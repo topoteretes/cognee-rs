@@ -207,7 +207,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: capi/target/ort-cache
-          key: capi-ort-${{ matrix.archive_suffix }}-v1
+          key: capi-ort-${{ matrix.archive_suffix }}-v2.0.0-rc.15
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
