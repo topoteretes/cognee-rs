@@ -219,6 +219,8 @@ jobs:
 
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash cognee-rust/ci/cache-sweep.sh mark cognee-rust/target
 
       - name: Build release binaries (in the harness base) and check they load there
@@ -249,7 +251,6 @@ jobs:
       # it; rust-cache's post-step saves cognee-rust/target at the end of the
       # job. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash cognee-rust/ci/cache-sweep.sh sweep cognee-rust/target

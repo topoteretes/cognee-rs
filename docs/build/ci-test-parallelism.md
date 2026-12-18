@@ -154,21 +154,21 @@ before its next save:
 
 | Key | Before #603 | After (est.) | Saved by | Restored by |
 |---|---|---|---|---|
-| `workspace-test-v7` | 3.02 GB | ≈ 1.0 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
-| `workspace-lint-v8` (was `-v7`) | 1.40 GB | ≈ 0.6 GB | `clippy` | community `lint` |
-| `capi-check-v5` | ~1.08 GB | ≈ 0.9 GB | `capi-check` | itself |
-| `bindings-dev-v1` | 0.97 GB | ≈ 0.8 GB | `bindings-check` | itself |
-| `http-parity-release-v4` | 0.95 GB | ≈ 0.8 GB | `http-parity.yml` | itself |
-| `python-v1` | 0.83 GB | ≈ 0.65 GB | `python-check` (3.14 leg) | both legs |
-| `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | unchanged | their jobs | themselves |
+| `workspace-test-v7` | 3.02 GB | ≈ 1.1 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
+| `workspace-lint-v8` (was `-v7`) | 1.40 GB | ≈ 0.8 GB | `clippy` | community `lint` |
+| `capi-check-v5` | ~1.08 GB | ≈ 1.05 GB | `capi-check` | itself |
+| `bindings-dev-v1` | 0.97 GB | ≈ 0.95 GB | `bindings-check` | itself |
+| `http-parity-release-v4` | 0.95 GB | ≈ 0.9 GB | `http-parity.yml` | itself |
+| `python-v1` | 0.83 GB | ≈ 0.8 GB | `python-check` (3.14 leg) | both legs |
+| `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | ≈ unchanged | their jobs | themselves |
 | npm, ios registry, maven, ORT, bindings pkgs | 0.14 + 0.10 + 0.04 + 0.03 + 0.17 GB | unchanged | | |
-| **total** | **≈ 9.2 GB** | **≈ 5.7 GB** | | |
+| **total** | **≈ 9.2 GB** | **≈ 6.6 GB** | | |
 
 (`capi-check-v5` was measured as `capi-check-v4`; the bump only moved its ORT
 path.) Before #603 that left **under 1 GB of headroom**, less than any one Rust
 entry. A push that changes the lockfile (or any `Cargo.toml`) re-keys every
 dependency-hashed rust-cache entry at once — about 7.6 GB of new saves next to
-the old ones then, ≈ 4.5 GB now — so main's own working set evicted itself
+the old ones then, ≈ 6 GB now — so main's own working set evicted itself
 (observed on 2026-12-18: the ort rc.15 bump, #600, evicted `workspace-lint-v7`
 and `http-parity-release-v4` while the new entries were saved); the same
 happens on a rust-cache key bump. There is no longer a ccache entry: lbug 0.23
@@ -192,20 +192,18 @@ and dev) — so main's own caches evicted each other. These rules keep it down:
   of the 14 GB `workspace-test-v7` restores (995 of 2,369 unit dirs) were units
   the `test` job never looked at — and none of the restore-only jobs
   (feature-lanes, the Postgres and Redis lanes) used one of them either; `docs`
-  used 18 (93 MiB of arrow-* variants it will now rebuild). Every rust-cache job
-  that saves in `ci.yml` and `http-parity.yml` therefore runs
-  `ci/cache-sweep.sh mark` right after the restore and `ci/cache-sweep.sh sweep`
-  as its last step: mark ages the atime of every restored fingerprint file, and
-  sweep deletes each `build/<pkg>/<hash>/` unit dir whose fingerprint cargo
-  neither read nor wrote in between (cargo reads it for every unit of the build
-  graph, fresh or not). It takes 2–20 s.
-* **Do not cache the crate archives.** rust-cache saves every `.crate` the
-  build used (~170 MB per root-workspace entry, already gzipped, so it does not
-  compress), and every Rust entry carried its own copy. The sweep deletes them;
-  a run that restores an entry without them downloads them again, which for the
-  whole root lockfile takes ~5 s on a hosted runner (measured) against ~2 s to
-  restore the same bytes. The unpacked `-sys` sources rust-cache keeps, so their
-  build scripts do not rerun, stay in the entry.
+  used 18 (93 MiB of arrow-* variants it will now rebuild). So the seven jobs
+  that save a rust-cache entry from a debug or release tree — `clippy`, `test`,
+  `wasm`, `python-check`, `capi-check`, `bindings-check` (ci.yml) and
+  `http-parity` (http-parity.yml) — run `ci/cache-sweep.sh mark` right after
+  the restore and `ci/cache-sweep.sh sweep` as their last step: mark ages the
+  atime of every restored fingerprint file, and sweep deletes each
+  `build/<pkg>/<hash>/` unit dir whose fingerprint cargo neither read nor wrote
+  in between (cargo reads it for every unit of the build graph, fresh or not).
+  It takes 2–20 s, runs only when the job's earlier steps succeeded (a failed
+  run that saves through `cache-on-failure` saves the unswept tree), and keeps
+  everything in a target dir where atime does not work or no unit looks used.
+  `msrv` and `publish-dry-run` are not swept.
 * **One target dir per job.** `clippy`'s telemetry and no-default lanes used to
   check into `target/telemetry` and `target/no-default`, and rust-cache saved
   all three trees: each dependency those lanes build with unchanged features

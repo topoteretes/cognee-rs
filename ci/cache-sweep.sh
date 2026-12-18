@@ -30,19 +30,14 @@
 #          cargo invocations never looked at. Units a cargo command built or
 #          checked are kept, whether they were rebuilt or fresh.
 #
-# The sweep first proves that reads update atime on this filesystem; if they
-# do not (a `noatime` mount), it deletes no unit and says so. Run `mark` before
-# any cargo command, and `sweep` only after the last one whose units the cache
-# should keep.
-#
-# sweep also deletes the downloaded crate archives, $CARGO_HOME/registry/
-# cache/*/*.crate. rust-cache saves every one the build used (~170 MB of
-# already-gzipped data in each root-workspace entry, so it does not compress),
-# and every Rust job's entry carried its own copy. A run that restores an entry
-# without them downloads the archives again: `cargo fetch` of the whole root
-# lockfile from an empty CARGO_HOME takes ~5 s on a hosted runner, against ~2 s
-# to restore the same bytes from the Actions cache. The unpacked -sys sources
-# that rust-cache keeps (so their build scripts do not rerun) are left alone.
+# Safety valves: the sweep probes each target dir first and keeps every unit
+# in it if a read there does not update atime (a `noatime` mount). It also
+# keeps every unit in a target dir where no unit at all looks used, which means
+# the mark or the probe went wrong, not that the job used nothing. The mark
+# records its time only after the touch succeeded, so a failed mark leaves no
+# stamp and the sweep then deletes nothing. Run `mark` before any cargo
+# command, and `sweep` only after the last one whose units the cache should
+# keep.
 
 set -euo pipefail
 
@@ -61,13 +56,14 @@ fingerprints() {
     find "$@" -path '*/build/*/fingerprint/*' -type f -print0 2>/dev/null
 }
 
+# Does a read inside directory $1 update atime? Probed in the target dir
+# itself, since that is the filesystem whose atimes the sweep trusts.
 atime_works() {
-    local probe
-    probe=$(mktemp "${stamp_file}.atime.XXXXXX")
+    local probe atime
+    probe=$(mktemp "$1/.cache-sweep-probe.XXXXXX")
     echo probe > "$probe"
     touch -a -d '2000-01-01T00:00:00' "$probe"
     cat "$probe" > /dev/null
-    local atime
     atime=$(stat -c %X "$probe")
     rm -f "$probe"
     [ "$atime" -gt 946771200 ]
@@ -75,54 +71,66 @@ atime_works() {
 
 case $mode in
 mark)
+    now=$(date +%s)
+    rm -f "$stamp_file"
     existing=()
     for t in "$@"; do [ -d "$t" ] && existing+=("$t"); done
-    date +%s > "$stamp_file"
     if [ "${#existing[@]}" -eq 0 ]; then
+        echo "$now" > "$stamp_file"
         echo "cache-sweep: nothing restored under $*; marked the time only"
         exit 0
     fi
     # 2000-01-01 is older than any restored ctime, so the next read updates it.
     count=$(fingerprints "${existing[@]}" | tr -cd '\0' | wc -c)
     fingerprints "${existing[@]}" | xargs -0 -r touch -a -d '2000-01-01T00:00:00'
+    echo "$now" > "$stamp_file"
     echo "cache-sweep: marked $count restored fingerprint files under ${existing[*]}"
     ;;
 sweep)
-    stamp=0
     if [ ! -f "$stamp_file" ]; then
         echo "cache-sweep: no mark recorded (did the mark step run?); keeping every unit"
-        set -- # no target dir to sweep
-    elif ! atime_works; then
-        echo "cache-sweep: reads do not update atime on this filesystem; keeping every unit"
-        set --
-    else
-        stamp=$(cat "$stamp_file")
+        exit 0
     fi
+    stamp=$(cat "$stamp_file")
     : > "$stamp_file.removed"
     removed=0
     removed_kb=0
     kept=0
     for t in "$@"; do
         [ -d "$t" ] || continue
+        if ! atime_works "$t"; then
+            echo "cache-sweep: reads do not update atime under $t; keeping every unit there"
+            continue
+        fi
         before=$(du -sh "$t" | cut -f1)
+        # Pass 1: classify. A unit is used when any fingerprint file was read
+        # (atime) or written (mtime) since the mark, in whole seconds.
+        used=()
+        unused=()
         while IFS= read -r -d '' unit; do
             [ -d "$unit/fingerprint" ] || continue
-            # Newest access or modification time of any fingerprint file, in
-            # whole seconds (the files cargo reads to check freshness, and
-            # writes when it builds the unit).
             newest=$(find "$unit/fingerprint" -type f -printf '%A@\n%T@\n' |
                 cut -d. -f1 | sort -n | tail -n 1)
             if [ "${newest:-0}" -ge "$stamp" ]; then
-                kept=$((kept + 1))
+                used+=("$unit")
             else
-                kb=$(du -sk "$unit" | cut -f1)
-                removed_kb=$((removed_kb + kb))
-                printf '%s\t%s\n' "$kb" "${unit#"$t"/}" >> "$stamp_file.removed"
-                rm -rf -- "$unit"
-                removed=$((removed + 1))
+                unused+=("$unit")
             fi
         done < <(find "$t" -mindepth 4 -maxdepth 5 -type d -path '*/build/*/*' \
             -regex '.*/build/[^/]+/[0-9a-f]+' -print0)
+        if [ "${#used[@]}" -eq 0 ]; then
+            echo "cache-sweep: no unit under $t was used; keeping every unit there"
+            continue
+        fi
+        # Pass 2: delete.
+        kept=$((kept + ${#used[@]}))
+        for unit in "${unused[@]}"; do
+            kb=$(du -sk "$unit" | cut -f1)
+            removed_kb=$((removed_kb + kb))
+            printf '%s\t%s\n' "$kb" "${unit#"$t"/}" >> "$stamp_file.removed"
+            rm -rf -- "$unit"
+            removed=$((removed + 1))
+        done
         # Drop package directories the sweep emptied.
         find "$t" -mindepth 3 -maxdepth 4 -type d -path '*/build/*' -empty -delete
         echo "cache-sweep: $t $before -> $(du -sh "$t" | cut -f1)"
@@ -130,12 +138,8 @@ sweep)
     echo "cache-sweep: removed $removed unused unit dirs ($((removed_kb / 1024)) MiB), kept $kept"
     if [ -s "$stamp_file.removed" ]; then
         echo "cache-sweep: largest removed units (KiB):"
-        sort -rn "$stamp_file.removed" | head -n 15 | sed 's/^/  /'
-    fi
-    crates=${CARGO_HOME:-$HOME/.cargo}/registry/cache
-    if [ -d "$crates" ]; then
-        echo "cache-sweep: deleting $(du -sh "$crates" | cut -f1) of downloaded .crate archives in $crates"
-        find "$crates" -name '*.crate' -type f -delete
+        # awk reads all of its input, so sort never sees a closed pipe.
+        sort -rn "$stamp_file.removed" | awk 'NR <= 15 { print "  " $0 }'
     fi
     ;;
 *)

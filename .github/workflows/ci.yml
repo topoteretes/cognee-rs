@@ -272,6 +272,8 @@ jobs:
 
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash ci/cache-sweep.sh mark target
 
       # ort-sys downloads the ONNX Runtime static library to ORT_CACHE_DIR
@@ -369,7 +371,6 @@ jobs:
 
       # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash ci/cache-sweep.sh sweep target
@@ -521,6 +522,12 @@ jobs:
           # main-only save — see the note in the clippy job.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Before any cargo command: see ci/cache-sweep.sh.
+      - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh mark target
+
       # The wasm-bindgen runner below is pinned to the version in the
       # committed Cargo.lock.
       - name: Build logic crates (wasm32)
@@ -562,6 +569,14 @@ jobs:
         run: |
           cargo test -p cognee-chunking --no-default-features --target wasm32-unknown-unknown --test wasm
           cargo test -p cognee-chunking --no-default-features --features tiktoken --target wasm32-unknown-unknown --test wasm
+
+      # Last step before rust-cache's post-step saves the target dir (host build
+      # scripts in target/debug, wasm units in target/wasm32-unknown-unknown/debug).
+      # See ci/cache-sweep.sh.
+      - name: Sweep build units this job did not use
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
+        run: bash ci/cache-sweep.sh sweep target
 
   # ── Stage 2: Build and run tests (depends on lint) ────────────────────
   test:
@@ -631,6 +646,8 @@ jobs:
 
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash ci/cache-sweep.sh mark target
 
       - name: Restore ORT binary
@@ -709,7 +726,6 @@ jobs:
       # Before rust-cache's post-step saves target/ (and before the disk report,
       # which then shows what is saved). See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash ci/cache-sweep.sh sweep target
@@ -1817,6 +1833,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash ci/cache-sweep.sh mark capi/target
       # Keyed on the ort-sys version in the committed `capi/Cargo.lock` (the
       # same rc as the other workspaces' locks): the rc lines ship different
@@ -1873,7 +1891,6 @@ jobs:
 
       # Before rust-cache's post-step saves capi/target. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash ci/cache-sweep.sh sweep capi/target
@@ -1946,6 +1963,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.14' }}
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash ci/cache-sweep.sh mark target
       - uses: actions/cache/restore@v4
         with:
@@ -1985,7 +2004,6 @@ jobs:
 
       # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash ci/cache-sweep.sh sweep target
@@ -2031,6 +2049,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
+        # Cache hygiene, not a check: a failure here must not fail the job.
+        continue-on-error: true
         run: bash ci/cache-sweep.sh mark bindings/target
       # Maven + npm download caches. setup-java's / setup-node's `cache:` input
       # saves on every ref and has no save-if, so a PR that touched pom.xml or
@@ -2080,7 +2100,6 @@ jobs:
 
       # Before rust-cache's post-step saves bindings/target. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
-        if: ${{ !cancelled() }}
         # Cache hygiene, not a check: a failure here must not fail the job.
         continue-on-error: true
         run: bash ci/cache-sweep.sh sweep bindings/target
