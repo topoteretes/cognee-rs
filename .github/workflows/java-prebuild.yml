@@ -178,7 +178,7 @@ jobs:
         with:
           arch: x64
 
-      # Two Windows-only build-env fixes:
+      # Three Windows-only build-env fixes:
       #
       # 1. .cargo/config.toml routes the bundled CMake C/C++ build through
       #    scripts/ccache-launcher.sh, a POSIX sh script. Ninja can't
@@ -193,6 +193,12 @@ jobs:
       #    cc-built C++ deps via target-scoped CXXFLAGS/CFLAGS (cc appends env
       #    flags last, so /MD wins over esaxx's /MT at cl.exe). Target-scoped so
       #    host build-script compiles are untouched.
+      #
+      # 3. lbug's cxx bridge (src/lbug_rs.cpp, compiled by cc even when the
+      #    prebuilt engine is linked) includes windows.h, whose min/max macros
+      #    break `std::numeric_limits<uint64_t>::max()` (C2589 at line 97):
+      #    /DNOMINMAX. cc passes no /EHsc for it either (C4530), so a C++
+      #    exception crossing the bridge would skip destructors: /EHsc.
       - name: Configure Windows C/C++ build env
         if: runner.os == 'Windows'
         shell: bash
@@ -200,7 +206,7 @@ jobs:
           echo "CMAKE_C_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
           echo "CFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD /DNOMINMAX /EHsc" >> "$GITHUB_ENV"
 
       # macOS only: the Linux legs compile in cross containers, which cannot
       # see the runner's ccache (scripts/ccache-launcher.sh passes through).
@@ -272,6 +278,16 @@ jobs:
         shell: bash
         run: ci/ort/prefetch.sh "${{ matrix.rust-target }}" "${{ github.workspace }}/bindings/target/ort-cache"
 
+      # Windows only: pre-creates the dirs ort-sys's copy-dylibs expects under
+      # cargo 1.100's build-dir layout, puts lbug's prebuilt engine where its
+      # build.rs looks (its own Windows downloaders fail on the runner), and
+      # installs a static OpenSSL for that engine. Why each is needed:
+      # ci/windows/prepare-release-build.sh.
+      - name: Prepare native deps (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/prepare-release-build.sh bindings/target ${{ matrix.rust-target }}
+
       # Build the cdylib for the target platform.
       #
       # Run from the workspace root (bindings/) with an explicit `-p`, not from
@@ -284,6 +300,12 @@ jobs:
         env:
           ORT_CACHE_DIR: ${{ github.workspace }}/bindings/target/ort-cache
         run: cargo build --release -p cognee-java-jni --target ${{ matrix.rust-target }}
+
+      # The library must not need OpenSSL DLLs (see the script).
+      - name: Check the DLL imports (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash ci/windows/check-dll-imports.sh bindings/target/${{ matrix.rust-target }}/release/${{ matrix.libfile }}
 
       - name: Build cdylib (cross)
         if: matrix.cross
