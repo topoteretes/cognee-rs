@@ -27,8 +27,8 @@ pub struct IndexStore<'a> {
     pub tenant_id: Option<Uuid>,
 }
 
-fn vector_error(e: impl std::fmt::Display) -> CognifyError {
-    CognifyError::VectorDBError(e.to_string())
+fn vector_error(e: cognee_vector::VectorDBError) -> CognifyError {
+    CognifyError::from_vector(e)
 }
 
 impl IndexStore<'_> {

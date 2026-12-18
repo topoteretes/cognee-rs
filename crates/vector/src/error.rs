@@ -11,14 +11,19 @@ pub enum VectorDBError {
     #[error("Collection already exists: {0}")]
     CollectionExists(String),
 
-    /// The vector dimension does not match the collection's expected dimension.
+    /// A vector's length does not match the length the collection stores.
+    ///
+    /// The carrier of Python's `CollectionVectorLengthMismatchError`: read it
+    /// as a [`CollectionVectorLengthMismatch`](crate::CollectionVectorLengthMismatch)
+    /// through [`VectorDBError::collection_length_mismatch`].
     #[error("Dimension mismatch in collection '{collection}': expected {expected}, got {actual}")]
     DimensionMismatch {
         /// Collection name.
         collection: String,
-        /// Expected vector dimension.
+        /// The length of the vectors the collection stores.
         expected: usize,
-        /// Actual vector dimension provided.
+        /// The length of the vector it was asked to take (a query's or a
+        /// written point's).
         actual: usize,
     },
 

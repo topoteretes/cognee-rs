@@ -2703,7 +2703,7 @@ impl ConfigManager {
         &self,
         values: &HashMap<String, serde_json::Value>,
     ) -> Result<(), ConfigError> {
-        // The keys this bulk setter has always accepted, each dispatched
+        // The keys this bulk setter accepts, each dispatched
         // through the generic setter.
         const VECTOR_KEYS: &[&str] = &[
             "vector_db_provider",
@@ -2712,6 +2712,7 @@ impl ConfigManager {
             "vector_db_host",
             "vector_db_port",
             "vector_db_name",
+            "vector_collection_dimensions",
         ];
         if let Some(key) = values.keys().find(|k| !VECTOR_KEYS.contains(&k.as_str())) {
             return Err(ConfigError::UnknownKey(key.clone()));

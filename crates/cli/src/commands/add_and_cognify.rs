@@ -277,12 +277,9 @@ pub fn run(args: AddAndCognifyArgs, cm: Arc<ComponentManager>) -> Result<(), Cli
             &cognify_config,
         )
         .await
-        .map_err(|error| {
-            CliError::Runtime(format!(
-                "Cognify execution failed for dataset '{}': {error}",
-                dataset_name
-            ))
-        })?;
+        // A collection of another vector length reports as `cognify` does:
+        // Python's `str()` of `CollectionVectorLengthMismatchError`.
+        .map_err(|error| super::cognify::cognify_error(&dataset_name, error))?;
 
         info!(
             "Cognify completed. chunks={}, entities={}, edges={}, summaries={}, embeddings={}",

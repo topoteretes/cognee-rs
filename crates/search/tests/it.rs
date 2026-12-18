@@ -8,6 +8,7 @@
 //! otherwise. Run one file with `cargo test -p <crate> --test it <file>::`.
 
 mod code_search;
+mod collection_vector_length;
 mod decomposition_graph_report_integration;
 mod edge_endpoint_distance;
 mod graph_load_scoping;

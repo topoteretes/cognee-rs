@@ -262,7 +262,7 @@ pub async fn update(
         &cognify_config,
     )
     .await
-    .map_err(|e| SdkError::Runtime(format!("update failed: {e}")))?;
+    .map_err(update_error)?;
 
     let delete_result_json = serde_json::to_value(&result.delete_result)
         .map_err(|e| SdkError::Runtime(format!("failed to serialize delete_result: {e}")))?;
@@ -279,6 +279,19 @@ pub async fn update(
         "deleteResult": delete_result_json,
         "cognifyResult": cognify_result_val,
     }))
+}
+
+/// An update whose cognify failed on a collection of another vector length
+/// is a validation error worded as Python's `str()` of it
+/// ([`crate::ops::retrieval::collection_length_mismatch_error`]); anything
+/// else failed the update.
+fn update_error(error: cognee::api::ApiError) -> SdkError {
+    match error {
+        cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            crate::ops::retrieval::collection_length_mismatch_error(&mismatch)
+        }
+        other => SdkError::Runtime(format!("update failed: {other}")),
+    }
 }
 
 /// Remove all files from data storage.
@@ -401,5 +414,38 @@ mod update_opts_tests {
         assert!(update_incremental_loading(
             &serde_json::json!({"incrementalLoading": true})
         ));
+    }
+}
+
+#[cfg(test)]
+mod update_error_tests {
+    use super::*;
+
+    /// An update whose cognify failed on a collection of another vector
+    /// length is a validation error worded as Python's `str()` of it, as from
+    /// search, recall and remember; anything else stays a runtime error.
+    #[test]
+    fn a_collection_length_mismatch_is_a_validation_error() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        let expected = format!(
+            "CollectionVectorLengthMismatchError: {mismatch} (Status code: 409) Fix: {}",
+            mismatch.remediation()
+        );
+        match update_error(cognee::api::ApiError::CollectionVectorLengthMismatch(
+            mismatch,
+        )) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        let other = cognee::api::ApiError::InvalidArgument("bad".to_string());
+        let expected = format!("update failed: {other}");
+        match update_error(other) {
+            SdkError::Runtime(message) => assert_eq!(message, expected),
+            other => panic!("expected Runtime, got {other:?}"),
+        }
     }
 }

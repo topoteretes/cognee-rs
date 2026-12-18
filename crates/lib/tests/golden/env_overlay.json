@@ -8961,6 +8961,76 @@
   "TRANSCRIPTION_MODEL=\"{\\\"ssl\\\":true}\"": {
     "llm.openai_compatible.transcription_model": "{\"ssl\":true}"
   },
+  "VECTOR_COLLECTION_DIMENSIONS=\"  \"": {
+    "vector.collection_dimensions": "  "
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"\"": {},
+  "VECTOR_COLLECTION_DIMENSIONS=\"-1\"": {
+    "vector.collection_dimensions": "-1"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"0\"": {
+    "vector.collection_dimensions": "0"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"1\"": {
+    "vector.collection_dimensions": "1"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"1.5\"": {
+    "vector.collection_dimensions": "1.5"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"42\"": {
+    "vector.collection_dimensions": "42"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"5000000000\"": {
+    "vector.collection_dimensions": "5000000000"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"70000\"": {
+    "vector.collection_dimensions": "70000"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"TRUE\"": {
+    "vector.collection_dimensions": "TRUE"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"[1]\"": {
+    "vector.collection_dimensions": "[1]"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"abc\"": {
+    "vector.collection_dimensions": "abc"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"false\"": {
+    "vector.collection_dimensions": "false"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"no\"": {
+    "vector.collection_dimensions": "no"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"on\"": {
+    "vector.collection_dimensions": "on"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"require\"": {
+    "vector.collection_dimensions": "require"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"true\"": {
+    "vector.collection_dimensions": "true"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"v\"": {
+    "vector.collection_dimensions": "v"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"yes\"": {
+    "vector.collection_dimensions": "yes"
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"{\\\"a\\\":1}\"": {
+    "vector.collection_dimensions": {
+      "a": 1
+    }
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"{\\\"ssl\\\":\\\"verify-full\\\"}\"": {
+    "vector.collection_dimensions": {
+      "ssl": "verify-full"
+    }
+  },
+  "VECTOR_COLLECTION_DIMENSIONS=\"{\\\"ssl\\\":true}\"": {
+    "vector.collection_dimensions": {
+      "ssl": true
+    }
+  },
   "VECTOR_DATASET_DATABASE_HANDLER=\"  \"": {
     "vector.dataset_database_handler": "  "
   },

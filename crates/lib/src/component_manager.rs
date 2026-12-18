@@ -2369,6 +2369,54 @@ mod tests {
         cm.close().await;
     }
 
+    /// `VECTOR_COLLECTION_DIMENSIONS` on a store that cannot apply it, or
+    /// malformed, refuses the vector engine (Python's
+    /// `CollectionVectorLengthSettingError` at start-up), from the env and
+    /// from a setter alike; emptying it builds the store again.
+    #[cfg(feature = "ladybug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collection_dimensions_refuse_a_vector_store_that_cannot_apply_them() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.overlay_from(
+            &cognee_config_core::MapEnv::new()
+                .with("VECTOR_DB_PROVIDER", "brute-force")
+                .with("EMBEDDING_PROVIDER", "mock")
+                .with("COGNEE_SKIP_PREFLIGHT", "true")
+                .with("VECTOR_COLLECTION_DIMENSIONS", "{oops"),
+        );
+        let cm = ComponentManager::new(ConfigManager::new(settings));
+        cm.config()
+            .set_system_root_directory(&root.path().to_string_lossy());
+        let error = cm.vector_db().await.err().expect("malformed is refused");
+        assert!(
+            error.to_string().contains("must be a JSON object"),
+            "{error}"
+        );
+
+        cm.config()
+            .set(
+                "vector_collection_dimensions",
+                serde_json::json!({"Entity_name": 8}),
+            )
+            .unwrap();
+        let error = cm.vector_db().await.err().expect("brute-force refuses it");
+        assert!(
+            error
+                .to_string()
+                .contains("the 'brute-force' vector store does not support"),
+            "{error}"
+        );
+
+        cm.config()
+            .set("vector_collection_dimensions", serde_json::json!({}))
+            .unwrap();
+        cm.vector_db()
+            .await
+            .expect("an empty setting builds the store");
+        cm.close().await;
+    }
+
     /// The store's own location changes: the new store is built first, and
     /// the old one is closed once nobody uses it — or, while an operation
     /// still holds it, tracked so that `close()` still checkpoints it.

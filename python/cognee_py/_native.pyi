@@ -387,7 +387,8 @@ class CogneeConfig:
         """Bulk-update vector DB configuration fields.
 
         Accepted keys: ``vector_db_provider``, ``vector_db_url``, ``vector_db_key``,
-        ``vector_db_host``, ``vector_db_port``, ``vector_db_name``.
+        ``vector_db_host``, ``vector_db_port``, ``vector_db_name``,
+        ``vector_collection_dimensions``.
         """
         ...
 

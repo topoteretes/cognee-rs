@@ -725,7 +725,7 @@ async fn run_permanent_inner(
         cognify_config,
     ))
     .await
-    .map_err(|e| ApiError::Cognify(e.to_string()))?;
+    .map_err(ApiError::from_cognify)?;
 
     // Optional self-improvement via improve() on the dataset, as Python's
     // `remember(self_improvement=True)` does. Failures are non-fatal: the

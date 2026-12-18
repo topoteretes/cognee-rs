@@ -263,7 +263,7 @@ pub async fn update(
             cognify_config_ref,
         )
         .await
-        .map_err(|e| ApiError::Cognify(e.to_string()))?;
+        .map_err(ApiError::from_cognify)?;
         Some(result)
     } else {
         None

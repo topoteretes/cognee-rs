@@ -50,6 +50,12 @@ pub enum CodeGraphError {
     /// (`index_vectors`).
     #[error("vector database error: {0}")]
     Vector(String),
+    /// A collection of the code graph's vectors holds vectors of another
+    /// length than the ones written to it (Python's
+    /// `CollectionVectorLengthMismatchError`, HTTP 409). Displays as the
+    /// bare message. See [`CodeGraphError::from_vector`].
+    #[error(transparent)]
+    CollectionVectorLengthMismatch(#[from] cognee_vector::CollectionVectorLengthMismatch),
     /// Reading a dataset's code graph for a CODE search failed. Carries the
     /// underlying error's text: one load is shared by every concurrent
     /// caller ([`crate::query::CodeGraphSnapshotCache`]).
@@ -70,16 +76,64 @@ impl CodeGraphError {
             Self::Ledger(_) => "RelationalDatabaseError",
             Self::Embedding(_) => "EmbeddingException",
             Self::Vector(_) => "VectorDatabaseError",
+            Self::CollectionVectorLengthMismatch(_) => {
+                cognee_vector::CollectionVectorLengthMismatch::NAME
+            }
         }
     }
 
-    /// The HTTP status Python attaches to this error. Every one of them is a
-    /// 500 in Python: `EnolaNotInstalledError` is a configuration error
-    /// raised while serving, not a client mistake.
+    /// The HTTP status Python attaches to this error. Every one of them but
+    /// a collection of another vector length (409) is a 500 in Python:
+    /// `EnolaNotInstalledError` is a configuration error raised while
+    /// serving, not a client mistake.
     pub fn status_code(&self) -> u16 {
-        500
+        match self {
+            Self::CollectionVectorLengthMismatch(_) => 409,
+            _ => 500,
+        }
+    }
+
+    /// The code graph's form of a vector store error:
+    /// [`Self::CollectionVectorLengthMismatch`] for a collection of another
+    /// vector length, [`Self::Vector`] for everything else.
+    pub fn from_vector(error: cognee_vector::VectorDBError) -> Self {
+        match error.collection_length_mismatch() {
+            Some(mismatch) => Self::CollectionVectorLengthMismatch(mismatch),
+            None => Self::Vector(error.to_string()),
+        }
     }
 }
 
 /// Result alias for code graph operations.
 pub type CodeGraphResult<T> = Result<T, CodeGraphError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store's `DimensionMismatch` is the code graph's typed
+    /// `CollectionVectorLengthMismatch`, named and statused as Python's
+    /// `CollectionVectorLengthMismatchError` (409); any other store failure
+    /// stays `Vector` (500).
+    #[test]
+    fn from_vector_keeps_the_length_mismatch_typed() {
+        let typed = CodeGraphError::from_vector(cognee_vector::VectorDBError::DimensionMismatch {
+            collection: "CodeNode_text".to_string(),
+            expected: 3,
+            actual: 8,
+        });
+        assert!(
+            matches!(&typed, CodeGraphError::CollectionVectorLengthMismatch(m)
+                if m.collection == "CodeNode_text" && m.stored == 3 && m.configured == 8),
+            "{typed:?}"
+        );
+        assert_eq!(typed.name(), "CollectionVectorLengthMismatchError");
+        assert_eq!(typed.status_code(), 409);
+
+        let other =
+            CodeGraphError::from_vector(cognee_vector::VectorDBError::StorageError("down".into()));
+        assert!(matches!(&other, CodeGraphError::Vector(_)), "{other:?}");
+        assert_eq!(other.name(), "VectorDatabaseError");
+        assert_eq!(other.status_code(), 500);
+    }
+}

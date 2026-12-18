@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+use crate::collection_vector_length::raw_batch_width;
 use crate::distance::{cmp_similarity_as_distance, cosine_similarity, score_points_by_ids};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
@@ -317,11 +318,15 @@ impl VectorDB for MockVectorDB {
         let key = Self::collection_key(data_type, field_name);
         let mut collections = self.collections.lock().unwrap(); // lock poison is unrecoverable
 
-        // Self-create the collection when absent, sized from the first vector
-        // (nothing else ever creates a system-owned collection like
+        // Self-create the collection when absent, sized from the longest
+        // vector (nothing else ever creates a system-owned collection like
         // TruthCentroid_vector). `index_points` deliberately does NOT do this.
+        // Every point is checked before any is stored, and before the
+        // collection is created: a refused call leaves nothing behind.
+        let stored = collections.get(&key).map(|collection| collection.dimension);
+        let dimension = raw_batch_width(&key, points, stored)?;
         let collection = collections.entry(key).or_insert_with(|| CollectionData {
-            dimension: points[0].vector.len(),
+            dimension,
             points: Vec::new(),
         });
 

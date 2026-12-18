@@ -740,8 +740,14 @@ fn storage_fingerprint(ctx: &BackendBuildContext) -> String {
             &ctx.system_root_directory,
             ctx.embedding_dimensions,
             &ctx.embedding.model,
-            graph.dataset_database_handler,
-            vector.dataset_database_handler,
+            (
+                graph.dataset_database_handler,
+                vector.dataset_database_handler,
+                // Not a tuning option: whether the storage may be built at
+                // all (`require_collection_dimensions_apply`), and the length
+                // each dataset's collections take.
+                vector.collection_dimensions.raw(),
+            ),
         )
     )
 }
@@ -1030,6 +1036,125 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("384 dimensions"), "{message}");
         assert!(message.contains("text-embedding-3-small"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn collection_dimensions_are_refused_before_any_dataset_store() {
+        let mut fx = fixture("brute-force").await;
+        let built = storage(&fx);
+        fx.ctx.sections.insert(
+            "vector.collection_dimensions".to_string(),
+            json!({"Entity_name": 8}),
+        );
+        assert!(
+            !built.serves(&fx.ctx),
+            "the setting is part of the storage fingerprint"
+        );
+        let message = fx
+            .registry
+            .build_dataset_storage(&fx.ctx, Arc::clone(&fx.database))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.contains("the 'brute-force' vector store does not support"),
+            "{message}"
+        );
+        assert!(
+            message.contains("[CollectionVectorLengthSettingError]"),
+            "{message}"
+        );
+
+        fx.ctx
+            .sections
+            .insert("vector.collection_dimensions".to_string(), json!("{oops"));
+        let message = fx
+            .registry
+            .build_dataset_storage(&fx.ctx, Arc::clone(&fx.database))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("must be a JSON object"), "{message}");
+    }
+
+    #[cfg(all(feature = "lancedb", not(target_os = "android")))]
+    #[tokio::test]
+    async fn lancedb_dataset_storage_takes_collection_dimensions() {
+        use cognee_vector::{LanceDbAdapter, VectorPoint};
+
+        let mut fx = fixture("lancedb").await;
+        fx.ctx.sections.insert(
+            "vector.collection_dimensions".to_string(),
+            json!({"Entity_name": 8}),
+        );
+        let owner = Uuid::new_v4();
+        let id = dataset(&fx, owner).await;
+        let storage = storage(&fx);
+        let vectors = storage.vector_db();
+
+        // A model-length vector written to the named collection through the
+        // dataset's routed store is stored cut to 8 numbers.
+        let mut model = vec![0.0f32; 384];
+        model[0] = 1.0;
+        with_dataset(
+            id,
+            vectors.upsert_raw_vectors(
+                "Entity",
+                "name",
+                &[VectorPoint::new(Uuid::new_v4(), model.clone())],
+            ),
+        )
+        .await
+        .unwrap();
+        let hits = with_dataset(id, vectors.search_similar("Entity", "name", &model, 1))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "a model-length query is cut the same way");
+
+        // The dataset's own LanceDB file, opened without the setting, holds
+        // 8-number vectors.
+        let plain = LanceDbAdapter::new(
+            fx.ctx
+                .system_root_directory
+                .join("databases")
+                .join(owner.to_string())
+                .join(format!("{id}.lance.db")),
+        )
+        .await
+        .unwrap();
+        let mut short = vec![0.0f32; 8];
+        short[0] = 1.0;
+        assert_eq!(
+            plain
+                .search_similar("Entity", "name", &short, 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        match plain.search_similar("Entity", "name", &model, 1).await {
+            Err(VectorDBError::DimensionMismatch {
+                expected: 8,
+                actual: 384,
+                ..
+            }) => {}
+            other => panic!("the stored collection holds 8 numbers, got {other:?}"),
+        }
+
+        fx.ctx.sections.insert(
+            "vector.collection_dimensions".to_string(),
+            json!({"Entity_name": 385}),
+        );
+        let message = fx
+            .registry
+            .build_dataset_storage(&fx.ctx, Arc::clone(&fx.database))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            message.contains("longer than the embedding model's 384"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

@@ -593,7 +593,7 @@ impl IndexBuild<'_, '_> {
         if !vector_db
             .has_collection(data_type, field)
             .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             return Ok(HashMap::new());
         }
@@ -617,7 +617,7 @@ impl IndexBuild<'_, '_> {
             let results = vector_db
                 .search_similar(data_type, field, &vector, limit)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
             nearest.insert(
                 id.clone(),
                 results

@@ -309,6 +309,25 @@ pub struct FailureReport {
     /// `StageResult.budget_exhausted`).
     #[serde(default)]
     budget_exhausted: bool,
+    /// The first recorded failure that was a collection of another vector
+    /// length ([`crate::CognifyError::CollectionVectorLengthMismatch`]). Kept
+    /// typed for the same reason as [`Self::budget_exhausted`]: the HTTP
+    /// layer answers it with 409 and its remediation, as Python's global
+    /// handler answers the item's own `CollectionVectorLengthMismatchError`.
+    ///
+    /// Intentionally, a recorded mismatch takes precedence over the run's
+    /// first failure cause. A [`crate::CognifyError::RunFailed`] whose report
+    /// carries one answers as the mismatch
+    /// ([`crate::CognifyError::collection_length_mismatch`],
+    /// `ApiError::from_cognify`) even when another item failed first for
+    /// another reason: it is the failure the caller has to act on, since no
+    /// re-run succeeds until the setting or the collection changes. Reports
+    /// merged by [`Self::absorb`] keep the first mismatch either recorded, and
+    /// a caller running several datasets (the HTTP cognify and remember
+    /// routes) answers the first dataset's mismatch in place of the other
+    /// datasets' failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_length_mismatch: Option<cognee_vector::CollectionVectorLengthMismatch>,
     /// Items a cognify route outside the standard stages took on — the code
     /// repo items [`crate::tasks::run_code_routes`] loaded or failed. They
     /// never become documents, so the chunking stage adds them to the
@@ -338,6 +357,7 @@ impl Default for FailureReport {
             total_items: 0,
             cap: FailurePolicy::DEFAULT_REPORT_CAP,
             budget_exhausted: false,
+            collection_length_mismatch: None,
             routed_items: 0,
             item_outcomes: Vec::new(),
         }
@@ -380,14 +400,18 @@ impl FailureReport {
         }
     }
 
-    /// Record one failure caused by `error`, noting an exhausted LLM budget.
+    /// Record one failure caused by `error`, noting an exhausted LLM budget
+    /// and a collection of another vector length.
     ///
     /// [`Self::record`] for a site that still holds the typed error: the
-    /// entry keeps only its rendering, so the budget signal is lifted onto the
-    /// report before it is lost.
+    /// entry keeps only its rendering, so the typed signals are lifted onto
+    /// the report before they are lost.
     pub fn record_error(&mut self, failure: StageFailure, error: &crate::CognifyError) {
         if error.is_budget_exhausted() {
             self.budget_exhausted = true;
+        }
+        if self.collection_length_mismatch.is_none() {
+            self.collection_length_mismatch = error.collection_length_mismatch().cloned();
         }
         self.record(failure);
     }
@@ -395,6 +419,14 @@ impl FailureReport {
     /// Whether any recorded failure was an exhausted LLM budget.
     pub fn budget_exhausted(&self) -> bool {
         self.budget_exhausted
+    }
+
+    /// The first recorded failure that was a collection of another vector
+    /// length, if any (Python's `CollectionVectorLengthMismatchError`).
+    pub fn collection_length_mismatch(
+        &self,
+    ) -> Option<&cognee_vector::CollectionVectorLengthMismatch> {
+        self.collection_length_mismatch.as_ref()
     }
 
     /// Drop from the ratio numerator every chunk outside `keep`.
@@ -470,6 +502,9 @@ impl FailureReport {
         self.summarization_failures += other.summarization_failures;
         self.routed_items += other.routed_items;
         self.budget_exhausted |= other.budget_exhausted;
+        if self.collection_length_mismatch.is_none() {
+            self.collection_length_mismatch = other.collection_length_mismatch.clone();
+        }
         // Unioned, not added: the two branches work the same chunks, so the
         // same `chunk_id` can appear on both sides.
         self.failed_chunks
@@ -1304,6 +1339,126 @@ mod tests {
                 report: Box::default()
             }
             .is_budget_exhausted()
+        );
+    }
+
+    fn mismatch(collection: &str, stored: usize) -> cognee_vector::CollectionVectorLengthMismatch {
+        cognee_vector::CollectionVectorLengthMismatch {
+            collection: collection.to_string(),
+            stored,
+            configured: 8,
+        }
+    }
+
+    // A collection of another vector length survives the rendering of the
+    // entry like an exhausted budget: the first one recorded is kept, a
+    // sibling's absorb carries it, the run's `RunFailed` names it, and a
+    // serialized report keeps it.
+    #[test]
+    fn record_error_lifts_a_collection_length_mismatch_onto_the_report() {
+        let mut report = FailureReport::default();
+        report.record_error(
+            item_failure(FailureStage::GraphExtraction, Uuid::new_v4(), None),
+            &crate::CognifyError::LlmError("timeout".into()),
+        );
+        assert_eq!(report.collection_length_mismatch(), None);
+
+        let mut sibling = FailureReport::default();
+        for stored in [3, 5] {
+            sibling.record_error(
+                item_failure(FailureStage::Persistence, Uuid::new_v4(), None),
+                &crate::CognifyError::from_vector(
+                    cognee_vector::VectorDBError::DimensionMismatch {
+                        collection: "Entity_name".into(),
+                        expected: stored,
+                        actual: 8,
+                    },
+                ),
+            );
+        }
+        assert_eq!(
+            sibling.collection_length_mismatch(),
+            Some(&mismatch("Entity_name", 3)),
+            "the first one recorded is kept"
+        );
+        report.absorb(&sibling);
+        assert_eq!(
+            report.collection_length_mismatch(),
+            Some(&mismatch("Entity_name", 3))
+        );
+
+        // A later sibling does not replace the one already held.
+        let mut later = FailureReport::default();
+        later.record_error(
+            item_failure(FailureStage::Persistence, Uuid::new_v4(), None),
+            &crate::CognifyError::CollectionVectorLengthMismatch(mismatch("TextSummary_text", 4)),
+        );
+        report.absorb(&later);
+        assert_eq!(
+            report.collection_length_mismatch(),
+            Some(&mismatch("Entity_name", 3))
+        );
+
+        let round_trip: FailureReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.collection_length_mismatch(),
+            Some(&mismatch("Entity_name", 3))
+        );
+
+        let run_failed = crate::CognifyError::RunFailed {
+            report: Box::new(report),
+        };
+        assert_eq!(
+            run_failed.collection_length_mismatch(),
+            Some(&mismatch("Entity_name", 3))
+        );
+        assert_eq!(
+            crate::CognifyError::RunFailed {
+                report: Box::default()
+            }
+            .collection_length_mismatch(),
+            None
+        );
+    }
+
+    // Only a `DimensionMismatch` becomes the typed variant; every other
+    // vector store failure stays the text-only `VectorDBError`. A code
+    // graph's own mismatch is read through `CognifyError::CodeGraph`.
+    #[test]
+    fn from_vector_keeps_only_the_length_mismatch_typed() {
+        let typed =
+            crate::CognifyError::from_vector(cognee_vector::VectorDBError::DimensionMismatch {
+                collection: "DocumentChunk_text".into(),
+                expected: 3,
+                actual: 8,
+            });
+        assert!(
+            matches!(&typed, crate::CognifyError::CollectionVectorLengthMismatch(m)
+                if *m == mismatch("DocumentChunk_text", 3)),
+            "{typed:?}"
+        );
+
+        let other = crate::CognifyError::from_vector(cognee_vector::VectorDBError::StorageError(
+            "down".into(),
+        ));
+        assert!(
+            matches!(&other, crate::CognifyError::VectorDBError(message)
+                if message == "Storage error: down"),
+            "{other:?}"
+        );
+        assert_eq!(other.collection_length_mismatch(), None);
+
+        let code = crate::CognifyError::from(cognee_code_graph::CodeGraphError::from_vector(
+            cognee_vector::VectorDBError::DimensionMismatch {
+                collection: "CodeNode_text".into(),
+                expected: 3,
+                actual: 8,
+            },
+        ));
+        assert_eq!(
+            code.collection_length_mismatch(),
+            Some(&mismatch("CodeNode_text", 3))
         );
     }
 }

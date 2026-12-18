@@ -364,11 +364,16 @@ pub async fn run_remember(
         .map_err(|e| SdkError::Runtime(format!("failed to serialize RememberResult: {e}")))
 }
 
-/// A refused argument is a validation error carrying Python's message as is;
-/// anything else failed the remember.
+/// A refused argument is a validation error carrying Python's message as is,
+/// a collection of another vector length one worded as Python's `str()` of
+/// it ([`crate::ops::retrieval::collection_length_mismatch_error`]); anything
+/// else failed the remember.
 fn remember_error(error: cognee::api::ApiError) -> SdkError {
     match error {
         cognee::api::ApiError::InvalidArgument(message) => SdkError::Validation(message),
+        cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            crate::ops::retrieval::collection_length_mismatch_error(&mismatch)
+        }
         other => SdkError::Runtime(format!("remember failed: {other}")),
     }
 }
@@ -814,6 +819,28 @@ pub fn stage_run_json(run: &StageRunInfo) -> serde_json::Value {
 mod tests {
     use super::*;
     use cognee::api::StageResult;
+
+    /// A remember that failed on a collection of another vector length is a
+    /// validation error worded as Python's `str()` of it, as from search and
+    /// recall.
+    #[test]
+    fn a_collection_length_mismatch_is_a_validation_error() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        let expected = format!(
+            "CollectionVectorLengthMismatchError: {mismatch} (Status code: 409) Fix: {}",
+            mismatch.remediation()
+        );
+        match remember_error(cognee::api::ApiError::CollectionVectorLengthMismatch(
+            mismatch,
+        )) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+    }
 
     #[test]
     fn improve_flags_default_unset_and_reach_each_field() {

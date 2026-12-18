@@ -1,9 +1,10 @@
-//! The shared query-width contract case
-//! ([`common::test_query_width_mismatch_is_refused`], SDK-2076) on the OSS
+//! The shared query- and write-width contract cases
+//! ([`common::test_query_width_mismatch_is_refused`] and
+//! [`common::test_write_width_mismatch_is_refused`], SDK-2076) on the OSS
 //! stores that have no shared-suite harness of their own: the `MockVectorDB`
 //! test double, the per-dataset routing engine and (with the `lancedb`
 //! feature) the LanceDB adapter. The brute-force and pgvector harnesses
-//! register it next to their other shared cases.
+//! register them next to their other shared cases.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,6 +28,11 @@ use uuid::Uuid;
 #[tokio::test]
 async fn mock_query_width_mismatch_is_refused() {
     common::test_query_width_mismatch_is_refused(&MockVectorDB::new()).await;
+}
+
+#[tokio::test]
+async fn mock_write_width_mismatch_is_refused() {
+    common::test_write_width_mismatch_is_refused(&MockVectorDB::new()).await;
 }
 
 /// One brute-force engine per dataset, provisioned on first use.
@@ -68,6 +74,16 @@ async fn dataset_routed_query_width_mismatch_is_refused() {
     .await;
 }
 
+#[tokio::test]
+async fn dataset_routed_write_width_mismatch_is_refused() {
+    let routed = DatasetRoutedVectorDB::new(Arc::new(PerDataset::default()));
+    dataset_scope::with_dataset(
+        Uuid::new_v4(),
+        common::test_write_width_mismatch_is_refused(&routed),
+    )
+    .await;
+}
+
 #[cfg(all(feature = "lancedb", not(target_os = "android")))]
 #[tokio::test]
 async fn lancedb_query_width_mismatch_is_refused() {
@@ -76,6 +92,29 @@ async fn lancedb_query_width_mismatch_is_refused() {
         .await
         .unwrap();
     common::test_query_width_mismatch_is_refused(&db).await;
+}
+
+#[cfg(all(feature = "lancedb", not(target_os = "android")))]
+#[tokio::test]
+async fn lancedb_write_width_mismatch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = cognee_vector::LanceDbAdapter::new(dir.path().join("store.lance"))
+        .await
+        .unwrap();
+    common::test_write_width_mismatch_is_refused(&db).await;
+}
+
+/// A mixed `index_points` batch is a width refusal on LanceDB, as on pgvector
+/// (the raw path's `validate_raw_vector_points` text is for
+/// `upsert_raw_vectors` only).
+#[cfg(all(feature = "lancedb", not(target_os = "android")))]
+#[tokio::test]
+async fn lancedb_dimension_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = cognee_vector::LanceDbAdapter::new(dir.path().join("store.lance"))
+        .await
+        .unwrap();
+    common::test_dimension_validation(&db).await;
 }
 
 /// LanceDB judges a query by the width the open table stores now, not by its

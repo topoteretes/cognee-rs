@@ -518,7 +518,7 @@ pub async fn remember_code_with_user_email(
                         if isolate_failures {
                             error!("remember: code-graph extraction failed for the dataset: {e}");
                         }
-                        plan_error = Some(ApiError::Cognify(e.to_string()));
+                        plan_error = Some(ApiError::from_cognify(e));
                     }
                 }
             }
@@ -580,7 +580,7 @@ pub async fn remember_code_with_user_email(
             let runs = match refresh_dataset_code_graph(&target, known, plan, vectors).await {
                 Ok(runs) => runs,
                 Err(e) => {
-                    let e = ApiError::Cognify(e.to_string());
+                    let e = ApiError::from_cognify(e);
                     if !isolate_failures {
                         return Err(e);
                     }
@@ -621,7 +621,7 @@ pub async fn remember_code_with_user_email(
                         );
                     }
                     Err(e) => {
-                        let e = ApiError::Cognify(e.to_string());
+                        let e = ApiError::from_cognify(e);
                         if !isolate_failures {
                             return Err(e);
                         }
@@ -707,8 +707,10 @@ fn fail(item: &mut RememberItemInfo, e: &ApiError, index: usize, total: usize) {
 }
 
 /// The error text of a failed item: Python's `str(exc)`. A
-/// `CodeRepositoryError` (a `CogneeApiError`) prints as `<Name>: <message>
-/// (Status code: <code>)`; anything else as its message.
+/// `CodeRepositoryError` or a `CollectionVectorLengthMismatchError` (each a
+/// `CogneeApiError`) prints as `<Name>: <message> (Status code: <code>)`,
+/// followed by ` Fix: <remediation>` when it carries one (Python's
+/// `REMEDIATION_MARKER`); anything else as its message.
 fn item_error(e: &ApiError) -> String {
     match e {
         ApiError::CodeRepository(message) => {
@@ -717,6 +719,7 @@ fn item_error(e: &ApiError) -> String {
         ApiError::CodeRepositoryForbidden(message) => {
             format!("CodeRepositoryError: {message} (Status code: 403)")
         }
+        ApiError::CollectionVectorLengthMismatch(mismatch) => mismatch.python_str(),
         other => other.to_string(),
     }
 }
@@ -738,6 +741,28 @@ mod tests {
             Err(ApiError::InvalidArgument(message)) => message,
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
+    }
+
+    /// A repository that failed on a collection of another vector length
+    /// carries Python's `str(CollectionVectorLengthMismatchError)`: name,
+    /// message, status code and, after `REMEDIATION_MARKER`, the remediation.
+    #[test]
+    fn a_collection_length_mismatch_item_error_is_pythons_str() {
+        let mismatch = cognee_vector::CollectionVectorLengthMismatch {
+            collection: "CodeNode_text".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        assert_eq!(
+            item_error(&ApiError::CollectionVectorLengthMismatch(mismatch)),
+            "CollectionVectorLengthMismatchError: Collection 'CodeNode_text' holds vectors of 3 \
+             numbers, but it is set to take 8 (its VECTOR_COLLECTION_DIMENSIONS entry, or the \
+             embedding model's length when it has none). A collection keeps the length it was \
+             created with. (Status code: 409) Fix: Set 'CodeNode_text' back to 3 in \
+             VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's length; \
+             LanceDB and pgvector only), or set the embedding model back to the one that built \
+             the collection, or delete and rebuild the dataset at the lengths now set."
+        );
     }
 
     #[test]

@@ -190,7 +190,7 @@ pub fn run(args: RememberArgs, cm: Arc<ComponentManager>) -> Result<(), CliError
             auto_feedback,
         )
         .await
-        .map_err(|error| CliError::Runtime(format!("Remember failed: {error}")))?;
+        .map_err(remember_error)?;
 
         info!("{result}");
 
@@ -266,7 +266,7 @@ fn run_code(
             cognify_config,
         })
         .await
-        .map_err(|error| CliError::Runtime(format!("Remember failed: {error}")))?;
+        .map_err(remember_error)?;
 
         info!("{result}");
         for item in &result.items {
@@ -282,4 +282,77 @@ fn run_code(
 
         Ok(())
     })
+}
+
+/// A failed `remember()` or `remember_code()` as the CLI reports it. A
+/// collection of another vector length (the lib keeps it typed, also when a
+/// failed cognify run's report carries it) is a validation error worded as
+/// Python's `str()` of `CollectionVectorLengthMismatchError` (remediation
+/// after `" Fix: "`), as `recall` and `cognify` report it; anything else
+/// failed the remember.
+fn remember_error(error: cognee::api::ApiError) -> CliError {
+    match error {
+        cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            CliError::Validation(mismatch.python_str())
+        }
+        other => CliError::Runtime(format!("Remember failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_length_mismatches_are_validation_errors() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        match remember_error(cognee::api::ApiError::CollectionVectorLengthMismatch(
+            mismatch.clone(),
+        )) {
+            CliError::Validation(message) => {
+                assert_eq!(message, mismatch.python_str());
+                assert!(message.contains(" (Status code: 409) Fix: "), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        match remember_error(cognee::api::ApiError::Cognify("boom".to_string())) {
+            CliError::Runtime(message) => {
+                assert!(message.starts_with("Remember failed: "), "{message}")
+            }
+            other => panic!("expected a runtime error, got {other:?}"),
+        }
+    }
+
+    /// A failed cognify run whose report carries the mismatch reaches the
+    /// CLI typed through `ApiError::from_cognify`, so it prints the same.
+    #[test]
+    fn a_run_failed_report_carrying_a_mismatch_is_a_validation_error() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "TextSummary_text".to_string(),
+            stored: 4,
+            configured: 8,
+        };
+        let mut report = cognee::cognify::FailureReport::default();
+        report.record_error(
+            cognee::cognify::StageFailure {
+                stage: cognee::cognify::FailureStage::Persistence,
+                data_id: Uuid::from_u128(1),
+                chunk_id: None,
+                error: "length mismatch".to_string(),
+                fails_item: true,
+            },
+            &cognee::cognify::CognifyError::CollectionVectorLengthMismatch(mismatch.clone()),
+        );
+        let api = cognee::api::ApiError::from_cognify(cognee::cognify::CognifyError::RunFailed {
+            report: Box::new(report),
+        });
+        match remember_error(api) {
+            CliError::Validation(message) => assert_eq!(message, mismatch.python_str()),
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
 }

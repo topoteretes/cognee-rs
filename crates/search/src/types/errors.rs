@@ -15,6 +15,12 @@ pub enum SearchError {
     #[error("vector error: {0}")]
     VectorError(String),
 
+    /// A collection holds vectors of another length than the query's
+    /// (Python's `CollectionVectorLengthMismatchError`, HTTP 409). In a
+    /// search of several datasets it fails the whole search, as in Python.
+    #[error(transparent)]
+    CollectionVectorLengthMismatch(#[from] cognee_vector::CollectionVectorLengthMismatch),
+
     #[error("graph error: {0}")]
     GraphError(String),
 
@@ -72,7 +78,10 @@ pub enum SearchError {
 
 impl From<cognee_vector::VectorDBError> for SearchError {
     fn from(value: cognee_vector::VectorDBError) -> Self {
-        Self::VectorError(value.to_string())
+        match value.collection_length_mismatch() {
+            Some(mismatch) => Self::CollectionVectorLengthMismatch(mismatch),
+            None => Self::VectorError(value.to_string()),
+        }
     }
 }
 
@@ -109,5 +118,40 @@ impl From<cognee_database::DatabaseError> for SearchError {
 impl From<cognee_session::SessionError> for SearchError {
     fn from(value: cognee_session::SessionError) -> Self {
         Self::DatabaseError(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cognee_vector::{CollectionVectorLengthMismatch, VectorDBError};
+
+    #[test]
+    fn a_dimension_mismatch_stays_typed() {
+        let error = SearchError::from(VectorDBError::DimensionMismatch {
+            collection: "Entity_name".to_string(),
+            expected: 3,
+            actual: 2,
+        });
+        match error {
+            SearchError::CollectionVectorLengthMismatch(mismatch) => assert_eq!(
+                mismatch,
+                CollectionVectorLengthMismatch {
+                    collection: "Entity_name".to_string(),
+                    stored: 3,
+                    configured: 2,
+                }
+            ),
+            other => panic!("expected CollectionVectorLengthMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_vector_errors_stay_text() {
+        let error = SearchError::from(VectorDBError::StorageError("down".to_string()));
+        assert!(
+            matches!(&error, SearchError::VectorError(message) if message == "Storage error: down"),
+            "{error:?}"
+        );
     }
 }

@@ -165,15 +165,7 @@ pub fn run(args: RecallArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
             }),
         )
         .await
-        .map_err(|error| match error {
-            // The caller's own input, refused before any source runs (an
-            // unsupported scope, node names with an empty `--node-type`,
-            // a code query without the code scope), or a CODE operation or
-            // argument the code source refused.
-            cognee::api::ApiError::InvalidArgument(message) => CliError::Validation(message),
-            cognee::api::ApiError::CodeQuery(error) => CliError::Validation(error.to_string()),
-            other => CliError::Runtime(format!("Recall failed: {other}")),
-        })?;
+        .map_err(recall_error)?;
 
         render_output(&result, args.output_format, args.verbose)?;
         // After the results, as Python's `handle_diagram_out` runs.
@@ -184,6 +176,24 @@ pub fn run(args: RecallArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
         }
         Ok(())
     })
+}
+
+/// A recall failure as a CLI error. The caller's own input, refused before
+/// any source runs (an unsupported scope, node names with an empty
+/// `--node-type`, a code query without the code scope), a CODE operation or
+/// argument the code source refused, and a collection of another vector
+/// length (worded as Python's `str()` of `CollectionVectorLengthMismatchError`,
+/// remediation after `" Fix: "`) are validation errors; anything else is a
+/// runtime failure.
+fn recall_error(error: cognee::api::ApiError) -> CliError {
+    match error {
+        cognee::api::ApiError::InvalidArgument(message) => CliError::Validation(message),
+        cognee::api::ApiError::CodeQuery(error) => CliError::Validation(error.to_string()),
+        cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            CliError::Validation(mismatch.python_str())
+        }
+        other => CliError::Runtime(format!("Recall failed: {other}")),
+    }
 }
 
 /// The repeated `--scope` values, normalized as every other recall boundary
@@ -567,6 +577,30 @@ mod tests {
             Err(CliError::Validation(message)) => {
                 assert!(message.starts_with("Invalid --scope: "), "{message}")
             }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    /// A collection of another vector length is a validation error worded as
+    /// Python's `str()` of it; other failures stay runtime ones.
+    #[test]
+    fn collection_length_mismatches_are_validation_errors() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        match recall_error(cognee::api::ApiError::CollectionVectorLengthMismatch(
+            mismatch.clone(),
+        )) {
+            CliError::Validation(message) => {
+                assert_eq!(message, mismatch.python_str());
+                assert!(message.contains(" (Status code: 409) Fix: "), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        match recall_error(cognee::api::ApiError::InvalidArgument("bad".to_string())) {
+            CliError::Validation(message) => assert_eq!(message, "bad"),
             other => panic!("expected a validation error, got {other:?}"),
         }
     }

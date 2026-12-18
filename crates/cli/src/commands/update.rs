@@ -135,9 +135,51 @@ pub fn run(args: UpdateArgs, cm: Arc<ComponentManager>) -> Result<(), CliError> 
             &cognify_config,
         )
         .await
-        .map_err(|error| CliError::Runtime(format!("Update failed: {error}")))?;
+        .map_err(update_error)?;
 
         info!(data_id = %result.data_id, "update completed");
         Ok(())
     })
+}
+
+/// A failed `update()` as the CLI reports it. A collection of another vector
+/// length is a validation error worded as Python's `str()` of
+/// `CollectionVectorLengthMismatchError` (remediation after `" Fix: "`), as
+/// `recall` and `cognify` report it; anything else failed the update.
+fn update_error(error: cognee::api::ApiError) -> CliError {
+    match error {
+        cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            CliError::Validation(mismatch.python_str())
+        }
+        other => CliError::Runtime(format!("Update failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_length_mismatches_are_validation_errors() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        match update_error(cognee::api::ApiError::CollectionVectorLengthMismatch(
+            mismatch.clone(),
+        )) {
+            CliError::Validation(message) => {
+                assert_eq!(message, mismatch.python_str());
+                assert!(message.contains(" (Status code: 409) Fix: "), "{message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        match update_error(cognee::api::ApiError::Cognify("boom".to_string())) {
+            CliError::Runtime(message) => {
+                assert!(message.starts_with("Update failed: "), "{message}")
+            }
+            other => panic!("expected a runtime error, got {other:?}"),
+        }
+    }
 }

@@ -17,6 +17,7 @@
 //! All writes go through LanceDB's transactional writer, so crashes mid-write
 //! don't corrupt prior versions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use lancedb::{
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::collection_vector_length::CollectionDimensions;
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{
     SearchResult, VectorPoint, dedup_points_by_id_cow, dedup_points_by_id_last_wins_cow,
@@ -335,7 +337,7 @@ fn lance_cosine_distance(row: &[f32], query: &[f32]) -> Option<f32> {
 /// can hold more than one row for an id), in the order the ids first appear.
 fn score_rows_against_queries(
     rows: &[StoredRow],
-    query_vectors: &[Vec<f32>],
+    query_vectors: &[Cow<'_, [f32]>],
 ) -> Vec<Vec<SearchResult>> {
     query_vectors
         .iter()
@@ -428,6 +430,9 @@ pub struct LanceDbAdapter {
     /// Cached per-collection dimensions so we can rebuild Arrow schemas without
     /// re-opening each table on every write/search call.
     dimensions: Arc<RwLock<HashMap<String, usize>>>,
+    /// `VECTOR_COLLECTION_DIMENSIONS`: the collections that keep only the
+    /// first numbers of each vector (see [`Self::with_collection_dimensions`]).
+    collection_dimensions: CollectionDimensions,
 }
 
 impl LanceDbAdapter {
@@ -445,7 +450,24 @@ impl LanceDbAdapter {
         Ok(Self {
             connection,
             dimensions: Arc::new(RwLock::new(HashMap::new())),
+            collection_dimensions: CollectionDimensions::default(),
         })
+    }
+
+    /// Apply `VECTOR_COLLECTION_DIMENSIONS` (Python's
+    /// `collection_vector_length`): a collection it names is created at its
+    /// length, every vector written to it is cut to the length it holds, and
+    /// every query is cut the same way. A collection keeps the length it was
+    /// created with; a write or a query to one the setting now gives another
+    /// length is refused with [`VectorDBError::DimensionMismatch`]. Empty (the
+    /// default), every collection keeps the embedding model's length.
+    #[must_use]
+    pub fn with_collection_dimensions(
+        mut self,
+        collection_dimensions: CollectionDimensions,
+    ) -> Self {
+        self.collection_dimensions = collection_dimensions;
+        self
     }
 
     /// [`VectorDB::index_points`], with the write batch size overridable so
@@ -476,6 +498,13 @@ impl LanceDbAdapter {
         // Folding keeps the three adapters agreeing on one row per distinct id,
         // with the duplicates' dataset membership unioned rather than dropped.
         let points = dedup_points_by_id_cow(points);
+        // Cut to the length the table holds, every point before any is
+        // written (Python's `create_data_points`: `_require_length`, then
+        // `shorten_vector`). A batch that disagrees with itself is a width
+        // refusal here, not the raw path's text.
+        let points = self
+            .collection_dimensions
+            .index_points_for(&name, &points, dimension)?;
         validate_points(&name, dimension, &points)?;
 
         // Upsert by id so re-indexing existing points replaces them.
@@ -574,30 +603,28 @@ impl LanceDbAdapter {
         Ok(dim)
     }
 
-    /// Refuse a query vector of another width than `table` stores.
+    /// `query_vector` cut for `table` (Python's `query_for_collection`), or a
+    /// refusal of a query the table cannot take.
     ///
-    /// Lance would otherwise answer with an engine error of its own wording, or
-    /// none at all on an empty table; this makes every search path refuse a
-    /// mismatched query the same way, as Python's
-    /// `CollectionVectorLengthMismatchError` does. The width comes from the
-    /// open table's schema, not the cache, so a table dropped and re-created
-    /// at another width by another adapter on the same directory is judged by
+    /// Lance would otherwise answer a query of another width with an engine
+    /// error of its own wording, or none at all on an empty table; this makes
+    /// every search path refuse it the same way, as Python's
+    /// `CollectionVectorLengthMismatchError` does. A collection
+    /// `VECTOR_COLLECTION_DIMENSIONS` names gets the query's first numbers,
+    /// made unit length again; with the setting empty the query is used as it
+    /// is and must have the table's width. The width comes from the open
+    /// table's schema, not the cache, so a table dropped and re-created at
+    /// another width by another adapter on the same directory is judged by
     /// the width it has now.
-    async fn require_query_width(
+    async fn query_for_table<'q>(
         &self,
         table_name: &str,
         table: &lancedb::Table,
-        query_vector: &[f32],
-    ) -> VectorDBResult<()> {
-        let expected = self.table_dimension(table_name, table).await?;
-        if query_vector.len() == expected {
-            return Ok(());
-        }
-        Err(VectorDBError::DimensionMismatch {
-            collection: table_name.to_string(),
-            expected,
-            actual: query_vector.len(),
-        })
+        query_vector: &'q [f32],
+    ) -> VectorDBResult<Cow<'q, [f32]>> {
+        let stored = self.table_dimension(table_name, table).await?;
+        self.collection_dimensions
+            .query_for(table_name, query_vector, stored)
     }
 }
 
@@ -614,6 +641,8 @@ impl VectorDB for LanceDbAdapter {
             // Idempotent: matches BruteForceVectorDB.create_collection semantics.
             return Ok(());
         }
+        // A collection the setting names is created at its length.
+        let dimension = self.collection_dimensions.length_for(&name, dimension);
         let schema = build_schema(dimension);
         self.connection
             .create_empty_table(&name, schema)
@@ -657,12 +686,17 @@ impl VectorDB for LanceDbAdapter {
         }
         let name = collection_name(data_type, field_name);
 
-        // Self-create the table when absent, sized from the first vector
-        // (nothing else ever creates a system-owned collection like
-        // TruthCentroid_vector). `create_collection` is idempotent, so a
-        // has_collection guard keeps the dimension we choose here authoritative.
+        // Self-create the table when absent, at the collection's length for
+        // the longest vector (nothing else ever creates a system-owned
+        // collection like TruthCentroid_vector). `create_collection` is
+        // idempotent, so a has_collection guard keeps the dimension we choose
+        // here authoritative. The points are checked first, so a refused call
+        // creates nothing (Python's `validate_raw_vector_points`).
         if !self.has_collection(data_type, field_name).await? {
-            self.create_collection(data_type, field_name, points[0].vector.len())
+            let length = self.collection_dimensions.create_length_for(&name, points);
+            self.collection_dimensions
+                .points_for(&name, points, length)?;
+            self.create_collection(data_type, field_name, length)
                 .await?;
         }
         let dimension = self.resolved_dimension(&name).await?;
@@ -679,6 +713,11 @@ impl VectorDB for LanceDbAdapter {
         // verbatim (its id already scopes it) — hence the last-wins fold, which
         // still keeps a repeated id from landing as two physical rows.
         let points = dedup_points_by_id_last_wins_cow(points);
+        // A raw vector may have the model's length or, copied from a
+        // collection cut the same way, the collection's.
+        let points = self
+            .collection_dimensions
+            .points_for(&name, &points, dimension)?;
         validate_points(&name, dimension, &points)?;
         let predicate = id_predicate(points.iter().map(|p| &p.id));
         table
@@ -716,12 +755,11 @@ impl VectorDB for LanceDbAdapter {
                 }
                 other => map_lance_err(other),
             })?;
-        self.require_query_width(&name, &table, query_vector)
-            .await?;
+        let query_vector = self.query_for_table(&name, &table, query_vector).await?;
         let stream = table
             .query()
             .limit(top_k)
-            .nearest_to(query_vector)
+            .nearest_to(query_vector.as_ref())
             .map_err(map_lance_err)?
             .distance_type(DistanceType::Cosine)
             .execute()
@@ -793,8 +831,7 @@ impl VectorDB for LanceDbAdapter {
             Err(lancedb::Error::TableNotFound { .. }) => return Ok(Some(vec![])),
             Err(other) => return Err(map_lance_err(other)),
         };
-        self.require_query_width(&name, &table, query_vector)
-            .await?;
+        let query_vector = self.query_for_table(&name, &table, query_vector).await?;
         let ids = unique_ids(ids);
         let mut out = Vec::with_capacity(ids.len());
         // Bounded `id IN (...)` predicates, as Python's `SCORE_ID_BATCH_SIZE`.
@@ -813,7 +850,7 @@ impl VectorDB for LanceDbAdapter {
             let stream = table
                 .query()
                 .only_if(predicate)
-                .nearest_to(query_vector)
+                .nearest_to(query_vector.as_ref())
                 .map_err(map_lance_err)?
                 .distance_type(DistanceType::Cosine)
                 .bypass_vector_index()
@@ -860,14 +897,12 @@ impl VectorDB for LanceDbAdapter {
             }
             Err(other) => return Err(map_lance_err(other)),
         };
-        let expected = self.table_dimension(&name, &table).await?;
-        if let Some(query_vector) = query_vectors.iter().find(|q| q.len() != expected) {
-            return Err(VectorDBError::DimensionMismatch {
-                collection: name,
-                expected,
-                actual: query_vector.len(),
-            });
-        }
+        // Every vector cut for the table, or the whole batch refused.
+        let stored = self.table_dimension(&name, &table).await?;
+        let query_vectors = query_vectors
+            .iter()
+            .map(|q| self.collection_dimensions.query_for(&name, q, stored))
+            .collect::<VectorDBResult<Vec<_>>>()?;
         let mut rows = Vec::new();
         for chunk in unique_ids(ids).chunks(SCORE_ID_BATCH) {
             let stream = table
@@ -879,7 +914,7 @@ impl VectorDB for LanceDbAdapter {
             let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
             rows.extend(stored_rows_from_batches(batches)?);
         }
-        Ok(Some(score_rows_against_queries(&rows, query_vectors)))
+        Ok(Some(score_rows_against_queries(&rows, &query_vectors)))
     }
 
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {
@@ -964,6 +999,7 @@ mod tests {
         reason = "test code — panics are acceptable"
     )]
     use super::*;
+    use crate::CollectionDimensions;
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -1787,5 +1823,293 @@ mod tests {
         assert_eq!(adapter.collection_size("Chunk", "text").await.unwrap(), 1);
         let rows = adapter.retrieve("Chunk", "text", &[id]).await.unwrap();
         assert_eq!(rows[0].metadata["kind"], json!("old"));
+    }
+
+    // -- VECTOR_COLLECTION_DIMENSIONS (port of Python's
+    // test_lancedb_collection_vector_length.py) ------------------------------
+
+    const MODEL_LENGTH: usize = 16;
+    const SHORT: usize = 8;
+
+    /// A deterministic vector of `MODEL_LENGTH` numbers for `text`.
+    fn model_vector(text: &str) -> Vec<f32> {
+        crate::collection_vector_length::test_model_vector(text, MODEL_LENGTH)
+    }
+
+    fn person(name: &str) -> VectorPoint {
+        VectorPoint::new(Uuid::new_v4(), model_vector(name)).with_metadata("name", json!(name))
+    }
+
+    fn short_person_name() -> CollectionDimensions {
+        CollectionDimensions::from_lengths([("_Person_name", SHORT)]).unwrap()
+    }
+
+    /// The width of the table's `vector` column, read from its schema.
+    async fn width(adapter: &LanceDbAdapter, table_name: &str) -> usize {
+        let table = adapter
+            .connection
+            .open_table(table_name)
+            .execute()
+            .await
+            .unwrap();
+        dimension_from_schema(&table.schema().await.unwrap()).unwrap()
+    }
+
+    /// The vector stored for `id`.
+    async fn stored_vector(adapter: &LanceDbAdapter, table_name: &str, id: Uuid) -> Vec<f32> {
+        let table = adapter
+            .connection
+            .open_table(table_name)
+            .execute()
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .only_if(id_predicate([&id]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut rows = stored_rows_from_batches(batches).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.remove(0).vector
+    }
+
+    fn assert_close_to_zero(distance: f32) {
+        assert!(distance.abs() < 1e-3, "{distance}");
+    }
+
+    #[tokio::test]
+    async fn a_collection_set_shorter_stores_and_searches_cut_vectors() {
+        let (adapter, _dir) = fresh_adapter().await;
+        let adapter = adapter.with_collection_dimensions(short_person_name());
+        let people: Vec<VectorPoint> = ["Ada", "Grace", "Hedy"].map(person).into();
+        adapter
+            .create_collection("_Person", "name", MODEL_LENGTH)
+            .await
+            .unwrap();
+        adapter
+            .index_points("_Person", "name", &people)
+            .await
+            .unwrap();
+        adapter
+            .create_collection("_Other", "name", MODEL_LENGTH)
+            .await
+            .unwrap();
+        adapter
+            .index_points("_Other", "name", &[person("Other")])
+            .await
+            .unwrap();
+
+        assert_eq!(width(&adapter, "_Person_name").await, SHORT);
+        assert_eq!(width(&adapter, "_Other_name").await, MODEL_LENGTH);
+
+        // Stored cut: the first numbers, made unit length again.
+        let stored = stored_vector(&adapter, "_Person_name", people[0].id).await;
+        let expected = crate::shorten_vector(&people[0].vector, SHORT).unwrap();
+        for (got, want) in stored.iter().zip(expected.iter()) {
+            assert!((got - want).abs() < 2e-3, "{stored:?} vs {expected:?}");
+        }
+        let norm: f32 = stored.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 2e-3, "{norm}");
+
+        // Every query path takes a query of the model's length.
+        let hits = adapter
+            .search_similar("_Person", "name", &model_vector("Ada"), 1)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].id, people[0].id);
+        assert_close_to_zero(hits[0].distance);
+        let batches = adapter
+            .batch_search_similar(
+                "_Person",
+                "name",
+                &[model_vector("Grace"), model_vector("Hedy")],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|b| b[0].id).collect::<Vec<_>>(),
+            [people[1].id, people[2].id]
+        );
+        let set = vec!["s".to_string()];
+        adapter
+            .search_similar_filtered("_Person", "name", &model_vector("Ada"), 1, Some(&set), "OR")
+            .await
+            .unwrap();
+        let ids: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+        let scores = adapter
+            .score_by_ids("_Person", "name", &ids, &model_vector("Hedy"))
+            .await
+            .unwrap()
+            .unwrap();
+        let nearest = scores
+            .iter()
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .unwrap();
+        assert_eq!(nearest.id, people[2].id);
+        let per_query = adapter
+            .score_by_ids_batch("_Person", "name", &[people[1].id], &[model_vector("Grace")])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_close_to_zero(per_query[0][0].distance);
+
+        // A raw vector of the model's length is cut; one already of the
+        // collection's length is taken as it is.
+        let raw = VectorPoint::new(Uuid::new_v4(), model_vector("raw"));
+        adapter
+            .upsert_raw_vectors("_Person", "name", std::slice::from_ref(&raw))
+            .await
+            .unwrap();
+        let scored = adapter
+            .score_by_ids("_Person", "name", &[raw.id], &raw.vector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_close_to_zero(scored[0].distance);
+        let cut = VectorPoint::new(
+            Uuid::new_v4(),
+            crate::shorten_vector(&model_vector("cut"), SHORT)
+                .unwrap()
+                .into_owned(),
+        );
+        adapter
+            .upsert_raw_vectors("_Person", "name", std::slice::from_ref(&cut))
+            .await
+            .unwrap();
+        let scored = adapter
+            .score_by_ids("_Person", "name", &[cut.id], &model_vector("cut"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_close_to_zero(scored[0].distance);
+        assert_eq!(adapter.collection_size("_Person", "name").await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_raw_upsert_creates_a_collection_the_setting_names_at_its_length() {
+        let (adapter, _dir) = fresh_adapter().await;
+        let adapter = adapter.with_collection_dimensions(short_person_name());
+        adapter
+            .upsert_raw_vectors("_Person", "name", &[person("Ada")])
+            .await
+            .unwrap();
+        assert_eq!(width(&adapter, "_Person_name").await, SHORT);
+
+        // A vector of neither length, or whose head cannot be made unit
+        // length, is refused before anything is created.
+        let err = adapter
+            .upsert_raw_vectors(
+                "_Person",
+                "other",
+                &[
+                    person("Ada"),
+                    VectorPoint::new(Uuid::new_v4(), vec![1.0; 3]),
+                ],
+            )
+            .await
+            .unwrap_err();
+        // The batch disagrees with itself: Python's
+        // `validate_raw_vector_points` text.
+        assert_eq!(
+            err.to_string(),
+            format!("Storage error: Raw vector size 3 does not match expected size {MODEL_LENGTH}")
+        );
+        let mut zero_head = vec![0.0; MODEL_LENGTH];
+        zero_head[MODEL_LENGTH - 1] = 1.0;
+        let err = adapter
+            .upsert_raw_vectors(
+                "_Person",
+                "name",
+                &[VectorPoint::new(Uuid::new_v4(), zero_head)],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Storage error: The first 8 numbers of a vector cannot be made unit length."
+        );
+        assert!(!adapter.has_collection("_Person", "other").await.unwrap());
+        assert_eq!(adapter.collection_size("_Person", "name").await.unwrap(), 1);
+    }
+
+    /// A changed setting does not change a collection that already exists:
+    /// it is refused until the collection is re-created. Re-embedding a
+    /// dataset in place (Python's `reembed_dataset`) is SDK-2172.
+    #[tokio::test]
+    async fn a_collection_keeps_its_length_once_created() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.lance");
+        let before = LanceDbAdapter::new(path.clone()).await.unwrap();
+        let people: Vec<VectorPoint> = ["Ada", "Grace"].map(person).into();
+        before
+            .create_collection("_Person", "name", MODEL_LENGTH)
+            .await
+            .unwrap();
+        before
+            .index_points("_Person", "name", &people)
+            .await
+            .unwrap();
+
+        // The setting now names the collection: a restart with it set.
+        let after = LanceDbAdapter::new(path)
+            .await
+            .unwrap()
+            .with_collection_dimensions(short_person_name());
+        let refused = |result: VectorDBError, what: &str| {
+            let mismatch = result
+                .collection_length_mismatch()
+                .unwrap_or_else(|| panic!("{what}: a length mismatch, got {result:?}"));
+            assert_eq!(
+                (
+                    mismatch.collection.as_str(),
+                    mismatch.stored,
+                    mismatch.configured
+                ),
+                ("_Person_name", MODEL_LENGTH, SHORT),
+                "{what}"
+            );
+        };
+        refused(
+            after
+                .search_similar("_Person", "name", &model_vector("Ada"), 1)
+                .await
+                .unwrap_err(),
+            "search_similar",
+        );
+        refused(
+            after
+                .index_points("_Person", "name", &[person("Hedy")])
+                .await
+                .unwrap_err(),
+            "index_points",
+        );
+        refused(
+            after
+                .score_by_ids("_Person", "name", &[people[0].id], &model_vector("x"))
+                .await
+                .unwrap_err(),
+            "score_by_ids",
+        );
+        refused(
+            after
+                .score_by_ids_batch("_Person", "name", &[people[0].id], &[model_vector("x")])
+                .await
+                .unwrap_err(),
+            "score_by_ids_batch",
+        );
+        refused(
+            after
+                .upsert_raw_vectors("_Person", "name", &[person("Hedy")])
+                .await
+                .unwrap_err(),
+            "upsert_raw_vectors",
+        );
+        assert_eq!(after.collection_size("_Person", "name").await.unwrap(), 2);
+        assert_eq!(width(&after, "_Person_name").await, MODEL_LENGTH);
     }
 }

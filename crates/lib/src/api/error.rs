@@ -88,6 +88,13 @@ pub enum ApiError {
     #[error("{0}")]
     EmbeddingDimensionMismatch(#[from] cognee_search::EmbeddingDimensionMismatch),
 
+    /// A collection holds vectors of another length than a query's (Python's
+    /// `CollectionVectorLengthMismatchError`, HTTP 409). Displays as the bare
+    /// message; the caller's remediation is
+    /// [`CollectionVectorLengthMismatch::remediation`](cognee_vector::CollectionVectorLengthMismatch::remediation).
+    #[error(transparent)]
+    CollectionVectorLengthMismatch(#[from] cognee_vector::CollectionVectorLengthMismatch),
+
     /// The caller lacks the permission on the dataset in its tenant. "No
     /// grant" and "a grant only on another tenant's dataset" both answer this
     /// variant, like Python's single `PermissionDeniedError` (HTTP 403,
@@ -126,6 +133,20 @@ pub enum ApiError {
     Join(#[from] tokio::task::JoinError),
 }
 
+impl ApiError {
+    /// The API form of a cognify failure: a collection of another vector
+    /// length keeps its typed [`Self::CollectionVectorLengthMismatch`] (also
+    /// when a failed run's report carries it), so callers can answer it as
+    /// Python's `CollectionVectorLengthMismatchError`; anything else is
+    /// [`Self::Cognify`] with the error's text.
+    pub fn from_cognify(error: cognee_cognify::CognifyError) -> Self {
+        match error.collection_length_mismatch() {
+            Some(mismatch) => Self::CollectionVectorLengthMismatch(mismatch.clone()),
+            None => Self::Cognify(error.to_string()),
+        }
+    }
+}
+
 /// Python's `_abort_run` message for a fatal stage that errored.
 fn improve_aborted_message(
     result: &crate::api::improve::ImproveResult,
@@ -143,5 +164,49 @@ fn improve_aborted_message(
 impl From<cognee_delete::DeleteError> for ApiError {
     fn from(e: cognee_delete::DeleteError) -> Self {
         ApiError::DeleteErr(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cognify failure that is a collection of another vector length keeps
+    /// its type through `from_cognify`, also inside a failed run's report;
+    /// anything else is the text-only `Cognify`.
+    #[test]
+    fn from_cognify_keeps_a_collection_length_mismatch_typed() {
+        let mismatch = cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        let typed = cognee_cognify::CognifyError::CollectionVectorLengthMismatch(mismatch.clone());
+        let mut report = cognee_cognify::FailureReport::default();
+        report.record_error(
+            cognee_cognify::StageFailure {
+                stage: cognee_cognify::FailureStage::Persistence,
+                data_id: Uuid::new_v4(),
+                chunk_id: None,
+                error: typed.to_string(),
+                fails_item: true,
+            },
+            &typed,
+        );
+        for error in [
+            typed,
+            cognee_cognify::CognifyError::RunFailed {
+                report: Box::new(report),
+            },
+        ] {
+            match ApiError::from_cognify(error) {
+                ApiError::CollectionVectorLengthMismatch(got) => assert_eq!(got, mismatch),
+                other => panic!("expected CollectionVectorLengthMismatch, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            ApiError::from_cognify(cognee_cognify::CognifyError::VectorDBError("down".into())),
+            ApiError::Cognify(message) if message == "Vector database error: down"
+        ));
     }
 }

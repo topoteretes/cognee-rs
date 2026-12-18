@@ -155,11 +155,9 @@ pub async fn search_top_global_context_summaries(
             "global_context_index_top_k must be at most {MAX_GLOBAL_CONTEXT_INDEX_TOP_K}"
         )));
     }
-    let vector_error = |e: cognee_vector::VectorDBError| SearchError::VectorError(e.to_string());
     if !vector_db
         .has_collection(GlobalContextSummary::TYPE, "text")
-        .await
-        .map_err(vector_error)?
+        .await?
     {
         return Ok(Vec::new());
     }
@@ -175,8 +173,7 @@ pub async fn search_top_global_context_summaries(
     };
     let results = vector_db
         .search_similar(GlobalContextSummary::TYPE, "text", query_vector, limit)
-        .await
-        .map_err(vector_error)?;
+        .await?;
     Ok(results
         .into_iter()
         .filter(|result| !root_ids.contains(&result.id))
@@ -331,6 +328,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // A query of another length than the summaries' is the typed mismatch,
+    // not a stringified vector error.
+    #[tokio::test]
+    async fn top_summaries_refuse_a_query_of_another_length_typed() {
+        let db = store(&[(1.0, json!({"text": "A"}))]).await;
+        match search_top_global_context_summaries(&db, &[1.0, 0.0, 0.0], 3, None, &[]).await {
+            Err(SearchError::CollectionVectorLengthMismatch(mismatch)) => {
+                assert_eq!(mismatch.collection, "GlobalContextSummary_text");
+                assert_eq!((mismatch.stored, mismatch.configured), (2, 3));
+            }
+            other => panic!("expected CollectionVectorLengthMismatch, got {other:?}"),
+        }
     }
 
     #[tokio::test]

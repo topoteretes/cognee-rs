@@ -1094,6 +1094,7 @@ void cg_sdk_get_or_create_default_user(const CgSdk*        sdk,
  *               embedding_tokenizer_path
  *   Vector DB:  vector_db_provider  vector_db_url  vector_db_key
  *               vector_db_host  vector_db_port  vector_db_name
+ *               vector_collection_dimensions
  *   Graph DB:   graph_database_provider  graph_model  graph_file_path
  *   Chunking:   chunk_strategy  chunk_engine  chunk_size  chunk_overlap
  *   Paths:      system_root_directory  data_root_directory

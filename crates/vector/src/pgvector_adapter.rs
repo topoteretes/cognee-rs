@@ -36,6 +36,7 @@ use sea_orm::{
     TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use tracing::{Span, debug, instrument, warn};
@@ -46,6 +47,7 @@ use cognee_utils::tracing_keys::{
     COGNEE_DB_ROW_COUNT, COGNEE_VECTOR_COLLECTION, COGNEE_VECTOR_RESULT_COUNT,
 };
 
+use crate::collection_vector_length::CollectionDimensions;
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{
     SearchResult, VectorPoint, dedup_points_by_id_cow, dedup_points_by_id_last_wins_cow, unique_ids,
@@ -70,6 +72,15 @@ mod vector_index_tests;
     reason = "test code — panics are acceptable failures"
 )]
 mod pinned_schema_tests;
+
+#[cfg(test)]
+#[path = "pgvector_collection_length_tests.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code — panics are acceptable failures"
+)]
+mod collection_length_tests;
 
 /// Ids per `= ANY($1::uuid[])` array parameter (retrieve, score_by_ids,
 /// score_by_ids_batch, delete).
@@ -1604,6 +1615,9 @@ pub struct PgVectorAdapter {
     db: DatabaseConnection,
     /// Index-build tuning (`vector.pgvector`); see [`PgVectorTuning`].
     tuning: PgVectorTuning,
+    /// `VECTOR_COLLECTION_DIMENSIONS`: the collections that keep only the
+    /// first numbers of each vector (see [`Self::with_collection_dimensions`]).
+    collection_dimensions: CollectionDimensions,
     dimension: usize,
     /// Whether this adapter opened `db` itself and may therefore close it.
     ///
@@ -1774,6 +1788,23 @@ impl PgVectorAdapter {
         self
     }
 
+    /// Apply `VECTOR_COLLECTION_DIMENSIONS` (Python's
+    /// `collection_vector_length`): a collection it names is created at its
+    /// length (`vector(N)` and its `_vector_collections` row), every vector
+    /// written to it is cut to the length it holds, and every query is cut the
+    /// same way. A collection keeps the length it was created with; a write or
+    /// a query to one the setting now gives another length is refused with
+    /// [`VectorDBError::DimensionMismatch`]. Empty (the default), every
+    /// collection keeps the embedding model's length.
+    #[must_use]
+    pub fn with_collection_dimensions(
+        mut self,
+        collection_dimensions: CollectionDimensions,
+    ) -> Self {
+        self.collection_dimensions = collection_dimensions;
+        self
+    }
+
     /// Connect to an existing PostgreSQL database and run pgvector migrations.
     ///
     /// The database must already exist. Use [`Self::from_connection`] to share
@@ -1827,6 +1858,7 @@ impl PgVectorAdapter {
             dimension,
             owns_pool: true,
             tuning: PgVectorTuning::default(),
+            collection_dimensions: CollectionDimensions::default(),
             tuned_sessions: true,
             known: RwLock::new(HashSet::new()),
             widths: RwLock::new(HashMap::new()),
@@ -1861,6 +1893,7 @@ impl PgVectorAdapter {
             dimension,
             owns_pool: false,
             tuning: PgVectorTuning::default(),
+            collection_dimensions: CollectionDimensions::default(),
             tuned_sessions: false,
             known: RwLock::new(HashSet::new()),
             widths: RwLock::new(HashMap::new()),
@@ -2631,36 +2664,95 @@ impl PgVectorAdapter {
             .remove(coll);
     }
 
-    /// Refuse a query vector of another width than `coll` stores.
+    /// `queries` cut for `coll` (Python's `query_for_collection`), or a
+    /// refusal of a query the collection cannot take.
     ///
-    /// Without this, pgvector answers a mismatched query with its own
+    /// Without this, pgvector answers a query of another width with its own
     /// `different vector dimensions` error once a row is compared, and with
     /// `[]` on an empty collection. Port of Python's
-    /// `CollectionVectorLengthMismatchError` (`query_for_collection`), raised
-    /// without `VECTOR_COLLECTION_DIMENSIONS` whenever the widths differ. A
-    /// collection with no registry row is left to the caller's own
-    /// missing-collection answer.
+    /// `CollectionVectorLengthMismatchError`, raised whenever the length the
+    /// collection is set to (its `VECTOR_COLLECTION_DIMENSIONS` entry, else
+    /// the query's) is not the one it holds. A collection the setting names
+    /// gets each query's first numbers, made unit length again; with the
+    /// setting empty the queries are used as they are. A collection with no
+    /// registry row is left to the caller's own missing-collection answer, its
+    /// queries unchanged.
     ///
     /// `queries` are checked against one stored width, so a batch costs at
-    /// most one registry read. A cached width is trusted only while every query
-    /// agrees with it: on a disagreement the registry row is read again before
-    /// refusing, because the collection may have been dropped and re-created at
-    /// another width behind this adapter's back (a second adapter, the CLI, the
-    /// Python SDK) — so the extra round trip is paid only on the error path.
-    async fn require_query_width(&self, coll: &str, queries: &[&[f32]]) -> VectorDBResult<()> {
-        let mismatch = |expected: usize| queries.iter().map(|q| q.len()).find(|&n| n != expected);
-        let expected = match self.cached_width(coll) {
-            Some(cached) if mismatch(cached).is_none() => return Ok(()),
-            _ => self.registered_width(coll).await?,
+    /// most one registry read. The cached width is trusted whenever the cut
+    /// against it succeeds; only when it fails is the registry row read again
+    /// before refusing, because the collection may have been dropped and
+    /// re-created at another width behind this adapter's back (a second
+    /// adapter, the CLI, the Python SDK). The extra round trip is paid only on
+    /// the error path. So a collection re-created elsewhere at another width
+    /// is not noticed while the cached width still takes the queries: those
+    /// get Postgres's own `different vector dimensions` error, and the new
+    /// width is seen once this adapter is rebuilt (a restart) or a query
+    /// disagrees with the cached one. The cache is not re-read on success.
+    async fn queries_for<'q>(
+        &self,
+        coll: &str,
+        queries: &[&'q [f32]],
+    ) -> VectorDBResult<Vec<Cow<'q, [f32]>>> {
+        let cut = |stored: usize| {
+            queries
+                .iter()
+                .map(|q| self.collection_dimensions.query_for(coll, q, stored))
+                .collect::<VectorDBResult<Vec<_>>>()
         };
-        match expected.and_then(|e| mismatch(e).map(|actual| (e, actual))) {
-            Some((expected, actual)) => Err(VectorDBError::DimensionMismatch {
-                collection: coll.to_string(),
-                expected,
-                actual,
-            }),
-            None => Ok(()),
+        if let Some(Ok(queries)) = self.cached_width(coll).map(cut) {
+            return Ok(queries);
         }
+        match self.registered_width(coll).await? {
+            Some(stored) => cut(stored),
+            None => Ok(queries.iter().map(|q| Cow::Borrowed(*q)).collect()),
+        }
+    }
+
+    /// [`Self::queries_for`] of one query.
+    async fn query_for<'q>(&self, coll: &str, query: &'q [f32]) -> VectorDBResult<Cow<'q, [f32]>> {
+        let mut cut = self.queries_for(coll, &[query]).await?;
+        cut.pop().ok_or_else(|| {
+            VectorDBError::StorageError(format!("collection {coll}: a query was lost while cut"))
+        })
+    }
+
+    /// `points` cut for `coll` ([`CollectionDimensions::points_for`]), checked
+    /// against the width the collection holds before anything is written.
+    ///
+    /// The width is the cached one whenever the cut against it succeeds, else
+    /// the registry row, read again; the same cache rule, and the same blind
+    /// spot for a collection re-created elsewhere, as [`Self::queries_for`]. A
+    /// collection with no registry row is checked against the length it would
+    /// be created at, and the write then gets the caller's own
+    /// missing-collection answer.
+    ///
+    /// `raw` picks the rule for a batch that disagrees with itself: Python's
+    /// `validate_raw_vector_points` text for `upsert_raw_vectors`
+    /// ([`CollectionDimensions::points_for`]), a width refusal for
+    /// `index_points` ([`CollectionDimensions::index_points_for`]).
+    async fn points_for<'p>(
+        &self,
+        coll: &str,
+        points: &'p [VectorPoint],
+        raw: bool,
+    ) -> VectorDBResult<Cow<'p, [VectorPoint]>> {
+        let cut = |stored| {
+            if raw {
+                self.collection_dimensions.points_for(coll, points, stored)
+            } else {
+                self.collection_dimensions
+                    .index_points_for(coll, points, stored)
+            }
+        };
+        if let Some(Ok(points)) = self.cached_width(coll).map(cut) {
+            return Ok(points);
+        }
+        let stored = match self.registered_width(coll).await? {
+            Some(stored) => stored,
+            None => self.collection_dimensions.create_length_for(coll, points),
+        };
+        cut(stored)
     }
 
     /// Returns the default vector dimension this adapter was configured with.
@@ -4216,6 +4308,8 @@ impl VectorDB for PgVectorAdapter {
         if self.has_collection(data_type, field_name).await? {
             return Err(VectorDBError::CollectionExists(coll));
         }
+        // A collection the setting names is created at its length.
+        let dimension = self.collection_dimensions.length_for(&coll, dimension);
 
         // Create the vector table.
         //
@@ -4399,17 +4493,10 @@ impl VectorDB for PgVectorAdapter {
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
 
-        // Dimension check.
-        let expected_dim = points[0].vector.len();
-        for p in points {
-            if p.vector.len() != expected_dim {
-                return Err(VectorDBError::DimensionMismatch {
-                    collection: coll.clone(),
-                    expected: expected_dim,
-                    actual: p.vector.len(),
-                });
-            }
-        }
+        // Every point against the width the collection holds, cut to it when
+        // the setting names the collection (Python's `create_data_points`:
+        // `_require_length`, then `shorten_vector`).
+        let points = &*self.points_for(&coll, points, false).await?;
 
         // `vector <=> $1` is NaN when either operand has zero norm, so these
         // rows score and sort unusably once written.
@@ -4459,25 +4546,25 @@ impl VectorDB for PgVectorAdapter {
         // friends); a zero-norm centroid stored here is unsearchable too.
         warn_zero_norm_points("pgvector", &coll, points);
 
-        // Dimension check across the batch.
-        let expected_dim = points[0].vector.len();
-        for p in points {
-            if p.vector.len() != expected_dim {
-                return Err(VectorDBError::DimensionMismatch {
-                    collection: coll.clone(),
-                    expected: expected_dim,
-                    actual: p.vector.len(),
-                });
-            }
-        }
-
-        // Self-create the collection when absent, sized from the first vector
-        // (nothing else ever creates a system-owned collection like
-        // TruthCentroid_vector).
-        if !self.has_collection(data_type, field_name).await? {
+        // Self-create the collection when absent, at the collection's length
+        // for the longest vector (nothing else ever creates a system-owned
+        // collection like TruthCentroid_vector). The points are checked
+        // first, so a refused call creates nothing (Python's
+        // `validate_raw_vector_points`). A raw vector may have the model's
+        // length or, copied from a collection cut the same way, the
+        // collection's.
+        let expected_dim = self.collection_dimensions.create_length_for(&coll, points);
+        let points = if self.has_collection(data_type, field_name).await? {
+            self.points_for(&coll, points, true).await?
+        } else {
+            let points = self
+                .collection_dimensions
+                .points_for(&coll, points, expected_dim)?;
             self.create_collection(data_type, field_name, expected_dim)
                 .await?;
-        }
+            points
+        };
+        let points = &*points;
 
         // Unlike `index_points`, prior dataset membership is NOT unioned in;
         // the incoming metadata is written verbatim (full replace on conflict).
@@ -4538,8 +4625,8 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
-        self.require_query_width(&coll, &[query_vector]).await?;
         warn_zero_norm_query("pgvector", &coll, query_vector);
+        let query_vector = &*self.query_for(&coll, query_vector).await?;
 
         let vec_str = Self::format_vector(query_vector);
 
@@ -4637,8 +4724,8 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
-        self.require_query_width(&coll, &[query_vector]).await?;
         warn_zero_norm_query("pgvector", &coll, query_vector);
+        let query_vector = &*self.query_for(&coll, query_vector).await?;
 
         let vec_str = Self::format_vector(query_vector);
         // Exact filter-then-limit, as one statement. The NodeSet predicate
@@ -4800,7 +4887,7 @@ impl VectorDB for PgVectorAdapter {
         if !self.in_own_schema(data_type, field_name, &coll).await? {
             return Ok(Some(vec![]));
         }
-        self.require_query_width(&coll, &[query_vector]).await?;
+        let query_vector = &*self.query_for(&coll, query_vector).await?;
 
         // Filter by primary key, then score: no ORDER BY on distance, so the
         // HNSW index (which could drop far-away rows) is never in play and
@@ -4877,7 +4964,7 @@ impl VectorDB for PgVectorAdapter {
             return Ok(Some(results));
         }
         let queries: Vec<&[f32]> = query_vectors.iter().map(Vec::as_slice).collect();
-        self.require_query_width(&coll, &queries).await?;
+        let query_vectors = self.queries_for(&coll, &queries).await?;
 
         let table = self.qualified(&coll);
         // An id repeated across two chunks would be answered twice.
@@ -4981,21 +5068,22 @@ impl VectorDB for PgVectorAdapter {
         Span::current().record(COGNEE_VECTOR_COLLECTION, coll.as_str());
         self.require_own_collection(data_type, field_name, &coll)
             .await?;
-        // Every query, not just the first: `dim` below is read from the first
-        // one, and a later query of another width would otherwise reach the
-        // engine as a bare `different vector dimensions` error.
-        let queries: Vec<&[f32]> = query_vectors.iter().map(Vec::as_slice).collect();
-        self.require_query_width(&coll, &queries).await?;
         // This override never routes through `search_similar`, so the
         // single-query warning would otherwise never fire on this path.
         warn_zero_norm_query_batch("pgvector", &coll, query_vectors);
+        // Every query, not just the first: `dim` below is read from the first
+        // one, and a later query of another width would otherwise reach the
+        // engine as a bare `different vector dimensions` error. Each is cut
+        // for the collection, so `dim` is the width it holds.
+        let queries: Vec<&[f32]> = query_vectors.iter().map(Vec::as_slice).collect();
+        let query_vectors = self.queries_for(&coll, &queries).await?;
 
         // One round-trip for the whole batch instead of the default's one query
         // per vector: unnest the query vectors with ordinality and run the ANN
         // search for each via a LATERAL join. Vector literals and `top_k` are
         // numeric-only, so inlining them carries no injection risk (same approach
         // as `search_similar`; `coll` is a validated identifier).
-        let dim = query_vectors.first().map_or(self.dimension, Vec::len);
+        let dim = query_vectors.first().map_or(self.dimension, |q| q.len());
         let array_literal = query_vectors
             .iter()
             .map(|v| format!("'{}'::vector", Self::format_vector(v)))

@@ -66,7 +66,9 @@ pub type IndexedCollections = BTreeMap<(String, String), usize>;
 /// # Errors
 ///
 /// [`CodeGraphError::Embedding`] when the embedding engine fails,
-/// [`CodeGraphError::Vector`] when the vector store does.
+/// [`CodeGraphError::Vector`] when the vector store does, and
+/// [`CodeGraphError::CollectionVectorLengthMismatch`] when a collection holds
+/// vectors of another length.
 pub async fn index_code_graph_vectors(
     vectors: &CodeGraphVectors,
     nodes: &[&CodeNode],
@@ -145,8 +147,7 @@ async fn write_collection(
     }
     let engine = vectors.embedding_engine.as_ref();
     let vector_db = vectors.vector_db.as_ref();
-    let vector_error =
-        |error: cognee_vector::VectorDBError| CodeGraphError::Vector(error.to_string());
+    let vector_error = CodeGraphError::from_vector;
     if !vector_db
         .has_collection(data_type, field)
         .await

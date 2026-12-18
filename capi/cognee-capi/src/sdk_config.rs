@@ -27,7 +27,8 @@
 //!     `embedding_endpoint`, `embedding_api_key`, `embedding_model_path`,
 //!     `embedding_tokenizer_path`
 //!   - Vector DB: `vector_db_provider`, `vector_db_url`, `vector_db_key`,
-//!     `vector_db_host`, `vector_db_port`, `vector_db_name`
+//!     `vector_db_host`, `vector_db_port`, `vector_db_name`,
+//!     `vector_collection_dimensions`
 //!   - Graph DB: `graph_database_provider`, `graph_model`, `graph_file_path`
 //!   - Chunking: `chunk_strategy`, `chunk_engine`, `chunk_size`, `chunk_overlap`
 //!   - Paths: `system_root_directory`, `data_root_directory`,
@@ -279,7 +280,8 @@ pub unsafe extern "C" fn cg_sdk_config_set_embedding_config(
 ///
 /// `vector_db_config_json` must be a JSON object whose keys are any subset of
 /// the vector DB config keys: `vector_db_provider`, `vector_db_url`,
-/// `vector_db_key`, `vector_db_host`, `vector_db_port`, `vector_db_name`.
+/// `vector_db_key`, `vector_db_host`, `vector_db_port`, `vector_db_name`,
+/// `vector_collection_dimensions`.
 ///
 /// Returns the same error codes as `cg_sdk_config_set`.
 ///

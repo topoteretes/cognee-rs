@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::collection_vector_length::raw_batch_width;
 use crate::distance::{cmp_similarity_as_distance, cosine_similarity, score_points_by_ids};
 use crate::error::{VectorDBError, VectorDBResult};
 use crate::models::{SearchResult, VectorPoint};
@@ -155,11 +156,14 @@ impl VectorDB for BruteForceVectorDB {
         warn_zero_norm_points("brute-force", &key, points);
         let mut g = self.collections.write().await;
 
-        // Self-create the collection when absent, sized from the first vector
-        // (nothing else ever creates a system-owned collection like
+        // Self-create the collection when absent, sized from the longest
+        // vector (nothing else ever creates a system-owned collection like
         // TruthCentroid_vector). `index_points` deliberately does NOT do this.
+        // Every point is checked before any is stored, and before the
+        // collection is created: a refused call leaves nothing behind.
+        let dimension = raw_batch_width(&key, points, g.get(&key).map(|coll| coll.dimension))?;
         let coll = g.entry(key).or_insert_with(|| Collection {
-            dimension: points[0].vector.len(),
+            dimension,
             points: Vec::new(),
         });
 

@@ -40,6 +40,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Existing databases need no migration for this.
 
+- **A query of another vector length is a typed search error (SDK-2076).**
+  A collection whose stored vectors have another length than the query's
+  (`VectorDBError::DimensionMismatch`) no longer reaches search callers as the
+  text of `SearchError::VectorError`: it is the new
+  `SearchError::CollectionVectorLengthMismatch`, carrying
+  `cognee_vector::CollectionVectorLengthMismatch { collection, stored,
+  configured }` with Python's `CollectionVectorLengthMismatchError` message,
+  `NAME` and `remediation()`; `python_str()` renders it as Python's
+  `str()` does (`"CollectionVectorLengthMismatchError: <message> (Status
+  code: 409) Fix: <remediation>"`). Recall answers it as the new
+  `ApiError::CollectionVectorLengthMismatch`, and the bindings and the CLI's
+  `search` and `recall` as a validation error worded with `python_str()`. The
+  remediation offers setting the collection's length back (LanceDB and
+  pgvector only), setting the embedding model back, or deleting and
+  rebuilding the dataset. An exhaustive `match` on `SearchError` or
+  `ApiError` needs the new arm; `VectorDBError::collection_length_mismatch()`
+  reads the error from a `DimensionMismatch`.
+
+- **`VECTOR_COLLECTION_DIMENSIONS` (`vector.collection_dimensions`) (SDK-2076).**
+  `VectorConfig` gains the public field `collection_dimensions`
+  (`CollectionDimensionsSetting`), so a struct literal of it needs the field
+  or `..Default::default()`. While the setting names a collection, building a
+  vector store that does not apply it fails with a configuration error
+  carrying Python's `CollectionVectorLengthSettingError` message and
+  remediation, as do a malformed value, a name that is not `<Class>_<field>`
+  and a length below 1 or above the embedding model's. A `VectorDbFactory`
+  opts in with the new `supports_collection_dimensions` (default `false`).
+  With the setting empty, the default, nothing changes.
+  `ComponentRegistry::check_collection_dimensions` runs the same check on
+  its own, without building a store.
+
+- **LanceDB and pgvector apply `VECTOR_COLLECTION_DIMENSIONS`; every store
+  refuses a write of another width (SDK-2076).** `LanceDbAdapter` and
+  `PgVectorAdapter` gain `with_collection_dimensions`, which the built-in
+  factories call; `PgVectorFactory` and `LanceDbFactory` (on disk, not
+  Android) now answer `supports_collection_dimensions` with `true`, so they
+  are the only built-in stores that take the setting: a collection the
+  setting names is created at its length, each vector written to it and
+  each query is cut to the length it holds (the
+  first numbers, made unit length again), and a collection stored at another
+  length than set is refused on every write and search with
+  `VectorDBError::DimensionMismatch`. A raw vector may have the model's
+  length or the collection's. pgvector now checks every write against the
+  collection's stored width (it compared a batch's points only with each
+  other), and the brute-force and mock stores' `upsert_raw_vectors` refuse a
+  point of another width than the collection's instead of storing it. A
+  batch that disagrees with itself (a point of neither the batch's longest
+  length nor the collection's) is a `VectorDBError::StorageError` with
+  Python's `validate_raw_vector_points` text, `Raw vector size <n> does not
+  match expected size <m>`: on every store's `upsert_raw_vectors`, a new
+  collection included, and on LanceDB's and pgvector's `index_points`.
+
+- **A write of another vector length is a typed cognify error (SDK-2076).**
+  Cognify's vector writes no longer report a collection of another length as
+  the text of `CognifyError::VectorDBError`: it is the new
+  `CognifyError::CollectionVectorLengthMismatch` (built by
+  `CognifyError::from_vector`), and the code graph's vector writes give the new
+  `CodeGraphError::CollectionVectorLengthMismatch` (`name()`
+  `CollectionVectorLengthMismatchError`, `status_code()` 409, built by
+  `CodeGraphError::from_vector`). A failed run's `FailureReport` keeps the
+  first one recorded (`collection_length_mismatch()`), and
+  `CognifyError::collection_length_mismatch()` reads it from any of them.
+  `remember()`, `update()` and the code-repository remember answer it as
+  `ApiError::CollectionVectorLengthMismatch` (`ApiError::from_cognify`), and
+  the bindings' cognify, remember and update, and `cognee-cli cognify`, as a
+  validation error worded with `python_str()`. The mismatch takes precedence
+  over the run's first failure cause, on purpose: it is what the caller has
+  to act on. An exhaustive
+  `match` on `CognifyError` or `CodeGraphError` needs the new arm.
+
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
   that swaps the adapter it forwards to holds the current name behind a lock.
@@ -1080,6 +1150,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dispatched)` line at the end.
 
 ### Added
+
+- **`cognee_vector::raw_batch_width` and `raw_vector_size_error` are public
+  (SDK-2076, port of Python's `validate_raw_vector_points`).** An out-of-tree
+  `VectorDB` checks an `upsert_raw_vectors` batch with the rule the built-in
+  stores use, before it creates the collection: a batch of another width than
+  the collection is a `VectorDBError::DimensionMismatch`, and a batch that
+  disagrees with itself the `StorageError` with Python's `Raw vector size <n>
+  does not match expected size <m>` text. No behaviour changes.
 
 - **`VectorDB::score_by_ids_batch` (SDK-2143, port of Python's
   `VectorDBInterface.score_by_ids_batch`).** `score_by_ids` for several query

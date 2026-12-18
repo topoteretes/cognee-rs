@@ -529,7 +529,7 @@ pub async fn run_cognify_on_items(
         &config,
     )
     .await
-    .map_err(|e| SdkError::Runtime(format!("cognify failed: {e}")))?;
+    .map_err(cognify_error)?;
 
     // Make the graph durable here, while nothing is in flight.
     //
@@ -592,6 +592,18 @@ pub async fn add(
 
     let (newly_added, duplicates) = partition_added(returned, &pre_existing);
     add_result_json(&newly_added, &duplicates, dataset_name)
+}
+
+/// Map a failed cognify onto the binding error: a collection of another
+/// vector length is the caller's, as Python's
+/// `CollectionVectorLengthMismatchError` is a `CogneeValidationError` (see
+/// [`crate::ops::retrieval::collection_length_mismatch_error`]); anything
+/// else is a runtime failure.
+fn cognify_error(error: cognee::cognify::CognifyError) -> SdkError {
+    match error.collection_length_mismatch() {
+        Some(mismatch) => crate::ops::retrieval::collection_length_mismatch_error(mismatch),
+        None => SdkError::Runtime(format!("cognify failed: {error}")),
+    }
 }
 
 /// Resolve the dataset by name, load its items, and run cognify.
