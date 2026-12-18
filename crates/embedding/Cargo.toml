@@ -23,7 +23,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 workspace = true
 
 [features]
-onnx         = ["dep:ort", "dep:tokenizers"]
+onnx         = ["dep:ort", "dep:cognee-ort-env", "dep:tokenizers"]
 # Load ONNX Runtime as a shared library (dlopen at runtime via ORT_DYLIB_PATH)
 # instead of static-linking it.
 #
@@ -71,6 +71,9 @@ tracing     = { workspace = true }
 rand        = { workspace = true }
 sha2        = { workspace = true }
 ort         = { workspace = true, optional = true }
+# The process-wide ONNX Runtime environment, shared with any other `ort`
+# consumer in the binary (feature `onnx`).
+cognee-ort-env = { path = "../ort-env", version = "0.2.0", optional = true }
 tokenizers  = { workspace = true, optional = true }
 
 [dev-dependencies]

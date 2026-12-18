@@ -28,6 +28,7 @@ cognee-rs/
 │   ├── search/                 # Search pipeline with multiple retrieval strategies
 │   ├── session/                # Session management and session store
 │   ├── embedding/              # Multi-provider embedding engine (ONNX, OpenAI, Ollama, Bedrock, Mock)
+│   ├── ort-env/                # The one process-wide ONNX Runtime environment, shared by every `ort` consumer
 │   ├── llm/                    # LLM provider abstraction (OpenAI-compatible, Anthropic, Bedrock adapters)
 │   ├── graph/                  # Graph DB abstraction (Ladybug embedded graph)
 │   ├── vector/                 # Vector DB abstraction (LanceDB default; brute-force on Android; pgvector feature-gated)
@@ -80,6 +81,8 @@ cognee-rs/
 **cognee-session** — Session management and QA-history storage, plus the per-session context rows (`SessionContextEntry`, `StateRowWatermark`) the waiting per-session claim `improve()` holds (`acquire_improve_lock_many`), the guidance applier (`apply_candidate_updates`), the agent-context extraction (`extract_pending_agent_context`) and the structured session summary `improve()` publishes and recall surfaces (`publish_session_summary` over a `SessionSummaryPublisher`, `latest_session_summary`), and the visualization's session events (`map_session_entries_to_events`; `collect_session_events` behind the `session-events` feature). Trait: `SessionStore`. Impls: `FsSessionStore`, `RedisSessionStore`, `RelationalSessionStore` (over any `SessionQaDb`; formerly `SeaOrmSessionStore`).
 
 **cognee-embedding** — Text vectorization engine. Trait: `EmbeddingEngine`. Impls: `OnnxEmbeddingEngine` (local ONNX Runtime, BGE-Small-v1.5), `OpenAICompatibleEmbeddingEngine` (OpenAI/Azure/vLLM/llama.cpp/TEI via HTTP), `OllamaEmbeddingEngine`, `BedrockEmbeddingEngine` (AWS Bedrock InvokeModel — Titan + Cohere families, `bedrock` feature), `MockEmbeddingEngine`. `EmbeddingConfig::from_env()` + `create_engine()` factory select the provider. See [configuration.md](configuration.md#embedding).
+
+**cognee-ort-env** — Owns the one ONNX Runtime `Environment` a process may create (`ort` 2.0.0-rc.14+ builds every session from an explicit environment and allows one per process, for the life of the process). `ort_environment()` creates it on first use and keeps it in a `static`, so engines can be created and dropped freely. Every `ort` consumer in a cognee binary builds its sessions from it: `cognee-embedding`'s `onnx` engine here, and consumers outside this repo such as a GLiNER extractor. Depends only on `ort`, so those consumers can share it without `cognee-embedding`.
 
 **cognee-llm** — Async LLM abstraction with structured JSON output. Trait: `Llm` (+ auto-implemented `LlmExt`). Impls: `OpenAIAdapter` (OpenAI-compatible APIs, works with Ollama/vLLM/Azure), `AnthropicAdapter` (native Messages API), `BedrockAdapter` (AWS Bedrock Converse, `bedrock` feature), `MockLlm` (cassette-backed, `testing` feature). An on-device LiteRT adapter is not part of OSS.
 

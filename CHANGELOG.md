@@ -1642,12 +1642,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds needed a workaround in CI, which is removed. Since rc.14 every ONNX
   Runtime session is built from an explicit `ort::environment::Environment`,
   and `ort` allows one per process, for the life of the process. The
-  embedding engine now creates it once and keeps it, and exposes it as
-  `cognee_embedding::ort_environment()`. A binary that links another `ort`
-  consumer next to cognee's must build that consumer's sessions from this
-  environment instead of calling `ort::init().build()` itself; whichever
-  builds second otherwise fails with "only one environment is allowed per
-  process".
+  new `cognee-ort-env` crate creates it once and keeps it for the life of the
+  process: `cognee_ort_env::ort_environment()`. The `onnx` embedding engine
+  builds its sessions from it. A binary that links another `ort` consumer
+  next to cognee's must build that consumer's sessions from this environment
+  too, instead of calling `ort::init().build()` itself; whichever builds
+  second otherwise fails with "only one environment is allowed per process".
+  `cognee-ort-env` depends only on `ort`, so such a consumer needs no
+  dependency on `cognee-embedding`.
 
   ONNX Runtime 1.31 computes slightly different vectors than 1.28 with the
   default quantized BGE-Small model: the same input embeds to a cosine of

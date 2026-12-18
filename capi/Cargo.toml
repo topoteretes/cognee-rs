@@ -146,6 +146,9 @@ opt-level = 0
 [profile.dev.package.cognee-ontology]
 debug = true
 opt-level = 0
+[profile.dev.package.cognee-ort-env]
+debug = true
+opt-level = 0
 [profile.dev.package.cognee-search]
 debug = true
 opt-level = 0
@@ -248,6 +251,8 @@ debug = true
 [profile.release.package.cognee-observability]
 debug = true
 [profile.release.package.cognee-ontology]
+debug = true
+[profile.release.package.cognee-ort-env]
 debug = true
 [profile.release.package.cognee-search]
 debug = true

@@ -22,6 +22,7 @@ members = [
     "crates/llm",
     "crates/graph",
     "crates/embedding",
+    "crates/ort-env",
     "crates/vector",
     "crates/ontology",
     "crates/search",

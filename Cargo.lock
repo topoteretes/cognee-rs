@@ -2025,6 +2025,7 @@ dependencies = [
  "async-trait",
  "cognee-config-core",
  "cognee-llm",
+ "cognee-ort-env",
  "cognee-utils",
  "futures",
  "mockito",
@@ -2265,6 +2266,13 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cognee-ort-env"
+version = "0.2.0"
+dependencies = [
+ "ort",
 ]
 
 [[package]]
