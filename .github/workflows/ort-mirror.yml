@@ -120,18 +120,19 @@ jobs:
       # mirror run). Run from the bindings/ workspace root so the resolution is
       # the one the prebuilds use (and cross finds Cross.toml).
       #
-      # Windows: ort-sys's `copy-dylibs` step copies DirectML.dll into
-      # target/<triple>/release/build (it derives that dir from OUT_DIR's
-      # ancestors). Building ort-sys alone, nothing else has created that dir
-      # yet and the copy fails with "The system cannot find the path
-      # specified", so create it (and its examples/ + deps/ siblings) first.
+      # Windows: ort-sys's `copy-dylibs` step places DirectML.dll in
+      # <dir>, <dir>/examples and <dir>/deps, where <dir> is OUT_DIR's third
+      # ancestor -- target/<triple>/release/build under cargo's current
+      # build-dir layout. Building ort-sys alone, nothing has created
+      # <dir>/examples yet, and the copy fails with "The system cannot find
+      # the path specified", so create the three dirs first.
       - name: Build ort-sys (native)
         if: "!matrix.cross"
         working-directory: bindings
         shell: bash
         run: |
           rel="target/${{ matrix.rust-target }}/release"
-          mkdir -p "$rel/build" "$rel/examples" "$rel/deps"
+          mkdir -p "$rel/build/examples" "$rel/build/deps"
           cargo build --release -p ort-sys --target ${{ matrix.rust-target }}
 
       - name: Build ort-sys (cross)
