@@ -97,9 +97,7 @@ jobs:
           {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "cross": false, "archive_suffix": "windows-x86_64"}
           EOF
           )
-          if [ "$EVENT" = pull_request ]; then
-            legs=$(jq -c '[.[] | select(.target | test("linux"))]' <<<"$legs")
-          fi
+          # [DO NOT MERGE] PR leg filter removed to validate every leg (ort bump).
           echo "legs=$legs" >> "$GITHUB_OUTPUT"
           jq . <<<"$legs"
 
