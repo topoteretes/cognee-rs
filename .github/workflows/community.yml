@@ -416,7 +416,7 @@ jobs:
   #
   # See the ci.yml twin for why this needs `--features pgvector,testing` (without
   # it the targets compile to zero tests and the lane reports green having run
-  # nothing), why it stays on `cargo test` rather than nextest (the 24 integration
+  # nothing), why it stays on `cargo test` rather than nextest (the 31 integration
   # cases share one database and coordinate through `#[serial]`, which nextest's
   # per-test processes defeat), and why the image must be pgvector/pgvector.
   pgvector-postgres:

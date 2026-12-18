@@ -1161,11 +1161,12 @@ jobs:
       # hypothetical for the `--lib` target: most of its 141 tests (the 81
       # outside `pgvector_adapter` alone) are brute-force/mock/node-filter and
       # other unit tests with no connection to Postgres, so a floor near the
-      # total would fail this lane for someone relocating a mock test, and blame "the feature flags have probably
-      # stopped applying". The deleted `assert_pggraph_suite_ran.sh` reached the
-      # same conclusion ("the lib target holds 20-odd unrelated unit tests, so a
-      # count floor would not notice these two disappearing") and the
-      # `pggraph-postgres` lane below still passes `--min-tests 1` for it.
+      # total would fail this lane for someone relocating a mock test, and blame
+      # "the feature flags have probably stopped applying". The deleted
+      # `assert_pggraph_suite_ran.sh` reached the same conclusion ("the lib
+      # target holds 20-odd unrelated unit tests, so a count floor would not
+      # notice these two disappearing") and the `pggraph-postgres` lane below
+      # still passes `--min-tests 1` for it.
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
       - name: Run PgVectorAdapter pool-close tests
