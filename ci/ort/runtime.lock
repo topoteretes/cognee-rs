@@ -8,19 +8,21 @@
 # build never depends on pyke's CDN being reachable.
 #
 # The `<sha256>` column is the hash of the pyke `.tar.lzma2` archive, taken
-# verbatim from the ort-sys build manifest (`ort-sys/build/download/dist.txt`,
-# the `none` / CPU feature-set row for each target). ort-sys extracts each
-# archive into `<ort-cache>/dfbin/<target>/<sha256>/` and skips the download
-# when that directory already exists — so this hash IS the cache directory name
-# the mirror must populate. It is NOT the hash of our repackaged .tar.gz asset.
+# verbatim from the ort-sys build manifest (`ort-sys/build/download/dist.tsv`):
+# the row ort-sys picks when no execution-provider feature is enabled, which is
+# the `none` row where the target has one and otherwise the target's first row
+# (`coreml` on aarch64-apple-darwin, `directml` on x86_64-pc-windows-msvc).
+# ort-sys extracts each archive into `<ort-cache>/dfbin/<target>/<sha256>/`
+# and skips the download when that directory already exists — so this hash IS
+# the cache directory name the mirror must populate. It is NOT the hash of our repackaged .tar.gz asset.
 #
 # Refresh procedure when the `ort` dependency is bumped: docs/ci/ort-mirror.md.
 #
 # Format:
 #   VERSION <ort-crate-version> <onnxruntime-version> <mirror-release-tag>
 #   <rust-target> <sha256>
-VERSION 2.0.0-rc.12 1.24.2 ort-runtime-1.24.2
-x86_64-unknown-linux-gnu   acc1cba79c337594ead1d88ca72516147aa60054c84217b53399a31caa5ba671
-aarch64-unknown-linux-gnu  7e4f5fec4494cbf578c4e28082b0229c42f735523f584259028dde96acf3b092
-aarch64-apple-darwin       612739f75438dc0a075461e1fb454226b4a1eb175e60a7271ba966bbbb972cd4
-x86_64-pc-windows-msvc     b685bfc8d336e0ba95c066a7a982c03aa6dedd528a492eb99ca4ccb7f3af9e7a
+VERSION 2.0.0-rc.15 1.31.0 ort-runtime-1.31.0
+x86_64-unknown-linux-gnu   02aac0d3b4927026292088986d7a377c657c88761b1c068be217a67b35447678
+aarch64-unknown-linux-gnu  380c1b63eedf5671e7b39e4aa0f6c377ecc351c3a7b01ae708a707e73fb54709
+aarch64-apple-darwin       4033efca0e6c1606bd2ec3870d4cb19d0dba0ad0160dbfb616e66cae969ed68c
+x86_64-pc-windows-msvc     f99aaef23f12986abb05924c944d8433521263ad756b462df762a5a982c98405

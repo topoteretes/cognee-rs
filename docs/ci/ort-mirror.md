@@ -27,9 +27,11 @@ directory before `cargo build` runs.
 
 - **`ci/ort/runtime.lock`** — the single source of truth: the pinned `ort`
   version, the ONNX Runtime version, the mirror release tag, and the per-target
-  `<sha256>` (copied verbatim from `ort-sys/build/download/dist.txt`, the `none`
-  / CPU row). That sha256 is the `dfbin` cache-directory name the mirror must
-  populate.
+  `<sha256>` (copied verbatim from `ort-sys/build/download/dist.tsv`: the
+  `none` / CPU row, or the target's first row where it has no `none` row —
+  `coreml` on macOS, `directml` on Windows — which is what ort-sys picks with
+  no execution-provider feature enabled). That sha256 is the `dfbin`
+  cache-directory name the mirror must populate.
 - **`ci/ort/prefetch.sh` (consumer)** — reads the lock, and if the cache dir is
   cold, downloads `ort-<target>.tar.gz` from the mirror release and extracts it
   into `dfbin/<target>/<sha256>/`. Best-effort: on any failure it exits 0 and
@@ -64,9 +66,9 @@ When bumping `ort`:
 1. Update the `ort` version in the workspace `Cargo.toml` / lockfiles.
 2. Update **`ci/ort/runtime.lock`**: the `VERSION` line (crate version, ONNX
    Runtime version, and a new `ort-runtime-<new-version>` tag) and every
-   per-target sha256. Get the new hashes from the `none` rows of
-   `ort-sys/build/download/dist.txt` in the new `ort-sys` source
-   (`~/.cargo/registry/src/*/ort-sys-<ver>/build/download/dist.txt`).
+   per-target sha256. Get the new hashes from the rows described above in
+   `ort-sys/build/download/dist.tsv` in the new `ort-sys` source
+   (`~/.cargo/registry/src/*/ort-sys-<ver>/build/download/dist.tsv`).
 3. Re-run the **ORT Runtime Mirror** workflow to publish assets under the new
    tag.
 
