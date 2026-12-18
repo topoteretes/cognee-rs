@@ -510,6 +510,15 @@ mod tests {
     }
 
     /// The batch path shapes every query exactly as `embed_query` does.
+    ///
+    /// The bound is 0.99, not 0.999: the model is quantized, and a batch pads
+    /// shorter queries, so batched and single runs go through different int8
+    /// kernel shapes. With ONNX Runtime 1.31 (`ort` 2.0.0-rc.15) the two agree
+    /// at a cosine of ~0.996 on macOS arm64; 1.28 (rc.13) gave 0.9992. The
+    /// change is in ORT's kernels: no `GraphOptimizationLevel` (`Disable`
+    /// included) and no `mlas.disable_kleidiai` session setting moves it.
+    /// The shaping bugs this test exists to catch (a missing or doubled query
+    /// instruction) drop it to ~0.95-0.98 with this model.
     #[tokio::test]
     async fn embed_queries_matches_embed_query_per_query() {
         let model = "../../target/models/BGE-Small-v1.5-model_quantized.onnx";
@@ -531,7 +540,7 @@ mod tests {
         for (query, vector) in queries.iter().zip(&batch) {
             let single = engine.embed_query(query).await.expect("embed_query")[0].clone();
             let cos: f32 = vector.iter().zip(&single).map(|(x, y)| x * y).sum();
-            assert!(cos > 0.999, "{query}: batch {cos} vs embed_query");
+            assert!(cos > 0.99, "{query}: batch {cos} vs embed_query");
         }
     }
 

@@ -1649,6 +1649,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds second otherwise fails with "only one environment is allowed per
   process".
 
+  ONNX Runtime 1.31 computes slightly different vectors than 1.28 with the
+  default quantized BGE-Small model: the same input embeds to a cosine of
+  ~0.996 between the two versions. Existing indexes stay usable; re-embed
+  only if you need vectors reproducible bit-for-bit across the upgrade.
+
 - **The `telemetry` feature uses OpenTelemetry 0.33 (GHSA-w9wp-h8wv-79jx).**
   `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`,
   `opentelemetry-semantic-conventions` and `opentelemetry-proto` move from 0.31
