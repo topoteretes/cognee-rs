@@ -8,30 +8,14 @@
 # Usage: prepare-release-build.sh <cargo-target-dir> <rust-target>
 #   e.g. prepare-release-build.sh bindings/target x86_64-pc-windows-msvc
 #
-# 1. ort-sys 2.0.0-rc.13 `copy-dylibs` vs cargo's new build-dir layout.
-#    ort's default `copy-dylibs` feature makes ort-sys's build script link the
-#    DLLs of the downloaded ONNX Runtime dist (on Windows pyke always ships
-#    DirectML.dll) into "the target dir" and its examples/ and deps/
-#    subdirectories (build/dynamic_link.rs). It derives that dir as
-#    OUT_DIR.ancestors().nth(3), which was target/<triple>/release under the
-#    old `build/ort-sys-<hash>/out` layout. Since cargo 1.100 OUT_DIR is
-#    `build/ort-sys/<hash>/out`, so it lands on target/<triple>/release/build,
-#    whose examples/ and deps/ do not exist: the symlink fails, the copy
-#    fallback hits the same missing dir and unwraps
-#        dynamic_link.rs:42: Os { code: 3, NotFound }
-#    Only Windows dists carry DLLs, so only Windows reaches this. Creating the
-#    two dirs lets it finish (it only links DirectML.dll there; nothing reads
-#    it). ort-sys rc.14+ derives the dir correctly and skips missing ones, so
-#    this step can go when ort is bumped.
-#
-# 2. lbug's prebuilt engine. lbug's own Windows downloaders fail on the
+# 1. lbug's prebuilt engine. lbug's own Windows downloaders fail on the
 #    runner, and the archive exports its bundled zstd/lz4/... symbols, which
 #    collide with zstd-sys at link time (LNK2005). ci/lbug/prefetch-cross.sh
 #    fetches the pinned release archive, renames those symbols, and puts it
 #    where build.rs looks first; LBUG_PREBUILT_CACHE_DIR points at it. It
 #    needs llvm-nm / llvm-objcopy, which the runner has in C:\Program Files\LLVM.
 #
-# 3. OpenSSL for lbug. Since lbug 0.22 the Ladybug engine calls OpenSSL
+# 2. OpenSSL for lbug. Since lbug 0.22 the Ladybug engine calls OpenSSL
 #    (lbug.lib references EVP_*, SSL_*, OPENSSL_init_ssl), and on a static
 #    Windows link build.rs emits `rustc-link-lib=dylib=libssl` / `=libcrypto`,
 #    finding them via OPENSSL_DIR, else vcpkg. The runner's vcpkg has no
@@ -56,18 +40,13 @@ esac
 # and MSYS tools accept.
 abs() { cygpath -m "$(cd "$1" && pwd)"; }
 
-# 1. ort-sys copy-dylibs destinations.
-build_dir="$TARGET_DIR/$TARGET/release/build"
-mkdir -p "$build_dir/examples" "$build_dir/deps"
-echo "prepare-release-build: created $build_dir/{examples,deps} for ort-sys copy-dylibs"
-
-# 2. lbug prebuilt.
+# 1. lbug prebuilt.
 mkdir -p "$TARGET_DIR/lbug-prebuilt"
 command -v llvm-objcopy >/dev/null || PATH="$PATH:/c/Program Files/LLVM/bin"
 bash ci/lbug/prefetch-cross.sh "$TARGET" "$TARGET_DIR/lbug-prebuilt"
 echo "LBUG_PREBUILT_CACHE_DIR=$(abs "$TARGET_DIR/lbug-prebuilt")" >>"$GITHUB_ENV"
 
-# 3. Static OpenSSL.
+# 2. Static OpenSSL.
 vcpkg_root="${VCPKG_INSTALLATION_ROOT:?VCPKG_INSTALLATION_ROOT is not set}"
 vcpkg_root="$(cygpath -u "$vcpkg_root")"
 "$vcpkg_root/vcpkg" install "openssl:$triplet" --clean-after-build

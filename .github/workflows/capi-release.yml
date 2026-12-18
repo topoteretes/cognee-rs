@@ -249,10 +249,9 @@ jobs:
         shell: bash
         run: ci/ort/prefetch.sh "${{ matrix.target }}" "${{ github.workspace }}/capi/target/ort-cache"
 
-      # Windows only: pre-creates the dirs ort-sys's copy-dylibs expects under
-      # cargo 1.100's build-dir layout, puts lbug's prebuilt engine where its
-      # build.rs looks (its own Windows downloaders fail on the runner), and
-      # installs a static OpenSSL for that engine. Why each is needed:
+      # Windows only: puts lbug's prebuilt engine where its build.rs looks (its
+      # own Windows downloaders fail on the runner) and installs a static
+      # OpenSSL for that engine. Why each is needed:
       # ci/windows/prepare-release-build.sh.
       - name: Prepare native deps (Windows)
         if: runner.os == 'Windows'
