@@ -119,10 +119,20 @@ jobs:
       # build of the addon outlived the job timeout on Windows (the 1.28.0
       # mirror run). Run from the bindings/ workspace root so the resolution is
       # the one the prebuilds use (and cross finds Cross.toml).
+      #
+      # Windows: ort-sys's `copy-dylibs` step copies DirectML.dll into
+      # target/<triple>/release/build (it derives that dir from OUT_DIR's
+      # ancestors). Building ort-sys alone, nothing else has created that dir
+      # yet and the copy fails with "The system cannot find the path
+      # specified", so create it (and its examples/ + deps/ siblings) first.
       - name: Build ort-sys (native)
         if: "!matrix.cross"
         working-directory: bindings
-        run: cargo build --release -p ort-sys --target ${{ matrix.rust-target }}
+        shell: bash
+        run: |
+          rel="target/${{ matrix.rust-target }}/release"
+          mkdir -p "$rel/build" "$rel/examples" "$rel/deps"
+          cargo build --release -p ort-sys --target ${{ matrix.rust-target }}
 
       - name: Build ort-sys (cross)
         if: matrix.cross
