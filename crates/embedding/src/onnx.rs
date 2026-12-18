@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,42 @@ use crate::{
     error::{EmbeddingError, EmbeddingResult},
     utils::{cls_pool, l2_normalize, mean_pool},
 };
+/// Returns the process-wide ONNX Runtime [`Environment`], creating it on first
+/// use.
+///
+/// Since `ort` 2.0.0-rc.14 every session is built from an explicit
+/// `Environment`, and a process may create exactly one: `ort` records the first
+/// one in a `OnceLock` that is never reset, so once it is dropped, every later
+/// `ort::init().build()` fails with "only one environment is allowed per
+/// process". Engines are created and dropped repeatedly (tests, a config
+/// change that rebuilds the embedder), so the environment cannot live in the
+/// engine; it is created once here and kept for the life of the process. A
+/// `static` is never dropped, so ONNX Runtime is not torn down at exit either.
+///
+/// Any other `ort` consumer linked into the same binary must build its
+/// sessions from this environment rather than calling `ort::init().build()`
+/// itself, or whichever of the two comes second fails.
+///
+/// # Errors
+/// * Returns [`EmbeddingError::ModelLoadError`] if ONNX Runtime cannot create
+///   the environment, or if something else in the process already created one.
+pub fn ort_environment() -> EmbeddingResult<Environment> {
+    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
+
+    #[allow(clippy::unwrap_used, reason = "lock poison is unrecoverable")]
+    let mut slot = ENVIRONMENT.lock().unwrap(); // lock poison is unrecoverable
+    if let Some(environment) = slot.as_ref() {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init().build().map_err(|e| {
+        EmbeddingError::ModelLoadError(format!(
+            "Failed to create the ONNX Runtime environment: {e}"
+        ))
+    })?;
+    *slot = Some(environment.clone());
+    Ok(environment)
+}
+
 /// Type alias for tokenization batch results
 type TokenizationBatch = (Vec<Vec<i64>>, Vec<Vec<i64>>);
 /// ONNX-based embedding engine for local inference
@@ -44,7 +81,7 @@ impl OnnxEmbeddingEngine {
     /// let engine = OnnxEmbeddingEngine::new(config)?;
     /// ```
     pub fn new(config: OnnxEmbeddingConfig) -> EmbeddingResult<Self> {
-        ort::init().commit();
+        let environment = ort_environment()?;
 
         if !config.model_path.exists() {
             return Err(EmbeddingError::ModelLoadError(format!(
@@ -62,7 +99,7 @@ impl OnnxEmbeddingEngine {
         })?;
 
         info!("Loading ONNX model: {:?}", config.model_path);
-        let session = Session::builder()
+        let session = Session::builder(&environment)
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
@@ -473,6 +510,15 @@ mod tests {
     }
 
     /// The batch path shapes every query exactly as `embed_query` does.
+    ///
+    /// The bound is 0.99, not 0.999: the model is quantized, and a batch pads
+    /// shorter queries, so batched and single runs go through different int8
+    /// kernel shapes. With ONNX Runtime 1.31 (`ort` 2.0.0-rc.15) the two agree
+    /// at a cosine of ~0.996 on macOS arm64; 1.28 (rc.13) gave 0.9992. The
+    /// change is in ORT's kernels: no `GraphOptimizationLevel` (`Disable`
+    /// included) and no `mlas.disable_kleidiai` session setting moves it.
+    /// The shaping bugs this test exists to catch (a missing or doubled query
+    /// instruction) drop it to ~0.95-0.98 with this model.
     #[tokio::test]
     async fn embed_queries_matches_embed_query_per_query() {
         let model = "../../target/models/BGE-Small-v1.5-model_quantized.onnx";
@@ -494,7 +540,7 @@ mod tests {
         for (query, vector) in queries.iter().zip(&batch) {
             let single = engine.embed_query(query).await.expect("embed_query")[0].clone();
             let cos: f32 = vector.iter().zip(&single).map(|(x, y)| x * y).sum();
-            assert!(cos > 0.999, "{query}: batch {cos} vs embed_query");
+            assert!(cos > 0.99, "{query}: batch {cos} vs embed_query");
         }
     }
 

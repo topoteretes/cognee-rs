@@ -16,7 +16,7 @@
 #
 # Which row: the one ort-sys resolves for our feature set, which enables no
 # execution provider. Where the manifest has a `none` row (both Linux targets)
-# that is it. rc.13 ships no `none` row for aarch64-apple-darwin or
+# that is it. rc.13 and rc.15 ship no `none` row for aarch64-apple-darwin or
 # x86_64-pc-windows-msvc; ort-sys then takes the target's FIRST row
 # (`coreml` and `directml` respectively — see resolve_dist() in
 # ort-sys/build/download/resolve.rs). ort-mirror.yml fails loudly if a hash
@@ -31,8 +31,8 @@
 # Format:
 #   VERSION <ort-crate-version> <onnxruntime-version> <mirror-release-tag>
 #   <rust-target> <sha256>
-VERSION 2.0.0-rc.13 1.28.0 ort-runtime-1.28.0
-x86_64-unknown-linux-gnu   e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68
-aarch64-unknown-linux-gnu  06a050ab9137ccb32421d0cb49e9ccf72d9e18ab0aeb8f8d038d1b5cc844b35a
-aarch64-apple-darwin       6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7
-x86_64-pc-windows-msvc     f7c654b3729cb9e5ad2a36a0c38e5b48e63bf4eed22968931aed33a0ad0b527d
+VERSION 2.0.0-rc.15 1.31.0 ort-runtime-1.31.0
+x86_64-unknown-linux-gnu   02aac0d3b4927026292088986d7a377c657c88761b1c068be217a67b35447678
+aarch64-unknown-linux-gnu  380c1b63eedf5671e7b39e4aa0f6c377ecc351c3a7b01ae708a707e73fb54709
+aarch64-apple-darwin       4033efca0e6c1606bd2ec3870d4cb19d0dba0ad0160dbfb616e66cae969ed68c
+x86_64-pc-windows-msvc     f99aaef23f12986abb05924c944d8433521263ad756b462df762a5a982c98405

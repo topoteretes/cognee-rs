@@ -241,7 +241,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: bindings/target/ort-cache
-          key: ort-v2.0.0-rc.13-cpu-${{ matrix.platform }}
+          key: ort-v2.0.0-rc.15-cpu-${{ matrix.platform }}
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
@@ -274,10 +274,9 @@ jobs:
         shell: bash
         run: ci/ort/prefetch.sh "${{ matrix.rust-target }}" "${{ github.workspace }}/bindings/target/ort-cache"
 
-      # Windows only: pre-creates the dirs ort-sys's copy-dylibs expects under
-      # cargo 1.100's build-dir layout, puts lbug's prebuilt engine where its
-      # build.rs looks (its own Windows downloaders fail on the runner), and
-      # installs a static OpenSSL for that engine. Why each is needed:
+      # Windows only: puts lbug's prebuilt engine where its build.rs looks (its
+      # own Windows downloaders fail on the runner) and installs a static
+      # OpenSSL for that engine. Why each is needed:
       # ci/windows/prepare-release-build.sh.
       - name: Prepare native deps (Windows)
         if: runner.os == 'Windows'
