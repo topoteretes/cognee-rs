@@ -143,6 +143,20 @@ fn report_dataset_outcome(dataset_name: &str, result: &CognifyResult) -> Dataset
     DatasetOutcome::Ran
 }
 
+/// A failed `cognify()` as the CLI reports it. A collection of another vector
+/// length (the error's own, or the one a failed run's report carries) is a
+/// validation error worded as Python's `str()` of
+/// `CollectionVectorLengthMismatchError`, remediation after `" Fix: "`, as
+/// `recall` reports it; anything else failed the dataset's run.
+pub(super) fn cognify_error(dataset_name: &str, error: cognee::cognify::CognifyError) -> CliError {
+    match error.collection_length_mismatch() {
+        Some(mismatch) => CliError::Validation(mismatch.python_str()),
+        None => CliError::Runtime(format!(
+            "Cognify execution failed for dataset '{dataset_name}': {error}"
+        )),
+    }
+}
+
 /// Refuse an `--ontology-file` list naming a file that does not exist,
 /// before any work starts. Python's `cognee-cli cognify` does the same:
 /// `Ontology file not found: <paths>`, exit code 1.
@@ -369,11 +383,7 @@ pub fn run(args: CognifyArgs, cm: Arc<ComponentManager>) -> Result<(), CliError>
                 run_config,
             )
             .await
-            .map_err(|error| {
-                CliError::Runtime(format!(
-                    "Cognify execution failed for dataset '{dataset_name}': {error}"
-                ))
-            })?;
+            .map_err(|error| cognify_error(dataset_name, error))?;
 
             if report_dataset_outcome(dataset_name, &result) == DatasetOutcome::AlreadyComplete {
                 continue;
@@ -479,6 +489,57 @@ mod tests {
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     use super::*;
+
+    /// A cognify that failed on a collection of another vector length prints
+    /// Python's `str()` of `CollectionVectorLengthMismatchError` as a
+    /// validation error; anything else stays the dataset's runtime failure.
+    #[test]
+    fn a_collection_length_mismatch_is_pythons_str() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        match cognify_error(
+            "docs",
+            cognee::cognify::CognifyError::CollectionVectorLengthMismatch(mismatch.clone()),
+        ) {
+            CliError::Validation(message) => assert_eq!(message, mismatch.python_str()),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        // A failed run whose report carries the mismatch reports it the same
+        // way, not as the run's summary (`add-and-cognify` shares this).
+        let mut report = cognee::cognify::FailureReport::default();
+        report.record_error(
+            StageFailure {
+                stage: FailureStage::Persistence,
+                data_id: Uuid::from_u128(1),
+                chunk_id: None,
+                error: "length mismatch".to_string(),
+                fails_item: true,
+            },
+            &cognee::cognify::CognifyError::CollectionVectorLengthMismatch(mismatch.clone()),
+        );
+        match cognify_error(
+            "docs",
+            cognee::cognify::CognifyError::RunFailed {
+                report: Box::new(report),
+            },
+        ) {
+            CliError::Validation(message) => assert_eq!(message, mismatch.python_str()),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        match cognify_error(
+            "docs",
+            cognee::cognify::CognifyError::StorageError("disk".to_string()),
+        ) {
+            CliError::Runtime(message) => assert_eq!(
+                message,
+                "Cognify execution failed for dataset 'docs': Storage error: disk"
+            ),
+            other => panic!("expected Runtime, got {other:?}"),
+        }
+    }
 
     /// Every event emitted while a capture is installed, as `(level, message)`.
     #[derive(Clone, Default)]

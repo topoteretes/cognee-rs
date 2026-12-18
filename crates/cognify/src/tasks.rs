@@ -2586,12 +2586,12 @@ async fn index_dynamic_graph_points(
         if !vector_db
             .has_collection(data_type, field)
             .await
-            .map_err(|error| CognifyError::VectorDBError(error.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             vector_db
                 .create_collection(data_type, field, engine.dimension())
                 .await
-                .map_err(|error| CognifyError::VectorDBError(error.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
         announce_index_write(vector_db, data_type, field, entries.len()).await?;
         for window_entries in entries.chunks(window) {
@@ -2633,7 +2633,7 @@ async fn index_dynamic_graph_points(
             vector_db
                 .index_points(data_type, field, &points)
                 .await
-                .map_err(|error| CognifyError::VectorDBError(error.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
         stats.record(data_type, field, entries.len());
     }
@@ -3506,12 +3506,12 @@ pub(crate) async fn index_dlt_schema_nodes(
         if !vector_db
             .has_collection(&node_type, field)
             .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             vector_db
                 .create_collection(&node_type, field, engine.dimension())
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
         announce_index_write(vector_db, &node_type, field, entries.len()).await?;
         for window_entries in entries.chunks(window) {
@@ -3544,7 +3544,7 @@ pub(crate) async fn index_dlt_schema_nodes(
             vector_db
                 .index_points(&node_type, field, &points)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
         info!("Indexed {} DLT {node_type}.{field} points", entries.len());
     }
@@ -6695,7 +6695,7 @@ async fn announce_index_write(
     vector_db
         .announce_bulk_write(data_type, field_name, points)
         .await
-        .map_err(|e| CognifyError::VectorDBError(e.to_string()))
+        .map_err(CognifyError::from_vector)
 }
 
 /// [`index_data_points`] with an explicit window size, so tests can drive a
@@ -6784,12 +6784,12 @@ async fn index_data_points_windowed_except(
         if !vector_db
             .has_collection(data_type, "text")
             .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             vector_db
                 .create_collection(data_type, "text", dimension)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         announce_index_write(&vector_db, data_type, "text", chunks.len()).await?;
@@ -6834,7 +6834,7 @@ async fn index_data_points_windowed_except(
             vector_db
                 .index_points(data_type, "text", &points)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         stats.record(data_type, "text", chunks.len());
@@ -6846,12 +6846,12 @@ async fn index_data_points_windowed_except(
         if !vector_db
             .has_collection("Entity", "name")
             .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             vector_db
                 .create_collection("Entity", "name", dimension)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         announce_index_write(&vector_db, "Entity", "name", entities.len()).await?;
@@ -6887,7 +6887,7 @@ async fn index_data_points_windowed_except(
             vector_db
                 .index_points("Entity", "name", &points)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         stats.record("Entity", "name", entities.len());
@@ -6908,12 +6908,12 @@ async fn index_data_points_windowed_except(
             if !vector_db
                 .has_collection("EntityType", "name")
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+                .map_err(CognifyError::from_vector)?
             {
                 vector_db
                     .create_collection("EntityType", "name", dimension)
                     .await
-                    .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                    .map_err(CognifyError::from_vector)?;
             }
 
             announce_index_write(&vector_db, "EntityType", "name", unique_entity_types.len())
@@ -6942,7 +6942,7 @@ async fn index_data_points_windowed_except(
                 vector_db
                     .index_points("EntityType", "name", &points)
                     .await
-                    .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                    .map_err(CognifyError::from_vector)?;
             }
 
             stats.record("EntityType", "name", unique_entity_types.len());
@@ -6955,12 +6955,12 @@ async fn index_data_points_windowed_except(
         if !vector_db
             .has_collection("TextSummary", "text")
             .await
-            .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+            .map_err(CognifyError::from_vector)?
         {
             vector_db
                 .create_collection("TextSummary", "text", dimension)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         announce_index_write(&vector_db, "TextSummary", "text", summaries.len()).await?;
@@ -6995,7 +6995,7 @@ async fn index_data_points_windowed_except(
             vector_db
                 .index_points("TextSummary", "text", &points)
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                .map_err(CognifyError::from_vector)?;
         }
 
         stats.record("TextSummary", "text", summaries.len());
@@ -7023,12 +7023,12 @@ async fn index_data_points_windowed_except(
             if !vector_db
                 .has_collection(type_name, "name")
                 .await
-                .map_err(|e| CognifyError::VectorDBError(e.to_string()))?
+                .map_err(CognifyError::from_vector)?
             {
                 vector_db
                     .create_collection(type_name, "name", dimension)
                     .await
-                    .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                    .map_err(CognifyError::from_vector)?;
             }
 
             announce_index_write(&vector_db, type_name, "name", docs.len()).await?;
@@ -7064,7 +7064,7 @@ async fn index_data_points_windowed_except(
                 vector_db
                     .index_points(type_name, "name", &points)
                     .await
-                    .map_err(|e| CognifyError::VectorDBError(e.to_string()))?;
+                    .map_err(CognifyError::from_vector)?;
             }
 
             stats.record(type_name, "name", docs.len());
@@ -10785,6 +10785,72 @@ mod tests {
 
         // 5 from generate_embeddings + 1 entity-type (not precomputed) = 6.
         assert_eq!(engine.embedded_text_count(), 6);
+    }
+
+    /// A write into a collection that holds vectors of another length fails
+    /// with the typed `CollectionVectorLengthMismatch` (Python's
+    /// `CollectionVectorLengthMismatchError`), not the text-only
+    /// `VectorDBError`, and the typed error survives into the failure report
+    /// of a run that failed on it.
+    #[tokio::test]
+    async fn a_write_of_another_length_stays_typed_through_the_failure_report() {
+        use cognee_embedding::MockEmbeddingEngine;
+        use cognee_vector::{CollectionVectorLengthMismatch, MockVectorDB};
+
+        let engine: Arc<dyn EmbeddingEngine> = Arc::new(MockEmbeddingEngine::new(8));
+        let mock = MockVectorDB::new();
+        // Created earlier at another length.
+        mock.create_collection("DocumentChunk", "text", 3)
+            .await
+            .unwrap();
+        let vector: Arc<dyn VectorDB> = Arc::new(mock);
+        let doc_id = Uuid::new_v4();
+        let chunk = test_chunk(Uuid::new_v4(), doc_id, "a chunk");
+
+        let error = index_data_points(
+            std::slice::from_ref(&chunk),
+            &[],
+            &[],
+            &[],
+            Uuid::new_v4(),
+            engine,
+            vector,
+            &[],
+        )
+        .await
+        .expect_err("a chunk of 8 numbers cannot go into a collection of 3");
+        let expected = CollectionVectorLengthMismatch {
+            collection: "DocumentChunk_text".to_string(),
+            stored: 3,
+            configured: 8,
+        };
+        match &error {
+            CognifyError::CollectionVectorLengthMismatch(mismatch) => {
+                assert_eq!(mismatch, &expected)
+            }
+            other => panic!("expected CollectionVectorLengthMismatch, got {other:?}"),
+        }
+        // Python's `str(error)`: the bare message.
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(error.collection_length_mismatch(), Some(&expected));
+
+        // Recorded by a stage that collects failures, the run that fails on
+        // it still names it.
+        let mut report = FailureReport::default();
+        report.record_error(
+            StageFailure {
+                stage: FailureStage::Persistence,
+                data_id: doc_id,
+                chunk_id: None,
+                error: error.to_string(),
+                fails_item: true,
+            },
+            &error,
+        );
+        let run_failed = CognifyError::RunFailed {
+            report: Box::new(report),
+        };
+        assert_eq!(run_failed.collection_length_mismatch(), Some(&expected));
     }
 
     /// DLT rows index into `DltRow_text`, never `DocumentChunk_text`, with a

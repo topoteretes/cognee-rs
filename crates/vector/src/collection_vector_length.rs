@@ -32,7 +32,10 @@ use crate::{VectorDBError, VectorDBResult, VectorPoint};
 
 /// A collection holds vectors of another length than the one it is asked to
 /// take now (Python's `CollectionVectorLengthMismatchError`, HTTP 409).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+///
+/// Serializable so a cognify failure report can carry it
+/// (`cognee_cognify::FailureReport`).
+#[derive(Debug, Clone, PartialEq, Eq, Error, serde::Serialize, serde::Deserialize)]
 #[error(
     "Collection '{collection}' holds vectors of {stored} numbers, but it is set to take \
      {configured} (its VECTOR_COLLECTION_DIMENSIONS entry, or the embedding model's length \

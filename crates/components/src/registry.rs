@@ -552,6 +552,36 @@ impl ComponentRegistry {
         factory.build(ctx).await
     }
 
+    /// The `vector.collection_dimensions` (`VECTOR_COLLECTION_DIMENSIONS`)
+    /// check [`Self::build_vector`] and [`Self::build_dataset_storage`] run
+    /// first, on its own and without building anything: a malformed setting,
+    /// a store that does not apply it, or a length longer than the embedding
+    /// model's is refused. For a caller that must tell this refusal apart
+    /// from the other errors those builds report, such as a server that
+    /// falls back to the shared store when per-dataset storage is not
+    /// possible.
+    ///
+    /// # Errors
+    /// [`ComponentError::Config`] with the refusal, or when the vector
+    /// provider has no factory.
+    pub fn check_collection_dimensions(
+        &self,
+        ctx: &BackendBuildContext,
+    ) -> Result<(), ComponentError> {
+        // `lookup_vector_key`: the build itself logs the Android fallback.
+        let (key, _) = self.lookup_vector_key(&ctx.vector_provider, ANDROID_LANCEDB_FALLBACK)?;
+        let factory = self.vector.get(&key).ok_or_else(|| {
+            ComponentError::Config(unsupported_msg(
+                "vector_db_provider",
+                &ctx.vector_provider,
+                &self.vector_providers(),
+            ))
+        })?;
+        let mut build_ctx = ctx.clone();
+        build_ctx.vector_provider = key;
+        require_collection_dimensions_apply(factory.as_ref(), ctx, &build_ctx)
+    }
+
     /// Resolve a vector-provider id to a key that is actually registered.
     ///
     /// Canonicalizes spelling variants, then applies the Android LanceDB
@@ -2717,6 +2747,26 @@ pub(crate) mod tests {
                 "{msg}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn check_collection_dimensions_refuses_as_the_build_does() {
+        let reg = ComponentRegistry::with_builtins();
+        for value in [
+            serde_json::json!({"Entity_name": 8}),
+            serde_json::json!("not json"),
+        ] {
+            let ctx = with_collection_dimensions(test_ctx(), value);
+            let checked = reg
+                .check_collection_dimensions(&ctx)
+                .expect_err("the setting is refused")
+                .to_string();
+            assert_eq!(checked, build_vector_error(&reg, &ctx).await);
+        }
+        let mut ctx = with_collection_dimensions(test_ctx(), serde_json::json!({}));
+        ctx.vector_provider = "brute_force".to_string();
+        reg.check_collection_dimensions(&ctx)
+            .expect("an empty setting applies anywhere");
     }
 
     #[tokio::test]

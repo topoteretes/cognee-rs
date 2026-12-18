@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a length below 1 or above the embedding model's. A `VectorDbFactory`
   opts in with the new `supports_collection_dimensions` (default `false`).
   With the setting empty, the default, nothing changes.
+  `ComponentRegistry::check_collection_dimensions` runs the same check on
+  its own, without building a store.
 
 - **LanceDB and pgvector apply `VECTOR_COLLECTION_DIMENSIONS`; every store
   refuses a write of another width (SDK-2076).** `LanceDbAdapter` and
@@ -89,6 +91,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Python's `validate_raw_vector_points` text, `Raw vector size <n> does not
   match expected size <m>`: on every store's `upsert_raw_vectors`, a new
   collection included, and on LanceDB's and pgvector's `index_points`.
+
+- **A write of another vector length is a typed cognify error (SDK-2076).**
+  Cognify's vector writes no longer report a collection of another length as
+  the text of `CognifyError::VectorDBError`: it is the new
+  `CognifyError::CollectionVectorLengthMismatch` (built by
+  `CognifyError::from_vector`), and the code graph's vector writes give the new
+  `CodeGraphError::CollectionVectorLengthMismatch` (`name()`
+  `CollectionVectorLengthMismatchError`, `status_code()` 409, built by
+  `CodeGraphError::from_vector`). A failed run's `FailureReport` keeps the
+  first one recorded (`collection_length_mismatch()`), and
+  `CognifyError::collection_length_mismatch()` reads it from any of them.
+  `remember()`, `update()` and the code-repository remember answer it as
+  `ApiError::CollectionVectorLengthMismatch` (`ApiError::from_cognify`), and
+  the bindings' cognify, remember and update, and `cognee-cli cognify`, as a
+  validation error worded with `python_str()`. The mismatch takes precedence
+  over the run's first failure cause, on purpose: it is what the caller has
+  to act on. An exhaustive
+  `match` on `CognifyError` or `CodeGraphError` needs the new arm.
 
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
