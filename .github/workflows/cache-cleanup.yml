@@ -122,12 +122,14 @@ jobs:
           # calling the run red.
           DELETE_RETRIES: "4"
           DELETE_BACKOFF: "5"
+          LOOKUP_RETRIES: "3"
         run: |
           set -euo pipefail
 
           # ── Which ref(s) are we reclaiming? ────────────────────────────────
           # REF set = one named ref; REF empty = closed-PR sweep.
           REF=""
+          LOOKUP_FAILED=0
           case "${EVENT}" in
             delete)
               # `github.event.ref` on a delete event is the UNQUALIFIED short
@@ -215,18 +217,39 @@ jobs:
           else
             # ── Sweep: keep only entries of PRs that are no longer open ──────
             # The PR number comes from the ref via a digits-only match, and
-            # each PR is looked up once. A lookup failure is fatal rather than
-            # read as "open" or "closed": guessing either way is wrong.
+            # each PR is looked up once, retried with backoff. A PR whose state
+            # still cannot be read is SKIPPED -- never guessed "open" or
+            # "closed" -- the sweep goes on with the rest, and the run fails at
+            # the end so the miss is visible.
             echo "Sweeping caches of closed PRs ($(wc -l < "${ALL}") cache entries in the repo)"
             declare -A STATE=()
+            pr_state() {
+              local n="$1" attempt=1 out err
+              err="$(mktemp)"
+              while :; do
+                if out="$(gh api "repos/${GH_REPO}/pulls/${n}" --jq .state 2>"${err}")" \
+                   && [ -n "${out}" ]; then
+                  rm -f "${err}"
+                  printf '%s' "${out}"
+                  return 0
+                fi
+                if [ "${attempt}" -ge "${LOOKUP_RETRIES}" ]; then
+                  echo "  could not look up PR #${n} after ${attempt} attempts: $(cat "${err}")" >&2
+                  rm -f "${err}"
+                  return 1
+                fi
+                sleep $((attempt * DELETE_BACKOFF))
+                attempt=$((attempt + 1))
+              done
+            }
             while IFS=$'\t' read -r id size key ref; do
               [ -n "${id:-}" ] || continue
               if [[ "${ref}" =~ ^refs/pull/([0-9]+)/(merge|head)$ ]]; then
                 n="${BASH_REMATCH[1]}"
                 if [ -z "${STATE[$n]:-}" ]; then
-                  if ! STATE[$n]="$(gh api "repos/${GH_REPO}/pulls/${n}" --jq .state)"; then
-                    echo "error: failed to look up PR #${n}" >&2
-                    exit 1
+                  if ! STATE[$n]="$(pr_state "${n}")"; then
+                    STATE[$n]=unknown
+                    LOOKUP_FAILED=$((LOOKUP_FAILED + 1))
                   fi
                   echo "  PR #${n}: ${STATE[$n]}"
                 fi
@@ -284,7 +307,7 @@ jobs:
           done < "${CACHES}"
           rm -f "${CACHES}"
 
-          if [ "${COUNT}" -eq 0 ]; then
+          if [ "${COUNT}" -eq 0 ] && [ "${LOOKUP_FAILED}" -eq 0 ]; then
             echo "No caches found for ${LABEL} — nothing to do."
             exit 0
           fi
@@ -303,6 +326,10 @@ jobs:
               echo ":warning: **${FAILED}** delete(s) failed after ${DELETE_RETRIES} attempts — see the job log."
               echo "Re-run this workflow manually to retry (with \`ref\` for a deleted branch or tag)."
             fi
+            if [ "${LOOKUP_FAILED}" -gt 0 ]; then
+              echo ""
+              echo ":warning: **${LOOKUP_FAILED}** PR(s) could not be looked up and were skipped — see the job log. The next sweep retries them."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "${FAILED}" -gt 0 ]; then
@@ -312,5 +339,9 @@ jobs:
             else
               echo "       retry with: gh workflow run cache-cleanup.yml" >&2
             fi
+            exit 1
+          fi
+          if [ "${LOOKUP_FAILED}" -gt 0 ]; then
+            echo "error: ${LOOKUP_FAILED} PR state lookup(s) failed; their caches were left in place" >&2
             exit 1
           fi

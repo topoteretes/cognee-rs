@@ -264,10 +264,9 @@ jobs:
       # (target/ort-cache) during its build script. We cache it separately so
       # the first cold build of any job doesn't need to re-download it.
       # Key uses "cpu" to distinguish from a potential CUDA-enabled build.
-      # Every job restores it; only this one saves it, on main, in the
-      # "Save ORT binary" step after clippy (see there).
+      # Every job restores it; its only writer is the main-only save at the
+      # end of `telemetry-lanes` (see there).
       - name: Restore ORT binary
-        id: ort
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
@@ -298,20 +297,6 @@ jobs:
       # no longer defines either feature.
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
-
-      # The one writer of the shared ORT entry: main only (a PR-scoped copy is
-      # readable by nobody else), only on a miss, and only when ort-sys really
-      # put a library there -- on a warm target dir ort-sys is not rebuilt, so
-      # the dir may be absent or the empty skeleton rust-cache keeps.
-      - name: Save ORT binary (main only)
-        if: >-
-          ${{ !cancelled() && github.ref == 'refs/heads/main'
-          && steps.ort.outputs.cache-hit != 'true'
-          && hashFiles('target/ort-cache/**/libonnxruntime*') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: target/ort-cache
-          key: ${{ steps.ort.outputs.cache-primary-key }}
 
       # Telemetry feature is OFF by default per design decision 1, so the
       # default clippy run above only covers the noop arm. This step type-checks
@@ -468,8 +453,8 @@ jobs:
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
+      # empty dist dir so ort-sys re-downloads -- and so no save
+      # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         if: steps.floor.outputs.distinct == 'true'
@@ -954,7 +939,9 @@ jobs:
           swap-storage: false
           docker-images: true
 
+      # `id` for the main-only save at the end of this job.
       - name: Restore ORT binary
+        id: ort
         uses: actions/cache/restore@v4
         with:
           path: target/ort-cache
@@ -999,6 +986,27 @@ jobs:
           CARGO_TARGET_DIR: target/telemetry
           RUSTDOCFLAGS: -W missing_docs --cfg docsrs
         run: cargo doc --no-deps --features telemetry
+
+      # The one writer of the shared ORT entry (ort-…-cpu-linux-x86_64). This
+      # job is the one that can always fill it: it restores no target cache and
+      # builds in target/telemetry + target/no-default, so ort-sys's build
+      # script runs cold on every run and, on an ORT miss, downloads into
+      # ORT_CACHE_DIR -- the workflow-wide target/ort-cache, whatever
+      # CARGO_TARGET_DIR says. (A job with a warm rust-cache, e.g. clippy, does
+      # not rebuild ort-sys, so it would have nothing to save.) The path must
+      # stay exactly `target/ort-cache`: actions/cache folds it into the entry
+      # version every restore step computes. Main only (a PR-scoped copy is
+      # readable by nobody else), only on a miss, only after a successful run,
+      # and only when the library is really there.
+      - name: Save ORT binary (main only)
+        if: >-
+          github.ref == 'refs/heads/main'
+          && steps.ort.outputs.cache-hit != 'true'
+          && hashFiles('target/ort-cache/**/libonnxruntime.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/ort-cache
+          key: ${{ steps.ort.outputs.cache-primary-key }}
 
   # ── Stage 2.5: pgvector adapter tests (depends on lint, runs in parallel with `test`) ──
   # Everything in `cognee-vector` that needs a live Postgres with the `vector`
@@ -2017,7 +2025,7 @@ jobs:
         run: bash ts/scripts/check.sh
 
       - name: Save Maven + npm caches (main only)
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.pkg-cache.outputs.cache-hit != 'true' }}
+        if: github.ref == 'refs/heads/main' && steps.pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |

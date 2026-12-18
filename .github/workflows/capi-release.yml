@@ -244,7 +244,10 @@ jobs:
       # Seed ort-sys's cache from the cognee-hosted ONNX Runtime mirror so the
       # build doesn't depend on cdn.pyke.io (which 403s runner IPs). Best-effort;
       # falls back to pyke on any miss. Seeds capi/target/ort-cache, which the
-      # cross container sees at /target/ort-cache. See docs/ci/ort-mirror.md.
+      # cross container sees at /target/ort-cache. Only effective while
+      # ci/ort/runtime.lock names the ort-sys version Cargo.lock pins: the lock
+      # lagged at rc.12 after the rc.13 bump, and in that state the seeded dir
+      # is one ort-sys never reads. See docs/ci/ort-mirror.md.
       - name: Prefetch ONNX Runtime from mirror
         if: runner.os != 'Windows'
         shell: bash
@@ -310,12 +313,13 @@ jobs:
       # main-only, like the rust-cache save above: a tag or PR run would save
       # into a ref-scoped entry no later run can restore (each tag is new).
       # Tag runs restore what a workflow_dispatch from main saved; on a miss
-      # the mirror prefetch above still seeds the dir.
+      # ort-sys downloads the runtime itself (from the mirror via the prefetch
+      # step only while ci/ort/runtime.lock matches the locked ort-sys).
       - name: Save ORT binary (main only)
         if: >-
           github.ref == 'refs/heads/main' && runner.os != 'Windows'
           && steps.ort-cache.outputs.cache-hit != 'true'
-          && hashFiles('capi/target/ort-cache/**') != ''
+          && hashFiles('capi/target/ort-cache/**/libonnxruntime.a', 'capi/target/ort-cache/**/onnxruntime.lib') != ''
         uses: actions/cache/save@v4
         with:
           path: capi/target/ort-cache
