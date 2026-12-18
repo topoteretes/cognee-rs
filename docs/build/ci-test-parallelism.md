@@ -143,22 +143,33 @@ the run ends red.
 ## Actions cache budget (why Clippy sometimes goes cold)
 
 GitHub allows **10 GB of Actions cache per repo** and evicts least-recently-used
-entries past that. Every save is main-only (`save-if:` / `save:` on
-`refs/heads/main`, including the release and prebuild workflows, whose tag- and
+entries past that. Every save is main-only (`save-if:` on rust-cache, else an
+`actions/cache/save` step gated on `github.ref == 'refs/heads/main'`;
+including the release and prebuild workflows, whose tag- and
 PR-scoped saves no later run could restore), so the budget is main's working
-set. Measured in PR #593 (compressed, as `actions/cache` stores it):
+set. Measured on main after PR #593 settled (2026-12-17, compressed, as
+`actions/cache` stores it; `gh api repos/<owner>/<repo>/actions/caches`):
 
 | Key | Size | Saved by | Restored by |
 |---|---|---|---|
-| `workspace-test-v7` | 2.3 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
-| `workspace-lint-v7` | 1.1 GB | `clippy` | community `lint` |
-| `http-parity-release-v4` | 0.9 GB | `http-parity.yml` | itself |
-| `capi-check-v4` | ~0.8 GB | `capi-check` | itself |
-| `bindings-dev-v1` | ~0.7 GB | `bindings-check` | itself |
-| `python-v1` | ~0.6 GB | `python-check` (3.14 leg) | both legs |
-| `wasm-v2`, `publish-dry-run-v2` | 0.3 + 0.2 GB | their jobs | themselves |
-| ort, npm, maven, ios registry | ~0.3 GB | | |
-| **total** | **≈ 7.2 GB** | | |
+| `workspace-test-v7` | 3.02 GB | `test` | feature-lanes, docs, Postgres/Redis lanes, community |
+| `workspace-lint-v7` | 1.40 GB | `clippy` | community `lint` |
+| `capi-check-v5` | ~1.08 GB | `capi-check` | itself |
+| `bindings-dev-v1` | 0.97 GB | `bindings-check` | itself |
+| `http-parity-release-v4` | 0.95 GB | `http-parity.yml` | itself |
+| `python-v1` | 0.83 GB | `python-check` (3.14 leg) | both legs |
+| `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | their jobs | themselves |
+| npm, ios registry, maven, ORT | 0.14 + 0.10 + 0.04 + 0.03 GB | | |
+| **total** | **≈ 9.06 GB** | | |
+
+(`capi-check-v5` was measured as `capi-check-v4`; the bump only moved its ORT
+path.) That leaves **~0.6–0.9 GB of headroom**, less than any one Rust entry.
+A push that changes the lockfile (or any `Cargo.toml`) re-keys every
+dependency-hashed rust-cache entry at once — about 7.6 GB of new saves next to
+the old ones — so main's own working set briefly evicts itself; the same
+happens on a rust-cache key bump. There is no longer a ccache entry: lbug 0.23
+links a prebuilt engine, so there is no C++ compile to cache (see
+[lbug-rebuilds.md § CI and Docker](lbug-rebuilds.md#ci-and-docker)).
 
 Before PR #593 the same set was ≈ 11.3 GB — `capi-check-v3` alone was 4.0 GB, and
 `workspace-ts-v2` + `workspace-java-v2` held the bindings engine twice (release

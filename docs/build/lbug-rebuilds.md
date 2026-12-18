@@ -190,23 +190,22 @@ ls -dt target/debug/build/lbug-*/out | tail -n +2 | xargs rm -rf
 Stale agent worktrees each hold a 13–18 GB target dir; remove with
 `git worktree remove <path>`.
 
-### CI and Docker (both wired)
+### CI and Docker
 
-- GitHub Actions (`ci.yml`): every job runs `hendrikmuhs/ccache-action`,
-  which installs ccache (the committed launcher picks it up automatically)
-  and persists the cache via actions/cache. Only the `clippy` job saves; the
-  other jobs restore-only (the previous main run's save, since they run
-  alongside it), so each run
-  pushes one ccache blob instead of six near-identical ones into the 10 GB
-  repo cache quota. This matters more in CI than locally: no lockfile is
-  committed, so a `cc`/`cmake` release on crates.io invalidates the Swatinem
-  target caches of **all** jobs at once, and GitHub runners have only 4
-  vCPUs for the from-scratch C++ build. ccache keys on
-  compiler + flags + source content (not cargo's unit hash), so the
-  capi/bindings workspaces' independent resolutions hit the same entries.
-  `CCACHE_COMPILERCHECK=content` is set workflow-wide because runner-image
-  updates touch `/usr/bin/cc` mtimes, which would invalidate the default
-  mtime-based compiler check.
+- GitHub Actions: **no ccache.** The workflows used to run
+  `hendrikmuhs/ccache-action` in every lbug-building job (clippy saving a
+  shared `lbug-cxx` blob, the rest restoring it), plus macOS-only steps in
+  `ts-prebuild.yml` / `java-prebuild.yml`. Since lbug 0.23 downloads a
+  prebuilt engine by default (see "Which engine gets linked" below), there is no
+  C++ compile to cache — the logs showed 0 objects cached — so the steps
+  were removed. The committed launcher and `.cargo/config.toml` `[env]`
+  entries stay (they pass straight through when ccache is absent, and still
+  help a local source build). `CCACHE_COMPILERCHECK=content` also stays in
+  the workflows' `env:`, for a different reason: `Swatinem/rust-cache`
+  hashes every `CC*`-prefixed env var into its cache key, so removing it
+  would re-key every rust cache at once (~7.6 GB of re-saves against the
+  10 GB repo quota). Drop it only together with a deliberate rust-cache key
+  bump.
 - e2e Docker harness (`e2e-cross-sdk/Dockerfile` + `http-parity.yml`): no
   ccache. The image no longer compiles Rust (#133); the binaries are built by
   `e2e-cross-sdk/build-rust-binaries.sh` in the Dockerfile's `rust-build-env`

@@ -98,6 +98,7 @@ jobs:
         # safety on this token-bearing publish workflow.
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true

@@ -76,9 +76,9 @@ env:
   # error on any job that gets a cache hit for target/ but a fresh runner
   # (the cached build script output points to the absent ~/.cache path).
   ORT_CACHE_DIR: ${{ github.workspace }}/target/ort-cache
-  # ccache keys on the compiler binary by mtime by default; runner-image
-  # updates touch /usr/bin/cc+gcc mtimes and would silently invalidate the
-  # whole cache. Hash the compiler content instead.
+  # No job runs ccache any more (lbug downloads a prebuilt engine), but keep
+  # this: Swatinem/rust-cache hashes every CC*-prefixed env var into its key,
+  # so dropping it would re-key every rust cache (~7.6 GB) at once.
   CCACHE_COMPILERCHECK: content
   # No workflow-wide PYO3_PYTHON pin: PyO3 0.29 supports CPython 3.8-3.15, so
   # pyo3-build-config accepts whatever `python3` the runner image ships (3.12
@@ -229,6 +229,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -238,28 +239,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      # ccache for lbug's bundled Ladybug C++ build (~1000 compiler calls).
-      # scripts/ccache-launcher.sh (wired via .cargo/config.toml [env]) picks
-      # ccache up automatically once this action puts it on PATH. Cargo
-      # relocates lbug's OUT_DIR whenever its build-dep closure (cc, cmake,
-      # cxx-build, …) shifts in a fresh resolution — no lockfile is committed —
-      # which otherwise forces a from-scratch C++ rebuild in every job at
-      # once. See docs/build/lbug-rebuilds.md.
-      # Only this job saves the cache: it compiles the same objects the other
-      # jobs need (ccache keys on compiler+flags+source content, not on cargo's
-      # unit hash, so even the capi/js workspaces' independent resolutions hit
-      # the same entries). The other jobs restore-only to avoid pushing six
-      # near-identical caches per run into the 10 GB repo cache quota. Since
-      # they now start alongside this job rather than after it, they restore
-      # the previous main run's save, not this run's.
-      - name: ccache (lbug bundled C++)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          # main-only, like every other save here (see the rust-cache note below).
-          save: ${{ github.ref == 'refs/heads/main' }}
 
       # Clippy keeps the key it had while it ran in `lint` (workspace-lint-v7),
       # separate from the test job (workspace-test-v7). This job runs only
@@ -445,6 +424,7 @@ jobs:
         if: steps.floor.outputs.distinct == 'true'
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -452,14 +432,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      - name: ccache (lbug bundled C++, restore-only)
-        if: steps.floor.outputs.distinct == 'true'
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache cargo/target (msrv)
         if: steps.floor.outputs.distinct == 'true'
@@ -622,6 +594,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -629,15 +602,6 @@ jobs:
           large-packages: true
           swap-storage: true
           docker-images: true
-
-      # Restore-only: the clippy job saves the shared lbug C++ ccache (see the
-      # comment there).
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # The test job has its own Swatinem key (workspace-test-v7) separate from
       # clippy (workspace-lint-v7). The test job runs `cargo nextest` which
@@ -726,6 +690,16 @@ jobs:
             --log retrieval-smoke.log --min-tests 1 \
             --require-test search_live_smoke
 
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
+
   # ── Stage 2.5: Docs + feature-variant lanes (depend on lint, parallel with `test`) ──
   # Moved out of the `test` job so they run concurrently with it instead of
   # serially after the workspace test run. They used to be one
@@ -769,6 +743,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -776,13 +751,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Restore the test job's cache read-only (it has the compiled rlibs the
       # feature builds reuse). save-if:false so this parallel job never races
@@ -837,6 +805,16 @@ jobs:
           cargo test -p cognee-ingestion --no-default-features \
             --features pdf-pure-rust --lib loaders::pdf::
 
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
+
   docs:
     name: Docs + config-key golden lane
     needs: lint
@@ -861,6 +839,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -868,13 +847,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Restore-only, as in `feature-lanes`.
       - name: Cache cargo/target (test, restore-only)
@@ -919,6 +891,16 @@ jobs:
           RUSTDOCFLAGS: -W missing_docs --cfg docsrs
         run: cargo doc --no-deps
 
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
+
   # Everything here builds in its own CARGO_TARGET_DIR, which no cache holds,
   # so this job skips the workspace-test-v7 restore (~1 min and ~2 GB of
   # target/ it would never read; crates download from the registry instead).
@@ -946,6 +928,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -953,14 +936,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-
-      # The telemetry doc build compiles lbug's C++ into target/telemetry.
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache ORT binary
         uses: actions/cache@v4
@@ -1096,13 +1071,6 @@ jobs:
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Restore-only: this lane runs one small `cargo test -p cognee-vector`,
       # fully covered by the `test` job's debug build of the same key. Saving
@@ -1278,13 +1246,6 @@ jobs:
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -1509,13 +1470,6 @@ jobs:
 
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Restore-only for the same reason as `pgvector-postgres`: this lane builds
       # one crate with a non-default feature set, so saving under the shared key
@@ -1771,12 +1725,14 @@ jobs:
           make-default: true
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
       # The capi job runs three CMake builds (default, slim, panic) plus cargo
-      # check × 2 on a runner that starts with ~25 GB free. Freeing the same set
-      # of unused system packages as the other jobs gives back ~10 GB of headroom
-      # and prevents the "Disk full?" linker crash seen when the runner fills up.
+      # check × 2. Runners now start with ~85 GB free of 145 GB, so
+      # min-free-gb skips the deletions there; on a small-disk runner (the
+      # older image had ~25 GB free) they give back ~10 GB and prevent the
+      # "Disk full?" linker crash seen when the runner fills up.
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -1784,15 +1740,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-      # Restore-only: the clippy job saves the shared lbug C++ ccache. The capi
-      # workspace resolves its own dep graph, but ccache keys on
-      # compiler+flags+source content, so it hits the same entries.
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
       # This save was previously disabled outright. The reasoning was sound at
       # the time: the capi cache is the largest in the repo (~3 GB), saving it
       # kept the repo over the 10 GB quota, and the resulting LRU rotation left
@@ -1810,10 +1757,13 @@ jobs:
       # Key bumped to v2: the tree no longer contains the check-slim target dir
       # (removed with the redundant cargo check passes). v4: first-party
       # artifacts are pruned before the save (last step of this job), which took
-      # the entry from ~4 GB, the largest in the repo, to ~0.8 GB.
+      # the entry from ~4 GB, the largest in the repo, to ~0.8 GB. v5: ORT moved
+      # from capi/target/ort-cache to the shared target/ort-cache (below);
+      # ort-sys has no rerun-if-env-changed for ORT_CACHE_DIR, so a v4 tree
+      # would keep linking against the old, now never-restored path.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: capi-check-v4
+          shared-key: capi-check-v5
           workspaces: |
             . -> target
             capi -> target
@@ -1822,25 +1772,27 @@ jobs:
       # same rc as the other workspaces' locks): the rc lines ship different
       # ONNX Runtime builds and ort-sys keys its extracted-binaries dir on the
       # archive hash. Bump every `ort-v…` key together when the locks move it.
-      - uses: actions/cache@v4
+      #
+      # Restore-only, from the entry the root-workspace jobs keep on main. The
+      # path must stay exactly `target/ort-cache`: actions/cache folds the path
+      # into the entry's version, so `capi/target/ort-cache` was a separate
+      # entry this job had to save itself, and on a warm run (ort-sys not
+      # rebuilt, dir never created) that save only failed path validation.
+      - uses: actions/cache/restore@v4
         with:
-          path: capi/target/ort-cache
+          path: target/ort-cache
           key: ort-v2.0.0-rc.13-cpu-linux-x86_64
       # A restored ORT cache that lost its libonnxruntime.a still makes ort-sys
       # skip the download; the failure then surfaces minutes later as the bare
       # rustc error "could not find native static library `onnxruntime`". Drop any
-      # empty dist dir so ort-sys re-downloads -- and so this job's post-step
-      # cannot persist the empty skeleton under the ORT key. Full write-up in
-      # ci/ort/ensure-cache-usable.sh.
+      # empty dist dir so ort-sys re-downloads (rust-cache keeps the skeleton
+      # under target/). Full write-up in ci/ort/ensure-cache-usable.sh.
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh capi/target/ort-cache
+        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # ORT_CACHE_DIR is read by ort-sys build script; point it at capi/target/
-      # so the capi workspace build uses the same cached binary.
+      # ort-sys reads the workflow-wide ORT_CACHE_DIR (target/ort-cache).
       - name: Run C API check (default + slim build + CMake examples)
-        env:
-          ORT_CACHE_DIR: ${{ github.workspace }}/capi/target/ort-cache
         run: bash capi/scripts/check.sh
 
       # The capi crate's Rust unit tests (inline #[cfg(test)] modules). Nothing
@@ -1907,12 +1859,14 @@ jobs:
           make-default: true
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       # The release maturin build of the PyO3 extension compiles the whole
-      # workspace (incl. lbug) and fills the runner's ~25 GB. Free the same
-      # unused system packages as the other jobs (~10 GB headroom) to avoid the
-      # "No space left on device" failure when building lbug's rlib.
+      # workspace (incl. lbug) and filled the older runners' ~25 GB free. Free
+      # the same unused system packages as the other jobs (~10 GB headroom)
+      # when a runner starts below min-free-gb, to avoid the "No space left on
+      # device" failure when building lbug's rlib.
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -1920,13 +1874,6 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-      # Restore-only: the clippy job saves the shared lbug C++ ccache.
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
       # Own key, saved by the 3.14 leg only (the legs differ in nothing but the
       # pyo3 chain, which PYO3_PYTHON rebuilds per interpreter anyway). This job
       # used to restore workspace-test-v7 read-only on the theory that the debug
@@ -2006,16 +1953,6 @@ jobs:
           node-version: "20"
           cache: "npm"
           cache-dependency-path: "ts/package.json"
-      # Restore-only: the clippy job saves the shared lbug C++ ccache. The
-      # bindings/ workspace resolves its own dep graph separately from the root
-      # one, but ccache keys on compiler+flags+source content, so it hits the
-      # same entries.
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
       # Not shared with workspace-test-v7: a different workspace, lockfile and
       # feature resolution. `. -> target` is listed so the root manifests feed
       # the key (crates/* are path deps of both cdylibs).

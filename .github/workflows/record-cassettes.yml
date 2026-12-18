@@ -23,6 +23,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   ORT_CACHE_DIR: ${{ github.workspace }}/target/ort-cache
+  # Kept only because Swatinem/rust-cache hashes CC* env vars into its key
+  # (see ci.yml); removing it would re-key every rust cache.
   CCACHE_COMPILERCHECK: content
   # Record mode: wrap the real adapter and write/merge each cassette on drop.
   COGNEE_RECORD_LLM: "1"
@@ -66,6 +68,7 @@ jobs:
       - name: Free disk space
         uses: ./.github/actions/free-disk-space
         with:
+          min-free-gb: 40
           tool-cache: false
           android: true
           dotnet: true
@@ -73,13 +76,6 @@ jobs:
           large-packages: true
           swap-storage: true
           docker-images: true
-
-      - name: ccache (lbug bundled C++, restore-only)
-        uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: lbug-cxx
-          max-size: 1G
-          save: false
 
       # Restore-only: this manual job builds with the `mock` feature (a divergent
       # target dir) and must NOT write back to workspace-test-v7 — that key has a
