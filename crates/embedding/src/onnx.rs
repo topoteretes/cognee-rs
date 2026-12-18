@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 use std::sync::{Arc, Mutex};
@@ -13,42 +12,6 @@ use crate::{
     error::{EmbeddingError, EmbeddingResult},
     utils::{cls_pool, l2_normalize, mean_pool},
 };
-/// Returns the process-wide ONNX Runtime [`Environment`], creating it on first
-/// use.
-///
-/// Since `ort` 2.0.0-rc.14 every session is built from an explicit
-/// `Environment`, and a process may create exactly one: `ort` records the first
-/// one in a `OnceLock` that is never reset, so once it is dropped, every later
-/// `ort::init().build()` fails with "only one environment is allowed per
-/// process". Engines are created and dropped repeatedly (tests, a config
-/// change that rebuilds the embedder), so the environment cannot live in the
-/// engine; it is created once here and kept for the life of the process. A
-/// `static` is never dropped, so ONNX Runtime is not torn down at exit either.
-///
-/// Any other `ort` consumer linked into the same binary must build its
-/// sessions from this environment rather than calling `ort::init().build()`
-/// itself, or whichever of the two comes second fails.
-///
-/// # Errors
-/// * Returns [`EmbeddingError::ModelLoadError`] if ONNX Runtime cannot create
-///   the environment, or if something else in the process already created one.
-pub fn ort_environment() -> EmbeddingResult<Environment> {
-    static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
-
-    #[allow(clippy::unwrap_used, reason = "lock poison is unrecoverable")]
-    let mut slot = ENVIRONMENT.lock().unwrap(); // lock poison is unrecoverable
-    if let Some(environment) = slot.as_ref() {
-        return Ok(environment.clone());
-    }
-    let environment = ort::init().build().map_err(|e| {
-        EmbeddingError::ModelLoadError(format!(
-            "Failed to create the ONNX Runtime environment: {e}"
-        ))
-    })?;
-    *slot = Some(environment.clone());
-    Ok(environment)
-}
-
 /// Type alias for tokenization batch results
 type TokenizationBatch = (Vec<Vec<i64>>, Vec<Vec<i64>>);
 /// ONNX-based embedding engine for local inference
@@ -81,7 +44,13 @@ impl OnnxEmbeddingEngine {
     /// let engine = OnnxEmbeddingEngine::new(config)?;
     /// ```
     pub fn new(config: OnnxEmbeddingConfig) -> EmbeddingResult<Self> {
-        let environment = ort_environment()?;
+        // The one environment `ort` allows per process, shared with any other
+        // `ort` consumer in the binary (see `cognee-ort-env`).
+        let environment = cognee_ort_env::ort_environment().map_err(|e| {
+            EmbeddingError::ModelLoadError(format!(
+                "Failed to create the ONNX Runtime environment: {e}"
+            ))
+        })?;
 
         if !config.model_path.exists() {
             return Err(EmbeddingError::ModelLoadError(format!(
