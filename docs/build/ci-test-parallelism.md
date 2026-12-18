@@ -143,8 +143,9 @@ the run ends red.
 ## Actions cache budget (why Clippy sometimes goes cold)
 
 GitHub allows **10 GB of Actions cache per repo** and evicts least-recently-used
-entries past that. Every save is main-only (`save-if:` / `save:` on
-`refs/heads/main`, including the release and prebuild workflows, whose tag- and
+entries past that. Every save is main-only (`save-if:` on rust-cache, else an
+`actions/cache/save` step gated on `github.ref == 'refs/heads/main'`;
+including the release and prebuild workflows, whose tag- and
 PR-scoped saves no later run could restore), so the budget is main's working
 set. Measured on main after PR #593 settled (2026-12-17, compressed, as
 `actions/cache` stores it; `gh api repos/<owner>/<repo>/actions/caches`):
