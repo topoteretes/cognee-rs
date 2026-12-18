@@ -40,6 +40,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Existing databases need no migration for this.
 
+- **A query of another vector length is a typed search error (SDK-2076).**
+  A collection whose stored vectors have another length than the query's
+  (`VectorDBError::DimensionMismatch`) no longer reaches search callers as the
+  text of `SearchError::VectorError`: it is the new
+  `SearchError::CollectionVectorLengthMismatch`, carrying
+  `cognee_vector::CollectionVectorLengthMismatch { collection, stored,
+  configured }` with Python's `CollectionVectorLengthMismatchError` message,
+  `NAME` and `remediation()`; `python_str()` renders it as Python's
+  `str()` does (`"CollectionVectorLengthMismatchError: <message> (Status
+  code: 409) Fix: <remediation>"`). Recall answers it as the new
+  `ApiError::CollectionVectorLengthMismatch`, and the bindings and the CLI's
+  `search` and `recall` as a validation error worded with `python_str()`. The
+  remediation offers setting the collection's length back (LanceDB and
+  pgvector only), setting the embedding model back, or deleting and
+  rebuilding the dataset. An exhaustive `match` on `SearchError` or
+  `ApiError` needs the new arm; `VectorDBError::collection_length_mismatch()`
+  reads the error from a `DimensionMismatch`.
+
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
   that swaps the adapter it forwards to holds the current name behind a lock.

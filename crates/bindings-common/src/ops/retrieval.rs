@@ -801,15 +801,31 @@ pub async fn search(
         .map_err(|e| SdkError::Runtime(format!("failed to serialize SearchResponse: {e}")))
 }
 
+/// A collection of another vector length as a binding validation error, as
+/// Python's `CollectionVectorLengthMismatchError` is a
+/// `CogneeValidationError`, worded as Python's `str()` of it
+/// (`CollectionVectorLengthMismatch::python_str`): name, message, status and
+/// the remediation after Python's `" Fix: "` marker.
+pub fn collection_length_mismatch_error(
+    mismatch: &cognee::cognee_vector::CollectionVectorLengthMismatch,
+) -> SdkError {
+    SdkError::Validation(mismatch.python_str())
+}
+
 /// Map a search failure onto the binding error: a refused CODE operation
-/// ([`code_query_error`]) and arguments that do not fit together (Python's
+/// ([`code_query_error`]), arguments that do not fit together (Python's
 /// `CogneeValidationError` / `QueryValidationError`, such as `codeQuery`
-/// without the CODE type or an unsupported `node_name` filter) are the
-/// caller's; anything else is a runtime failure.
+/// without the CODE type or an unsupported `node_name` filter) and a
+/// collection of another vector length
+/// ([`collection_length_mismatch_error`]) are the caller's; anything else is
+/// a runtime failure.
 fn search_error(error: cognee::search::SearchError) -> SdkError {
     match error {
         cognee::search::SearchError::Code(error) => code_query_error(&error),
         cognee::search::SearchError::QueryValidation(message) => SdkError::Validation(message),
+        cognee::search::SearchError::CollectionVectorLengthMismatch(mismatch) => {
+            collection_length_mismatch_error(&mismatch)
+        }
         other => SdkError::Runtime(format!("search failed: {other}")),
     }
 }
@@ -1002,11 +1018,17 @@ fn normalized_results_json(
 /// `nodeName` filter. That is a developer error, so it surfaces as
 /// [`SdkError::Validation`] (the bindings' `VALIDATION_ERROR`) rather than
 /// as an infrastructure failure. So does a CODE operation the `code` scope
-/// refused ([`ApiError::CodeQuery`], see [`code_query_error`]).
+/// refused ([`ApiError::CodeQuery`], see [`code_query_error`]), and a
+/// collection of another vector length
+/// ([`ApiError::CollectionVectorLengthMismatch`], see
+/// [`collection_length_mismatch_error`]).
 fn recall_error(error: ApiError) -> SdkError {
     match error {
         ApiError::InvalidArgument(message) => SdkError::Validation(message),
         ApiError::CodeQuery(error) => code_query_error(&error),
+        ApiError::CollectionVectorLengthMismatch(mismatch) => {
+            collection_length_mismatch_error(&mismatch)
+        }
         other => SdkError::Runtime(format!("recall failed: {other}")),
     }
 }
@@ -2019,6 +2041,31 @@ mod tests {
             matches!(&error, SdkError::Validation(message) if message == "`codeQuery` must be an object, got [\"explore\"]"),
             "{error:?}"
         );
+    }
+
+    /// A collection of another vector length is a validation error worded as
+    /// Python's `str()` of it, from search and recall alike.
+    #[test]
+    fn collection_length_mismatches_are_validation_errors() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        let expected = format!(
+            "CollectionVectorLengthMismatchError: {mismatch} (Status code: 409) Fix: {}",
+            mismatch.remediation()
+        );
+        match search_error(cognee::search::SearchError::CollectionVectorLengthMismatch(
+            mismatch.clone(),
+        )) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        match recall_error(ApiError::CollectionVectorLengthMismatch(mismatch)) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
     }
 
     /// A refused CODE operation is a validation error carrying Python's

@@ -403,11 +403,15 @@ async fn recall_with_engines(
 }
 
 /// A graph-source failure: an argument the search refused (a `node_name`
-/// filter the pinned type cannot apply) is the caller's, anything else the
+/// filter the pinned type cannot apply) is the caller's, a collection of
+/// another vector length keeps its typed error, anything else is the
 /// search's.
 fn graph_error(error: SearchError) -> ApiError {
     match error {
         SearchError::QueryValidation(message) => ApiError::InvalidArgument(message),
+        SearchError::CollectionVectorLengthMismatch(mismatch) => {
+            ApiError::CollectionVectorLengthMismatch(mismatch)
+        }
         other => ApiError::Search(other.to_string()),
     }
 }
@@ -433,6 +437,30 @@ fn source_label(sources: &[RecallScope]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A collection of another vector length keeps its typed error through
+    /// both the graph and the code lane.
+    #[test]
+    fn a_collection_length_mismatch_stays_typed() {
+        let mismatch = cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        for error in [
+            graph_error(SearchError::CollectionVectorLengthMismatch(
+                mismatch.clone(),
+            )),
+            code_error(SearchError::CollectionVectorLengthMismatch(
+                mismatch.clone(),
+            )),
+        ] {
+            match error {
+                ApiError::CollectionVectorLengthMismatch(got) => assert_eq!(got, mismatch),
+                other => panic!("expected CollectionVectorLengthMismatch, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn source_label_names_a_single_source_only() {

@@ -282,12 +282,17 @@ fn render_output(
 /// A search failure as a CLI error: a CODE operation or argument the code
 /// graph refused, and arguments that do not fit together (Python's
 /// `CogneeValidationError` / `QueryValidationError`, e.g. `--code-query`
-/// without `-t CODE`), are the caller's (a validation error, as recall
-/// reports it); anything else is a runtime failure.
+/// without `-t CODE`), and a collection of another vector length (worded as
+/// Python's `str()` of `CollectionVectorLengthMismatchError`, remediation
+/// after `" Fix: "`) are the caller's (a validation error, as recall reports
+/// it); anything else is a runtime failure.
 fn search_error(error: SearchError) -> CliError {
     match error {
         SearchError::Code(error) => CliError::Validation(error.to_string()),
         SearchError::QueryValidation(message) => CliError::Validation(message),
+        SearchError::CollectionVectorLengthMismatch(mismatch) => {
+            CliError::Validation(mismatch.python_str())
+        }
         other => CliError::Runtime(format!("Search execution failed: {other}")),
     }
 }
@@ -350,6 +355,27 @@ mod tests {
                 assert_eq!(message, "Search execution failed: graph error: down")
             }
             other => panic!("expected a runtime error, got {other:?}"),
+        }
+    }
+
+    /// A collection of another vector length is a validation error worded as
+    /// Python's `str()` of it, with the remediation after `" Fix: "`.
+    #[test]
+    fn collection_length_mismatches_are_validation_errors() {
+        let mismatch = cognee::cognee_vector::CollectionVectorLengthMismatch {
+            collection: "Entity_name".to_string(),
+            stored: 3,
+            configured: 2,
+        };
+        match search_error(SearchError::CollectionVectorLengthMismatch(
+            mismatch.clone(),
+        )) {
+            CliError::Validation(message) => {
+                assert_eq!(message, mismatch.python_str());
+                assert!(message.starts_with("CollectionVectorLengthMismatchError: "));
+                assert!(message.contains(" (Status code: 409) Fix: Set 'Entity_name' back to 3"));
+            }
+            other => panic!("expected a validation error, got {other:?}"),
         }
     }
 

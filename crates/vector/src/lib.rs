@@ -4,6 +4,9 @@
 
 /// Pure-Rust in-memory brute-force vector database (OSS default fallback).
 pub mod brute_force_vector_db;
+/// A collection's stored vector length, and the error for a vector of
+/// another length (Python's `CollectionVectorLengthMismatchError`).
+pub mod collection_vector_length;
 /// The per-dataset routing engine (`ENABLE_BACKEND_ACCESS_CONTROL`).
 pub mod dataset_routed;
 /// Cosine distance and the NaN-last ascending distance order shared by the
@@ -36,6 +39,7 @@ pub mod lancedb_adapter;
 pub mod mock_vector_db;
 
 pub use brute_force_vector_db::BruteForceVectorDB;
+pub use collection_vector_length::CollectionVectorLengthMismatch;
 pub use dataset_routed::{DatasetRoutedVectorDB, DatasetVectorResolver};
 pub use distance::{cmp_distance, cosine_distance};
 pub use error::{VectorDBError, VectorDBResult};

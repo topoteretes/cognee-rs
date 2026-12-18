@@ -88,6 +88,13 @@ pub enum ApiError {
     #[error("{0}")]
     EmbeddingDimensionMismatch(#[from] cognee_search::EmbeddingDimensionMismatch),
 
+    /// A collection holds vectors of another length than a query's (Python's
+    /// `CollectionVectorLengthMismatchError`, HTTP 409). Displays as the bare
+    /// message; the caller's remediation is
+    /// [`CollectionVectorLengthMismatch::remediation`](cognee_vector::CollectionVectorLengthMismatch::remediation).
+    #[error(transparent)]
+    CollectionVectorLengthMismatch(#[from] cognee_vector::CollectionVectorLengthMismatch),
+
     /// The caller lacks the permission on the dataset in its tenant. "No
     /// grant" and "a grant only on another tenant's dataset" both answer this
     /// variant, like Python's single `PermissionDeniedError` (HTTP 403,
