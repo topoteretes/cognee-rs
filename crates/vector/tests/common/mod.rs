@@ -1186,6 +1186,134 @@ pub async fn test_query_width_mismatch_is_refused(db: &dyn VectorDB) {
     assert_eq!(hits[0].id, id);
 }
 
+/// A write whose vectors all have another width than the collection stores
+/// is refused with [`VectorDBError::DimensionMismatch`] (`expected` the stored
+/// width, `actual` the written one), on `index_points` and on
+/// `upsert_raw_vectors` into an existing collection, and writes nothing
+/// (SDK-2076, Python's `CollectionVectorLengthMismatchError`). Unlike
+/// [`test_dimension_validation`], every point of the batch agrees with the
+/// others, so a store cannot answer by comparing the points among themselves.
+/// A raw batch that does disagree with itself is Python's
+/// `validate_raw_vector_points` `ValueError`, a [`VectorDBError::StorageError`].
+pub async fn test_write_width_mismatch_is_refused(db: &dyn VectorDB) {
+    db.create_collection("WriteWidth", "f", 3).await.unwrap();
+    let kept = Uuid::new_v4();
+    db.index_points(
+        "WriteWidth",
+        "f",
+        &[VectorPoint::new(kept, vec![1.0, 0.0, 0.0])],
+    )
+    .await
+    .unwrap();
+
+    for width in [2usize, 4] {
+        let batch: Vec<VectorPoint> = (0..2)
+            .map(|i| {
+                let mut vector = vec![0.0; width];
+                vector[i] = 1.0;
+                VectorPoint::new(Uuid::new_v4(), vector)
+            })
+            .collect();
+        assert_width_refused(
+            db.index_points("WriteWidth", "f", &batch).await,
+            3,
+            width,
+            "index_points",
+        );
+        assert_width_refused(
+            db.upsert_raw_vectors("WriteWidth", "f", &batch).await,
+            3,
+            width,
+            "upsert_raw_vectors",
+        );
+        // The kept point's id with a vector of another width: not written
+        // either.
+        let mut vector = vec![0.0; width];
+        vector[0] = 1.0;
+        assert_width_refused(
+            db.index_points("WriteWidth", "f", &[VectorPoint::new(kept, vector)])
+                .await,
+            3,
+            width,
+            "index_points over a stored id",
+        );
+    }
+
+    assert_eq!(
+        db.collection_size("WriteWidth", "f").await.unwrap(),
+        1,
+        "a refused write stores nothing"
+    );
+    let hits = db
+        .search_similar("WriteWidth", "f", &[1.0, 0.0, 0.0], 5)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, kept);
+
+    // An empty collection refuses as well: the stored width is the
+    // collection's, not its rows'.
+    db.create_collection("WriteWidthEmpty", "f", 3)
+        .await
+        .unwrap();
+    assert_width_refused(
+        db.index_points(
+            "WriteWidthEmpty",
+            "f",
+            &[VectorPoint::new(Uuid::new_v4(), vec![1.0, 0.0])],
+        )
+        .await,
+        3,
+        2,
+        "index_points into an empty collection",
+    );
+    assert_eq!(
+        db.collection_size("WriteWidthEmpty", "f").await.unwrap(),
+        0,
+        "a refused write stores nothing"
+    );
+
+    // A raw batch that disagrees with itself is a `StorageError` with
+    // Python's `validate_raw_vector_points` text, into an existing collection
+    // and into a new one, which it does not create. A longest point of
+    // another width than the stored one stays a `DimensionMismatch`.
+    let mixed = [
+        VectorPoint::new(Uuid::new_v4(), vec![1.0, 0.0, 0.0]),
+        VectorPoint::new(Uuid::new_v4(), vec![1.0, 0.0]),
+    ];
+    for (data_type, what) in [
+        ("WriteWidth", "into an existing collection"),
+        ("WriteWidthMixed", "into a new collection"),
+    ] {
+        match db.upsert_raw_vectors(data_type, "f", &mixed).await {
+            Err(VectorDBError::StorageError(message)) => assert_eq!(
+                message, "Raw vector size 2 does not match expected size 3",
+                "a mixed raw batch {what}"
+            ),
+            other => panic!("a mixed raw batch {what} must be refused, got {other:?}"),
+        }
+    }
+    assert!(
+        !db.has_collection("WriteWidthMixed", "f").await.unwrap(),
+        "a refused raw write creates no collection"
+    );
+    assert_width_refused(
+        db.upsert_raw_vectors(
+            "WriteWidth",
+            "f",
+            &[
+                VectorPoint::new(Uuid::new_v4(), vec![1.0, 0.0, 0.0, 0.0]),
+                VectorPoint::new(Uuid::new_v4(), vec![1.0, 0.0, 0.0]),
+            ],
+        )
+        .await,
+        3,
+        4,
+        "a mixed raw batch longer than the collection",
+    );
+    assert_eq!(db.collection_size("WriteWidth", "f").await.unwrap(), 1);
+}
+
 // -- NUL bytes ---------------------------------------------------------------
 
 /// A NUL byte in point metadata must never break persistence.

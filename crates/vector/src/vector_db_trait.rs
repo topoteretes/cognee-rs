@@ -138,9 +138,16 @@ pub trait VectorDB: Send + Sync {
     /// A `query_vector` whose length differs from the collection's stored
     /// width — longer or shorter — is [`VectorDBError::DimensionMismatch`]
     /// with `expected` the stored width and `actual` the query's, on a
-    /// created-but-empty collection too. The query is never trimmed, padded or
-    /// compared against vectors of another length (SDK-2076, Python's
-    /// `CollectionVectorLengthMismatchError`). The same rule holds for
+    /// created-but-empty collection too. The query is never padded or compared
+    /// against vectors of another length (SDK-2076, Python's
+    /// `CollectionVectorLengthMismatchError`). It is cut only by a store that
+    /// applies `VECTOR_COLLECTION_DIMENSIONS` (LanceDB, pgvector), and only for
+    /// a collection the setting names: there a query of the embedding model's
+    /// length takes its first numbers, made unit length again
+    /// ([`crate::CollectionDimensions::query_for`]), and the length the
+    /// setting gives the collection must be the one it holds, or the query is
+    /// refused with `expected` the stored width and `actual` the set one. The
+    /// same rule holds for
     /// [`search_similar_filtered`](Self::search_similar_filtered),
     /// [`score_by_ids`](Self::score_by_ids) and
     /// [`batch_search_similar`](Self::batch_search_similar); a missing
@@ -264,7 +271,11 @@ pub trait VectorDB: Send + Sync {
     ///   read `points[0]`).
     /// * **Missing collection** → self-created with `points[0].vector.len()` as
     ///   the dimension (nothing else ever creates a system-owned collection like
-    ///   `TruthCentroid_vector`, so the raw-upsert path must bootstrap it).
+    ///   `TruthCentroid_vector`, so the raw-upsert path must bootstrap it). A
+    ///   store that applies `VECTOR_COLLECTION_DIMENSIONS` creates a collection
+    ///   the setting names at its length, and takes a vector of the model's
+    ///   length (cut) or of the collection's
+    ///   ([`crate::CollectionDimensions::points_for`]).
     /// * **By-id insert-or-replace with FULL metadata replace** — unlike
     ///   [`index_points`](Self::index_points), this does **not** union
     ///   `dataset_ids`/`dataset_id` membership from a prior point at the same id.

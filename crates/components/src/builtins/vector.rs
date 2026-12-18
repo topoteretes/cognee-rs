@@ -9,6 +9,23 @@ use crate::context::BackendBuildContext;
 use crate::error::ComponentError;
 use crate::traits::VectorDbFactory;
 
+/// `vector.collection_dimensions` (`VECTOR_COLLECTION_DIMENSIONS`) from
+/// `ctx`, for the stores that apply it. The registry has already refused a
+/// malformed value before `build` runs; a direct `build` call is refused the
+/// same way.
+#[cfg(any(
+    feature = "pgvector",
+    all(feature = "lancedb", not(target_os = "android"))
+))]
+fn collection_dimensions(
+    ctx: &BackendBuildContext,
+) -> Result<cognee_vector::CollectionDimensions, ComponentError> {
+    ctx.section::<crate::sections::VectorConfig>()
+        .collection_dimensions
+        .dimensions()
+        .map_err(|error| ComponentError::Config(error.full_message()))
+}
+
 /// Postgres + pgvector backend. Consumes the caller-resolved
 /// [`BackendBuildContext::vector_postgres_url`].
 #[cfg(feature = "pgvector")]
@@ -29,6 +46,10 @@ impl VectorDbFactory for PgVectorFactory {
         vec![<cognee_vector::PgVectorConfig as cognee_config_core::ConfigSection>::schema()]
     }
 
+    fn supports_collection_dimensions(&self, _ctx: &BackendBuildContext) -> bool {
+        true
+    }
+
     async fn build(&self, ctx: &BackendBuildContext) -> Result<Arc<dyn VectorDB>, ComponentError> {
         let url = match ctx.vector_postgres_url.as_ref() {
             Some(Ok(url)) => url,
@@ -40,10 +61,12 @@ impl VectorDbFactory for PgVectorFactory {
             }
         };
         let tuning = cognee_vector::PgVectorTuning::from_config(&ctx.section());
+        let collection_dimensions = collection_dimensions(ctx)?;
         let adapter = cognee_vector::PgVectorAdapter::new(url, ctx.embedding_dimensions)
             .await
             .map_err(|e| ComponentError::VectorDb(format!("pgvector init failed: {e}")))?
-            .with_tuning(tuning);
+            .with_tuning(tuning)
+            .with_collection_dimensions(collection_dimensions);
         Ok(Arc::new(adapter))
     }
 }
@@ -72,6 +95,12 @@ impl VectorDbFactory for LanceDbFactory {
         crate::vector_store_inputs(ctx, &self.config_sections())
     }
 
+    /// Only when [`build`](VectorDbFactory::build) really opens LanceDB: not
+    /// for `:memory:`, and not on Android, where both are brute-force.
+    fn supports_collection_dimensions(&self, ctx: &BackendBuildContext) -> bool {
+        ctx.vector_db_url != ":memory:" && cfg!(not(target_os = "android"))
+    }
+
     async fn build(&self, ctx: &BackendBuildContext) -> Result<Arc<dyn VectorDB>, ComponentError> {
         if ctx.vector_db_url == ":memory:" {
             return Ok(Arc::new(BruteForceVectorDB::new()));
@@ -86,9 +115,11 @@ impl VectorDbFactory for LanceDbFactory {
             } else {
                 std::path::PathBuf::from(&ctx.vector_db_url)
             };
+            let collection_dimensions = collection_dimensions(ctx)?;
             let adapter = cognee_vector::LanceDbAdapter::new(path)
                 .await
-                .map_err(|e| ComponentError::VectorDb(format!("lancedb init failed: {e}")))?;
+                .map_err(|e| ComponentError::VectorDb(format!("lancedb init failed: {e}")))?
+                .with_collection_dimensions(collection_dimensions);
             Ok(Arc::new(adapter))
         }
         #[cfg(target_os = "android")]

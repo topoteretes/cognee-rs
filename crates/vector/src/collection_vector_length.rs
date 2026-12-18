@@ -19,8 +19,8 @@
 //! so that the first numbers of a vector carry its meaning on their own
 //! (Matryoshka representation learning).
 //!
-//! A vector store that does not apply the setting refuses to start while it
-//! is set ([`require_collection_lengths_apply`]).
+//! LanceDB and pgvector apply the setting; any other vector store refuses to
+//! start while it is set ([`require_collection_lengths_apply`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{VectorDBError, VectorDBResult};
+use crate::{VectorDBError, VectorDBResult, VectorPoint};
 
 /// A collection holds vectors of another length than the one it is asked to
 /// take now (Python's `CollectionVectorLengthMismatchError`, HTTP 409).
@@ -368,8 +368,161 @@ impl CollectionDimensions {
         stored: usize,
     ) -> VectorDBResult<Cow<'a, [f32]>> {
         self.require_length(collection, stored, query.len())?;
-        shorten_vector(query, stored).map_err(|e| VectorDBError::StorageError(e.to_string()))
+        shorten_vector(query, stored).map_err(not_cut)
     }
+
+    /// The length a collection created for `points` gets (Python's
+    /// `collection_vector_length`): its entry, else the length of the longest
+    /// point, taken as the embedding model's.
+    pub fn create_length_for(&self, collection: &str, points: &[VectorPoint]) -> usize {
+        self.length_for(collection, model_length_of(points))
+    }
+
+    /// `points` as a stored collection of `stored` numbers takes them: each
+    /// cut to `stored` ([`shorten_vector`]), checked before anything is
+    /// written (Python's `require_collection_length` and
+    /// `validate_raw_vector_points`).
+    ///
+    /// The longest point's length is taken as the embedding model's; a point
+    /// may have it or, copied from a collection cut the same way, the
+    /// collection's own. Refused with [`VectorDBError::DimensionMismatch`]
+    /// (`expected` = `stored`) when the collection is set to another length
+    /// than it holds, or the batch's longest point has another length than
+    /// the collection. Refused with [`VectorDBError::StorageError`] when a
+    /// point has neither length, so the batch disagrees with itself (Python's
+    /// `validate_raw_vector_points` text, [`raw_vector_size_error`]), or when
+    /// a point's first numbers cannot be made unit length. With an empty
+    /// setting this is the plain width check: every point must have the
+    /// stored length, and none is changed.
+    pub fn points_for<'a>(
+        &self,
+        collection: &str,
+        points: &'a [VectorPoint],
+        stored: usize,
+    ) -> VectorDBResult<Cow<'a, [VectorPoint]>> {
+        if points.is_empty() {
+            return Ok(Cow::Borrowed(points));
+        }
+        let model = model_length_of(points);
+        self.require_length(collection, stored, model)?;
+        if let Some(point) = points
+            .iter()
+            .find(|p| p.vector.len() != model && p.vector.len() != stored)
+        {
+            return Err(raw_vector_size_error(
+                point.vector.len(),
+                model,
+                Some(stored),
+            ));
+        }
+        if points.iter().all(|p| p.vector.len() == stored) {
+            return Ok(Cow::Borrowed(points));
+        }
+        points
+            .iter()
+            .map(|point| {
+                let vector = shorten_vector(&point.vector, stored).map_err(not_cut)?;
+                Ok(VectorPoint {
+                    id: point.id,
+                    vector: vector.into_owned(),
+                    metadata: point.metadata.clone(),
+                })
+            })
+            .collect::<VectorDBResult<Vec<_>>>()
+            .map(Cow::Owned)
+    }
+
+    /// [`Self::points_for`] for `index_points`: the same check and cut, except
+    /// that a point of neither the batch's longest length nor the stored one
+    /// is refused with [`VectorDBError::DimensionMismatch`] (`expected` =
+    /// `stored`, `actual` = the point's length) instead of the raw path's
+    /// [`VectorDBError::StorageError`].
+    ///
+    /// Python's `create_data_points` embeds its own vectors, so it has no
+    /// mixed-batch text of its own; `validate_raw_vector_points`' `ValueError`
+    /// belongs to `upsert_raw_vectors` only, and a mixed `index_points` batch
+    /// keeps the width refusal it got before SDK-2076.
+    pub fn index_points_for<'a>(
+        &self,
+        collection: &str,
+        points: &'a [VectorPoint],
+        stored: usize,
+    ) -> VectorDBResult<Cow<'a, [VectorPoint]>> {
+        if points.is_empty() {
+            return Ok(Cow::Borrowed(points));
+        }
+        let model = model_length_of(points);
+        self.require_length(collection, stored, model)?;
+        if let Some(point) = points
+            .iter()
+            .find(|p| p.vector.len() != model && p.vector.len() != stored)
+        {
+            return Err(VectorDBError::DimensionMismatch {
+                collection: collection.to_string(),
+                expected: stored,
+                actual: point.vector.len(),
+            });
+        }
+        self.points_for(collection, points, stored)
+    }
+}
+
+/// A point of one batch whose length is neither `vector_size` (the length
+/// the batch's vectors have) nor `collection_length` (the destination
+/// collection's shorter length, for a vector copied from a collection cut the
+/// same way): the batch disagrees with itself. Python's
+/// `validate_raw_vector_points` raises `ValueError` with this text. A
+/// comparison against a stored or set length stays
+/// [`VectorDBError::DimensionMismatch`].
+pub(crate) fn raw_vector_size_error(
+    actual: usize,
+    vector_size: usize,
+    collection_length: Option<usize>,
+) -> VectorDBError {
+    let expected = match collection_length {
+        Some(length) if length != vector_size => format!("{vector_size} or {length}"),
+        _ => vector_size.to_string(),
+    };
+    VectorDBError::StorageError(format!(
+        "Raw vector size {actual} does not match expected size {expected}"
+    ))
+}
+
+/// The width a raw batch is written at, for a store that does not apply the
+/// setting (brute-force, mock): `stored` when the collection exists, else the
+/// longest point's, which creates it. Checked as [`CollectionDimensions::points_for`]
+/// does with an empty setting: the longest point against the stored width is a
+/// [`VectorDBError::DimensionMismatch`]; a shorter point than the longest — a
+/// batch that disagrees with itself — is [`raw_vector_size_error`].
+pub(crate) fn raw_batch_width(
+    collection: &str,
+    points: &[VectorPoint],
+    stored: Option<usize>,
+) -> VectorDBResult<usize> {
+    let longest = model_length_of(points);
+    let width = stored.unwrap_or(longest);
+    if longest != width {
+        return Err(VectorDBError::DimensionMismatch {
+            collection: collection.to_string(),
+            expected: width,
+            actual: longest,
+        });
+    }
+    match points.iter().find(|p| p.vector.len() != width) {
+        Some(point) => Err(raw_vector_size_error(point.vector.len(), width, None)),
+        None => Ok(width),
+    }
+}
+
+/// The length of the longest of `points`, taken as the embedding model's.
+fn model_length_of(points: &[VectorPoint]) -> usize {
+    points.iter().map(|p| p.vector.len()).max().unwrap_or(0)
+}
+
+/// A vector that cannot be cut, as the stores report it (Python raises
+/// `ValueError` with the same text).
+fn not_cut(error: ShortenError) -> VectorDBError {
+    VectorDBError::StorageError(error.to_string())
 }
 
 /// Refuse to build a vector engine that cannot apply `lengths` as they are
@@ -438,6 +591,30 @@ pub fn shorten_vector(vector: &[f32], length: usize) -> Result<Cow<'_, [f32]>, S
             .map(|value| (f64::from(*value) / norm) as f32)
             .collect(),
     ))
+}
+
+/// A deterministic vector of `length` numbers for `text` (Python's
+/// `_Embeddings.vector`, from a hash instead of SHA-256), for the stores'
+/// `VECTOR_COLLECTION_DIMENSIONS` tests.
+#[cfg(all(
+    test,
+    any(
+        feature = "pgvector",
+        all(feature = "lancedb", not(target_os = "android"))
+    )
+))]
+pub(crate) fn test_model_vector(text: &str, length: usize) -> Vec<f32> {
+    let mut state = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -718,6 +895,119 @@ mod tests {
             set.require_length("TextSummary_text", 3, 3)
                 .expect("agrees"),
             3
+        );
+    }
+
+    fn points(vectors: &[&[f32]]) -> Vec<VectorPoint> {
+        vectors
+            .iter()
+            .map(|v| VectorPoint::new(uuid::Uuid::new_v4(), v.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_setting_takes_points_of_the_stored_length_unchanged() {
+        let set = CollectionDimensions::default();
+        let batch = points(&[&[1.0, 0.0, 0.0], &[0.0, 0.0, 0.0]]);
+        assert!(matches!(
+            set.points_for("Entity_name", &batch, 3),
+            Ok(Cow::Borrowed(_))
+        ));
+        assert_eq!(set.create_length_for("Entity_name", &batch), 3);
+        // A uniformly wrong batch is refused against the stored length.
+        for (batch, actual) in [
+            (points(&[&[1.0, 0.0], &[0.0, 1.0]]), 2),
+            (points(&[&[1.0, 0.0, 0.0, 0.0]]), 4),
+        ] {
+            let error = set
+                .points_for("Entity_name", &batch, 3)
+                .expect_err("another length");
+            assert!(
+                matches!(
+                    error,
+                    VectorDBError::DimensionMismatch { expected: 3, actual: a, .. } if a == actual
+                ),
+                "{error:?}"
+            );
+        }
+        // A batch that disagrees with itself, with Python's
+        // `validate_raw_vector_points` text.
+        let error = set
+            .points_for("Entity_name", &points(&[&[1.0, 0.0, 0.0], &[1.0, 0.0]]), 3)
+            .expect_err("mixed batch");
+        assert_eq!(
+            error.to_string(),
+            "Storage error: Raw vector size 2 does not match expected size 3"
+        );
+        // `index_points` keeps the width refusal for the same batch.
+        let error = set
+            .index_points_for("Entity_name", &points(&[&[1.0, 0.0, 0.0], &[1.0, 0.0]]), 3)
+            .expect_err("mixed batch");
+        assert!(
+            matches!(
+                error,
+                VectorDBError::DimensionMismatch {
+                    expected: 3,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(matches!(
+            set.index_points_for("Entity_name", &[], 3),
+            Ok(Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn points_are_cut_to_the_collection_s_length() {
+        let set = lengths(json!({"Entity_name": 2}));
+        // The model's length or the collection's (Python's
+        // test_a_raw_vector_may_have_the_model_s_or_the_collection_s_length).
+        let batch = points(&[&[3.0, 4.0, 12.0], &[0.6, 0.8]]);
+        assert_eq!(set.create_length_for("Entity_name", &batch), 2);
+        let cut = set.points_for("Entity_name", &batch, 2).expect("cut");
+        for point in cut.iter() {
+            assert!(
+                (point.vector[0] - 0.6).abs() < 1e-6 && (point.vector[1] - 0.8).abs() < 1e-6,
+                "{:?}",
+                point.vector
+            );
+        }
+        assert_eq!(cut[0].id, batch[0].id);
+        // Neither length: the batch disagrees with itself (Python's
+        // `validate_raw_vector_points` text).
+        let error = set
+            .points_for(
+                "Entity_name",
+                &points(&[&[1.0, 0.0, 0.0], &[1.0; 4][..]]),
+                2,
+            )
+            .expect_err("neither length");
+        assert_eq!(
+            error.to_string(),
+            "Storage error: Raw vector size 3 does not match expected size 4 or 2"
+        );
+        // A head that cannot be made unit length, with Python's text.
+        let error = set
+            .points_for("Entity_name", &points(&[&[0.0, 0.0, 1.0]]), 2)
+            .expect_err("zero head");
+        assert_eq!(
+            error.to_string(),
+            "Storage error: The first 2 numbers of a vector cannot be made unit length."
+        );
+        // A collection stored at another length than set.
+        let error = set
+            .points_for("Entity_name", &points(&[&[3.0, 4.0, 12.0]]), 3)
+            .expect_err("another length");
+        assert_eq!(
+            error.collection_length_mismatch(),
+            Some(CollectionVectorLengthMismatch {
+                collection: "Entity_name".to_string(),
+                stored: 3,
+                configured: 2,
+            })
         );
     }
 

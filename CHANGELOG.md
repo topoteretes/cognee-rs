@@ -69,6 +69,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opts in with the new `supports_collection_dimensions` (default `false`).
   With the setting empty, the default, nothing changes.
 
+- **LanceDB and pgvector apply `VECTOR_COLLECTION_DIMENSIONS`; every store
+  refuses a write of another width (SDK-2076).** `LanceDbAdapter` and
+  `PgVectorAdapter` gain `with_collection_dimensions`, which the built-in
+  factories call; `PgVectorFactory` and `LanceDbFactory` (on disk, not
+  Android) now answer `supports_collection_dimensions` with `true`, so they
+  are the only built-in stores that take the setting: a collection the
+  setting names is created at its length, each vector written to it and
+  each query is cut to the length it holds (the
+  first numbers, made unit length again), and a collection stored at another
+  length than set is refused on every write and search with
+  `VectorDBError::DimensionMismatch`. A raw vector may have the model's
+  length or the collection's. pgvector now checks every write against the
+  collection's stored width (it compared a batch's points only with each
+  other), and the brute-force and mock stores' `upsert_raw_vectors` refuse a
+  point of another width than the collection's instead of storing it. A
+  batch that disagrees with itself (a point of neither the batch's longest
+  length nor the collection's) is a `VectorDBError::StorageError` with
+  Python's `validate_raw_vector_points` text, `Raw vector size <n> does not
+  match expected size <m>`: on every store's `upsert_raw_vectors`, a new
+  collection included, and on LanceDB's and pgvector's `index_points`.
+
 - **`Llm::model()` returns `Cow<'_, str>` (SDK-1257).** It was `&str`, which
   an LLM whose model can change while it is shared cannot return: a wrapper
   that swaps the adapter it forwards to holds the current name behind a lock.

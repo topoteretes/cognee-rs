@@ -60,7 +60,7 @@ pub trait VectorDbFactory: Send + Sync {
     /// a collection, the registry refuses to build a store that does not.
     ///
     /// The default is `false`, as Python refuses an adapter registered from
-    /// outside cognee.
+    /// outside cognee; the built-in pgvector and LanceDB stores apply it.
     fn supports_collection_dimensions(&self, ctx: &BackendBuildContext) -> bool {
         let _ = ctx;
         false

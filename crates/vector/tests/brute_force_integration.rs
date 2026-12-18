@@ -207,3 +207,8 @@ async fn brute_force_score_by_ids_batch() {
 async fn brute_force_query_width_mismatch_is_refused() {
     common::test_query_width_mismatch_is_refused(&BruteForceVectorDB::new()).await;
 }
+
+#[tokio::test]
+async fn brute_force_write_width_mismatch_is_refused() {
+    common::test_write_width_mismatch_is_refused(&BruteForceVectorDB::new()).await;
+}

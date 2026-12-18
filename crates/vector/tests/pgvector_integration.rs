@@ -93,6 +93,7 @@ pgvector_test!(test_retrieve_chunking);
 pgvector_test!(test_score_by_ids);
 pgvector_test!(test_score_by_ids_batch);
 pgvector_test!(test_query_width_mismatch_is_refused);
+pgvector_test!(test_write_width_mismatch_is_refused);
 pgvector_test!(test_upsert_raw_vectors_round_trip);
 pgvector_test!(test_upsert_raw_vectors_empty_noop);
 pgvector_test!(test_search_similar_filtered_filter_then_limit);

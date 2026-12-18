@@ -604,9 +604,9 @@ config_section! {
         /// vector length between 1 and the embedding model's. Such a
         /// collection keeps the first numbers of each vector, made unit length
         /// again; only right for a Matryoshka embedding model. Empty: every
-        /// collection keeps the model's length. Applied only by a vector store
-        /// whose factory opts in
-        /// (`VectorDbFactory::supports_collection_dimensions`); any other
+        /// collection keeps the model's length. Applied by LanceDB and
+        /// pgvector (and a vector store whose factory opts in with
+        /// `VectorDbFactory::supports_collection_dimensions`); any other
         /// vector store, and a malformed value, is refused when the vector
         /// engine is built.
         pub collection_dimensions: CollectionDimensionsSetting = CollectionDimensionsSetting::default() => {

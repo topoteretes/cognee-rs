@@ -2596,6 +2596,108 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(all(feature = "lancedb", not(target_os = "android")))]
+    #[tokio::test]
+    async fn lancedb_takes_collection_dimensions() {
+        let reg = ComponentRegistry::with_builtins();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for provider in ["lancedb", "LanceDB"] {
+            let mut ctx = with_collection_dimensions(
+                test_ctx(),
+                serde_json::json!({"Entity_name": 8, "EntityType_name": 384}),
+            );
+            ctx.vector_provider = provider.to_string();
+            ctx.vector_db_url = dir.path().join(provider).to_string_lossy().into_owned();
+            if let Err(e) = reg.build_vector(&ctx).await {
+                panic!("{provider} applies the setting: {e}");
+            }
+        }
+    }
+
+    /// The LanceDB store the factory builds applies the setting: the named
+    /// collection is created at its length and takes the model's vectors, and
+    /// a store built without the setting on the same directory refuses a
+    /// query of the model's length against it.
+    #[cfg(all(feature = "lancedb", not(target_os = "android")))]
+    #[tokio::test]
+    async fn the_built_lancedb_store_creates_named_collections_at_their_length() {
+        let reg = ComponentRegistry::with_builtins();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+        ctx.vector_provider = "lancedb".to_string();
+        ctx.vector_db_url = dir.path().to_string_lossy().into_owned();
+        let store = reg.build_vector(&ctx).await.expect("lancedb applies it");
+        let mut vector = vec![0.0_f32; 384];
+        vector[0] = 1.0;
+        let id = uuid::Uuid::new_v4();
+        store
+            .create_collection("Entity", "name", 384)
+            .await
+            .expect("create");
+        store
+            .index_points(
+                "Entity",
+                "name",
+                &[cognee_vector::VectorPoint::new(id, vector.clone())],
+            )
+            .await
+            .expect("a vector of the model's length is cut");
+        let hits = store
+            .search_similar("Entity", "name", &vector, 1)
+            .await
+            .expect("a query of the model's length is cut");
+        assert_eq!(hits[0].id, id);
+
+        let mut plain = test_ctx();
+        plain.vector_provider = "lancedb".to_string();
+        plain.vector_db_url = ctx.vector_db_url.clone();
+        let plain = reg.build_vector(&plain).await.expect("no setting");
+        let error = plain
+            .search_similar("Entity", "name", &vector, 1)
+            .await
+            .expect_err("the collection holds 8 numbers");
+        let mismatch = error
+            .collection_length_mismatch()
+            .expect("a collection length mismatch");
+        assert_eq!((mismatch.stored, mismatch.configured), (8, 384));
+    }
+
+    #[cfg(all(feature = "lancedb", not(target_os = "android")))]
+    #[tokio::test]
+    async fn a_collection_length_above_the_models_is_refused() {
+        let reg = ComponentRegistry::with_builtins();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx =
+            with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 385}));
+        ctx.vector_provider = "lancedb".to_string();
+        ctx.vector_db_url = dir.path().to_string_lossy().into_owned();
+        let msg = build_vector_error(&reg, &ctx).await;
+        assert!(
+            msg.contains(
+                "VECTOR_COLLECTION_DIMENSIONS sets 'Entity_name' to 385, longer than the \
+                 embedding model's 384."
+            ),
+            "{msg}"
+        );
+    }
+
+    #[cfg(feature = "pgvector")]
+    #[tokio::test]
+    async fn pgvector_takes_collection_dimensions() {
+        let reg = ComponentRegistry::with_builtins();
+        for provider in ["pgvector", "PGVector"] {
+            let mut ctx =
+                with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
+            ctx.vector_provider = provider.to_string();
+            // No URL: the build gets past the setting and fails on the URL.
+            let msg = build_vector_error(&reg, &ctx).await;
+            assert!(
+                msg.contains("requires a resolved Postgres URL"),
+                "{provider} applies the setting: {msg}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_malformed_collection_dimensions_setting_is_refused() {
         let reg = ComponentRegistry::with_builtins();
