@@ -5,7 +5,7 @@ name: ORT Runtime Mirror
 #
 # `ort-sys` downloads prebuilt ONNX Runtime from cdn.pyke.io at build time; that
 # CDN (Cloudflare) intermittently 403s GitHub Actions runner IPs, breaking every
-# build on an ort-cache miss. This workflow does a real per-platform build so
+# build on an ort-cache miss. This workflow builds `ort-sys` per platform so
 # ort-sys downloads + decodes its `.tar.lzma2` archive (the archive is a raw
 # LZMA2 stream only ort-sys can decode), then repackages the extracted cache
 # directory as a plain `ort-<target>.tar.gz` and uploads it to the release tag
@@ -110,32 +110,45 @@ jobs:
           echo "CFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
           echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
 
-      # Real build so ort-sys downloads + decodes the ONNX Runtime archive into
-      # ORT_CACHE_DIR/dfbin/<target>/<hash>/. (This step is the one that needs
-      # the pyke CDN reachable — run the workflow when it is not blocking.)
-      # Run from the workspace root with an explicit `-p` — see ts-prebuild.yml
-      # for why (Cross.toml discovery + keeping the java cdylib out of it).
-      - name: Build Neon addon (native)
+      # Build just `ort-sys` so its build script downloads + decodes the ONNX
+      # Runtime archive into ORT_CACHE_DIR/dfbin/<target>/<hash>/. (This step is
+      # the one that needs the pyke CDN reachable — run the workflow when it is
+      # not blocking.) Only ort-sys, not the whole Neon addon: the archive it
+      # picks depends on nothing but the target and the execution-provider
+      # features, of which this workspace enables none, and a full cold release
+      # build of the addon outlived the job timeout on Windows (the 1.28.0
+      # mirror run). Run from the bindings/ workspace root so the resolution is
+      # the one the prebuilds use (and cross finds Cross.toml).
+      #
+      # Windows: ort-sys's `copy-dylibs` step places DirectML.dll in
+      # <dir>, <dir>/examples and <dir>/deps, where <dir> is OUT_DIR's third
+      # ancestor -- target/<triple>/release/build under cargo's current
+      # build-dir layout. Building ort-sys alone, nothing has created
+      # <dir>/examples yet, and the copy fails with "The system cannot find
+      # the path specified", so create the three dirs first. (In a step of
+      # its own: under `shell: bash` on Windows, Git's /usr/bin/link shadows
+      # MSVC's link.exe, so the cargo step keeps the default shell.)
+      - name: Pre-create the copy-dylibs dirs
         if: "!matrix.cross"
         working-directory: bindings
-        run: cargo build --release -p cognee-ts-neon --target ${{ matrix.rust-target }}
+        shell: bash
+        run: mkdir -p "target/${{ matrix.rust-target }}/release/build/examples" "target/${{ matrix.rust-target }}/release/build/deps"
 
-      - name: Build Neon addon (cross)
+      - name: Build ort-sys (native)
+        if: "!matrix.cross"
+        working-directory: bindings
+        run: cargo build --release -p ort-sys --target ${{ matrix.rust-target }}
+
+      - name: Build ort-sys (cross)
         if: matrix.cross
         working-directory: bindings
         env:
           ORT_CACHE_DIR: /target/ort-cache
           COGNEE_REPO_ROOT: ${{ github.workspace }}
         run: |
-          SVE="-DSIMSIMD_TARGET_NEON_I8=0 -DSIMSIMD_TARGET_NEON_F16=0 -DSIMSIMD_TARGET_NEON_BF16=0 -DSIMSIMD_TARGET_SVE=0 -DSIMSIMD_TARGET_SVE_I8=0 -DSIMSIMD_TARGET_SVE_F16=0 -DSIMSIMD_TARGET_SVE_BF16=0 -DSIMSIMD_TARGET_SVE2=0"
-          TGT_US=$(echo "${{ matrix.rust-target }}" | tr '-' '_')
-          export CFLAGS_${TGT_US}="$SVE" CXXFLAGS_${TGT_US}="$SVE"
-          # lbug picks its prebuilt archive by the *host* arch; seed the
-          # target's one where its build.rs looks first (bindings/target is
-          # /target in the container). See ci/lbug/prefetch-cross.sh.
-          ../ci/lbug/prefetch-cross.sh ${{ matrix.rust-target }} target/lbug-prebuilt
-          export LBUG_PREBUILT_CACHE_DIR=/target/lbug-prebuilt
-          cross build --release -p cognee-ts-neon --target ${{ matrix.rust-target }}
+          # ort-sys compiles no C/C++, so none of the SIMSIMD / lbug cross
+          # setup the prebuild workflows need applies here.
+          cross build --release -p ort-sys --target ${{ matrix.rust-target }}
 
       # Repackage the extracted cache dir (flat: libonnxruntime.a + provider
       # libs) as a plain gzip tarball and publish it to the mirror release.
