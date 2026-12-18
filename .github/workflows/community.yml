@@ -502,11 +502,12 @@ jobs:
           cargo test -p cognee-vector --features pgvector,testing \
             --test pgvector_span_instrumentation -- --nocapture 2>&1 | tee pgvector-spans.log
 
-      # Floors: only the integration log carries a real count floor (20 against 24
-      # macro-generated cases that are not named below). The other two get
-      # `--min-tests 1` — enough to catch compiles-to-zero — because every case
-      # that matters in them is named below, and 32 of the `--lib` target's 34
-      # tests are unrelated unit tests. See the ci.yml twin for the full reasoning.
+      # Floors: only the integration log carries a real count floor (22 against 31
+      # cases, 30 of them macro-generated and mostly not named below). The lib and
+      # span logs get `--min-tests 1` — enough to catch compiles-to-zero — because
+      # every case that matters in them is named below, and most of the `--lib`
+      # target's 141 tests are unrelated unit tests. See the ci.yml twin for the
+      # full reasoning.
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
       - name: Run PgVectorAdapter pool-close tests
@@ -535,7 +536,10 @@ jobs:
             --require-test backfill_is_reachable_through_the_trait_object \
             --require-test backfill_replaces_an_invalid_index_left_by_a_failed_build \
             --require-test a_search_returns_top_k_rows_even_above_the_default_ef_search \
-            --require-test a_collection_name_past_the_identifier_limit_is_still_tracked
+            --require-test a_collection_name_past_the_identifier_limit_is_still_tracked \
+            --require-test test_write_width_mismatch_is_refused \
+            --require-test a_collection_set_shorter_is_stored_and_searched_at_its_length \
+            --require-test a_collection_keeps_its_length_once_created
 
   # ── Single-database Postgres stack (mirror of ci.yml's `pg-single-db-postgres`) ──
   # Two of the three suites in the keyed twin; `pg_full_stack_e2e` is deliberately
