@@ -262,9 +262,10 @@ pub trait VectorDB: Send + Sync {
     ///
     /// Direct port of Python's `VectorDBInterface.upsert_raw_vectors`
     /// (`vector_db_interface.py:66-79`), whose base likewise
-    /// `raise NotImplementedError`. Only the four real adapters (Mock,
-    /// BruteForce, LanceDB, PgVector) override it; every other implementor
-    /// inherits this error-returning default (the correct "unsupported" answer).
+    /// `raise NotImplementedError`. The in-tree adapters (Mock, BruteForce,
+    /// LanceDB, PgVector) override it, and so do the out-of-tree Qdrant,
+    /// Evokoa and Turso stores; an implementor that does not inherits this
+    /// error-returning default (the correct "unsupported" answer).
     ///
     /// # Semantics (for overriding adapters)
     /// * **Empty `points`** → `Ok(())` no-op (never touches storage; do not

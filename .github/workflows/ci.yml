@@ -1048,8 +1048,10 @@ jobs:
 
   # ── Stage 2.5: pgvector adapter tests (depends on lint, runs in parallel with `test`) ──
   # Everything in `cognee-vector` that needs a live Postgres with the `vector`
-  # extension: the 24-case `pgvector_integration` suite, the two inline
-  # shared-database migration cases, and the three span-attribute cases.
+  # extension: the `pgvector_integration` suite (30 `pgvector_test!` cases and
+  # one standalone case), the inline `--lib` Postgres cases (shared-database
+  # migration, HNSW index, pinned schema, collection length), the three
+  # span-attribute cases and the two pool-close cases.
   #
   # This lane is the former `pgvector-spans` / "Test (Postgres span lane)", which
   # ran `cargo test -p cognee-vector --test pgvector_span_instrumentation` with no
@@ -1076,10 +1078,10 @@ jobs:
   # Both variables point at the same database. `DB_*` drives
   # `cognee_test_utils::pg_test_url()` (the span tests); `PGVECTOR_TEST_URL` is
   # read directly (integration + inline). Nothing in this lane provisions its own
-  # database except the two inline migration cases, so the steps below run
-  # sequentially and share one.
+  # database except some inline `--lib` cases (each makes a throwaway one), so
+  # the steps below run sequentially and share one.
   #
-  # `cargo test`, not `cargo nextest`, and that is load-bearing: the 24
+  # `cargo test`, not `cargo nextest`, and that is load-bearing: the 31
   # integration cases share one database and coordinate through `#[serial]`,
   # which only serializes within a single process. nextest gives each test its own
   # process, where the attribute cannot help — exactly the failure that made #136
@@ -1187,20 +1189,22 @@ jobs:
       # captured logs.
       #
       # Only the integration log carries a real count floor, and it has headroom
-      # (20 against 24 cases): those 24 come from a `pgvector_test!` macro and are
-      # not named individually below, so the floor is the only thing standing
-      # between a feature-flag regression and a green lane. The other two logs get
-      # `--min-tests 1` — enough to catch the compiles-to-zero case, which is the
-      # floor's actual job — because every case that matters in them IS named
-      # below, and a floor tight enough to notice one disappearing would fire on
-      # unrelated churn instead. That is not hypothetical for the `--lib` target:
-      # 32 of its 34 tests are brute-force/mock/node-filter unit tests with no
-      # connection to Postgres, so a floor near the total would fail this lane for
-      # someone relocating a mock test, and blame "the feature flags have probably
-      # stopped applying". The deleted `assert_pggraph_suite_ran.sh` reached the
-      # same conclusion ("the lib target holds 20-odd unrelated unit tests, so a
-      # count floor would not notice these two disappearing") and the
-      # `pggraph-postgres` lane below still passes `--min-tests 1` for it.
+      # (22 against 31 cases): 30 of them come from a `pgvector_test!` macro and
+      # most are not named individually below, so the floor is the only thing
+      # standing between a feature-flag regression and a green lane. The lib and
+      # span logs get `--min-tests 1` — enough to catch the compiles-to-zero
+      # case, which is the floor's actual job — because every case that matters
+      # in them IS named below, and a floor tight enough to notice one
+      # disappearing would fire on unrelated churn instead. That is not
+      # hypothetical for the `--lib` target: most of its 141 tests (the 81
+      # outside `pgvector_adapter` alone) are brute-force/mock/node-filter and
+      # other unit tests with no connection to Postgres, so a floor near the
+      # total would fail this lane for someone relocating a mock test, and blame
+      # "the feature flags have probably stopped applying". The deleted
+      # `assert_pggraph_suite_ran.sh` reached the same conclusion ("the lib
+      # target holds 20-odd unrelated unit tests, so a count floor would not
+      # notice these two disappearing") and the `pggraph-postgres` lane below
+      # still passes `--min-tests 1` for it.
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
       - name: Run PgVectorAdapter pool-close tests
@@ -1229,7 +1233,10 @@ jobs:
             --require-test backfill_is_reachable_through_the_trait_object \
             --require-test backfill_replaces_an_invalid_index_left_by_a_failed_build \
             --require-test a_search_returns_top_k_rows_even_above_the_default_ef_search \
-            --require-test a_collection_name_past_the_identifier_limit_is_still_tracked
+            --require-test a_collection_name_past_the_identifier_limit_is_still_tracked \
+            --require-test test_write_width_mismatch_is_refused \
+            --require-test a_collection_set_shorter_is_stored_and_searched_at_its_length \
+            --require-test a_collection_keeps_its_length_once_created
 
   # ── Stage 2.5: single-database Postgres stack (depends on lint, parallel with `test`) ──
   # The `TEST_POSTGRES_URL` suites, which no CI job ever supplied that variable

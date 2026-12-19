@@ -89,8 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch that disagrees with itself (a point of neither the batch's longest
   length nor the collection's) is a `VectorDBError::StorageError` with
   Python's `validate_raw_vector_points` text, `Raw vector size <n> does not
-  match expected size <m>`: on every store's `upsert_raw_vectors`, a new
-  collection included, and on LanceDB's and pgvector's `index_points`.
+  match expected size <m>`, on every store's `upsert_raw_vectors`, a new
+  collection included; `index_points` keeps `DimensionMismatch` for a mixed
+  batch.
 
 - **A write of another vector length is a typed cognify error (SDK-2076).**
   Cognify's vector writes no longer report a collection of another length as
