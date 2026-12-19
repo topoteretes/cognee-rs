@@ -97,7 +97,7 @@ jobs:
       - name: Cache cargo/target (lint)
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: workspace-lint-v7
+          shared-key: workspace-lint-v8
           # Restore-only: main's ci.yml run owns this key. A PR-scoped save is a
           # ~2 GB copy that evicts main's caches from the 10 GB repo quota.
           save-if: "false"
