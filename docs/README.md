@@ -61,3 +61,4 @@ signatures.
 
 ### Roadmap
 - **[roadmap/](roadmap/README.md)** — gaps ([not-implemented](roadmap/not-implemented.md)), open design decisions ([open-questions](roadmap/open-questions.md); the HTTP-server ones are not tracked here), and active implementation plans.
+
