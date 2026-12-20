@@ -378,8 +378,10 @@ jobs:
   # ── MSRV floor: build against the declared rust-version (T2.3) ─────────
   # rust-toolchain.toml pins the toolchain repo-wide (it takes precedence over
   # @stable), so every lane already builds on the floor; this lane additionally
-  # installs 1.100.1 explicitly so a newer-than-MSRV API is caught before release
-  # even if the pin moves.
+  # installs the declared floor explicitly so a newer-than-MSRV API is caught
+  # before release even if the pin moves. The version is read from
+  # `[workspace.package] rust-version` in the root Cargo.toml (the `floor`
+  # step's `msrv` output), so bumping the MSRV needs no edit here.
   # Note: 1.89 is the real floor on x86_64 — the embedded qdrant `quantization`
   # crate uses AVX-512 target features/intrinsics (avx512vl, avx512vpopcntdq,
   # stdarch_x86_avx512) stabilized in Rust 1.89. (home@0.5.12 / icu_collections
@@ -387,7 +389,9 @@ jobs:
   # would allow 1.85 in principle. The aarch64 build never compiles the AVX-512
   # path, so this only manifests on x86_64.
   msrv:
-    name: MSRV (1.100.1)
+    # Static name: a job name cannot read a step output, and the version is in
+    # the `floor` step's log line and notice.
+    name: MSRV
     runs-on: ubuntu-24.04
     # In-repo only (no `needs`, so it carries its own gate). See `lint`.
     if: >-
@@ -412,6 +416,7 @@ jobs:
           if [[ -z "$pin" || -z "$msrv" ]]; then
             echo "::error::could not read the toolchain pin or rust-version"; exit 1
           fi
+          echo "msrv=$msrv" >> "$GITHUB_OUTPUT"
           if [[ "$pin" == "$msrv" ]]; then
             echo "distinct=false" >> "$GITHUB_OUTPUT"
             echo "::notice::pin == MSRV ($msrv): every lane already builds on the floor; skipping"
@@ -419,9 +424,11 @@ jobs:
             echo "distinct=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Rust 1.100.1
+      - name: Install Rust ${{ steps.floor.outputs.msrv }} (rust-version)
         if: steps.floor.outputs.distinct == 'true'
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.floor.outputs.msrv }}
 
       - name: Install mold linker
         if: steps.floor.outputs.distinct == 'true'
@@ -472,9 +479,11 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      - name: Check (MSRV)
+      - name: Check (MSRV ${{ steps.floor.outputs.msrv }})
         if: steps.floor.outputs.distinct == 'true'
-        run: cargo +1.100.1 check --all-targets
+        env:
+          MSRV: ${{ steps.floor.outputs.msrv }}
+        run: cargo "+$MSRV" check --all-targets
 
   # ── wasm32 Config-1 lane: logic crates compile + run on wasm32 ────────
   # The wasm smoke-test files are #![cfg(target_arch = "wasm32")], so the native

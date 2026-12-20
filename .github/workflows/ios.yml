@@ -1,10 +1,42 @@
 name: iOS bindings
 
+# Path filter: only changes that can alter what this job builds or checks run
+# it. The job links capi/cognee-capi for both iOS targets (which pulls crates/**
+# through path dependencies and inherits the root workspace manifest via
+# `*.workspace = true`), type-checks ios/** against capi/include, and resolves
+# its toolchain and cargo config from rust-toolchain.toml and .cargo/ (whose
+# [env] points CMake at scripts/ccache-launcher.sh). Both lockfiles are listed:
+# capi/Cargo.lock decides the build graph, and both feed the registry cache key,
+# so a main push that changes the key still runs and saves the new entry.
+# Keep the two lists identical. Broad globs on purpose: a path missing here
+# silently skips a needed check, while an extra one only costs a macOS run.
+# workflow_dispatch runs it by hand on any ref.
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - ".github/workflows/ios.yml"
+      - "capi/**"
+      - "crates/**"
+      - "ios/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "scripts/ccache-launcher.sh"
   pull_request:
     branches: [ main, master ]
+    paths:
+      - ".github/workflows/ios.yml"
+      - "capi/**"
+      - "crates/**"
+      - "ios/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "scripts/ccache-launcher.sh"
+  workflow_dispatch:
 
 concurrency:
   group: ios-${{ github.ref }}

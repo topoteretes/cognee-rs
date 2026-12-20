@@ -159,7 +159,8 @@ below.
 crate uses AVX-512 intrinsics stabilized in Rust 1.89, and edition 2024 + resolver 3 would
 allow 1.85 in principle. The aarch64 build never compiles the AVX-512 path, so a Mac may
 build on an older toolchain while CI on x86_64 will not. 1.100.1 is the declared floor
-regardless, and the `msrv` CI lane builds against it.)
+regardless, and the `msrv` CI lane builds against it, reading the version from the root
+`Cargo.toml` `rust-version`, so an MSRV bump needs no workflow edit.)
 
 The three workspaces' `Cargo.lock` files (root, `capi/`, `bindings/`) **are committed**, so
 every clone, worktree and CI run builds the same graph. Version bumps arrive in one weekly PR
