@@ -192,7 +192,8 @@ and dev) — so main's own caches evicted each other. These rules keep it down:
   of the 14 GB `workspace-test-v7` restores (995 of 2,369 unit dirs) were units
   the `test` job never looked at — and none of the restore-only jobs
   (feature-lanes, the Postgres and Redis lanes) used one of them either; `docs`
-  used 18 (93 MiB of arrow-* variants it will now rebuild). So the seven jobs
+  used 18 (93 MiB of arrow-* variants, which its config-key golden step no
+  longer needs — see *Restore-only jobs reuse the `test` build* below). So the seven jobs
   that save a rust-cache entry from a debug or release tree — `clippy`, `test`,
   `wasm`, `python-check`, `capi-check`, `bindings-check` (ci.yml) and
   `http-parity` (http-parity.yml) — run `ci/cache-sweep.sh mark` right after
@@ -279,10 +280,50 @@ is modest — the run phase moved 452s → ~420s — because the uncassettable
 real-API tests still dominate it. The `test` job's larger costs are compilation
 and `cargo doc`, addressed by separate workflow restructuring: `cargo doc` and
 the feature-variant test lanes run beside `test`, split into `feature-lanes`
-(lancedb + PDF), `docs` (`cargo doc` + the config-key golden lane) and
+(the PDF pure-rust lane), `docs` (`cargo doc` + the config-key golden lane) and
 `telemetry-lanes` (telemetry / no-default lanes + the telemetry-feature rustdoc).
 They were one `docs-and-extras` job that ran 32–40 min and set the PR wall
 clock; the split follows target dirs, so no tree is built twice, and keeps each
 job near `test`'s length. None saves a cache (the first two restore
 `workspace-test-v7` read-only, `telemetry-lanes` builds only in target dirs no
 cache holds), so the split adds nothing to the 10 GB budget above.
+
+### Restore-only jobs reuse the `test` build
+
+A job that restores `workspace-test-v7` read-only only saves time if its cargo
+commands resolve to the same unit hashes the `test` job built. A
+`cargo test -p <crate> --features …` step does not: `-p` resolves features for
+that package alone, so every dependency whose feature set differs from the
+workspace build re-hashes, and for anything reaching arrow / datafusion / lance
+that is 10+ minutes of compilation for seconds of tests. On warm main runs
+(Dec 2026) this made `feature-lanes` (~16 min; 245 crates for the cognee-vector
+lancedb lane alone), `docs` (~12 min; 80 crates for the config-key golden),
+`pg-single-db-postgres` (11–13.5 min; ~210 crates) and the cognify step of
+`pggraph-postgres` (154 crates) the longest jobs of the run.
+
+So those steps run as `cargo test --workspace --test <target>` (or
+`cargo nextest run --workspace --test <target>`): `--test` still selects one
+binary as long as the target name is unique in the workspace, and the
+resolution matches `cargo nextest run --workspace` unit for unit — measured, the
+converted steps compile no third-party crate on top of a warm workspace build.
+A feature the workspace build lacks is added package-qualified
+(`--features cognee-cognify/pggraph`, `--features cognee/session-fs,…`), which
+rebuilds only first-party crates as long as it changes no shared third-party
+package's features. The rules that keep this true:
+
+* **Target names stay unique.** `--workspace --test X` selects every target
+  named `X` (cognee-cli's golden became `cli_config_key_golden` for this).
+* **No `-p` lane for what the workspace already runs.** The cognee-vector
+  lancedb lane was dropped: the workspace `test` run executes all its tests
+  with `lancedb` on.
+* **`lint` checks the two contracts** (`scripts/ci/check_feature_unification.sh`,
+  `cargo tree` only, ~2 s): the workspace build enables cognee-vector/lancedb,
+  and `--features cognee/session-fs,cognee/session-redis` changes no shared
+  third-party package's features. The second check caught redis 0.29 enabling
+  `num-bigint/default`, which re-hashed arrow-buffer and the arrow chain; the
+  `num-bigint` dev-dependency in `crates/lib/Cargo.toml` pins it.
+
+What remains per-package: the PDF pure-rust lane (it needs pdfium *off*, which
+no workspace build has; ~2 min), the telemetry lanes (own target dirs), and the
+`--lib` steps of the Postgres/Redis lanes, which `--workspace` cannot narrow to
+one crate's library.

@@ -6,7 +6,7 @@
 //! fields that differ from `Settings::default()`, so the snapshots do not
 //! depend on target- or feature-dependent defaults. A change to a snapshot is a
 //! behaviour change; review the diff. Regenerate with
-//! `UPDATE_GOLDEN=1 cargo test -p cognee-cli --test config_key_golden`.
+//! `UPDATE_GOLDEN=1 cargo test -p cognee-cli --test cli_config_key_golden`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
