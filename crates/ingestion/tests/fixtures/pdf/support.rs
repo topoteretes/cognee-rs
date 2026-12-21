@@ -12,6 +12,7 @@ pub fn document(name: &str) -> Document {
         name: name.to_string(),
         raw_data_location: format!("file:///{name}"),
         mime_type: "application/pdf".to_string(),
+        source_mime_type: None,
         extension: "pdf".to_string(),
         data_id: Uuid::new_v4(),
         external_metadata: None,

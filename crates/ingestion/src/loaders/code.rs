@@ -94,6 +94,7 @@ mod tests {
             name: "payments.py".to_string(),
             raw_data_location: "file:///payments.py".to_string(),
             mime_type: "text/plain".to_string(),
+            source_mime_type: None,
             extension: "txt".to_string(),
             data_id: Uuid::new_v4(),
             external_metadata: None,

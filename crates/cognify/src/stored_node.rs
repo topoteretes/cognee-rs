@@ -293,6 +293,7 @@ mod tests {
             "hash",
             Uuid::new_v4(),
         )
+        .original_mime_type("text/markdown")
         .build();
         let document = cognee_models::classify_documents(std::slice::from_ref(&data))
             .pop()
@@ -307,11 +308,45 @@ mod tests {
             "name",
             "raw_data_location",
             "mime_type",
+            "source_mime_type",
             "external_metadata",
         ] {
             assert!(stored.get(key).is_some(), "{key}: {stored}");
         }
         assert_eq!(stored["id"], json!(data.id.to_string()));
+        // Python's `Document.source_mime_type` (e9942d7bc, Python SDK-2015).
+        assert_eq!(stored["source_mime_type"], json!("text/markdown"));
+    }
+
+    /// A document node written before `source_mime_type` existed still reads
+    /// back, with the field `None`: the document is built with a source mime
+    /// type, so the `None` read back comes from the missing key, not from
+    /// the value it was written with.
+    #[test]
+    fn a_document_node_without_source_mime_type_reads_back() {
+        let data = cognee_models::Data::builder(
+            Uuid::new_v4(),
+            "notes",
+            "file:///notes.txt",
+            "/notes.txt",
+            "txt",
+            "text/plain",
+            "hash",
+            Uuid::new_v4(),
+        )
+        .original_mime_type("text/markdown")
+        .build();
+        let document = cognee_models::classify_documents(std::slice::from_ref(&data))
+            .pop()
+            .unwrap();
+        let mut value = serde_json::to_value(&document).unwrap();
+        assert_eq!(value["source_mime_type"], json!("text/markdown"));
+        value.as_object_mut().unwrap().remove("source_mime_type");
+
+        let read: Document = serde_json::from_value(value).unwrap();
+
+        assert_eq!(read.source_mime_type, None);
+        assert_eq!(read.mime_type, "text/plain");
     }
 
     #[test]

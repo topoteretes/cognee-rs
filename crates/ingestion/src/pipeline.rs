@@ -1823,6 +1823,7 @@ fn build_loader_descriptor(
         name: name.to_string(),
         raw_data_location: String::new(),
         mime_type: mime_type.to_string(),
+        source_mime_type: None,
         extension: extension.to_string(),
         data_id,
         external_metadata: None,

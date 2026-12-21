@@ -289,6 +289,7 @@ fn url_document_and_chunk() -> (Document, DocumentChunk) {
         name: "techcorp.txt".to_string(),
         raw_data_location: "file:///tmp/techcorp.txt".to_string(),
         mime_type: "text/plain".to_string(),
+        source_mime_type: None,
         extension: "txt".to_string(),
         data_id,
         external_metadata: Some(json!({"_cognee": {"source_uri": URL}}).to_string()),

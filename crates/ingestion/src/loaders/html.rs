@@ -90,6 +90,7 @@ mod tests {
             name: "test.html".to_string(),
             raw_data_location: "file:///test.html".to_string(),
             mime_type: "text/html".to_string(),
+            source_mime_type: None,
             extension: "html".to_string(),
             data_id: Uuid::new_v4(),
             external_metadata: None,

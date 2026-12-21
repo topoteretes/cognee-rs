@@ -70,6 +70,7 @@ fn document_of_type(doc_id: Uuid, document_type: &str) -> Document {
         name: "test.txt".to_string(),
         raw_data_location: "file:///tmp/test.txt".to_string(),
         mime_type: "text/plain".to_string(),
+        source_mime_type: None,
         extension: "txt".to_string(),
         data_id: doc_id,
         external_metadata: None,

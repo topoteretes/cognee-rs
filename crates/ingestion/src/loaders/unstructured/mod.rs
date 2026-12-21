@@ -278,6 +278,7 @@ mod tests {
             name: format!("test.{ext}"),
             raw_data_location: format!("file:///tmp/test.{ext}"),
             mime_type: "application/octet-stream".to_string(),
+            source_mime_type: None,
             extension: ext.to_string(),
             data_id: Uuid::new_v4(),
             external_metadata: None,

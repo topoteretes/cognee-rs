@@ -1670,6 +1670,7 @@ pub(crate) mod tests {
             name: format!("doc-{id}"),
             raw_data_location: format!("file:///tmp/{id}.txt"),
             mime_type: "text/plain".to_string(),
+            source_mime_type: None,
             extension: "txt".to_string(),
             data_id: id,
             external_metadata: url.map(|url| json!({"_cognee": {"source_uri": url}}).to_string()),

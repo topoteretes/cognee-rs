@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **[BREAKING] Document nodes carry `source_mime_type` (SDK-2204, port of
+  Python SDK-2015).** Public API break: `cognee_models::Document` has a new
+  public field, `source_mime_type: Option<String>`, and the struct is not
+  `#[non_exhaustive]`, so every downstream struct literal of `Document` stops
+  compiling until it sets the field (`source_mime_type: None` keeps the old
+  behaviour). `classify_documents` fills it from the data row's
+  `original_mime_type` (the uploaded file's type; `mime_type` stays the stored
+  text's, `text/plain` for every text upload), and every document node cognify
+  writes stores it, `null` when the row has none, as Python's `Document` does
+  at 18d8d4c96 (e9942d7bc). Document nodes written before this read back with
+  the field `None`. Only the property is ported: Python's per-type chunker
+  selection, which reads it, is not.
 - **The collection-length 409 names `reembed_dataset` (SDK-2172).**
   `CollectionVectorLengthMismatch::remediation()` (and so `python_str()`, the
   bindings' validation error and the HTTP body) is now Python's text verbatim:

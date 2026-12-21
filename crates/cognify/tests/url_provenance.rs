@@ -31,6 +31,7 @@ fn document(id: Uuid, metadata: serde_json::Value) -> Document {
         name: "page.txt".to_string(),
         raw_data_location: "file:///tmp/page.txt".to_string(),
         mime_type: "text/plain".to_string(),
+        source_mime_type: None,
         extension: "txt".to_string(),
         data_id: id,
         external_metadata: Some(metadata.to_string()),
