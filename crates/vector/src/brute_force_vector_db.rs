@@ -424,6 +424,36 @@ impl VectorDB for BruteForceVectorDB {
         out.sort();
         Ok(out)
     }
+
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let key = Self::key(data_type, field_name);
+        let g = self.collections.read().await;
+        Ok(g.get(&key)
+            .map(|coll| coll.points.iter().map(|p| p.id).collect())
+            .unwrap_or_default())
+    }
+
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let key = Self::key(data_type, field_name);
+        let g = self.collections.read().await;
+        Ok(g.get(&key)
+            .map(|coll| {
+                coll.points
+                    .iter()
+                    .filter(|p| ids.contains(&p.id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
@@ -653,6 +683,35 @@ mod tests {
         // Metadata is returned verbatim.
         let r1 = results.iter().find(|r| r.id == Uuid::from_u128(1)).unwrap();
         assert_eq!(r1.metadata.get("k"), Some(&serde_json::json!("v1")));
+    }
+
+    #[tokio::test]
+    async fn list_point_ids_and_retrieve_points_read_the_stored_rows() {
+        let db = BruteForceVectorDB::new();
+        assert!(db.list_point_ids("T", "f").await.unwrap().is_empty());
+        assert!(
+            db.retrieve_points("T", "f", &[Uuid::from_u128(1)])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        db.create_collection("T", "f", 2).await.unwrap();
+        db.index_points(
+            "T",
+            "f",
+            &[point(1, vec![1.0, 0.0]), point(2, vec![0.0, 1.0])],
+        )
+        .await
+        .unwrap();
+        let mut ids = db.list_point_ids("T", "f").await.unwrap();
+        ids.sort();
+        assert_eq!(ids, vec![Uuid::from_u128(1), Uuid::from_u128(2)]);
+        let points = db
+            .retrieve_points("T", "f", &[Uuid::from_u128(2), Uuid::from_u128(9)])
+            .await
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].vector, vec![0.0, 1.0]);
     }
 
     #[tokio::test]

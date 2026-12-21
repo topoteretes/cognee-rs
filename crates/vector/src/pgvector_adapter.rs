@@ -5333,6 +5333,78 @@ impl VectorDB for PgVectorAdapter {
         }
         Ok(pairs)
     }
+
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let coll = Self::collection_name(data_type, field_name)?;
+        if !self.has_collection(data_type, field_name).await? {
+            return Ok(vec![]);
+        }
+        let sql = format!("SELECT id FROM {}", self.qualified(&coll));
+        let rows = match self
+            .db
+            .query_all_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+            .await
+            .map_err(|e| VectorDBError::StorageError(e.to_string()))
+        {
+            Ok(rows) => rows,
+            // Dropped since `has_collection` (cached) said it exists.
+            Err(e) if self.forget_if_missing(&coll, &e) => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        rows.iter()
+            .map(|row| {
+                row.try_get::<Uuid>("", "id")
+                    .map_err(|e| VectorDBError::StorageError(e.to_string()))
+            })
+            .collect()
+    }
+
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        let coll = Self::collection_name(data_type, field_name)?;
+        if ids.is_empty() || !self.has_collection(data_type, field_name).await? {
+            return Ok(vec![]);
+        }
+        let mut points = Vec::with_capacity(ids.len());
+        for chunk in unique_ids(ids).chunks(ID_BATCH) {
+            let sql = format!(
+                "SELECT id, vector::real[] AS vector, metadata FROM {} WHERE id = ANY($1::uuid[])",
+                self.qualified(&coll)
+            );
+            let values: Vec<sea_orm::Value> = vec![chunk.to_vec().into()];
+            let rows = match self
+                .db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    &sql,
+                    values,
+                ))
+                .await
+                .map_err(|e| VectorDBError::StorageError(e.to_string()))
+            {
+                Ok(rows) => rows,
+                // As `retrieve`: what the earlier chunks found is kept.
+                Err(e) if self.forget_if_missing(&coll, &e) => return Ok(points),
+                Err(e) => return Err(e),
+            };
+            for row in &rows {
+                let result = Self::row_to_retrieve_result(row)?;
+                let vector: Vec<f32> = row
+                    .try_get("", "vector")
+                    .map_err(|e| VectorDBError::StorageError(e.to_string()))?;
+                points.push(VectorPoint {
+                    id: result.id,
+                    vector,
+                    metadata: result.metadata,
+                });
+            }
+        }
+        Ok(points)
+    }
 }
 
 // ---------------------------------------------------------------------------

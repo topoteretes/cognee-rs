@@ -320,3 +320,60 @@ async fn a_collection_keeps_its_length_once_created() {
     )
     .await;
 }
+
+/// `list_point_ids` and `retrieve_points` read every row back, the vector at
+/// the length the collection stores (SDK-2172).
+#[tokio::test]
+async fn rows_are_listed_and_read_back_with_their_vectors() {
+    with_temp_db(
+        "rows_are_listed_and_read_back_with_their_vectors",
+        |url| async move {
+            let adapter = PgVectorAdapter::new(&url, MODEL_LENGTH)
+                .await
+                .unwrap()
+                .with_collection_dimensions(short_entity_name());
+            assert!(
+                adapter
+                    .list_point_ids("Entity", "name")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                adapter
+                    .retrieve_points("Entity", "name", &[Uuid::new_v4()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let people: Vec<VectorPoint> = ["Ada", "Grace"].map(entity).into();
+            adapter
+                .create_collection("Entity", "name", MODEL_LENGTH)
+                .await
+                .unwrap();
+            adapter
+                .index_points("Entity", "name", &people)
+                .await
+                .unwrap();
+
+            let mut listed = adapter.list_point_ids("Entity", "name").await.unwrap();
+            listed.sort();
+            let mut expected: Vec<Uuid> = people.iter().map(|p| p.id).collect();
+            expected.sort();
+            assert_eq!(listed, expected);
+
+            let read = adapter
+                .retrieve_points("Entity", "name", &[people[0].id])
+                .await
+                .unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].metadata["name"], json!("Ada"));
+            let stored = shorten_vector(&people[0].vector, SHORT).unwrap();
+            assert_eq!(read[0].vector.len(), SHORT);
+            for (got, want) in read[0].vector.iter().zip(stored.iter()) {
+                assert!((got - want).abs() < 1e-6, "{got} != {want}");
+            }
+        },
+    )
+    .await;
+}

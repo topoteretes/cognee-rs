@@ -589,6 +589,39 @@ impl VectorDB for MockVectorDB {
             .collect();
         Ok(pairs)
     }
+
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let key = Self::collection_key(data_type, field_name);
+        let collections = self.collections.lock().unwrap(); // lock poison is unrecoverable
+        Ok(collections
+            .get(&key)
+            .map(|collection| collection.points.iter().map(|p| p.id).collect())
+            .unwrap_or_default())
+    }
+
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let key = Self::collection_key(data_type, field_name);
+        let collections = self.collections.lock().unwrap(); // lock poison is unrecoverable
+        Ok(collections
+            .get(&key)
+            .map(|collection| {
+                collection
+                    .points
+                    .iter()
+                    .filter(|p| ids.contains(&p.id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[cfg(test)]

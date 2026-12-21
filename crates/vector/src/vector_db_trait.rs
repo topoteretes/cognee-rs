@@ -419,9 +419,60 @@ pub trait VectorDB: Send + Sync {
     /// List all existing vector collections as `(data_type, field_name)` pairs.
     ///
     /// Default implementation returns an empty list. Backends should override
-    /// to return the actual collections they hold.
+    /// to return the actual collections they hold: unlike Python's
+    /// `get_collection_names`, which raises `NotImplementedError`, an adapter
+    /// that keeps this default looks empty to every caller that reads a whole
+    /// store, so re-embedding a dataset on it (`cognee::api::reembed_dataset`)
+    /// rebuilds nothing and still records the new model.
     async fn list_collections(&self) -> VectorDBResult<Vec<(String, String)>> {
         Ok(vec![])
+    }
+
+    /// The id of every point in `(data_type, field_name)`; no point is left
+    /// out. Port of Python's `VectorDBInterface.get_data_point_ids`.
+    ///
+    /// Ids only, so a collection of any size is listed without loading its
+    /// payloads or vectors. With [`list_collections`](Self::list_collections)
+    /// this lets a whole store be read without knowing its ids, as
+    /// re-embedding a dataset needs (`cognee::api::reembed_dataset`). An
+    /// adapter implementing this must override `list_collections` too: with
+    /// its empty default, this is never called on the store.
+    ///
+    /// # Semantics
+    /// * **Unknown collection** → `Ok(vec![])`: it has no points.
+    /// * **Order** is not guaranteed.
+    /// * The default refuses with a [`VectorDBError::StorageError`] naming
+    ///   the method, as Python's base raises `NotImplementedError`. The
+    ///   in-tree adapters (LanceDB, pgvector, BruteForce, Mock) implement it.
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let _ = (data_type, field_name);
+        Err(VectorDBError::StorageError(
+            "list_point_ids is not implemented for this adapter".to_string(),
+        ))
+    }
+
+    /// The stored points with the given `ids`, each with its vector and its
+    /// `metadata`: Python's `retrieve(..., include_vector=True)`.
+    ///
+    /// The vector is the one the collection stores, so on a collection
+    /// `VECTOR_COLLECTION_DIMENSIONS` shortens it has the collection's length.
+    ///
+    /// # Semantics
+    /// As [`retrieve`](Self::retrieve): **empty `ids`** and an **unknown
+    /// collection** → `Ok(vec![])`; ids not present are absent from the
+    /// result; the order is not guaranteed. The default refuses with a
+    /// [`VectorDBError::StorageError`] naming the method; the in-tree
+    /// adapters implement it.
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        let _ = (data_type, field_name, ids);
+        Err(VectorDBError::StorageError(
+            "retrieve_points is not implemented for this adapter".to_string(),
+        ))
     }
 
     /// Remove all vector collections.
