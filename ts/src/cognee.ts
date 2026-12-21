@@ -39,6 +39,7 @@ import type {
   CogneeDataset,
   CogneeData,
   CogneeDeleteResult,
+  CogneeReembeddedDataset,
   CogneeUser,
   CogneeSessionQAEntry,
   CogneeVisualizeOptions,
@@ -209,6 +210,12 @@ export interface CogneeDatasetObject {
     }
   ): Promise<CogneeDeleteResult>;
   deleteAll(): Promise<CogneeDeleteResult[]>;
+  /**
+   * Compute the dataset's vectors again with the configured embedding model
+   * (Python's `reembed_dataset`). Needs `ENABLE_BACKEND_ACCESS_CONTROL`; run
+   * it where nothing else uses the dataset.
+   */
+  reembed(datasetId: string): Promise<CogneeReembeddedDataset>;
 }
 
 /** Sessions sub-object type. */
@@ -374,6 +381,7 @@ export class Cognee {
       empty:      (datasetId) => native.cogneeEmptyDataset(h, datasetId),
       deleteData: (datasetId, dataId, opts) => native.cogneeDeleteData(h, datasetId, dataId, opts),
       deleteAll:  () => native.cogneeDeleteAllDatasets(h),
+      reembed:    (datasetId) => native.cogneeReembedDataset(h, datasetId),
     };
 
     // ── sessions sub-object ──────────────────────────────────────────────────

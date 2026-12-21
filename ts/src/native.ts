@@ -29,6 +29,7 @@ import type {
   CogneeDataset,
   CogneeData,
   CogneeDeleteResult,
+  CogneeReembeddedDataset,
   CogneeUser,
   CogneeSessionQAEntry,
   CogneeVisualizeOptions,
@@ -63,6 +64,7 @@ export type {
   CogneeDataset,
   CogneeData,
   CogneeDeleteResult,
+  CogneeReembeddedDataset,
   CogneeUser,
   CogneeSessionQAEntry,
   CogneeVisualizeOptions,
@@ -230,6 +232,10 @@ export interface NativeBindings {
     }
   ): Promise<CogneeDeleteResult>;
   cogneeDeleteAllDatasets(handle: NativeBox): Promise<CogneeDeleteResult[]>;
+  cogneeReembedDataset(
+    handle: NativeBox,
+    datasetId: string
+  ): Promise<CogneeReembeddedDataset>;
 
   // Default user (Phase 5).
   cogneeGetOrCreateDefaultUser(handle: NativeBox): Promise<CogneeUser>;

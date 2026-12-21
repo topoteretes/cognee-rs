@@ -597,12 +597,15 @@ pub async fn add(
 /// Map a failed cognify onto the binding error: a collection of another
 /// vector length is the caller's, as Python's
 /// `CollectionVectorLengthMismatchError` is a `CogneeValidationError` (see
-/// [`crate::ops::retrieval::collection_length_mismatch_error`]); anything
-/// else is a runtime failure.
+/// [`crate::ops::retrieval::collection_length_mismatch_error`]), and so is a
+/// dataset whose re-embed has not finished
+/// ([`crate::ops::retrieval::reembed_incomplete_in`]); anything else is a
+/// runtime failure.
 fn cognify_error(error: cognee::cognify::CognifyError) -> SdkError {
     match error.collection_length_mismatch() {
         Some(mismatch) => crate::ops::retrieval::collection_length_mismatch_error(mismatch),
-        None => SdkError::Runtime(format!("cognify failed: {error}")),
+        None => crate::ops::retrieval::reembed_incomplete_in(&error)
+            .unwrap_or_else(|| SdkError::Runtime(format!("cognify failed: {error}"))),
     }
 }
 

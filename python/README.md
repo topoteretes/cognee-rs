@@ -378,6 +378,10 @@ statuses      = await cognee.datasets.status([id1, id2])
 await cognee.datasets.empty(dataset_id)
 await cognee.datasets.delete_data(dataset_id, data_id)
 await cognee.datasets.delete_all()
+
+# Python's reembed_dataset: rebuild a dataset's vectors with the configured
+# embedding model (needs ENABLE_BACKEND_ACCESS_CONTROL).
+result = await cognee.datasets.reembed(dataset_id)
 ```
 
 ### Sessions

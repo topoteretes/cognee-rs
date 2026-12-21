@@ -325,6 +325,10 @@ const statuses   = await c.datasets.status([id1, id2]);
 await c.datasets.empty(datasetId);
 await c.datasets.deleteData(datasetId, dataId);
 await c.datasets.deleteAll();
+
+// Python's reembed_dataset: rebuild a dataset's vectors with the configured
+// embedding model (needs ENABLE_BACKEND_ACCESS_CONTROL).
+const reembedded = await c.datasets.reembed(datasetId);
 ```
 
 ## Sessions

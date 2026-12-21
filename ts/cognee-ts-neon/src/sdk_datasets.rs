@@ -239,3 +239,35 @@ pub fn cognee_delete_all_datasets(mut cx: FunctionContext) -> JsResult<JsPromise
 
     Ok(promise)
 }
+
+// ---------------------------------------------------------------------------
+// cogneeReembedDataset
+// ---------------------------------------------------------------------------
+
+/// `cogneeReembedDataset(handle, datasetId) -> Promise<ReembeddedDataset>`
+///
+/// Python's `reembed_dataset`: see `cognee_bindings_common::ops::datasets::reembed_dataset`.
+pub fn cognee_reembed_dataset(mut cx: FunctionContext) -> JsResult<JsPromise> {
+    let handle = cx.argument::<JsBox<CogneeHandle>>(0)?;
+    let state = Arc::clone(&handle.state);
+    let dataset_id_str = cx.argument::<JsString>(1)?.value(&mut cx);
+
+    let channel = cx.channel();
+    let (deferred, promise) = cx.promise();
+
+    runtime().spawn(async move {
+        let result = datasets::reembed_dataset(&state, &dataset_id_str).await;
+        deferred.settle_with(&channel, move |mut cx| match result {
+            Ok(val) => {
+                let json_str = serde_json::to_string(&val).map_err(|e| {
+                    cx.throw_error::<_, ()>(format!("serialization error: {e}"))
+                        .unwrap_err()
+                })?;
+                parse_js(&mut cx, &json_str)
+            }
+            Err(e) => throw_sdk_error(&mut cx, e),
+        });
+    });
+
+    Ok(promise)
+}

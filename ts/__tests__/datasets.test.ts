@@ -20,7 +20,10 @@ import { native, NativeBox } from "../src/native";
 // Helpers
 // ---------------------------------------------------------------------------
 
-function makeTempHandle(email: string): {
+function makeTempHandle(
+  email: string,
+  extra: Record<string, unknown> = {}
+): {
   tmpDir: string;
   dbPath: string;
   handle: NativeBox;
@@ -34,6 +37,7 @@ function makeTempHandle(email: string): {
     embedding_provider: "mock",
     llm_api_key: "test-dummy-key",
     default_user_email: email,
+    ...extra,
   });
   return { tmpDir, dbPath, handle };
 }
@@ -192,6 +196,70 @@ describe("Phase-5 DatasetManager, forget, prune, sessions (Tier-A)", () => {
       } finally {
         cleanupTmpDir(h.tmpDir);
       }
+    });
+
+    // Adds one item to a fresh handle and returns it with the dataset's id.
+    async function handleWithDataset(
+      email: string,
+      extra: Record<string, unknown> = {}
+    ): Promise<{ h: ReturnType<typeof makeTempHandle>; id: string }> {
+      const h = makeTempHandle(email, extra);
+      await native.cogneeWarm(h.handle);
+      await native.cogneeAdd(
+        h.handle,
+        { type: "text", text: "content to re-embed" },
+        "ds_to_reembed"
+      );
+      const datasets = await native.cogneeListDatasets(h.handle);
+      const ds = datasets.find(
+        (d: { name: string }) => d.name === "ds_to_reembed"
+      );
+      expect(ds).toBeDefined();
+      return { h, id: ds!.id };
+    }
+
+    it("reembedDataset is refused when datasets share a store", async () => {
+      const { h, id } = await handleWithDataset("reembed_off@test.com");
+      try {
+        let caught: unknown;
+        try {
+          await native.cogneeReembedDataset(h.handle, id);
+        } catch (e) {
+          caught = e;
+        }
+        expect(caught).toBeDefined();
+        expect((caught as { code?: string }).code).toBe("VALIDATION_ERROR");
+        expect(String(caught)).toContain("backend access control off");
+      } finally {
+        cleanupTmpDir(h.tmpDir);
+      }
+    });
+
+    it("reembedDataset returns the re-embedded dataset", async () => {
+      const { h, id } = await handleWithDataset("reembed_ds@test.com", {
+        enable_access_control: true,
+      });
+      try {
+        const result = await native.cogneeReembedDataset(h.handle, id);
+        expect(Object.keys(result).sort()).toEqual([
+          "collections",
+          "embedding_dimensions",
+          "embedding_model",
+          "rows_embedded",
+        ]);
+        expect(typeof result.embedding_model).toBe("string");
+        expect(result.embedding_dimensions).toBeGreaterThan(0);
+        expect(Array.isArray(result.collections)).toBe(true);
+        expect(typeof result.rows_embedded).toBe("number");
+      } finally {
+        cleanupTmpDir(h.tmpDir);
+      }
+    });
+
+    it("reembedDataset rejects an invalid UUID", async () => {
+      await expect(
+        native.cogneeReembedDataset(handle, "not-a-uuid")
+      ).rejects.toThrow();
     });
 
     it("deleteData removes a specific item from a dataset", async () => {

@@ -264,6 +264,7 @@ impl<'a> Reembed<'a> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code, reason = "used by the LanceDB-backed tests only")]
     pub(crate) fn rows_per_step(mut self, rows: usize) -> Self {
         self.rows_per_step = rows;
         self
@@ -468,7 +469,13 @@ async fn require_no_truth_subspace(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "lancedb",
+    feature = "ladybug",
+    feature = "sqlite",
+    not(target_os = "android")
+))]
 #[path = "reembed_tests.rs"]
 #[allow(
     clippy::unwrap_used,

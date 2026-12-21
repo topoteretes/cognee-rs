@@ -460,6 +460,18 @@ class CogneeDatasets:
         """
         ...
 
+    async def reembed(self, dataset_id: str) -> dict[str, Any]:
+        """Compute *dataset_id*'s vectors again with the configured embedding model.
+
+        Python's ``reembed_dataset``: every collection of the dataset's own
+        vector store is rebuilt from the text its rows hold (needs
+        ``ENABLE_BACKEND_ACCESS_CONTROL``). Returns a dict with
+        ``embedding_model``, ``embedding_dimensions``, ``collections`` and
+        ``rows_embedded``. Raises :exc:`CogneeValidationError` for an invalid
+        UUID and for a refusal that leaves the dataset unchanged.
+        """
+        ...
+
     async def delete_data(
         self,
         dataset_id: str,

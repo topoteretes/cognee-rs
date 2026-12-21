@@ -33,6 +33,9 @@ pub use cleanup::{
     CleanupDeletedCount, CleanupError, CleanupParams, CleanupPreview, CleanupResult, CleanupStatus,
     REASON_NOTHING_TRACKED, REASON_TRACKING_DISABLED, cleanup_unused_data,
 };
+/// The refusal of a dataset whose re-embed has not finished, for callers that
+/// map it (Python's `DatasetReembedIncompleteError`).
+pub use cognee_components::DatasetReembedIncomplete;
 pub use datasets::{DatasetDb, DatasetManager};
 pub use error::{ApiError, DatasetError};
 pub use forget::{DatasetRef, ForgetResult, ForgetTarget, forget};

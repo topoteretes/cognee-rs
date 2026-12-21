@@ -96,6 +96,7 @@ fn main(mut cx: ModuleContext) -> NeonResult<()> {
         "cogneeDeleteAllDatasets",
         sdk_datasets::cognee_delete_all_datasets,
     )?;
+    cx.export_function("cogneeReembedDataset", sdk_datasets::cognee_reembed_dataset)?;
 
     // Admin / session / user ops (Phase 5).
     cx.export_function(

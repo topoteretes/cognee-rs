@@ -812,13 +812,31 @@ pub fn collection_length_mismatch_error(
     SdkError::Validation(mismatch.python_str())
 }
 
+/// A dataset whose re-embed has not finished as a binding validation error,
+/// as Python's `DatasetReembedIncompleteError` is a `CogneeValidationError`,
+/// worded as Python's `str()` of it (`DatasetReembedIncomplete::python_str`):
+/// name, message, status 409 and the remediation after `" Fix: "`.
+pub fn reembed_incomplete_error(refusal: &cognee::api::DatasetReembedIncomplete) -> SdkError {
+    SdkError::Validation(refusal.python_str())
+}
+
+/// The unfinished-re-embed refusal a failure carries, as a binding error
+/// ([`reembed_incomplete_error`]). A per-dataset bind failure reaches the ops
+/// as the text of a graph or vector error, so it is found in the text
+/// (`DatasetReembedIncomplete::find_in`), as the HTTP server finds it.
+pub fn reembed_incomplete_in(error: &dyn std::fmt::Display) -> Option<SdkError> {
+    cognee::api::DatasetReembedIncomplete::find_in(&error.to_string())
+        .map(|refusal| reembed_incomplete_error(&refusal))
+}
+
 /// Map a search failure onto the binding error: a refused CODE operation
 /// ([`code_query_error`]), arguments that do not fit together (Python's
 /// `CogneeValidationError` / `QueryValidationError`, such as `codeQuery`
 /// without the CODE type or an unsupported `node_name` filter) and a
 /// collection of another vector length
-/// ([`collection_length_mismatch_error`]) are the caller's; anything else is
-/// a runtime failure.
+/// ([`collection_length_mismatch_error`]) are the caller's, and so is a
+/// dataset whose re-embed has not finished ([`reembed_incomplete_in`]);
+/// anything else is a runtime failure.
 fn search_error(error: cognee::search::SearchError) -> SdkError {
     match error {
         cognee::search::SearchError::Code(error) => code_query_error(&error),
@@ -826,7 +844,8 @@ fn search_error(error: cognee::search::SearchError) -> SdkError {
         cognee::search::SearchError::CollectionVectorLengthMismatch(mismatch) => {
             collection_length_mismatch_error(&mismatch)
         }
-        other => SdkError::Runtime(format!("search failed: {other}")),
+        other => reembed_incomplete_in(&other)
+            .unwrap_or_else(|| SdkError::Runtime(format!("search failed: {other}"))),
     }
 }
 
@@ -1021,7 +1040,8 @@ fn normalized_results_json(
 /// refused ([`ApiError::CodeQuery`], see [`code_query_error`]), and a
 /// collection of another vector length
 /// ([`ApiError::CollectionVectorLengthMismatch`], see
-/// [`collection_length_mismatch_error`]).
+/// [`collection_length_mismatch_error`]), and a dataset whose re-embed has
+/// not finished ([`reembed_incomplete_in`]).
 fn recall_error(error: ApiError) -> SdkError {
     match error {
         ApiError::InvalidArgument(message) => SdkError::Validation(message),
@@ -1029,7 +1049,8 @@ fn recall_error(error: ApiError) -> SdkError {
         ApiError::CollectionVectorLengthMismatch(mismatch) => {
             collection_length_mismatch_error(&mismatch)
         }
-        other => SdkError::Runtime(format!("recall failed: {other}")),
+        other => reembed_incomplete_in(&other)
+            .unwrap_or_else(|| SdkError::Runtime(format!("recall failed: {other}"))),
     }
 }
 
@@ -2066,6 +2087,29 @@ mod tests {
             SdkError::Validation(message) => assert_eq!(message, expected),
             other => panic!("expected Validation, got {other:?}"),
         }
+    }
+
+    /// A dataset whose re-embed has not finished is a validation error worded
+    /// as Python's `str()` of `DatasetReembedIncompleteError`, from search and
+    /// recall alike, found in the store error's text that carries it.
+    #[test]
+    fn an_unfinished_reembed_is_a_validation_error() {
+        let refusal = cognee::api::DatasetReembedIncomplete {
+            dataset_id: uuid::Uuid::from_u128(7),
+            target_model: "next-model".to_string(),
+        };
+        let expected = refusal.python_str();
+        let store = format!("per-dataset storage: {refusal}");
+        match search_error(cognee::search::SearchError::VectorError(store.clone())) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        match recall_error(ApiError::Search(store)) {
+            SdkError::Validation(message) => assert_eq!(message, expected),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        assert!(expected.starts_with("DatasetReembedIncompleteError: Dataset "));
+        assert!(expected.contains("(Status code: 409) Fix: "));
     }
 
     /// A refused CODE operation is a validation error carrying Python's

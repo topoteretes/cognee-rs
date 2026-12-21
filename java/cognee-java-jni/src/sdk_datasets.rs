@@ -1,4 +1,5 @@
-//! Dataset ops: list, listData, has, status, empty, deleteData, deleteAll.
+//! Dataset ops: list, listData, has, status, empty, deleteData, deleteAll,
+//! reembedDataset.
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
@@ -169,6 +170,29 @@ pub extern "system" fn Java_ai_cognee_internal_Native_deleteAllDatasets<'l>(
         };
         spawn_future(env, &future, async move {
             datasets::delete_all_datasets(&state).await
+        });
+    })
+}
+
+/// `reembedDataset(handle, datasetId, future)` — Python's `reembed_dataset`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ai_cognee_internal_Native_reembedDataset<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    handle: jlong,
+    dataset_id: JString<'l>,
+    future: JObject<'l>,
+) {
+    guard_void(&mut env, |env| {
+        let Some(state) = checked_handle(env, handle, &future) else {
+            return;
+        };
+        let dataset_id = match arg_string(env, &dataset_id) {
+            Ok(v) => v,
+            Err(e) => return throw_sdk_error(env, e),
+        };
+        spawn_future(env, &future, async move {
+            datasets::reembed_dataset(&state, &dataset_id).await
         });
     })
 }

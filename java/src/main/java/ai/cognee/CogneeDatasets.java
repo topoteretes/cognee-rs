@@ -47,6 +47,17 @@ public final class CogneeDatasets {
         return f.thenApply(json -> new DeleteResult(Json.tree(json)));
     }
 
+    /**
+     * Compute the dataset's vectors again with the configured embedding model (Python's
+     * {@code reembed_dataset}). Needs {@code ENABLE_BACKEND_ACCESS_CONTROL}; run it where
+     * nothing else uses the dataset.
+     */
+    public CompletableFuture<ReembeddedDataset> reembed(String datasetId) {
+        CompletableFuture<String> f = new CompletableFuture<>();
+        cognee.dispatchVoid(h -> Native.reembedDataset(h, datasetId, f));
+        return f.thenApply(json -> new ReembeddedDataset(Json.tree(json)));
+    }
+
     public CompletableFuture<DeleteResult> deleteData(String datasetId, String dataId) {
         return deleteData(datasetId, dataId, null);
     }

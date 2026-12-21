@@ -325,7 +325,12 @@ fn embedded_text<'a>(
         })
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "lancedb",
+    feature = "pgvector",
+    not(target_os = "android")
+))]
 #[path = "collections_tests.rs"]
 #[allow(
     clippy::unwrap_used,
