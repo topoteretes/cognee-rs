@@ -611,6 +611,19 @@ async fn close_pool_now(pool: &sea_orm::sqlx::PgPool) {
 ///
 /// Properties are stored as JSONB columns. Core fields (`id`, `name`, `type`) are
 /// promoted to dedicated columns for indexing; everything else goes into `properties`.
+///
+/// # Connection poolers
+///
+/// Behind a pooler (PgBouncer, RDS Proxy) this adapter — and the closed Evokoa
+/// adapter built on it — needs **session or transaction** pooling, not
+/// statement pooling: the migration runs in a transaction under
+/// `pg_advisory_xact_lock`, and every `SET LOCAL` here (the bounded probes of
+/// [`GraphDBTrait::count_relations`] on every pool, the parameterised
+/// statements on a [`Self::from_connection`] pool) is sent in a transaction
+/// that scopes it to one statement. [`Self::new`] also passes
+/// `plan_cache_mode` as a startup parameter, so the pooler must forward
+/// startup parameters or be told to ignore that one (PgBouncer's
+/// `ignore_startup_parameters`, which drops the setting).
 pub struct PgGraphAdapter {
     db: DatabaseConnection,
     /// Whether this adapter opened `db` itself and may therefore close it.
@@ -724,6 +737,8 @@ impl PgGraphAdapter {
     /// socket — which is what makes a server log `unexpected EOF on client
     /// connection with an open transaction`. The behaviour behind a connection
     /// pooler (pgbouncer, RDS Proxy) follows from that, but has not been measured.
+    /// (Which pool modes the adapter works under at all is in the
+    /// [type docs](Self#connection-poolers).)
     ///
     /// A **no-op when the connection came from [`Self::from_connection`]**, and
     /// idempotent (a closed pool closes again harmlessly). Surviving clones of
