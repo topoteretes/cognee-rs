@@ -759,9 +759,9 @@ mod tests {
              numbers, but it is set to take 8 (its VECTOR_COLLECTION_DIMENSIONS entry, or the \
              embedding model's length when it has none). A collection keeps the length it was \
              created with. (Status code: 409) Fix: Set 'CodeNode_text' back to 3 in \
-             VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's length; \
-             LanceDB and pgvector only), or set the embedding model back to the one that built \
-             the collection, or delete and rebuild the dataset at the lengths now set."
+             VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's length), \
+             or run reembed_dataset (cognee.modules.data.methods) for the dataset to rebuild its \
+             collections at the lengths now set."
         );
     }
 

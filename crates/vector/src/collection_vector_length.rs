@@ -60,19 +60,17 @@ impl CollectionVectorLengthMismatch {
     /// Python's HTTP status for it (`409 Conflict`).
     pub const STATUS_CODE: u16 = 409;
 
-    /// What the caller can do about it.
-    ///
-    /// Python names `reembed_dataset` here; until it is ported (SDK-2172)
-    /// this asks for the dataset to be deleted and rebuilt instead. Only
-    /// LanceDB and pgvector take `VECTOR_COLLECTION_DIMENSIONS` (the other
-    /// stores refuse it at start-up), so the remediation says so and also
-    /// offers setting the embedding model back, which works on every store.
+    /// What the caller can do about it: Python's remediation, verbatim, so
+    /// the 409 body matches Python's byte for byte. It names Python's
+    /// `reembed_dataset`, whose Rust port is `cognee::api::reembed_dataset`
+    /// (SDK-2172). One text on every store: a store that cannot re-embed
+    /// (Qdrant, Evokoa, Turso, brute-force) has no per-dataset storage, which
+    /// a re-embed needs, and says so in its own documentation.
     pub fn remediation(&self) -> String {
         format!(
             "Set '{}' back to {} in VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that \
-             is the model's length; LanceDB and pgvector only), or set the embedding model back \
-             to the one that built the collection, or delete and rebuild the dataset at the \
-             lengths now set.",
+             is the model's length), or run reembed_dataset (cognee.modules.data.methods) for \
+             the dataset to rebuild its collections at the lengths now set.",
             self.collection, self.stored
         )
     }
@@ -1070,9 +1068,8 @@ mod tests {
         assert_eq!(
             mismatch().remediation(),
             "Set 'Entity_name' back to 3 in VECTOR_COLLECTION_DIMENSIONS (or remove the entry, \
-             if that is the model's length; LanceDB and pgvector only), or set the embedding \
-             model back to the one that built the collection, or delete and rebuild the dataset \
-             at the lengths now set."
+             if that is the model's length), or run reembed_dataset (cognee.modules.data.methods) \
+             for the dataset to rebuild its collections at the lengths now set."
         );
     }
 

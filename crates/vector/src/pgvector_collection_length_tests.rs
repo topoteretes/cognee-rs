@@ -236,8 +236,8 @@ async fn a_collection_set_shorter_is_stored_and_searched_at_its_length() {
 }
 
 /// A changed setting does not change a collection that already exists: it is
-/// refused until the collection is re-created. Re-embedding a dataset in place
-/// (Python's `reembed_dataset`) is SDK-2172.
+/// refused until the collection is re-created, as `cognee::api::reembed_dataset`
+/// re-creates it.
 #[tokio::test]
 async fn a_collection_keeps_its_length_once_created() {
     with_temp_db(
