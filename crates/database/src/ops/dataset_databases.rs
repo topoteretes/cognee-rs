@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use cognee_utils::tracing_keys::{COGNEE_DB_ROW_COUNT, COGNEE_DB_SYSTEM};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set, prelude::*};
+use sea_orm::{
+    ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set, TransactionTrait,
+    prelude::*,
+};
 use tracing::{Span, instrument};
 use uuid::Uuid;
 
@@ -181,6 +184,45 @@ impl DatasetDatabaseDb for DatabaseConnection {
         );
         models.into_iter().map(model_to_record).collect()
     }
+
+    #[instrument(
+        name = "cognee.db.relational.dataset_database.update_vector_connection_info",
+        level = "info",
+        skip_all,
+        fields(cognee.db.system = tracing::field::Empty),
+        err,
+    )]
+    async fn update_vector_connection_info(
+        &self,
+        dataset_id: Uuid,
+        merge: serde_json::Map<String, serde_json::Value>,
+        remove: &[&str],
+    ) -> Result<Option<serde_json::Value>, DatabaseError> {
+        Span::current().record(COGNEE_DB_SYSTEM, database_system_label(self));
+        let txn = self.begin().await.map_err(map_sea_err)?;
+        let Some(model) = dataset_database::Entity::find_by_id(uuid_hex::to_hex(dataset_id))
+            .one(&txn)
+            .await
+            .map_err(map_sea_err)?
+        else {
+            return Ok(None);
+        };
+        let mut info = match connection_info(model.vector_database_connection_info.clone()) {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        for key in remove {
+            info.remove(*key);
+        }
+        info.extend(merge);
+        let info = serde_json::Value::Object(info);
+        let mut active: dataset_database::ActiveModel = model.into();
+        active.vector_database_connection_info = Set(info.clone());
+        active.updated_at = Set(Some(chrono::Utc::now()));
+        active.update(&txn).await.map_err(map_sea_err)?;
+        txn.commit().await.map_err(map_sea_err)?;
+        Ok(Some(info))
+    }
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -267,5 +309,35 @@ mod tests {
         );
         let read = db.get_dataset_database(dataset_id).await.unwrap().unwrap();
         assert_eq!(read.graph_database_name, "first");
+    }
+
+    /// The stored vector connection info is merged into, not overwritten:
+    /// keys the update does not name are kept, the `remove` keys go.
+    #[tokio::test]
+    async fn vector_connection_info_is_merged_into_the_stored_value() {
+        let (db, dataset_id, owner) = db_with_dataset().await;
+        assert!(
+            db.update_vector_connection_info(dataset_id, serde_json::Map::new(), &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut row = record(dataset_id, owner, "a.lbug");
+        row.vector_database_connection_info =
+            json!({"embedding_dimensions": 384, "embedding_reembed": {"x": 1}, "host": "h"});
+        db.insert_dataset_database(&row).await.unwrap();
+
+        let mut merge = serde_json::Map::new();
+        merge.insert("embedding_dimensions".to_string(), json!(1024));
+        let stored = db
+            .update_vector_connection_info(dataset_id, merge, &["embedding_reembed"])
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = json!({"embedding_dimensions": 1024, "host": "h"});
+        assert_eq!(stored, expected);
+        let read = db.get_dataset_database(dataset_id).await.unwrap().unwrap();
+        assert_eq!(read.vector_database_connection_info, expected);
+        assert!(read.updated_at.is_some());
     }
 }

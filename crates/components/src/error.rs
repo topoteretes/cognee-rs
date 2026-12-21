@@ -47,6 +47,12 @@ pub enum ComponentError {
     /// report it as `STORE_IN_USE`.
     #[error(transparent)]
     StoreInUse(#[from] cognee_utils::StoreInUse),
+
+    /// The dataset's re-embed has not finished, so its vectors are in two
+    /// states (Python's `DatasetReembedIncompleteError`); see
+    /// [`crate::reembed_state`].
+    #[error(transparent)]
+    DatasetReembedIncomplete(#[from] crate::reembed_state::DatasetReembedIncomplete),
 }
 
 impl ComponentError {

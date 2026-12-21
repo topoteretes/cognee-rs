@@ -31,6 +31,7 @@ use cognee_vector::{
 
 use crate::context::BackendBuildContext;
 use crate::error::ComponentError;
+use crate::reembed_state::{DatasetReembedIncomplete, EMBEDDING_REEMBED_KEY};
 use crate::traits::{GraphDbFactory, VectorDbFactory};
 
 /// The connection-info key recording the embedding model a dataset was built
@@ -442,33 +443,36 @@ impl DatasetStorage {
                 None => self.get_or_create_row(dataset_id).await?,
             };
             self.check_embedding_model(&row)?;
-            let owner_id = row.owner_id.ok_or_else(|| {
-                ComponentError::Config(format!(
-                    "dataset_database row of dataset {dataset_id} has no owner_id"
-                ))
-            })?;
-            let graph_handler =
-                self.handler(HandlerKind::Graph, &row.graph_dataset_database_handler)?;
-            let vector_handler =
-                self.handler(HandlerKind::Vector, &row.vector_dataset_database_handler)?;
-            let graph_ctx = graph_handler.dataset_context(
-                &self.base,
-                &HandlerRecord::graph_half(&row),
-                owner_id,
-            )?;
-            let vector_ctx = vector_handler.dataset_context(
-                &self.base,
-                &HandlerRecord::vector_half(&row),
-                owner_id,
-            )?;
-            let graph = self.graph_factory.build(&graph_ctx).await?;
-            let vector = self.vector_factory.build(&vector_ctx).await?;
-            tracing::debug!(%dataset_id, "bound per-dataset graph and vector engines");
-            Ok::<_, ComponentError>(Arc::new(Bound { graph, vector }))
+            self.build_bound(&row).await
         })
         .await
         .cloned()
         .map(Some)
+    }
+
+    /// Build the engines of a dataset's row, unchecked and uncached.
+    async fn build_bound(&self, row: &DatasetDatabaseRecord) -> Result<Arc<Bound>, ComponentError> {
+        let dataset_id = row.dataset_id;
+        let owner_id = row.owner_id.ok_or_else(|| {
+            ComponentError::Config(format!(
+                "dataset_database row of dataset {dataset_id} has no owner_id"
+            ))
+        })?;
+        let graph_handler =
+            self.handler(HandlerKind::Graph, &row.graph_dataset_database_handler)?;
+        let vector_handler =
+            self.handler(HandlerKind::Vector, &row.vector_dataset_database_handler)?;
+        let graph_ctx =
+            graph_handler.dataset_context(&self.base, &HandlerRecord::graph_half(row), owner_id)?;
+        let vector_ctx = vector_handler.dataset_context(
+            &self.base,
+            &HandlerRecord::vector_half(row),
+            owner_id,
+        )?;
+        let graph = self.graph_factory.build(&graph_ctx).await?;
+        let vector = self.vector_factory.build(&vector_ctx).await?;
+        tracing::debug!(%dataset_id, "bound per-dataset graph and vector engines");
+        Ok(Arc::new(Bound { graph, vector }))
     }
 
     /// The dataset's row, provisioned on first use (Python
@@ -565,8 +569,22 @@ impl DatasetStorage {
     /// configured one (Python `ensure_embedding_model_matches`), instead of
     /// failing inside the vector store. A row without a record (written by an
     /// older release) is not checked.
+    ///
+    /// A dataset whose re-embed has not finished is refused whatever the
+    /// configured model ([`DatasetReembedIncomplete`]).
     fn check_embedding_model(&self, row: &DatasetDatabaseRecord) -> Result<(), ComponentError> {
         let info = &row.vector_database_connection_info;
+        if let Some(reembed) = info.get(EMBEDDING_REEMBED_KEY) {
+            return Err(DatasetReembedIncomplete {
+                dataset_id: row.dataset_id,
+                target_model: reembed
+                    .get(EMBEDDING_MODEL_KEY)
+                    .and_then(Value::as_str)
+                    .unwrap_or("None")
+                    .to_string(),
+            }
+            .into());
+        }
         let Some(stored) = info.get(EMBEDDING_DIMENSIONS_KEY).and_then(Value::as_u64) else {
             return Ok(());
         };
@@ -708,6 +726,149 @@ impl DatasetStorage {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&dataset_id)
             .and_then(|cell| cell.get().cloned())
+    }
+
+    /// The embedding model and width this storage records for a dataset
+    /// (Python `embedding_model_record`): the configured ones.
+    pub fn embedding_record(&self) -> (String, usize) {
+        (
+            self.base.embedding.model.clone(),
+            self.base.embedding_dimensions,
+        )
+    }
+
+    /// Take a dataset's storage for a re-embed (`cognee::api::reembed_dataset`),
+    /// without the embedding-model check a bind makes (Python
+    /// `check_embedding_model=False`). `Ok(None)` when the dataset has no
+    /// storage: there is nothing to re-embed, and nothing is provisioned.
+    ///
+    /// The dataset's cached engines are taken out of the cache, not closed:
+    /// an operation already holding them keeps them, and the next bind reads
+    /// the row again, so it is refused once [`Self::record_reembed`] has
+    /// recorded a re-embed. The session holds the dataset's gate exclusively
+    /// until [`Self::release_reembed_gate`]: meanwhile a bind waits, so none
+    /// opens the store beside the session's engines.
+    pub async fn begin_reembed(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<Option<ReembedSession>, ComponentError> {
+        let gate = self.gate(dataset_id).write_owned().await;
+        let Some(row) = self
+            .database
+            .get_dataset_database(dataset_id)
+            .await
+            .map_err(db_error)?
+        else {
+            return Ok(None);
+        };
+        let cached = self
+            .bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&dataset_id)
+            .and_then(|cell| cell.get().cloned());
+        let bound = match cached {
+            Some(bound) => bound,
+            None => self.build_bound(&row).await?,
+        };
+        Ok(Some(ReembedSession {
+            dataset_id,
+            bound,
+            vector_info: row.vector_database_connection_info,
+            gate: Some(gate),
+        }))
+    }
+
+    /// Merge `merge` into the dataset's recorded vector connection info and
+    /// drop the `remove` keys (Python `_record_embedding_model`), in the
+    /// table and in `session`'s copy.
+    pub async fn record_reembed(
+        &self,
+        session: &mut ReembedSession,
+        merge: Map<String, Value>,
+        remove: &[&str],
+    ) -> Result<(), ComponentError> {
+        let stored = self
+            .database
+            .update_vector_connection_info(session.dataset_id, merge, remove)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| {
+                ComponentError::Config(format!(
+                    "dataset {} lost its dataset_database row during a re-embed",
+                    session.dataset_id
+                ))
+            })?;
+        session.vector_info = stored;
+        Ok(())
+    }
+
+    /// Let other binds of the dataset read its row again: from here they are
+    /// refused while the row records a re-embed.
+    pub fn release_reembed_gate(&self, session: &mut ReembedSession) {
+        session.gate = None;
+    }
+
+    /// End a re-embed session. When the row no longer records a re-embed and
+    /// passes the embedding-model check, the session's engines go back into
+    /// the cache, as a bind would have built them; otherwise they are closed,
+    /// and the next bind is refused or builds them anew.
+    pub async fn end_reembed(&self, mut session: ReembedSession) {
+        let gate = match session.gate.take() {
+            Some(gate) => gate,
+            None => self.gate(session.dataset_id).write_owned().await,
+        };
+        let row = self
+            .database
+            .get_dataset_database(session.dataset_id)
+            .await
+            .ok()
+            .flatten();
+        let usable = row
+            .as_ref()
+            .is_some_and(|row| self.check_embedding_model(row).is_ok());
+        let kept = usable && {
+            let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+            let cell = bound.entry(session.dataset_id).or_default();
+            cell.set(Arc::clone(&session.bound)).is_ok()
+        };
+        if !kept {
+            let dataset_id = session.dataset_id;
+            if let Err(error) = session.bound.graph.close().await {
+                tracing::warn!(%dataset_id, %error, "closing a dataset's graph engine failed");
+            }
+            if let Err(error) = session.bound.vector.close().await {
+                tracing::warn!(%dataset_id, %error, "closing a dataset's vector engine failed");
+            }
+        }
+        drop(gate);
+    }
+}
+
+/// A dataset's storage taken for a re-embed ([`DatasetStorage::begin_reembed`]).
+/// Hand it back with [`DatasetStorage::end_reembed`].
+pub struct ReembedSession {
+    dataset_id: Uuid,
+    bound: Arc<Bound>,
+    vector_info: Value,
+    gate: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl ReembedSession {
+    /// The dataset re-embedded.
+    pub fn dataset_id(&self) -> Uuid {
+        self.dataset_id
+    }
+
+    /// The dataset's own vector engine.
+    pub fn vector_db(&self) -> Arc<dyn VectorDB> {
+        Arc::clone(&self.bound.vector)
+    }
+
+    /// The dataset's recorded vector connection info, as last read or
+    /// written: its embedding model and width, and an unfinished re-embed.
+    pub fn vector_info(&self) -> &Value {
+        &self.vector_info
     }
 }
 
@@ -1036,6 +1197,91 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("384 dimensions"), "{message}");
         assert!(message.contains("text-embedding-3-small"), "{message}");
+    }
+
+    /// A row recording an unfinished re-embed refuses every bind, whatever
+    /// the configured model (Python's `DatasetReembedIncompleteError`).
+    #[tokio::test]
+    async fn an_unfinished_reembed_refuses_every_bind() {
+        let fx = fixture("brute-force").await;
+        let id = dataset(&fx, Uuid::new_v4()).await;
+        let storage = storage(&fx);
+        storage.vector_for(id).await.unwrap();
+
+        let mut session = storage.begin_reembed(id).await.unwrap().unwrap();
+        assert_eq!(session.vector_info()[EMBEDDING_DIMENSIONS_KEY], json!(384));
+        let mut progress = Map::new();
+        progress.insert(
+            EMBEDDING_REEMBED_KEY.to_string(),
+            json!({EMBEDDING_MODEL_KEY: "next-model", EMBEDDING_DIMENSIONS_KEY: 384}),
+        );
+        storage
+            .record_reembed(&mut session, progress, &[])
+            .await
+            .unwrap();
+        storage.release_reembed_gate(&mut session);
+
+        // The cached engines were taken: the next bind reads the row.
+        for error in [
+            storage.vector_for(id).await.err().unwrap(),
+            storage.graph_for(id).await.err().unwrap(),
+        ] {
+            match error {
+                ComponentError::DatasetReembedIncomplete(refusal) => {
+                    assert_eq!(refusal.dataset_id, id);
+                    assert_eq!(refusal.target_model, "next-model");
+                }
+                other => panic!("expected DatasetReembedIncomplete, got {other:?}"),
+            }
+        }
+        // Through the routing engine it is a message that still carries it.
+        let routed = with_dataset(id, async {
+            storage.vector_db().collection_size("A", "b").await
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            DatasetReembedIncomplete::find_in(&routed.to_string()).is_some(),
+            "{routed}"
+        );
+        // Ending an unfinished session leaves the dataset refused.
+        storage.end_reembed(session).await;
+        assert!(storage.vector_for(id).await.is_err());
+
+        let mut session = storage.begin_reembed(id).await.unwrap().unwrap();
+        storage
+            .record_reembed(&mut session, Map::new(), &[EMBEDDING_REEMBED_KEY])
+            .await
+            .unwrap();
+        storage.end_reembed(session).await;
+        storage.vector_for(id).await.unwrap();
+    }
+
+    /// The session's engines are the cached ones, and go back into the cache
+    /// when the re-embed finished: an in-memory store keeps its rows.
+    #[tokio::test]
+    async fn a_finished_reembed_hands_its_engines_back() {
+        let fx = fixture("brute-force").await;
+        let id = dataset(&fx, Uuid::new_v4()).await;
+        let storage = storage(&fx);
+        let vector = storage.vector_for(id).await.unwrap();
+        vector.create_collection("A", "b", 2).await.unwrap();
+
+        assert!(
+            storage
+                .begin_reembed(Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let session = storage.begin_reembed(id).await.unwrap().unwrap();
+        assert!(session.vector_db().has_collection("A", "b").await.unwrap());
+        assert_eq!(storage.open_dataset_count(), 0);
+        storage.end_reembed(session).await;
+        assert_eq!(storage.open_dataset_count(), 1);
+        let again = storage.vector_for(id).await.unwrap();
+        assert!(again.has_collection("A", "b").await.unwrap());
     }
 
     #[tokio::test]

@@ -62,6 +62,19 @@ pub trait DatasetDatabaseDb: Send + Sync + 'static {
 
     /// Every row, for prune.
     async fn list_dataset_databases(&self) -> Result<Vec<DatasetDatabaseRecord>, DatabaseError>;
+
+    /// Merge `merge` into the row's stored `vector_database_connection_info`
+    /// and drop the `remove` keys, reading the stored value rather than a
+    /// caller's copy (Python `_record_embedding_model`): a handler adds
+    /// runtime-only values to its copy, which must never reach the table.
+    ///
+    /// Returns the value now stored; `Ok(None)` when the dataset has no row.
+    async fn update_vector_connection_info(
+        &self,
+        dataset_id: Uuid,
+        merge: serde_json::Map<String, serde_json::Value>,
+        remove: &[&str],
+    ) -> Result<Option<serde_json::Value>, DatabaseError>;
 }
 
 /// Drops datasets' own databases under per-dataset storage
