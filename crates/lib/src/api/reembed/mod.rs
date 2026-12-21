@@ -30,7 +30,9 @@
 //!
 //! Not ported from Python: the per-call `embedding_config` (the configured
 //! model is always the target), the dataset routing rows (Rust has no
-//! `DatasetRoute_text` yet, SDK-2144), and the data migration that calls it.
+//! `DatasetRoute_text` yet, SDK-2144), and the data migration that calls it
+//! (`reembed_local_default_embedding_model`, with the runner it needs and
+//! Python's new keyless default model; see the Linear follow-ups).
 
 pub mod collections;
 

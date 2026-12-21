@@ -1181,7 +1181,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Run it where nothing else uses the dataset. New `VectorDB` methods
   `list_point_ids` and `retrieve_points` (Python's `get_data_point_ids` and
   `retrieve(include_vector=True)`) list a collection's rows; their defaults
-  refuse, and LanceDB, pgvector, BruteForce and Mock implement them.
+  refuse, and LanceDB, pgvector, BruteForce and Mock implement them. Not
+  ported yet (see Linear follow-ups): Python's
+  `reembed_local_default_embedding_model` data migration, the data-migration
+  runner it runs in, and Python's new keyless default embedding model
+  (`perplexity-ai/pplx-embed-v1-0.6b`, 1024 dimensions) that it moves
+  datasets to; Rust's keyless default stays BGE-Small (384).
 
 - **`cognee_vector::raw_batch_width` and `raw_vector_size_error` are public
   (SDK-2076, port of Python's `validate_raw_vector_points`).** An out-of-tree
