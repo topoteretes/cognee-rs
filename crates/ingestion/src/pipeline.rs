@@ -3100,6 +3100,45 @@ impl AddPipeline {
         dataset_id: Option<Uuid>,
         source_url: Option<&str>,
     ) -> Result<Data, Box<dyn std::error::Error>> {
+        self.add_code_repository_with_attributes(
+            repo_path,
+            dataset_name,
+            owner_id,
+            tenant_id,
+            dataset_id,
+            source_url,
+            crate::code_repo::CodeRepositoryAttributes::default(),
+        )
+        .await
+    }
+
+    /// [`add_code_repository`](Self::add_code_repository), with the label,
+    /// `external_metadata` and node set the caller gave the repository
+    /// (Python's `split_repository_spec` attributes, which
+    /// `resolve_code_repository` puts on the manifest row). A label replaces
+    /// the default `code_repo:<directory name>`; the node set is recorded as
+    /// an `add` call's [`AddParams::node_set`] is (the `node_set` column and
+    /// `external_metadata["node_set"]`), which is where the code graph run
+    /// reads the tag every code node gets.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_code_repository`](Self::add_code_repository), and an invalid
+    /// node set name (Python's `validate_node_set_names`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "add_code_repository's arguments plus the repository's attributes"
+    )]
+    pub async fn add_code_repository_with_attributes(
+        &self,
+        repo_path: &std::path::Path,
+        dataset_name: &str,
+        owner_id: Uuid,
+        tenant_id: Option<Uuid>,
+        dataset_id: Option<Uuid>,
+        source_url: Option<&str>,
+        attributes: crate::code_repo::CodeRepositoryAttributes,
+    ) -> Result<Data, Box<dyn std::error::Error>> {
         let directory = repo_path.to_path_buf();
         let source_url = source_url.map(str::to_string);
         let resolved = tokio::task::spawn_blocking(move || {
@@ -3115,13 +3154,33 @@ impl AddPipeline {
         })
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)??;
+        let crate::code_repo::CodeRepositoryAttributes {
+            label,
+            external_metadata,
+            node_set,
+        } = attributes;
+        let manifest_item = match resolved.manifest_item {
+            DataInput::DataItem {
+                data,
+                label: default_label,
+                external_metadata: _,
+                system_metadata,
+            } => DataInput::DataItem {
+                data,
+                label: label.or(default_label),
+                external_metadata,
+                system_metadata,
+            },
+            other => other,
+        };
         let params = AddParams {
             dataset_id,
+            node_set,
             ..AddParams::default()
         };
         let rows = self
             .add_with_params(
-                vec![resolved.manifest_item],
+                vec![manifest_item],
                 dataset_name,
                 owner_id,
                 tenant_id,

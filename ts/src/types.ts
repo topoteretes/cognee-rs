@@ -642,7 +642,7 @@ export interface CogneeRememberOptions {
    * `sessionId`.
    */
   contentType?: "code";
-  /** Accepted and ignored with `contentType: "code"`, as in Python. */
+  /** With `contentType: "code"`, tags every code node (one `NodeSet` node per name), as in Python. */
   nodeSet?: string[];
   /**
    * With `contentType: "code"`: `false` records a failed repository on its

@@ -54,7 +54,10 @@ use cognee_database::{PipelineRunRepository, RelationalDb};
 use cognee_embedding::{CONNECTION_TEST_TIMEOUT, EmbeddingConnectionCheck, EmbeddingEngine};
 use cognee_graph::GraphDBTrait;
 use cognee_ingestion::AddPipeline;
-use cognee_ingestion::resolve_repo::{CodeRepositoryError, RepoSourceSettings};
+use cognee_ingestion::code_repo::CodeRepositoryAttributes;
+use cognee_ingestion::resolve_repo::{
+    CodeRepositoryError, RepoSourceSettings, resolve_local_repo_within,
+};
 use cognee_models::{Data, DataInput};
 use cognee_storage::StorageTrait;
 use cognee_vector::VectorDB;
@@ -176,7 +179,12 @@ pub fn validate_remember_options(
 /// The inputs of [`remember_code`].
 pub struct RememberCodeParams {
     /// Repository paths: [`DataInput::FilePath`] or [`DataInput::Text`]
-    /// (a path string, as Python takes a `str`). Anything else is refused.
+    /// (a path string, as Python takes a `str`), plain or wrapped in a
+    /// [`DataInput::DataItem`] that gives that repository's code-repo row its
+    /// `label` (in place of `code_repo:<directory name>`) and
+    /// `external_metadata`, as Python's `split_repository_spec` reads a
+    /// `DataItem`. A wrapper may not set `system_metadata`: the row's stamp
+    /// comes from the repository. Anything else is refused.
     pub data: Vec<DataInput>,
     pub dataset_name: String,
     pub owner_id: Uuid,
@@ -185,8 +193,14 @@ pub struct RememberCodeParams {
     /// dataset shared with the caller, whose write permission the caller
     /// checked). `None` resolves `dataset_name` for the owner, creating it.
     pub dataset_id: Option<Uuid>,
-    /// Accepted and ignored, as in Python: the code nodes of
-    /// `remember(content_type="code")` are untagged.
+    /// Node set names every code node of this call's repositories is tagged
+    /// with (`belongs_to_set`, one `NodeSet` node per name), as Python's
+    /// `remember(content_type="code", node_set=...)` tags them since SDK-793.
+    /// Recorded on each repository's code-repo row
+    /// (`external_metadata["node_set"]`, as `add` records a node set), so a
+    /// later rebuild of the repository keeps the tag. `None` or an empty list
+    /// tags nothing; on a repository already stored, `None` keeps the row's
+    /// tag and an empty list clears it (`add`'s PATCH rule, as in Python).
     pub node_set: Option<Vec<String>>,
     /// An out-of-band token for private https remotes (Python
     /// `repo_credentials`, e.g. a GitHub App installation token). It reaches
@@ -262,12 +276,123 @@ pub fn check_remote_repos_allowed<S: AsRef<str>>(
     Ok(())
 }
 
-/// The repository spec of one `data` entry, or `None` when it cannot name one.
-fn repo_spec(input: &DataInput) -> Option<String> {
+/// The repository spec of a plain `data` entry, or `None` when it cannot name
+/// one.
+fn bare_repo_spec(input: &DataInput) -> Option<String> {
     match input {
         DataInput::FilePath(path) => Some(path.strip_prefix("file://").unwrap_or(path).to_string()),
         DataInput::Text(text) | DataInput::Url(text) => Some(text.clone()),
         _ => None,
+    }
+}
+
+/// The repository spec of one `data` entry and the attributes its
+/// [`DataInput::DataItem`] wrapper gives the repository's row (Python's
+/// `split_repository_spec`: an empty value is no value), or `None` when it
+/// cannot name a repository. The wrapper's `system_metadata` is read by
+/// [`refuse_repository_identity`].
+fn repo_spec(input: &DataInput) -> Option<(String, CodeRepositoryAttributes)> {
+    let non_empty = |value: &Option<String>| value.clone().filter(|value| !value.is_empty());
+    // Python drops every falsy value, so an external_metadata that is JSON
+    // `null` or `{}` is no value either; anything else is kept as given.
+    let metadata = |value: &Option<String>| {
+        non_empty(value).filter(|text| match serde_json::from_str(text) {
+            Ok(serde_json::Value::Null) => false,
+            Ok(serde_json::Value::Object(map)) => !map.is_empty(),
+            _ => true,
+        })
+    };
+    match input {
+        DataInput::DataItem {
+            data,
+            label,
+            external_metadata,
+            system_metadata: _,
+        } => bare_repo_spec(data).map(|spec| {
+            (
+                spec,
+                CodeRepositoryAttributes {
+                    label: non_empty(label),
+                    external_metadata: metadata(external_metadata),
+                    node_set: None,
+                },
+            )
+        }),
+        other => bare_repo_spec(other).map(|spec| (spec, CodeRepositoryAttributes::default())),
+    }
+}
+
+/// Refuse a repository spec's wrapper that sets `system_metadata`: a
+/// repository's row takes its stamp from the repository, so it would be
+/// dropped without a word. Python's `refuse_repository_identity` (which also
+/// refuses a `data_id`, a field this SDK's `DataItem` does not have).
+fn refuse_repository_identity(input: &DataInput) -> Result<(), ApiError> {
+    match input {
+        DataInput::DataItem {
+            system_metadata: Some(metadata),
+            ..
+        } if !metadata.is_empty() => Err(ApiError::InvalidArgument(
+            "A repository spec's DataItem may carry a label, external_metadata and \
+             node_set, not data_id or system_metadata: a repository's row takes its id \
+             and metadata from the repository."
+                .to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Python's refusal of a local repository spec that names no directory (a
+/// missing path, or a file) on the declared-repository path
+/// (`check_declared_repositories`, `code_repo.py`), which
+/// `remember(content_type="code")` takes: a caller mistake, `str(ValueError)`
+/// on the failed item.
+fn not_a_repository(spec: &str) -> ApiError {
+    ApiError::InvalidArgument(format!(
+        "codegraph_config treat_as_repository: '{}' is not a repository path or git URL. \
+         Drop treat_as_repository to ingest it normally.",
+        redact_repo_spec(spec)
+    ))
+}
+
+/// Check every local spec before anything is cloned or stored, in Python's
+/// order (`check_declared_repositories`, `code_repo.py`): first a path
+/// outside the allowed local roots is refused (Python's server-path gate,
+/// `require_access_for_declared_repositories`, refuses before the disk is
+/// asked anything), then a path that names no directory is
+/// [`not_a_repository`]. A remote spec is not checked here: nothing is read
+/// from this machine for it.
+fn check_declared_repositories(
+    specs: &[String],
+    settings: &RepoSourceSettings,
+) -> Result<(), ApiError> {
+    let roots = settings.local_roots();
+    let checked: Vec<(&String, Result<PathBuf, CodeRepositoryError>)> = specs
+        .iter()
+        .filter(|spec| !is_remote_repo(spec))
+        .map(|spec| (spec, resolve_local_repo_within(spec, roots.as_deref())))
+        .collect();
+    if let Some((_, Err(refused))) = checked
+        .iter()
+        .find(|(_, result)| matches!(result, Err(CodeRepositoryError::Refused(_))))
+    {
+        return Err(repository_error(refused.clone()));
+    }
+    match checked.iter().find(|(_, result)| result.is_err()) {
+        Some((spec, _)) => Err(not_a_repository(spec)),
+        None => Ok(()),
+    }
+}
+
+/// A failure to resolve one repository spec as the API error this path
+/// raises. A local spec that names no directory is [`not_a_repository`]
+/// here only: [`resolve_repo_source`](cognee_ingestion::resolve_repo::resolve_repo_source)
+/// is shared with `add`, whose message stays its own. With no branch and the
+/// allowed roots checked first, a local spec fails only as a missing
+/// directory or a file.
+fn resolve_error(spec: &str, error: CodeRepositoryError) -> ApiError {
+    match error {
+        CodeRepositoryError::Failed(_) if !is_remote_repo(spec) => not_a_repository(spec),
+        other => repository_error(other),
     }
 }
 
@@ -296,7 +421,10 @@ fn repo_spec(input: &DataInput) -> Option<String> {
 /// for a failed one. With `raise_on_error = false` a failure is recorded on
 /// its item and the batch continues; the result is then errored with the
 /// failures joined into [`RememberResult::error`]. With `raise_on_error =
-/// true` the first failure is returned.
+/// true` every local spec is first checked (outside the allowed roots, then
+/// naming no directory) before anything is cloned or stored, as Python's
+/// `check_declared_repositories` does, and then the first failure is
+/// returned.
 ///
 /// # Errors
 ///
@@ -336,7 +464,7 @@ pub async fn remember_code_with_user_email(
         owner_id,
         tenant_id,
         dataset_id: target_dataset_id,
-        node_set: _,
+        node_set,
         repo_credentials,
         index_vectors,
         embedding_engine,
@@ -350,19 +478,37 @@ pub async fn remember_code_with_user_email(
         cognify_config,
     } = params;
 
-    let specs: Option<Vec<String>> = data.iter().map(repo_spec).collect();
-    let specs = match specs {
-        Some(specs) if !specs.is_empty() => specs,
+    // Python's order (`check_declared_repositories`): a wrapper that sets
+    // the row's identity first, then an item that names no repository.
+    data.iter().try_for_each(refuse_repository_identity)?;
+    let wrapped: Option<Vec<(String, CodeRepositoryAttributes)>> =
+        data.iter().map(repo_spec).collect();
+    let (specs, mut attributes): (Vec<String>, Vec<CodeRepositoryAttributes>) = match wrapped {
+        Some(wrapped) if !wrapped.is_empty() => wrapped.into_iter().unzip(),
         _ => {
             return Err(ApiError::InvalidArgument(
-                "content_type='code' expects a repository path or git URL \
-                 (or a list of them) as data."
+                "codegraph_config treat_as_repository (content_type='code') expects a \
+                 repository path or git URL (or a list of them, each plain or in a \
+                 DataItem) as data."
                     .to_string(),
             ));
         }
     };
+    // The call's node set tags every repository of the call (Python passes
+    // `node_set` to each repository's `add()`). It goes through as given: on a
+    // re-remember `None` keeps the row's stored tag and an empty list clears
+    // it, as `add`'s PATCH rule does (Python `merge_existing_row_metadata`).
+    for repository in &mut attributes {
+        repository.node_set.clone_from(&node_set);
+    }
     // Before anything runs: a refusal must reach the caller, not a failed item.
     check_remote_repos_allowed(&specs, add_pipeline.repo_sources())?;
+    // Python checks every spec before the first clone or add when failures
+    // raise (`check_declared_repositories`), so a bad entry anywhere in the
+    // batch stores and clones nothing.
+    if raise_on_error {
+        check_declared_repositories(&specs, add_pipeline.repo_sources())?;
+    }
     let embedding_engine = match (index_vectors, embedding_engine) {
         (false, _) => None,
         (true, Some(engine)) => Some(engine),
@@ -459,7 +605,7 @@ pub async fn remember_code_with_user_email(
             add_pipeline.repo_transport().as_ref(),
         )
         .await
-        .map_err(repository_error);
+        .map_err(|e| resolve_error(spec, e));
         match resolved_path {
             Ok(path) => {
                 items[index].path = Some(path.display().to_string());
@@ -531,13 +677,14 @@ pub async fn remember_code_with_user_email(
                     .then(|| items[*index].source.clone())
                     .flatten();
                 match add_pipeline
-                    .add_code_repository(
+                    .add_code_repository_with_attributes(
                         path,
                         &dataset_name,
                         owner_id,
                         tenant_id,
                         target_dataset_id,
                         source_url.as_deref(),
+                        attributes[*index].clone(),
                     )
                     .await
                 {
@@ -710,9 +857,12 @@ fn fail(item: &mut RememberItemInfo, e: &ApiError, index: usize, total: usize) {
 /// `CodeRepositoryError` or a `CollectionVectorLengthMismatchError` (each a
 /// `CogneeApiError`) prints as `<Name>: <message> (Status code: <code>)`,
 /// followed by ` Fix: <remediation>` when it carries one (Python's
-/// `REMEDIATION_MARKER`); anything else as its message.
+/// `REMEDIATION_MARKER`); a `ValueError` (an invalid argument, such as a spec
+/// that is not a repository) as its bare message; anything else as its
+/// message.
 fn item_error(e: &ApiError) -> String {
     match e {
+        ApiError::InvalidArgument(message) => message.clone(),
         ApiError::CodeRepository(message) => {
             format!("CodeRepositoryError: {message} (Status code: 500)")
         }
@@ -762,6 +912,90 @@ mod tests {
              VECTOR_COLLECTION_DIMENSIONS (or remove the entry, if that is the model's length), \
              or run reembed_dataset (cognee.modules.data.methods) for the dataset to rebuild its \
              collections at the lengths now set."
+        );
+    }
+
+    /// Only a local spec that names no directory takes Python's
+    /// declared-repository message, as its bare `str(ValueError)` on the
+    /// item; a remote failure stays a `CodeRepositoryError`.
+    #[test]
+    fn a_local_spec_that_names_no_directory_is_not_a_repository() {
+        let local = resolve_error(
+            "/tmp/gone",
+            CodeRepositoryError::Failed("Repository path '/tmp/gone' is not a directory.".into()),
+        );
+        assert_eq!(
+            item_error(&local),
+            "codegraph_config treat_as_repository: '/tmp/gone' is not a repository path or \
+             git URL. Drop treat_as_repository to ingest it normally."
+        );
+        let remote = resolve_error(
+            "https://github.com/o/r",
+            CodeRepositoryError::Failed("git clone failed".into()),
+        );
+        assert_eq!(
+            item_error(&remote),
+            "CodeRepositoryError: git clone failed (Status code: 500)"
+        );
+        let refused = resolve_error(
+            "/outside",
+            CodeRepositoryError::Refused("outside the allowed local roots".into()),
+        );
+        assert!(matches!(refused, ApiError::CodeRepositoryForbidden(_)));
+    }
+
+    #[test]
+    fn a_wrapped_spec_carries_its_label_and_metadata() {
+        let wrapped = DataInput::DataItem {
+            data: Box::new(DataInput::FilePath("file:///repo".into())),
+            label: Some("shop".into()),
+            external_metadata: Some(String::new()),
+            system_metadata: None,
+        };
+        let (spec, attributes) = repo_spec(&wrapped).unwrap();
+        assert_eq!(spec, "/repo");
+        assert_eq!(
+            attributes,
+            CodeRepositoryAttributes {
+                label: Some("shop".into()),
+                external_metadata: None,
+                node_set: None,
+            }
+        );
+        refuse_repository_identity(&wrapped).unwrap();
+        // Python's split_repository_spec drops every falsy value: an
+        // external_metadata of JSON `null` or `{}` is absent too.
+        let metadata_of = |external_metadata: &str| {
+            repo_spec(&DataInput::DataItem {
+                data: Box::new(DataInput::Text("/repo".into())),
+                label: None,
+                external_metadata: Some(external_metadata.into()),
+                system_metadata: None,
+            })
+            .unwrap()
+            .1
+            .external_metadata
+        };
+        assert_eq!(metadata_of("null"), None);
+        assert_eq!(metadata_of("{}"), None);
+        assert_eq!(metadata_of(" { } "), None);
+        assert_eq!(
+            metadata_of(r#"{"team": "a"}"#).as_deref(),
+            Some(r#"{"team": "a"}"#)
+        );
+        let (_, plain) = repo_spec(&DataInput::Text("/repo".into())).unwrap();
+        assert_eq!(plain, CodeRepositoryAttributes::default());
+        assert!(
+            repo_spec(&DataInput::DataItem {
+                data: Box::new(DataInput::Binary {
+                    data: vec![],
+                    name: "x".into()
+                }),
+                label: None,
+                external_metadata: None,
+                system_metadata: None,
+            })
+            .is_none()
         );
     }
 

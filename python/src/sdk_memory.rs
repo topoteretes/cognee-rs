@@ -119,7 +119,7 @@ impl PyCognee {
     /// Supported ``opts`` keys (snake_case spellings accepted too):
     /// ``sessionId``, ``selfImprovement`` (default ``True``), ``tenant``,
     /// ``extractor``, ``contentType`` (``"code"`` indexes local repository
-    /// paths as a code graph, no LLM), ``nodeSet`` (ignored with code) and
+    /// paths as a code graph, no LLM), ``nodeSet`` (with code, tags every code node) and
     /// ``raiseOnError`` (code only).
     ///
     /// Returns the ``RememberResult`` as a dict.

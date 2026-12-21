@@ -477,6 +477,21 @@ pub fn code_repo_stamp_identity(system_metadata: Option<&str>) -> Option<String>
     )?))
 }
 
+/// What a caller gave one repository besides its spec: Python's
+/// `split_repository_spec` attributes (a `DataItem` wrapping the spec), which
+/// `resolve_code_repository` puts on the repository's manifest row.
+/// [`crate::AddPipeline::add_code_repository_with_attributes`] stores them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeRepositoryAttributes {
+    /// The row's label, in place of the default `code_repo:<directory name>`.
+    pub label: Option<String>,
+    /// The row's `external_metadata` (JSON text, as a `DataItem` carries it).
+    pub external_metadata: Option<String>,
+    /// Node set names: every code node of the repository is tagged with them
+    /// (`belongs_to_set`, one `NodeSet` node per name).
+    pub node_set: Option<Vec<String>>,
+}
+
 /// What [`resolve_code_repository`] makes of a project directory.
 #[derive(Debug, Clone)]
 pub struct ResolvedCodeRepository {

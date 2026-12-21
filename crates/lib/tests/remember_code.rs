@@ -300,26 +300,164 @@ async fn a_local_repository_is_remembered_as_a_code_graph_without_an_llm() {
     );
 }
 
+/// A call-level `node_set` tags every code node, the repository included,
+/// with one `NodeSet` node and a `belongs_to_set` edge to it, as Python's
+/// `remember(content_type="code", node_set=...)` does since SDK-793; the tag
+/// is recorded on the repository's row, where a rebuild reads it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_set_is_ignored() {
+async fn a_node_set_tags_every_code_node() {
     let root = TempDir::new().unwrap();
     let repo = project(root.path(), "shop", "snapshot:basic");
     let stack = Stack::new().await;
 
     let mut params = stack.params(vec![path_input(&repo)], true);
     params.node_set = Some(vec!["team_a".to_string()]);
-    stack.remember(params).await.unwrap();
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result}");
 
-    for (id, node) in stack.nodes().await {
-        let tagged = node
-            .get("belongs_to_set")
-            .and_then(Value::as_array)
-            .is_some_and(|sets| !sets.is_empty());
-        assert!(!tagged, "node {id} is tagged: {node:?}");
-    }
+    let (nodes, edges) = stack.graph_db.get_graph_data().await.unwrap();
+    let node_sets: Vec<&(String, cognee_graph::NodeData)> = nodes
+        .iter()
+        .filter(|(_, node)| node.get("type").and_then(Value::as_str) == Some("NodeSet"))
+        .collect();
+    assert_eq!(node_sets.len(), 1, "one NodeSet node: {node_sets:?}");
+    let (set_id, set_node) = node_sets[0];
+    assert_eq!(set_node.get("name"), Some(&json!("team_a")));
+
+    let code_nodes: Vec<&(String, cognee_graph::NodeData)> =
+        nodes.iter().filter(|(id, _)| id != set_id).collect();
     assert!(
-        !stack.node_types().await.contains("NodeSet"),
-        "no NodeSet node"
+        code_nodes
+            .iter()
+            .any(|(_, node)| node.get("type").and_then(Value::as_str) == Some("CodeRepository")),
+        "the repository is among the tagged nodes"
+    );
+    for (id, node) in &code_nodes {
+        assert_eq!(
+            node.get("belongs_to_set"),
+            Some(&json!(["team_a"])),
+            "node {id} is tagged: {node:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|(source, target, relationship, _)| source == id
+                    && target == set_id
+                    && relationship == "belongs_to_set"),
+            "node {id} has a belongs_to_set edge to the NodeSet node"
+        );
+    }
+
+    // Recorded on the row, as `add` records a node set.
+    let data_id = result.items[0].id.expect("the repository's row");
+    let row = get_data(&stack.db, data_id).await.unwrap().unwrap();
+    let metadata: Value = serde_json::from_str(row.external_metadata.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata["node_set"], json!(["team_a"]));
+    assert_eq!(row.label.as_deref(), Some("code_repo:shop"));
+}
+
+/// No node set, or an empty one, tags nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_node_set_tags_nothing() {
+    for node_set in [None, Some(vec![])] {
+        let root = TempDir::new().unwrap();
+        let repo = project(root.path(), "shop", "snapshot:basic");
+        let stack = Stack::new().await;
+
+        let mut params = stack.params(vec![path_input(&repo)], true);
+        params.node_set = node_set.clone();
+        stack.remember(params).await.unwrap();
+
+        for (id, node) in stack.nodes().await {
+            let tagged = node
+                .get("belongs_to_set")
+                .and_then(Value::as_array)
+                .is_some_and(|sets| !sets.is_empty());
+            assert!(!tagged, "node {id} is tagged ({node_set:?}): {node:?}");
+        }
+        assert!(
+            !stack.node_types().await.contains("NodeSet"),
+            "no NodeSet node ({node_set:?})"
+        );
+    }
+}
+
+/// A spec wrapped in a `DataItem` gives its repository's row the wrapper's
+/// label and `external_metadata` (Python's `split_repository_spec`, which
+/// `resolve_code_repository` puts on the manifest row); a plain spec keeps
+/// the default label. The call's node set joins the wrapper's metadata.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapped_spec_labels_its_repository_row() {
+    let root = TempDir::new().unwrap();
+    let shop = project(root.path(), "shop", "snapshot:basic");
+    let plain = project(root.path(), "plain", "snapshot:basic");
+    let stack = Stack::new().await;
+
+    let wrapped = DataInput::DataItem {
+        data: Box::new(path_input(&shop)),
+        label: Some("the shop".to_string()),
+        external_metadata: Some(r#"{"team": "a"}"#.to_string()),
+        system_metadata: None,
+    };
+    let mut params = stack.params(vec![wrapped, path_input(&plain)], true);
+    params.node_set = Some(vec!["team_a".to_string()]);
+    let result = stack.remember(params).await.unwrap();
+    assert_eq!(result.status, RememberStatus::Completed, "{result}");
+    // The item names the bare spec, as Python's does.
+    assert_eq!(
+        result.items[0].source.as_deref(),
+        Some(shop.to_string_lossy().as_ref())
+    );
+
+    let shop_row = get_data(&stack.db, result.items[0].id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shop_row.label.as_deref(), Some("the shop"));
+    let metadata: Value =
+        serde_json::from_str(shop_row.external_metadata.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata, json!({"team": "a", "node_set": ["team_a"]}));
+    assert_eq!(cognify_route_for(&shop_row), Ok(CognifyRoute::CodeRepo));
+
+    let plain_row = get_data(&stack.db, result.items[1].id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain_row.label.as_deref(), Some("code_repo:plain"));
+    let metadata: Value =
+        serde_json::from_str(plain_row.external_metadata.as_deref().unwrap()).unwrap();
+    assert_eq!(metadata, json!({"node_set": ["team_a"]}));
+}
+
+/// A wrapper may not set the row's `system_metadata`: Python's
+/// `refuse_repository_identity`, before anything is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_that_sets_system_metadata_is_refused() {
+    let root = TempDir::new().unwrap();
+    let repo = project(root.path(), "shop", "snapshot:basic");
+    let stack = Stack::new().await;
+    let wrapped = DataInput::DataItem {
+        data: Box::new(path_input(&repo)),
+        label: None,
+        external_metadata: None,
+        system_metadata: Some(r#"{"source": "code_repo"}"#.to_string()),
+    };
+    let error = stack
+        .remember(stack.params(vec![wrapped], false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Invalid argument: A repository spec's DataItem may carry a label, external_metadata \
+         and node_set, not data_id or system_metadata: a repository's row takes its id and \
+         metadata from the repository."
+    );
+    assert!(
+        get_dataset_by_name_in_tenant(&stack.db, DATASET, stack.owner_id, None)
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing was stored"
     );
 }
 
@@ -546,9 +684,13 @@ async fn data_that_names_no_repository_is_refused_before_anything_is_stored() {
             data: b"x".to_vec(),
             name: "x.py".to_string(),
         }],
+        // A wrapper names a repository only around a path string.
         vec![DataInput::DataItem {
-            data: Box::new(DataInput::Text("x".to_string())),
-            label: None,
+            data: Box::new(DataInput::Binary {
+                data: b"x".to_vec(),
+                name: "x.py".to_string(),
+            }),
+            label: Some("x".to_string()),
             external_metadata: None,
             system_metadata: None,
         }],
@@ -556,8 +698,9 @@ async fn data_that_names_no_repository_is_refused_before_anything_is_stored() {
         let error = stack.remember(stack.params(data, true)).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Invalid argument: content_type='code' expects a repository path or git URL \
-             (or a list of them) as data."
+            "Invalid argument: codegraph_config treat_as_repository (content_type='code') \
+             expects a repository path or git URL (or a list of them, each plain or in a \
+             DataItem) as data."
         );
     }
     // An add pipeline that configured nothing refuses remote repositories
@@ -582,6 +725,36 @@ async fn data_that_names_no_repository_is_refused_before_anything_is_stored() {
     );
 }
 
+/// Python's message for a local spec that names no repository on this path
+/// (`check_declared_repositories`), a `ValueError`.
+fn not_a_repository(spec: &Path) -> String {
+    format!(
+        "codegraph_config treat_as_repository: '{}' is not a repository path or git URL. \
+         Drop treat_as_repository to ingest it normally.",
+        spec.display()
+    )
+}
+
+/// A file is no repository either (Python's `_names_no_directory`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_not_a_repository() {
+    let root = TempDir::new().unwrap();
+    let repo = project(root.path(), "shop", "snapshot:basic");
+    let file = repo.join("main.py");
+    let stack = Stack::new().await;
+
+    let result = stack
+        .remember(stack.params(vec![path_input(&file)], false))
+        .await
+        .unwrap();
+    assert_eq!(result.status, RememberStatus::Errored);
+    assert_eq!(result.items_processed, 0);
+    assert_eq!(
+        result.items[0].error.as_deref(),
+        Some(not_a_repository(&file).as_str())
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_directory_raises_or_is_recorded_on_its_item() {
     let root = TempDir::new().unwrap();
@@ -593,12 +766,10 @@ async fn a_missing_directory_raises_or_is_recorded_on_its_item() {
         .remember(stack.params(vec![path_input(&missing), path_input(&repo)], true))
         .await
         .unwrap_err();
+    assert!(matches!(error, ApiError::InvalidArgument(_)), "{error}");
     assert_eq!(
         error.to_string(),
-        format!(
-            "Repository path '{}' is not a directory. Pass a local repo path or a remote git URL.",
-            missing.display()
-        )
+        format!("Invalid argument: {}", not_a_repository(&missing))
     );
 
     // raise_on_error = false: the batch goes on.
@@ -612,17 +783,14 @@ async fn a_missing_directory_raises_or_is_recorded_on_its_item() {
     assert_eq!(result.items[0].id, None);
     assert_eq!(result.items[1].status, None);
     assert!(result.items[1].pipeline_run_id.is_some());
+    // The item's error is Python's `str(ValueError)`: the bare message.
+    assert_eq!(
+        result.items[0].error.as_deref(),
+        Some(not_a_repository(&missing).as_str())
+    );
     assert_eq!(
         result.error.as_deref(),
-        Some(
-            format!(
-                "{}: CodeRepositoryError: Repository path '{}' is not a directory. Pass a \
-                 local repo path or a remote git URL. (Status code: 500)",
-                missing.display(),
-                missing.display()
-            )
-            .as_str()
-        )
+        Some(format!("{}: {}", missing.display(), not_a_repository(&missing)).as_str())
     );
     let item = serde_json::to_value(&result.items[0]).unwrap();
     assert_eq!(
@@ -1121,6 +1289,132 @@ mod remote {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// With `raise_on_error`, every spec is checked before the first clone
+    /// or add (Python's `check_declared_repositories`): a missing directory
+    /// behind a remote spec raises Python's not-a-repository message with
+    /// nothing cloned and nothing stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_directory_behind_a_remote_spec_raises_before_any_clone() {
+        let Some(remote) = Remote::new() else { return };
+        let root = TempDir::new().unwrap();
+        let missing = root.path().join("gone");
+        let stack = Stack::new().await;
+        let params = with_pipeline(
+            stack.params(
+                vec![DataInput::Url(URL.to_string()), path_input(&missing)],
+                true,
+            ),
+            |p| remote.wire(p),
+        );
+        let error = stack.remember(params).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid argument: {}", not_a_repository(&missing))
+        );
+        assert!(remote.transport.argv.lock().unwrap().is_empty());
+        assert!(
+            get_dataset_by_name_in_tenant(&stack.db, DATASET, stack.owner_id, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was stored"
+        );
+    }
+
+    /// The pre-check refuses a path outside the allowed local roots before
+    /// it reports a missing one, wherever each sits in the batch (Python's
+    /// server-path gate is checked before any directory is looked at), and
+    /// with every local spec inside the roots the missing one is reported.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pre_check_refuses_outside_roots_before_a_missing_directory() {
+        let allowed = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let repo = project(allowed.path(), "shop", "snapshot:basic");
+        let missing = allowed.path().join("gone");
+        let elsewhere = project(outside.path(), "other", "snapshot:basic");
+        let stack = Stack::new().await;
+        let restricted = |data: Vec<DataInput>| {
+            with_pipeline(stack.params(data, true), |p| {
+                p.with_repo_sources(
+                    RepoSourceSettings::new(
+                        &allowed.path().join("clones").to_string_lossy(),
+                        "",
+                        false,
+                    )
+                    .with_allowed_local_roots(&allowed.path().to_string_lossy(), &[]),
+                )
+            })
+        };
+
+        let error = stack
+            .remember(restricted(vec![
+                path_input(&missing),
+                path_input(&elsewhere),
+            ]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ApiError::CodeRepositoryForbidden(m)
+                if m.contains("outside the allowed local roots")),
+            "{error}"
+        );
+
+        let error = stack
+            .remember(restricted(vec![path_input(&repo), path_input(&missing)]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid argument: {}", not_a_repository(&missing))
+        );
+        assert!(
+            get_dataset_by_name_in_tenant(&stack.db, DATASET, stack.owner_id, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was stored"
+        );
+    }
+
+    /// A re-remember with an explicit empty node set clears the tag stored
+    /// on the repository's row, as Python's `add(node_set=[])` does
+    /// (`merge_existing_row_metadata`: `None` keeps, `[]` clears); one
+    /// without a node set keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn re_remembering_with_an_empty_node_set_clears_the_rows_tag() {
+        let root = TempDir::new().unwrap();
+        let repo = project(root.path(), "shop", "snapshot:basic");
+        let stack = Stack::new().await;
+        let remember = |node_set: Option<Vec<String>>| {
+            let mut params = stack.params(vec![path_input(&repo)], true);
+            params.node_set = node_set;
+            let stack = &stack;
+            async move {
+                let result = stack.remember(params).await.unwrap();
+                assert_eq!(result.status, RememberStatus::Completed, "{result}");
+                get_data(&stack.db, result.items[0].id.unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let tag = |row: &cognee_models::Data| {
+            row.external_metadata
+                .as_deref()
+                .map(|text| serde_json::from_str::<Value>(text).unwrap()["node_set"].clone())
+                .unwrap_or(Value::Null)
+        };
+
+        let row = remember(Some(vec!["team_a".to_string()])).await;
+        assert_eq!(tag(&row), json!(["team_a"]));
+        let row = remember(None).await;
+        assert_eq!(tag(&row), json!(["team_a"]), "no node set keeps the tag");
+        assert!(row.node_set.is_some());
+        let row = remember(Some(vec![])).await;
+        assert_eq!(tag(&row), Value::Null, "an empty node set clears it");
+        assert_eq!(row.node_set, None);
     }
 
     fn add_pipeline(stack: &Stack, remote: &Remote) -> AddPipeline {

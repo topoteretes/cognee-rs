@@ -55,8 +55,23 @@ Stores input as memory: it runs **add + cognify** and then, by default, the
   "code_repository", source, path, id, pipeline_run_id}`; with
   `raise_on_error = false` a failed repository is reported on its item
   (`status: "errored"`, `error`) and the rest go on. No LLM is built or
-  validated on this path, nor an embedding engine without `index_vectors`,
-  and `node_set` is ignored, as in Python.
+  validated on this path, nor an embedding engine without `index_vectors`.
+  `node_set` (bindings `nodeSet`) tags every code node of the call's
+  repositories, the repository node included, with one `NodeSet` node per
+  name and a `belongs_to_set` edge to it, as Python's does since SDK-793;
+  the tag is recorded on each repository's item
+  (`external_metadata.node_set`), so a later rebuild keeps it; remembering
+  a stored repository again without a node set keeps its tag, and with an
+  empty one clears it. A repository
+  spec wrapped in a `DataItem` gives its item that wrapper's `label` (in
+  place of `code_repo:<directory name>`) and `external_metadata`, as
+  Python's `split_repository_spec`; a wrapper that sets `system_metadata`
+  is refused. A local spec that names no directory (a missing path, or a
+  file) fails as Python's declared-repository refusal: `codegraph_config
+  treat_as_repository: '<spec>' is not a repository path or git URL. Drop
+  treat_as_repository to ingest it normally.` (the bare message on its
+  item). With `raise_on_error = true` every spec is checked so before the
+  first clone or add, so a bad entry stores and clones nothing.
   `index_vectors = true` (CLI `--index-vectors`, bindings `indexVectors`)
   also embeds the code nodes the call writes (each node's `name` into
   `{type}_name`; edges are not embedded since SDK-2041, as in Python)

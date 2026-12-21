@@ -851,7 +851,7 @@ class Cognee:
         Accepted *opts* keys: ``sessionId``, ``selfImprovement`` (default
         ``True``, as in Python), ``tenant``, ``extractor``, ``contentType``
         (``"code"`` indexes local repository paths as a code graph, no LLM),
-        ``nodeSet`` (ignored with code) and ``raiseOnError`` (code only)
+        ``nodeSet`` (with code, tags every code node) and ``raiseOnError`` (code only)
         (``snake_case`` spellings accepted too).
         Returns the ``RememberResult`` as a dict.
         """
