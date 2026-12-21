@@ -323,7 +323,26 @@ package's features. The rules that keep this true:
   `num-bigint/default`, which re-hashed arrow-buffer and the arrow chain; the
   `num-bigint` dev-dependency in `crates/lib/Cargo.toml` pins it.
 
+A crate's *library* tests cannot be selected that way: `--workspace --lib`
+runs every crate's unit tests and fails to link cognee-python's PyO3 library
+(`test = false` for that reason), and `--exclude cognee-python` re-resolves
+features (131 units). The `pgvector-postgres` lane's two `--lib` steps
+(cognee-vector, and cognee's `api::reembed::collections` cases) therefore run
+`cargo nextest run --workspace -E 'package(<crate>) & kind(lib)[ & test(…)]'`,
+which builds every workspace test target — exactly the `test` job's build — and
+runs only the selected ones. Measured with third-party units warm and
+first-party ones cold (what a restore leaves: rust-cache does not keep workspace
+crates), on 16 cores: the two `-p` steps compiled 147 + 176 units in
+70 + 327 s; the nextest build compiled the 33 remaining first-party packages
+in 81 s, and the lane's later steps reuse it. That needs every case that runs
+there to tolerate nextest's per-test processes: neither library uses
+`#[serial]`, and their Postgres cases each create a throwaway database.
+
 What remains per-package: the PDF pure-rust lane (it needs pdfium *off*, which
-no workspace build has; ~2 min), the telemetry lanes (own target dirs), and the
-`--lib` steps of the Postgres/Redis lanes, which `--workspace` cannot narrow to
-one crate's library.
+no workspace build has; ~2 min), the telemetry lanes (own target dirs), the
+`pggraph-postgres` lane's `--lib` step (`-p cognee-graph --features
+postgres,testing` compiles 147 units in 69 s on the same setup, the
+workspace build 72 s — no gain), and the `redis-session` lane (it needs
+`redis` features the workspace build lacks, and nothing else in it builds
+first-party crates, so the nextest form would compile every first-party test
+target where its two `-p` builds compile two small slices; not measured).

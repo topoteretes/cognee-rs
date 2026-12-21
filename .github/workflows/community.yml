@@ -424,11 +424,13 @@ jobs:
   # for the full rationale.
   #
   # See the ci.yml twin for why this needs the `pgvector,testing` features
-  # (supplied by the `--workspace` build, or `--features` on the `--lib` step;
-  # without them the targets would not build and the lane once reported green
-  # having run nothing), why it stays on `cargo test` rather than nextest (the 31 integration
-  # cases share one database and coordinate through `#[serial]`, which nextest's
-  # per-test processes defeat), and why the image must be pgvector/pgvector.
+  # (supplied by the `--workspace` build; without them the targets would not
+  # build and the lane once reported green having run nothing), why the `--test`
+  # steps stay on `cargo test` rather than nextest (the 31 integration cases share
+  # one database and coordinate through `#[serial]`, which nextest's per-test
+  # processes defeat), why the two `--lib` steps run on nextest anyway (to reuse
+  # the workspace build; their Postgres cases each make a throwaway database),
+  # and why the image must be pgvector/pgvector.
   pgvector-postgres:
     name: Test (Postgres pgvector lane)
     runs-on: ubuntu-24.04
@@ -479,6 +481,9 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
         with:
@@ -503,8 +508,8 @@ jobs:
       - name: Run PgVectorAdapter inline (lib) tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
-            --lib -- --nocapture 2>&1 | tee pgvector-lib.log
+          cargo nextest run --workspace -E 'package(cognee-vector) & kind(lib)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-lib.log
 
       - name: Run pgvector span instrumentation tests
         run: |
@@ -516,7 +521,7 @@ jobs:
       # cases, 30 of them macro-generated and mostly not named below). The lib and
       # span logs get `--min-tests 1` — enough to catch compiles-to-zero — because
       # every case that matters in them is named below, and most of the `--lib`
-      # target's 141 tests are unrelated unit tests. See the ci.yml twin for the
+      # target's ~170 tests are unrelated unit tests. See the ci.yml twin for the
       # full reasoning.
       # The re-embed staging/replace cases (`cognee::api::reembed::collections`,
       # SDK-2172) run on LanceDB and then, with PGVECTOR_TEST_URL, on pgvector:
@@ -526,7 +531,9 @@ jobs:
       - name: Run re-embed collection tests on pgvector
         run: |
           set -o pipefail
-          cargo test -p cognee --lib api::reembed::collections -- --nocapture 2>&1 | tee pgvector-reembed.log
+          cargo nextest run --workspace \
+            -E 'package(cognee) & kind(lib) & test(api::reembed::collections)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-reembed.log
 
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
