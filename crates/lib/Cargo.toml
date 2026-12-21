@@ -316,5 +316,6 @@ dotenv = { workspace = true }
 # num-bigint and with it arrow-buffer and the whole arrow -> datafusion -> lance
 # chain instead of reusing the cached workspace build. Turning the feature on
 # here (dev-dependency: only test/clippy builds see it) makes both builds agree.
-# The `lint` job's "session-store feature drift" step fails if they diverge again.
+# The `lint` job's "Workspace feature-unification contracts" step
+# (scripts/ci/check_feature_unification.sh) fails if they diverge again.
 num-bigint = "0.4"

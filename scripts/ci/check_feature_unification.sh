@@ -22,16 +22,17 @@
 #    workspace from enabling it, those tests would stop running in CI without
 #    anything failing -- so fail here instead, and restore the lane.
 #
-# 2. The `docs` job's config-key golden step adds
-#    `--features cognee/session-fs,cognee/session-redis` to the workspace build.
-#    That may add packages (redis and its deps compile fresh, which is cheap),
-#    but it must not change the feature set of any third-party package the
+# 2. Some lane steps add features to the workspace build: the `docs` job's
+#    config-key golden step (`cognee/session-fs,cognee/session-redis`) and the
+#    pggraph lane's cognify step (`cognee-cognify/pggraph`). Each may add
+#    packages (redis and its deps compile fresh, which is cheap), but it must
+#    not change the feature set of any third-party package the
 #    plain workspace build already has: one such change re-hashes that package
 #    and everything above it. That is not hypothetical -- redis turns on
 #    `num-bigint/default`, which re-hashed arrow-buffer and the whole
 #    arrow -> datafusion -> lance chain until crates/lib/Cargo.toml pinned the
 #    feature with a dev-dependency. Workspace members are excluded: the point of
-#    the step is to change `cognee`'s features, so it and its dependents
+#    each step is to change a member's features, so it and its dependents
 #    rebuild by design, and they are cheap compared with the arrow stack.
 #
 # Output is captured into variables and grepped as here-strings rather than
@@ -40,7 +41,12 @@
 
 set -euo pipefail
 
-SESSION_FEATURES="cognee/session-fs,cognee/session-redis"
+# Every `--features` set a CI step adds to a `--workspace` build. Add a new one
+# here whenever a lane step does the same.
+EXTRA_FEATURE_SETS=(
+  "cognee/session-fs,cognee/session-redis" # ci.yml docs: config-key golden
+  "cognee-cognify/pggraph"                 # ci.yml pggraph-postgres: cognify step
+)
 
 # ── 1. lancedb on in the workspace build ───────────────────────────────────
 vector_tree=$(cargo tree --workspace --locked -e features -i cognee-vector --depth 1)
@@ -50,7 +56,7 @@ if ! grep -qF 'cognee-vector feature "lancedb"' <<<"$vector_tree"; then
 fi
 echo "ok: the workspace build enables cognee-vector/lancedb"
 
-# ── 2. session-store features add packages but re-hash none ────────────────
+# ── 2. extra lane features add packages but re-hash none ───────────────────
 # One line per (package, feature set), with cargo tree's `(*)` de-dup marker
 # dropped and workspace members (path packages, printed as `name vX (/path)`)
 # left out. A package can legitimately appear with two feature sets (host and
@@ -63,26 +69,32 @@ feature_lines() {
 }
 
 base=$(feature_lines)
-with_sessions=$(feature_lines --features "$SESSION_FEATURES")
+status=0
+for features in "${EXTRA_FEATURE_SETS[@]}"; do
+  with_extra=$(feature_lines --features "$features")
 
-# Lines in only one of the two builds whose package also exists in the other
-# build: a feature-set change. Lines whose package exists in only one build are
-# packages added (or removed) outright, which leave the shared ones untouched.
-drift=$(
-  awk '
-    function key(line) { sub(/ \[[^]]*\]$/, "", line); return line }
-    FNR == 1 { file++ }
-    file == 1 { a[$0] = 1; ka[key($0)] = 1; next }
-    { b[$0] = 1; kb[key($0)] = 1 }
-    END {
-      for (l in a) if (!(l in b) && (key(l) in kb)) print "  without: " l
-      for (l in b) if (!(l in a) && (key(l) in ka)) print "  with:    " l
-    }
-  ' <(printf '%s\n' "$base") <(printf '%s\n' "$with_sessions") | sort
-)
-if [[ -n "$drift" ]]; then
-  printf '%s\n' "$drift"
-  echo "::error::'--features $SESSION_FEATURES' changes the feature set of the third-party package(s) above, so the docs job's config-key golden step re-hashes them (and everything that depends on them) instead of reusing the cached workspace build. Pin the extra features in the workspace build -- see the num-bigint dev-dependency in crates/lib/Cargo.toml for the pattern."
-  exit 1
-fi
-echo "ok: --features $SESSION_FEATURES only adds packages; no shared package changes features"
+  # Lines in only one of the two builds whose package also exists in the other
+  # build: a feature-set change. Lines whose package exists in only one build
+  # are packages added (or removed) outright, which leave the shared ones
+  # untouched.
+  drift=$(
+    awk '
+      function key(line) { sub(/ \[[^]]*\]$/, "", line); return line }
+      FNR == 1 { file++ }
+      file == 1 { a[$0] = 1; ka[key($0)] = 1; next }
+      { b[$0] = 1; kb[key($0)] = 1 }
+      END {
+        for (l in a) if (!(l in b) && (key(l) in kb)) print "  without: " l
+        for (l in b) if (!(l in a) && (key(l) in ka)) print "  with:    " l
+      }
+    ' <(printf '%s\n' "$base") <(printf '%s\n' "$with_extra") | sort
+  )
+  if [[ -n "$drift" ]]; then
+    printf '%s\n' "$drift"
+    echo "::error::'--features $features' changes the feature set of the third-party package(s) above, so the CI step that adds it to the workspace build re-hashes them (and everything that depends on them) instead of reusing the cached workspace build. Pin the extra features in the workspace build -- see the num-bigint dev-dependency in crates/lib/Cargo.toml for the pattern."
+    status=1
+  else
+    echo "ok: --features $features only adds packages; no shared package changes features"
+  fi
+done
+exit "$status"

@@ -378,6 +378,17 @@ jobs:
           cargo check -p cognee-cli --no-default-features \
             --features cognee-cli/android-default
 
+      # Canary for cognee-vector's `lancedb` paths resolved on their own. The
+      # `feature-lanes` test lane `cargo test -p cognee-vector --features lancedb`
+      # was dropped (the workspace `test` run executes those tests), but in the
+      # workspace build `pgvector` and `testing` are unified on too, so a
+      # lancedb-gated item or test that quietly relies on one of them would pass
+      # there. A check of the crate alone (lib + tests, no codegen) catches it at
+      # a fraction of the old lane's ~12 min. Mirrored locally by the full test
+      # lane in scripts/check_all.sh.
+      - name: Compilation check (cognee-vector, lancedb only)
+        run: cargo check -p cognee-vector --features lancedb --all-targets
+
       # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
         # Cache hygiene, not a check: a failure here must not fail the job.
@@ -850,7 +861,9 @@ jobs:
       # [lancedb, testing]. As a `-p` lane it recompiled ~245 crates (the whole
       # arrow/datafusion/lance stack, ~12 min) to rerun them. The `lint` job's
       # feature-unification contracts fail if the workspace build ever stops
-      # enabling `lancedb`. scripts/check_all.sh still runs the lane locally.
+      # enabling `lancedb`; the `clippy` job's "Compilation check (cognee-vector,
+      # lancedb only)" covers the crate resolved without the workspace's other
+      # features, and scripts/check_all.sh still runs the lane locally.
       # `pdf-pure-rust` is on in a workspace build (the `python` member ships it
       # by default), but `loaders::pdf` prefers pdfium whenever both are
       # compiled in — so the workspace run exercises pdfium through the
@@ -1373,9 +1386,9 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      # Unlike the pggraph lane, this one DOES need the ORT cache: `cognee`'s
-      # default features include `onnx`, so `ort-sys` is in the dep graph and the
-      # link step needs the downloaded runtime. Same key as the `test` lane.
+      # Like the pggraph lane, this one needs the ORT cache: `cognee`'s default
+      # features include `onnx`, so `ort-sys` is in the dep graph and the link
+      # step needs the downloaded runtime. Same key as the `test` lane.
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
         with:
@@ -1611,11 +1624,12 @@ jobs:
           save-if: "false"
 
       # No saving ORT cache step here on purpose (the step below only
-      # *restores* it). This lane's builds never download ONNX Runtime
-      # themselves -- they reuse the `test` job's ort-sys -- so it would never
-      # populate `target/ort-cache` with anything the restore did not bring — but
-      # `actions/cache` saves on the post-step whenever the key misses, so it
-      # could win the race to store a near-empty cache under the shared ORT key
+      # *restores* it). This lane's builds reuse the `test` job's ort-sys and
+      # only download ONNX Runtime themselves on a cache miss (the
+      # `cargo clean -p ort-sys` fallback below); keeping the restore-only action
+      # is what keeps that download out of the shared key, because
+      # `actions/cache` saves on the post-step whenever the key misses, and a
+      # save from here could win the race to store a near-empty cache under the shared ORT key
       # right after that key is rotated. The real save from `test` is then
       # refused with "Cache already exists", and every later `test` run restores
       # a target/ whose ort-sys build-script output points into an empty
