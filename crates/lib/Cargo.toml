@@ -224,7 +224,9 @@ path = "tests/it.rs"
 name = "component_warm_spans"
 path = "tests/component_warm_spans.rs"
 
-# Named by CI and scripts/check_all.sh with `--test config_key_golden`.
+# Named by the docs job, community.yml and scripts/check_all.sh with
+# `cargo test --workspace --test config_key_golden` (a name no other workspace
+# member may reuse: `--workspace --test` selects every target so named).
 [[test]]
 name = "config_key_golden"
 path = "tests/config_key_golden.rs"
@@ -307,3 +309,13 @@ chrono = { workspace = true }
 # `.env` loading in the Postgres e2e test; the library itself loads `.env`
 # through `cognee_config_core::load_dotenv`.
 dotenv = { workspace = true }
+# Not used by any test: a CI feature-unification pin. The `session-redis`
+# feature pulls redis 0.29, which turns on `num-bigint/default`; nothing else in
+# a workspace test build does, so without this line the docs job's config-key
+# golden step (`--features cognee/session-fs,cognee/session-redis`) re-hashes
+# num-bigint and with it arrow-buffer and the whole arrow -> datafusion -> lance
+# chain instead of reusing the cached workspace build. Turning the feature on
+# here (dev-dependency: only test/clippy builds see it) makes both builds agree.
+# The `lint` job's "Workspace feature-unification contracts" step
+# (scripts/ci/check_feature_unification.sh) fails if they diverge again.
+num-bigint = "0.4"

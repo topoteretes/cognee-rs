@@ -146,16 +146,21 @@ jobs:
       - name: Cargo.lock freshness check
         run: bash scripts/check_lockfiles.sh
 
+      # Mirrors ci.yml's lint step of the same name (see the comment there).
+      - name: Workspace feature-unification contracts
+        run: bash scripts/ci/check_feature_unification.sh
+
       # The `session.fs` / `session.redis` config sections exist only when
       # `cognee`'s `session-fs` / `session-redis` features are on, and nothing
       # in the workspace enables them, so every other run of these goldens
       # compiles them out. This is the only lane that pins their env vars and
       # keys. `config_key_golden_session_stores` declares required-features, so
       # dropping `--features` here fails loudly instead of running zero tests.
+      # `--workspace`, not `-p cognee`: see the ci.yml twin (`docs`).
       # Mirror of the step of the same name in ci.yml (`docs`).
       - name: Test (config key golden, feature-gated session stores)
         run: |
-          cargo test -p cognee --features session-fs,session-redis \
+          cargo test --workspace --features cognee/session-fs,cognee/session-redis \
             --test config_key_golden --test config_key_golden_session_stores
 
   # ── Secret-free workspace tests ───────────────────────────────────────
@@ -307,8 +312,38 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      # No ORT cache step — see the ci.yml twin: `cognee-graph` pulls in no
-      # `ort-sys`, and an unguarded writer here can poison the shared ORT key.
+      # Restore-only ORT steps below — see the ci.yml twin: an unguarded writer
+      # here can poison the shared ORT key.
+
+      # Restored before the first build, not just before the cognify step: every
+      # target in this lane is built with `--workspace` (see the integration step)
+      # and in the workspace build every test binary here has `ort-sys` in its
+      # dependency graph (checked with `--message-format=json`; as
+      # `-p cognee-graph --features postgres,testing` only the cognify one did),
+      # so all of them need the ONNX Runtime library at link time. The restored target dir carries ort-sys's build-script output,
+      # which points into target/ort-cache, but rust-cache strips the files out
+      # of that dir -- so without the binary the link fails with "could not find
+      # native static library `onnxruntime`". Restore the ORT binary
+      # (restore-only: this lane must never save under the shared ORT key, see
+      # the note above) and drop any empty dist dir. On a miss that is not
+      # enough: the restored ort-sys build-script output is still fresh to cargo,
+      # so the script would not rerun and download -- hence the
+      # `cargo clean -p ort-sys`, which only runs when no ORT library is present
+      # (checked locally: without it the build fails exactly as above, with it
+      # ort-sys downloads and links).
+      - name: Restore ORT binary (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: target/ort-cache
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
+      - name: Ensure the restored ORT cache is usable
+        shell: bash
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       # `--success-output immediate` plus the guard step below: a skipped case
       # still reports `ok`, so the printed skip line is the only thing separating
@@ -326,7 +361,7 @@ jobs:
       - name: Run PgGraphAdapter integration tests
         run: |
           set -o pipefail
-          cargo nextest run -p cognee-graph --features postgres,testing \
+          cargo nextest run --workspace \
             --test pg_graph_integration --success-output immediate --color never \
             2>&1 | tee pggraph-integration.log
 
@@ -344,34 +379,8 @@ jobs:
       - name: Run PgGraphAdapter pool-close tests
         run: |
           set -o pipefail
-          cargo test -p cognee-graph --features postgres,testing \
+          cargo test --workspace \
             --test pg_graph_close -- --nocapture 2>&1 | tee pggraph-close.log
-
-      # The cognify test below is the one build in this lane that links
-      # `ort-sys` (cognify depends on cognee-embedding's default `onnx`). The
-      # restored target dir carries ort-sys's build-script output, which points
-      # into target/ort-cache, but rust-cache strips the files out of that dir —
-      # so without the binary the link fails with "could not find native static
-      # library `onnxruntime`". Restore the ORT binary (restore-only: this lane
-      # must never save under the shared ORT key, see the note above) and drop
-      # any empty dist dir. On a miss that is not enough: the restored
-      # ort-sys build-script output is still fresh to cargo, so the script would
-      # not rerun and download — hence the `cargo clean -p ort-sys`, which only
-      # runs when no ORT library is present (checked locally: without it the
-      # build fails exactly as above, with it ort-sys downloads and links).
-      - name: Restore ORT binary (restore-only)
-        uses: actions/cache/restore@v4
-        with:
-          path: target/ort-cache
-          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
-      - name: Ensure the restored ORT cache is usable
-        shell: bash
-        run: |
-          bash ci/ort/ensure-cache-usable.sh target/ort-cache
-          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
-            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
-            cargo clean -p ort-sys
-          fi
 
       # Cognify against a Postgres graph (SDK-1694 O4a review): a URL document
       # and an ontology class hierarchy, whose edges the persistence layer once
@@ -381,7 +390,7 @@ jobs:
       - name: Run cognify nodes-before-edges test (Postgres graph)
         run: |
           set -o pipefail
-          cargo test -p cognee-cognify --features pggraph \
+          cargo test --workspace --features cognee-cognify/pggraph \
             --test nodes_before_edges_pggraph -- --nocapture 2>&1 | tee pggraph-cognify.log
 
       - name: Assert the suite really executed
@@ -414,9 +423,10 @@ jobs:
   # aggregator below therefore accepts `skipped` — see the graph lane's comment
   # for the full rationale.
   #
-  # See the ci.yml twin for why this needs `--features pgvector,testing` (without
-  # it the targets compile to zero tests and the lane reports green having run
-  # nothing), why it stays on `cargo test` rather than nextest (the 31 integration
+  # See the ci.yml twin for why this needs the `pgvector,testing` features
+  # (supplied by the `--workspace` build, or `--features` on the `--lib` step;
+  # without them the targets would not build and the lane once reported green
+  # having run nothing), why it stays on `cargo test` rather than nextest (the 31 integration
   # cases share one database and coordinate through `#[serial]`, which nextest's
   # per-test processes defeat), and why the image must be pgvector/pgvector.
   pgvector-postgres:
@@ -487,7 +497,7 @@ jobs:
       - name: Run PgVectorAdapter integration tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_integration -- --nocapture 2>&1 | tee pgvector-integration.log
 
       - name: Run PgVectorAdapter inline (lib) tests
@@ -499,7 +509,7 @@ jobs:
       - name: Run pgvector span instrumentation tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_span_instrumentation -- --nocapture 2>&1 | tee pgvector-spans.log
 
       # Floors: only the integration log carries a real count floor (22 against 31
@@ -523,7 +533,7 @@ jobs:
       - name: Run PgVectorAdapter pool-close tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_close -- --nocapture 2>&1 | tee pgvector-close.log
 
       - name: Assert the suite really executed
@@ -621,52 +631,52 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # `--features sqlite,postgres` — see the ci.yml twin: the non-Postgres case
-      # in this file uses `sqlite::memory:`, and `cognee-database` has no default
-      # features, so `--features postgres` alone fails it with "no supporting
-      # driver".
+      # `--workspace`, not `-p cognee-database --features sqlite,postgres` — see
+      # the ci.yml twin: the workspace build has both drivers on (the
+      # non-Postgres cases use `sqlite::memory:`) and reuses the cached `test`
+      # build instead of recompiling ~210 crates.
       - name: Run provenance batch tests (Postgres cases)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test provenance_batch -- --nocapture 2>&1 | tee pg-provenance.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run pipeline-run NUL sanitization tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_run_nul_bytes -- --nocapture 2>&1 | tee pg-nul-bytes.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run pipeline-runs listing tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_run_listing -- --nocapture 2>&1 | tee pg-run-listing.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run structural-edge ownership tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test structural_edge_ownership -- --nocapture 2>&1 | tee pg-structural-edges.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run run-sweep nil-row tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test run_sweep_nil_rows -- --nocapture 2>&1 | tee pg-run-sweep-nil.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run per-document delete tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test per_document_delete -- --nocapture 2>&1 | tee pg-per-document-delete.log
 
-      # Same feature pair: concurrent `pipeline_status` marker writes on one
+      # Same workspace build: concurrent `pipeline_status` marker writes on one
       # row (cognify + indexing markers racing a clear and a pinned refresh)
       # must all survive, a marker for content a refresh replaced must not
       # land, and re-adds merging into one row's metadata must not lose each
@@ -675,20 +685,20 @@ jobs:
       - name: Run pipeline_status concurrent-marker tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_status_concurrent_markers -- --nocapture 2>&1 | tee pg-pipeline-status-race.log
 
-      # Same feature pair, same reason — see the ci.yml twin.
+      # Same workspace build, same reason — see the ci.yml twin.
       - name: Run recent-session listing tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test recent_session_ids -- --nocapture 2>&1 | tee pg-recent-sessions.log
 
       - name: Run single-database coexistence test
         run: |
           set -o pipefail
-          cargo test -p cognee --test pg_shared_db_single_stack \
+          cargo test --workspace --test pg_shared_db_single_stack \
             -- --nocapture 2>&1 | tee pg-single-stack.log
 
       - name: Assert the suites really executed

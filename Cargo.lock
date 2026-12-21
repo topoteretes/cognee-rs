@@ -1752,6 +1752,7 @@ dependencies = [
  "cognee-visualization",
  "dotenv",
  "mockito",
+ "num-bigint 0.4.8",
  "percent-encoding",
  "sea-orm",
  "serde",

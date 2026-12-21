@@ -147,9 +147,13 @@ path = "tests/it.rs"
 name = "cli_e2e"
 path = "tests/cli_e2e.rs"
 
-# Named by CI and scripts/check_all.sh with `--test config_key_golden`.
+# Its own target since #578, which assumed CI named it with `--test` (CI only
+# ever named `cognee`'s `config_key_golden`). Not called `config_key_golden`:
+# the docs job runs `cognee`'s golden as `cargo test --workspace --test
+# config_key_golden`, which selects every workspace target of that name. The
+# workspace `test` job runs this one.
 [[test]]
-name = "config_key_golden"
+name = "cli_config_key_golden"
 path = "tests/config_key_golden.rs"
 
 # Integration tests whose whole file is behind a `#![cfg(feature = ...)]`.

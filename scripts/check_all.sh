@@ -110,6 +110,15 @@ bash "$REPO_ROOT/scripts/check_lockfiles.sh"
 
 echo ""
 echo "================================================================"
+echo "=== Rust: Workspace feature-unification contracts ==="
+echo "================================================================"
+# MIRROR of the `lint` step of the same name in .github/workflows/ci.yml and
+# community.yml: the workspace build enables cognee-vector/lancedb, and the
+# config-key golden's session-store features change no shared package's features.
+bash "$REPO_ROOT/scripts/ci/check_feature_unification.sh"
+
+echo ""
+echo "================================================================"
 echo "=== Rust: Compilation check (telemetry feature) ==="
 echo "================================================================"
 cargo check --all-targets --features telemetry
@@ -128,6 +137,9 @@ echo "================================================================"
 # cognee-vector` runs ZERO of the inline LanceDB adapter tests. Only the
 # workspace-wide run covers them today (via feature unification from `cognee`),
 # which hides a break behind an unrelated dependency edge. Spell the lane out.
+# Local only: CI dropped this lane (it recompiled the arrow/lance stack to rerun
+# tests the workspace `test` job already runs) and instead fails `lint` if the
+# workspace build ever stops enabling `lancedb` (scripts/ci/check_feature_unification.sh).
 cargo test -p cognee-vector --features lancedb
 
 echo ""
@@ -158,9 +170,11 @@ echo "================================================================"
 # workspace enables, so every other run of these goldens leaves them out. This is
 # the only lane that pins their env vars and keys. `config_key_golden_session_stores`
 # declares required-features, so dropping `--features` fails loudly instead of
-# running zero tests. MIRROR of the step of the same name in
-# .github/workflows/ci.yml (lint) and community.yml (lint).
-cargo test -p cognee --features session-fs,session-redis \
+# running zero tests. `--workspace` with package-qualified features rather than
+# `-p cognee`, so the build reuses the workspace test build's units (see the CI
+# step's comment). MIRROR of the step of the same name in
+# .github/workflows/ci.yml (`docs`) and community.yml (`lint`).
+cargo test --workspace --features cognee/session-fs,cognee/session-redis \
   --test config_key_golden --test config_key_golden_session_stores
 
 echo ""

@@ -193,6 +193,15 @@ jobs:
           done
           echo "android-default excludes lancedb/pdfium/tiktoken/aws (sentinels lbug, ort present)"
 
+      # Two `cargo tree` contracts (~2 s) that keep the feature lanes on the
+      # cached workspace build: the workspace must enable cognee-vector/lancedb
+      # (its tests run in `test`, not in a lane of their own), and the `docs`
+      # job's session-store golden features may add packages but must not change
+      # any third-party package's features, which would re-hash the arrow stack.
+      # Rationale in the script. Mirrored in community.yml and check_all.sh.
+      - name: Workspace feature-unification contracts
+        run: bash scripts/ci/check_feature_unification.sh
+
       - name: License presence (every published crate)
         run: |
           cargo metadata --no-deps --format-version 1 \
@@ -368,6 +377,17 @@ jobs:
           cargo check -p cognee-cli --no-default-features
           cargo check -p cognee-cli --no-default-features \
             --features cognee-cli/android-default
+
+      # Canary for cognee-vector's `lancedb` paths resolved on their own. The
+      # `feature-lanes` test lane `cargo test -p cognee-vector --features lancedb`
+      # was dropped (the workspace `test` run executes those tests), but in the
+      # workspace build `pgvector` and `testing` are unified on too, so a
+      # lancedb-gated item or test that quietly relies on one of them would pass
+      # there. A check of the crate alone (lib + tests, no codegen) catches it at
+      # a fraction of the old lane's ~12 min. Mirrored locally by the full test
+      # lane in scripts/check_all.sh.
+      - name: Compilation check (cognee-vector, lancedb only)
+        run: cargo check -p cognee-vector --features lancedb --all-targets
 
       # Last step before rust-cache's post-step saves the target dir. See ci/cache-sweep.sh.
       - name: Sweep build units this job did not use
@@ -721,10 +741,15 @@ jobs:
       # that stops being true, filter it out of the workspace run rather than
       # dropping the guard — an unguarded assertion is what this step exists to
       # prevent.
+      #
+      # `--workspace --test cli_e2e`, not `-p cognee-cli`: `-p` resolves features
+      # for cognee-cli alone, which rebuilt ~27 crates the workspace build above
+      # had just compiled with other features. `cli_e2e` is a target name only
+      # cognee-cli has, so the selection is the same one binary.
       - name: Run retrieval smoke test (LLM)
         run: |
           set -o pipefail
-          cargo test -p cognee-cli --test cli_e2e search_live_smoke \
+          cargo test --workspace --test cli_e2e search_live_smoke \
             -- --nocapture 2>&1 | tee retrieval-smoke.log
 
       - name: Assert the retrieval smoke test really ran
@@ -756,18 +781,22 @@ jobs:
   # `docs-and-extras` job, which at 32-40 min was the whole PR's critical path
   # once `lint` stopped gating on clippy; now three jobs of roughly `test`'s
   # length, split along target dirs so no two jobs build the same tree:
-  #   - `feature-lanes`   lancedb + PDF lanes (target/, test-cache restore)
+  #   - `feature-lanes`   PDF pure-rust lane (target/, test-cache restore)
   #   - `docs`            `cargo doc` + config-key golden lane (target/, ditto)
   #   - `telemetry-lanes` telemetry / no-default lanes + telemetry docs
   #                       (target/telemetry, target/no-default: nothing cached)
-  # The `-p` lanes resolve features per package, so each rebuilds part of the
-  # tree whatever job it runs in; the config-golden and `cargo doc` feature sets
-  # match the workspace test build (which the cache holds), not the lancedb
-  # lane's, so splitting them apart costs no extra compilation. None of these
+  # A `-p <crate> --features ...` step resolves features for that package alone,
+  # so every dependency whose features differ from the workspace build re-hashes
+  # and recompiles -- for anything reaching arrow/datafusion/lance that is 10+
+  # minutes against seconds of tests. Steps therefore run as
+  # `cargo test --workspace --test <target>` wherever the workspace build already
+  # has the features, which reuses the cached `test` build unit for unit; only
+  # the PDF lane (it needs pdfium *off*) and the telemetry lanes cannot. The
+  # `lint` job's feature-unification contracts keep that true. None of these
   # need OpenAI credentials. All restore-only: no new cache key, since the repo
   # is already at its 10 GB Actions-cache quota (docs/build/ci-test-parallelism.md).
   feature-lanes:
-    name: Feature lanes (lancedb + PDF)
+    name: Feature lanes (PDF)
     needs: lint
     runs-on: ubuntu-24.04
 
@@ -826,17 +855,15 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # This lane and the config-key golden one (in `docs`) used to run in
-      # `lint` (now `clippy`), which restores a check-only cache (.rmeta, no
-      # .rlib), so they compiled their whole tree from scratch there -- 18-30
-      # min of a cold lint run, then on the critical path of every job that
-      # `needs: lint`. Here they partially reuse the test cache's rlibs (`-p`
-      # resolves features per package, so some deps still rebuild: this lane
-      # recompiles ~260 crates, arrow/datafusion/lance included) and run off
-      # the critical path, in parallel with `test`.
-      - name: Test (cognee-vector lancedb lane)
-        run: cargo test -p cognee-vector --features lancedb
-
+      # No `cargo test -p cognee-vector --features lancedb` lane any more: the
+      # workspace `test` run executes every one of its tests with `lancedb` on,
+      # and capi-check / bindings-check compile cognee-vector with exactly
+      # [lancedb, testing]. As a `-p` lane it recompiled ~245 crates (the whole
+      # arrow/datafusion/lance stack, ~12 min) to rerun them. The `lint` job's
+      # feature-unification contracts fail if the workspace build ever stops
+      # enabling `lancedb`; the `clippy` job's "Compilation check (cognee-vector,
+      # lancedb only)" covers the crate resolved without the workspace's other
+      # features, and scripts/check_all.sh still runs the lane locally.
       # `pdf-pure-rust` is on in a workspace build (the `python` member ships it
       # by default), but `loaders::pdf` prefers pdfium whenever both are
       # compiled in — so the workspace run exercises pdfium through the
@@ -845,8 +872,8 @@ jobs:
       # the only lane that reads a real PDF with the backend the Python, TS and
       # Java bindings actually ship. The `--lib` run covers the inline tests of
       # `loaders::pdf::{pure_rust,startxref}`, which compile nowhere else.
-      # Kept after the lancedb lane: its no-default feature set shares a few
-      # units with that lane that the workspace cache does not hold.
+      # Inherently a `-p` lane (`--no-default-features` turns pdfium off, which
+      # no workspace build does), so it compiles ~100 crates of its own; ~2 min.
       # Mirrored in scripts/check_all.sh.
       - name: Test (PDF pure-rust backend lane)
         run: |
@@ -921,10 +948,19 @@ jobs:
       # compiles them out. This is the only lane that pins their env vars and
       # keys. `config_key_golden_session_stores` declares required-features, so
       # dropping `--features` here fails loudly instead of running zero tests.
+      #
+      # `--workspace` with package-qualified features, not `-p cognee`: `-p`
+      # resolves features for `cognee` alone and recompiled ~80 crates (~6.5
+      # min). Resolved across the workspace, the two features only add the redis
+      # packages and rebuild `cognee` itself -- provided they change no shared
+      # third-party package's features, which the num-bigint pin in
+      # crates/lib/Cargo.toml ensures and the `lint` job's feature-unification
+      # contracts enforce. Both target names are unique to `cognee` (cognee-cli's
+      # own golden is `cli_config_key_golden` for this reason).
       # Mirrored in community.yml (lint) and scripts/check_all.sh.
       - name: Test (config key golden, feature-gated session stores)
         run: |
-          cargo test -p cognee --features session-fs,session-redis \
+          cargo test --workspace --features cognee/session-fs,cognee/session-redis \
             --test config_key_golden --test config_key_golden_session_stores
 
       # RUSTDOCFLAGS=-W missing_docs surfaces undocumented public items as
@@ -1069,10 +1105,15 @@ jobs:
   # `cognee-vector` has no `default` feature list, so the file compiled away
   # entirely: libtest reported `running 0 tests`, the step exited 0, and the lane
   # reported green from the day it was created without ever executing a single
-  # test — while paying for a pgvector service container to sit idle. The
-  # `--features pgvector,testing` below is the fix, and the guard step at the end
-  # is what stops it silently regressing: a test-count floor catches the
-  # zero-test case that no skip marker would reveal.
+  # test — while paying for a pgvector service container to sit idle. Building
+  # the feature in is the fix -- `--workspace`, whose build turns on
+  # `pgvector,testing` by feature unification (and reuses the `test` job's
+  # cached units, where `-p cognee-vector --features ...` recompiled the
+  # dependencies it resolved differently), or `--features pgvector,testing` on
+  # the `--lib` step, which `--workspace` cannot narrow to one crate. The guard
+  # step at the end is what stops it silently regressing: a test-count floor
+  # catches the zero-test case that no skip marker would reveal (and the targets'
+  # `required-features` make a build without the feature fail outright).
   #
   # The renamed lane also folds in the `PGVECTOR_TEST_URL` suites, which had the
   # separate problem that no CI job ever supplied that variable. #128 chose *not*
@@ -1147,8 +1188,8 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Restore-only: this lane runs `cargo test -p cognee-vector` and the cognee
-      # lib's re-embed cases, fully covered by the `test` job's debug build of
+      # Restore-only: this lane runs `cognee-vector`'s pgvector targets and the
+      # cognee lib's re-embed cases, fully covered by the `test` job's debug build of
       # the same key. Saving here only added a divergent version of
       # workspace-test-v7 (cache churn), so it restores but does not save.
       - name: Cache cargo/target (test, restore-only)
@@ -1175,7 +1216,7 @@ jobs:
       - name: Run PgVectorAdapter integration tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_integration -- --nocapture 2>&1 | tee pgvector-integration.log
 
       # The shared-DB migration and legacy-purge cases live inline in the crate,
@@ -1189,7 +1230,7 @@ jobs:
       - name: Run pgvector span instrumentation tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_span_instrumentation -- --nocapture 2>&1 | tee pgvector-spans.log
 
       # Without this, dropping `--features pgvector` (back to the zero-test state
@@ -1230,7 +1271,7 @@ jobs:
       - name: Run PgVectorAdapter pool-close tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
+          cargo test --workspace \
             --test pgvector_close -- --nocapture 2>&1 | tee pgvector-close.log
 
       - name: Assert the suite really executed
@@ -1345,9 +1386,9 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      # Unlike the pggraph lane, this one DOES need the ORT cache: `cognee`'s
-      # default features include `onnx`, so `ort-sys` is in the dep graph and the
-      # link step needs the downloaded runtime. Same key as the `test` lane.
+      # Like the pggraph lane, this one needs the ORT cache: `cognee`'s default
+      # features include `onnx`, so `ort-sys` is in the dep graph and the link
+      # step needs the downloaded runtime. Same key as the `test` lane.
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
         with:
@@ -1363,52 +1404,62 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # `--features sqlite,postgres`, not `--features postgres`: `cognee-database`
-      # declares no default features, and the third (non-Postgres) case in this
-      # file connects to `sqlite::memory:`, which fails with "has no supporting
-      # driver" when only the Postgres driver is compiled in. The workspace `test`
-      # lane never noticed because feature unification with `cognee` turns both on.
+      # Every step of this lane runs `cargo test --workspace --test <target>`
+      # rather than `-p <crate> --features ...`: resolved across the workspace,
+      # the features match the `test` job's cached build exactly, so the steps
+      # compile only their own test binary. As `-p cognee-database --features
+      # sqlite,postgres` and `-p cognee` the lane recompiled ~210 crates (~8.5
+      # min). The target names are unique in the workspace, so each step still
+      # runs one binary and its log carries one summary for the guard below.
+      #
+      # That build has both of `cognee-database`'s `sqlite` and `postgres` on
+      # (feature unification with `cognee`), which these suites need: the
+      # database crate declares no default features, and their non-Postgres
+      # cases connect to `sqlite::memory:`, which fails with "has no supporting
+      # driver" when only the Postgres driver is compiled in. A target whose
+      # `required-features` the workspace build stopped enabling fails the step
+      # outright rather than running zero tests.
       - name: Run provenance batch tests (Postgres cases)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test provenance_batch -- --nocapture 2>&1 | tee pg-provenance.log
 
-      # Same feature pair and for the same reason: four of this file's five cases
+      # Same workspace build, same reason: four of this file's five cases
       # are SQLite round-trips that assert the NUL never reaches the column.
       - name: Run pipeline-run NUL sanitization tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_run_nul_bytes -- --nocapture 2>&1 | tee pg-nul-bytes.log
 
-      # Same feature pair: most cases are SQLite, one runs the pipeline-runs
+      # Same workspace build: most cases are SQLite, one runs the pipeline-runs
       # listing / user_id migration on a throwaway Postgres database.
       - name: Run pipeline-runs listing tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_run_listing -- --nocapture 2>&1 | tee pg-run-listing.log
 
-      # Same feature pair: one SQLite case and one on a throwaway Postgres
+      # Same workspace build: one SQLite case and one on a throwaway Postgres
       # database, for the data-scoped delete's structural-edge ownership queries
       # (correlated EXISTS, JSON and trim SQL that differ per backend).
       - name: Run structural-edge ownership tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test structural_edge_ownership -- --nocapture 2>&1 | tee pg-structural-edges.log
 
-      # Same feature pair: one SQLite case and one on a throwaway Postgres
+      # Same workspace build: one SQLite case and one on a throwaway Postgres
       # database, for the run sweep's nil-row handling (SDK-1694 O5b):
       # correlated EXISTS inside SELECT, DELETE and UPDATE.
       - name: Run run-sweep nil-row tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test run_sweep_nil_rows -- --nocapture 2>&1 | tee pg-run-sweep-nil.log
 
-      # Same feature pair: one SQLite case and one on a throwaway Postgres
+      # Same workspace build: one SQLite case and one on a throwaway Postgres
       # database, for per-document delete (SDK-1694 O6): edge exclusivity by
       # (source, target, relationship) triple, legacy nil rows as claims, and
       # the hard sweep's owned-slug lookup — correlated EXISTS over three
@@ -1416,10 +1467,10 @@ jobs:
       - name: Run per-document delete tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test per_document_delete -- --nocapture 2>&1 | tee pg-per-document-delete.log
 
-      # Same feature pair: concurrent `pipeline_status` marker writes on one
+      # Same workspace build: concurrent `pipeline_status` marker writes on one
       # row (cognify + indexing markers racing a clear and a pinned refresh)
       # must all survive, a marker for content a refresh replaced must not
       # land, and re-adds merging into one row's metadata must not lose each
@@ -1428,23 +1479,23 @@ jobs:
       - name: Run pipeline_status concurrent-marker tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test pipeline_status_concurrent_markers -- --nocapture 2>&1 | tee pg-pipeline-status-race.log
 
-      # Same feature pair: one SQLite case and one on a throwaway Postgres
+      # Same workspace build: one SQLite case and one on a throwaway Postgres
       # database, for the visualization's recent-session listing
       # (`list_recent_session_ids_for_dataset`) — its JSON/timestamp predicate
       # differs per backend.
       - name: Run recent-session listing tests (Postgres case)
         run: |
           set -o pipefail
-          cargo test -p cognee-database --features sqlite,postgres \
+          cargo test --workspace \
             --test recent_session_ids -- --nocapture 2>&1 | tee pg-recent-sessions.log
 
       - name: Run single-database coexistence test
         run: |
           set -o pipefail
-          cargo test -p cognee --test pg_shared_db_single_stack \
+          cargo test --workspace --test pg_shared_db_single_stack \
             -- --nocapture 2>&1 | tee pg-single-stack.log
 
       # Keyed step: the only one of these suites that needs an LLM. It is absent
@@ -1464,7 +1515,7 @@ jobs:
           OPENAI_MODEL: gpt-4o-mini
         run: |
           set -o pipefail
-          cargo test -p cognee --test pg_full_stack_e2e \
+          cargo test --workspace --test pg_full_stack_e2e \
             -- --nocapture 2>&1 | tee pg-full-stack.log
 
       - name: Assert the suites really executed
@@ -1563,8 +1614,8 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Restore-only for the same reason as `pgvector-postgres`: this lane builds
-      # one crate with a non-default feature set, so saving under the shared key
+      # Restore-only for the same reason as `pgvector-postgres`: this lane's
+      # builds are covered by the `test` job's, and saving under the shared key
       # would only fork a divergent copy of workspace-test-v7.
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
@@ -1572,16 +1623,47 @@ jobs:
           shared-key: workspace-test-v7
           save-if: "false"
 
-      # No saving ORT cache step here on purpose (the cognify step further down
-      # only *restores* it). `cognee-graph` pulls in no `ort-sys`
-      # (checked with `cargo tree -p cognee-graph --features postgres,testing`),
-      # so this lane would never populate `target/ort-cache` — but
-      # `actions/cache` saves on the post-step whenever the key misses, so it
-      # could win the race to store a near-empty cache under the shared ORT key
+      # No saving ORT cache step here on purpose (the step below only
+      # *restores* it). This lane's builds reuse the `test` job's ort-sys and
+      # only download ONNX Runtime themselves on a cache miss (the
+      # `cargo clean -p ort-sys` fallback below); keeping the restore-only action
+      # is what keeps that download out of the shared key, because
+      # `actions/cache` saves on the post-step whenever the key misses, and a
+      # save from here could win the race to store a near-empty cache under the shared ORT key
       # right after that key is rotated. The real save from `test` is then
       # refused with "Cache already exists", and every later `test` run restores
       # a target/ whose ort-sys build-script output points into an empty
       # ort-cache — the link failure described at the top of this file.
+
+      # Restored before the first build, not just before the cognify step: every
+      # target in this lane is built with `--workspace` (see the integration step)
+      # and in the workspace build every test binary here has `ort-sys` in its
+      # dependency graph (checked with `--message-format=json`; as
+      # `-p cognee-graph --features postgres,testing` only the cognify one did),
+      # so all of them need the ONNX Runtime library at link time. The restored target dir carries ort-sys's build-script output,
+      # which points into target/ort-cache, but rust-cache strips the files out
+      # of that dir -- so without the binary the link fails with "could not find
+      # native static library `onnxruntime`". Restore the ORT binary
+      # (restore-only: this lane must never save under the shared ORT key, see
+      # the note above) and drop any empty dist dir. On a miss that is not
+      # enough: the restored ort-sys build-script output is still fresh to cargo,
+      # so the script would not rerun and download -- hence the
+      # `cargo clean -p ort-sys`, which only runs when no ORT library is present
+      # (checked locally: without it the build fails exactly as above, with it
+      # ort-sys downloads and links).
+      - name: Restore ORT binary (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: target/ort-cache
+          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
+      - name: Ensure the restored ORT cache is usable
+        shell: bash
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       # `--success-output immediate` is load-bearing, and is this lane's
       # replacement for the `--nocapture` it used to pass libtest. A skipped
@@ -1609,7 +1691,7 @@ jobs:
       - name: Run PgGraphAdapter integration tests
         run: |
           set -o pipefail
-          cargo nextest run -p cognee-graph --features postgres,testing \
+          cargo nextest run --workspace \
             --test pg_graph_integration --success-output immediate --color never \
             2>&1 | tee pggraph-integration.log
 
@@ -1634,34 +1716,8 @@ jobs:
       - name: Run PgGraphAdapter pool-close tests
         run: |
           set -o pipefail
-          cargo test -p cognee-graph --features postgres,testing \
+          cargo test --workspace \
             --test pg_graph_close -- --nocapture 2>&1 | tee pggraph-close.log
-
-      # The cognify test below is the one build in this lane that links
-      # `ort-sys` (cognify depends on cognee-embedding's default `onnx`). The
-      # restored target dir carries ort-sys's build-script output, which points
-      # into target/ort-cache, but rust-cache strips the files out of that dir —
-      # so without the binary the link fails with "could not find native static
-      # library `onnxruntime`". Restore the ORT binary (restore-only: this lane
-      # must never save under the shared ORT key, see the note above) and drop
-      # any empty dist dir. On a miss that is not enough: the restored
-      # ort-sys build-script output is still fresh to cargo, so the script would
-      # not rerun and download — hence the `cargo clean -p ort-sys`, which only
-      # runs when no ORT library is present (checked locally: without it the
-      # build fails exactly as above, with it ort-sys downloads and links).
-      - name: Restore ORT binary (restore-only)
-        uses: actions/cache/restore@v4
-        with:
-          path: target/ort-cache
-          key: ort-v2.0.0-rc.15-cpu-linux-x86_64
-      - name: Ensure the restored ORT cache is usable
-        shell: bash
-        run: |
-          bash ci/ort/ensure-cache-usable.sh target/ort-cache
-          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
-            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
-            cargo clean -p ort-sys
-          fi
 
       # Cognify against a Postgres graph (SDK-1694 O4a review): a URL document
       # and an ontology class hierarchy, whose edges the persistence layer once
@@ -1671,7 +1727,7 @@ jobs:
       - name: Run cognify nodes-before-edges test (Postgres graph)
         run: |
           set -o pipefail
-          cargo test -p cognee-cognify --features pggraph \
+          cargo test --workspace --features cognee-cognify/pggraph \
             --test nodes_before_edges_pggraph -- --nocapture 2>&1 | tee pggraph-cognify.log
 
       - name: Assert the suite really executed
