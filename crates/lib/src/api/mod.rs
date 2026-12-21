@@ -12,6 +12,7 @@
 //! - [`remember`] -- One-call add + cognify + optional improve
 //! - [`remember_code`] -- `remember(content_type="code")`: keyless code graph of local repositories
 //! - [`improve`] -- Staged self-improvement orchestrator
+//! - [`reembed`] -- Re-embed a dataset's stored vectors with the configured model
 
 pub mod auto_improve_debounce;
 pub mod cleanup;
@@ -22,6 +23,7 @@ pub mod forget;
 pub mod improve;
 pub mod prune;
 pub mod recall;
+pub mod reembed;
 pub mod remember;
 pub mod remember_code;
 pub mod update;
@@ -47,6 +49,7 @@ pub use recall::{
     RecallItem, RecallOptions, RecallResult, RecallScope, RecallSource, ScopeInput,
     normalize_scope, recall,
 };
+pub use reembed::ReembedError;
 pub use remember::{
     AutoImproveAdmission, AutoImproveContext, CODE_REPOSITORY_ITEM_KIND, RememberItemInfo,
     RememberResult, RememberStatus, SessionAutoImprove, SessionAutoImproveLaunch, SessionDataset,

@@ -283,6 +283,15 @@ pub fn pg_test_url() -> Option<String> {
     Some(format!("postgres://{user}:{pass}@{host}:{port}/{name}"))
 }
 
+/// The pgvector test server URL from `PGVECTOR_TEST_URL`, or `None` to skip:
+/// a live Postgres with the `vector` extension, on which a test creates its
+/// own throwaway database ([`create_temp_postgres_db`]).
+pub fn pgvector_test_url() -> Option<String> {
+    std::env::var("PGVECTOR_TEST_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 /// The shared-Postgres integration-test URL from `TEST_POSTGRES_URL`, or `None`
 /// to skip. Distinct from [`pg_test_url`] (which builds a URL from the `DB_*`
 /// vars): several suites read this single explicit variable to target one

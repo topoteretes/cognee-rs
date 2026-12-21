@@ -1147,10 +1147,10 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # Restore-only: this lane runs one small `cargo test -p cognee-vector`,
-      # fully covered by the `test` job's debug build of the same key. Saving
-      # here only added a divergent version of workspace-test-v7 (cache churn),
-      # so it restores but does not save.
+      # Restore-only: this lane runs `cargo test -p cognee-vector` and the cognee
+      # lib's re-embed cases, fully covered by the `test` job's debug build of
+      # the same key. Saving here only added a divergent version of
+      # workspace-test-v7 (cache churn), so it restores but does not save.
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
         with:
@@ -1215,6 +1215,16 @@ jobs:
       # target holds 20-odd unrelated unit tests, so a count floor would not
       # notice these two disappearing") and the `pggraph-postgres` lane below
       # still passes `--min-tests 1` for it.
+      # The re-embed staging/replace cases (`cognee::api::reembed::collections`,
+      # SDK-2172) run on LanceDB and then, with PGVECTOR_TEST_URL, on pgvector:
+      # `__reembed_*` staging tables, stage/replace/drop on Postgres. This is the
+      # only lane that sets the URL; without it the pgvector half prints a skip
+      # line, which the assert step below fails on.
+      - name: Run re-embed collection tests on pgvector
+        run: |
+          set -o pipefail
+          cargo test -p cognee --lib api::reembed::collections -- --nocapture 2>&1 | tee pgvector-reembed.log
+
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
       - name: Run PgVectorAdapter pool-close tests
@@ -1230,6 +1240,8 @@ jobs:
             --log pgvector-lib.log         --min-tests 1 \
             --log pgvector-spans.log       --min-tests 1 \
             --log pgvector-close.log --min-tests 2 \
+            --log pgvector-reembed.log --min-tests 1 \
+            --require-test every_collection_is_rebuilt_with_the_new_model \
             --require-test test_index_points_folds_duplicate_ids_within_a_batch \
             --require-test pgvector_coexists_with_relational_migrator_in_shared_db \
             --require-test pgvector_purges_legacy_row_from_default_table_on_upgrade \
