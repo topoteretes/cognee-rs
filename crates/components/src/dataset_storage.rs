@@ -31,7 +31,7 @@ use cognee_vector::{
 
 use crate::context::BackendBuildContext;
 use crate::error::ComponentError;
-use crate::reembed_state::{DatasetReembedIncomplete, EMBEDDING_REEMBED_KEY};
+use crate::reembed_state::DatasetReembedIncomplete;
 use crate::traits::{GraphDbFactory, VectorDbFactory};
 
 /// The connection-info key recording the embedding model a dataset was built
@@ -574,16 +574,8 @@ impl DatasetStorage {
     /// configured model ([`DatasetReembedIncomplete`]).
     fn check_embedding_model(&self, row: &DatasetDatabaseRecord) -> Result<(), ComponentError> {
         let info = &row.vector_database_connection_info;
-        if let Some(reembed) = info.get(EMBEDDING_REEMBED_KEY) {
-            return Err(DatasetReembedIncomplete {
-                dataset_id: row.dataset_id,
-                target_model: reembed
-                    .get(EMBEDDING_MODEL_KEY)
-                    .and_then(Value::as_str)
-                    .unwrap_or("None")
-                    .to_string(),
-            }
-            .into());
+        if let Some(refusal) = DatasetReembedIncomplete::recorded_in(row) {
+            return Err(refusal.into());
         }
         let Some(stored) = info.get(EMBEDDING_DIMENSIONS_KEY).and_then(Value::as_u64) else {
             return Ok(());
@@ -1036,6 +1028,7 @@ mod tests {
 
     use super::*;
     use crate::ComponentRegistry;
+    use crate::reembed_state::EMBEDDING_REEMBED_KEY;
     use crate::registry::tests::test_ctx;
 
     struct Fixture {

@@ -3231,6 +3231,14 @@ impl AddPipeline {
             .into());
         }
 
+        // ── A dataset being re-embedded (Python's `DatasetReembedIncompleteError`)
+        // Python refuses it on entering the dataset's context, before any
+        // item is stored. The dataset's `dataset_database` row says so; it is
+        // read without opening the dataset's stores, and a dataset with no
+        // row (a new one, or no per-dataset storage) has nothing to refuse.
+        refuse_unfinished_reembed(&*db_connection, dataset_name, owner_id, tenant_id, params)
+            .await?;
+
         // ── Add-params injected per item (Decision 7) ────────────────────
         let add_params_inj = AddParamsInjection {
             node_set: params.node_set.clone(),
@@ -3320,6 +3328,32 @@ impl AddPipeline {
         let outputs = executed.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
         extract_data_outputs(outputs)
+    }
+}
+
+/// Refuse an add into a dataset whose re-embed has not finished: the
+/// dataset named by `params.dataset_id`, else the caller's dataset of that
+/// name in the tenant, when it exists and its `dataset_database` row records
+/// a re-embed ([`cognee_database::unfinished_reembed`]).
+async fn refuse_unfinished_reembed(
+    db: &dyn RelationalDb,
+    dataset_name: &str,
+    owner_id: Uuid,
+    tenant_id: Option<Uuid>,
+    params: &AddParams,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dataset_id = match params.dataset_id {
+        Some(id) => Some(id),
+        None => IngestDb::get_dataset_by_name_in_tenant(db, dataset_name, owner_id, tenant_id)
+            .await?
+            .map(|dataset| dataset.id),
+    };
+    let Some(dataset_id) = dataset_id else {
+        return Ok(());
+    };
+    match cognee_database::unfinished_reembed(db, dataset_id).await? {
+        Some(refusal) => Err(Box::new(IngestionError::from(refusal))),
+        None => Ok(()),
     }
 }
 
@@ -3439,6 +3473,11 @@ fn extract_data_outputs(
 /// downcast to [`Data`].
 #[derive(Debug, thiserror::Error)]
 pub enum IngestionError {
+    /// The dataset has an unfinished re-embed (Python's
+    /// `DatasetReembedIncompleteError`, 409): its vectors are in two states,
+    /// so nothing is added to it until the re-embed finishes.
+    #[error(transparent)]
+    DatasetReembedIncomplete(#[from] cognee_database::DatasetReembedIncomplete),
     /// A required `AddPipeline` builder field was not attached before
     /// calling `add()`.
     #[error("AddPipeline missing required backend: {which}")]
@@ -4043,6 +4082,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ds_data.len(), 1);
+    }
+
+    /// A dataset whose `dataset_database` row records an unfinished re-embed
+    /// refuses an add before anything is stored (Python's
+    /// `DatasetReembedIncompleteError`), by name and by id; once the row no
+    /// longer records one, the add goes through.
+    #[tokio::test]
+    async fn test_add_refuses_a_dataset_being_reembedded() {
+        use cognee_database::{DatasetDatabaseDb, DatasetDatabaseRecord};
+
+        let (pipeline, db) = make_pipeline().await;
+        let owner_id = Uuid::new_v4();
+        let first = pipeline
+            .add(
+                vec![DataInput::Text("first".into())],
+                "reembedding",
+                owner_id,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let dataset_id = cognee_database::IngestDb::list_datasets_by_owner(&*db, owner_id)
+            .await
+            .unwrap()[0]
+            .id;
+        let row = |info: serde_json::Value| DatasetDatabaseRecord {
+            dataset_id,
+            owner_id: Some(owner_id),
+            graph_database_name: "g".into(),
+            vector_database_name: "v".into(),
+            graph_database_provider: "ladybug".into(),
+            vector_database_provider: "lancedb".into(),
+            graph_dataset_database_handler: "ladybug".into(),
+            vector_dataset_database_handler: "lancedb".into(),
+            graph_database_url: None,
+            vector_database_url: None,
+            graph_database_key: None,
+            vector_database_key: None,
+            graph_database_connection_info: serde_json::json!({}),
+            vector_database_connection_info: info,
+            cognee_version: None,
+            migration_revision: None,
+            migration_last_error: None,
+            created_at: None,
+            updated_at: None,
+        };
+        db.insert_dataset_database(&row(serde_json::json!({
+            "embedding_reembed": {"embedding_model": "next-model", "embedding_dimensions": 5}
+        })))
+        .await
+        .unwrap();
+
+        for params in [
+            AddParams::default(),
+            AddParams {
+                dataset_id: Some(dataset_id),
+                ..AddParams::default()
+            },
+        ] {
+            let error = pipeline
+                .add_with_params(
+                    vec![DataInput::Text("second".into())],
+                    "reembedding",
+                    owner_id,
+                    None,
+                    &params,
+                )
+                .await
+                .unwrap_err();
+            match error.downcast_ref::<IngestionError>() {
+                Some(IngestionError::DatasetReembedIncomplete(refusal)) => {
+                    assert_eq!(refusal.dataset_id, dataset_id);
+                    assert_eq!(refusal.target_model, "next-model");
+                }
+                other => panic!("expected DatasetReembedIncomplete, got {other:?} ({error})"),
+            }
+        }
+        let stored = cognee_database::DeleteDb::get_dataset_data(&*db, dataset_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1, "nothing was added");
+
+        db.update_vector_connection_info(
+            dataset_id,
+            serde_json::Map::new(),
+            &["embedding_reembed"],
+        )
+        .await
+        .unwrap();
+        pipeline
+            .add(
+                vec![DataInput::Text("second".into())],
+                "reembedding",
+                owner_id,
+                None,
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -28,7 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ComponentError` has a `DatasetReembedIncomplete` variant, and
   `DatasetDatabaseDb` an `update_vector_connection_info` method (SDK-2172).**
   An exhaustive `match` on `ComponentError` needs the new arm; an
-  out-of-tree `DatasetDatabaseDb` needs the method.
+  out-of-tree `DatasetDatabaseDb` needs the method. `IngestionError` has a
+  `DatasetReembedIncomplete` variant too: `add` refuses a dataset whose
+  `dataset_database` row records an unfinished re-embed before it stores
+  anything, as Python's `add` does (the row is read; no store is opened).
+  `DatasetReembedIncomplete` and the re-embed keys moved to
+  `cognee_database::reembed_state` (`cognee_components::reembed_state`
+  re-exports it). The bindings report the refusal from `add`, `cognify`,
+  `search`, `recall`, `remember` and `update` as a `VALIDATION_ERROR` worded as
+  Python's `str()` of `DatasetReembedIncompleteError` (409, with its
+  remediation), not as a runtime error.
 
 - **The relational and Postgres stores use sea-orm 2.0 and sqlx 0.9
   (GHSA-c38w-74pg-36hr, #577).** `sea-orm` and `sea-orm-migration` move from

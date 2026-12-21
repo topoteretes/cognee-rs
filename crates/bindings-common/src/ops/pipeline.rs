@@ -588,10 +588,23 @@ pub async fn add(
         .add_pipeline
         .add_with_params(inputs, dataset_name, owner_id, tenant_id, &params)
         .await
-        .map_err(|e| SdkError::Runtime(format!("add failed: {e}")))?;
+        .map_err(add_error)?;
 
     let (newly_added, duplicates) = partition_added(returned, &pre_existing);
     add_result_json(&newly_added, &duplicates, dataset_name)
+}
+
+/// Map a failed add onto the binding error: a dataset whose re-embed has not
+/// finished is the caller's, as Python's `DatasetReembedIncompleteError` is a
+/// `CogneeValidationError` ([`crate::ops::retrieval::reembed_incomplete_error`]);
+/// anything else is a runtime failure.
+fn add_error(error: Box<dyn std::error::Error>) -> SdkError {
+    match error.downcast_ref::<cognee::add::IngestionError>() {
+        Some(cognee::add::IngestionError::DatasetReembedIncomplete(refusal)) => {
+            crate::ops::retrieval::reembed_incomplete_error(refusal)
+        }
+        _ => SdkError::Runtime(format!("add failed: {error}")),
+    }
 }
 
 /// Map a failed cognify onto the binding error: a collection of another
@@ -674,7 +687,7 @@ pub async fn add_and_cognify(
         .add_pipeline
         .add(inputs, dataset_name, owner_id, tenant_id)
         .await
-        .map_err(|e| SdkError::Runtime(format!("add failed: {e}")))?;
+        .map_err(add_error)?;
 
     let (newly_added, duplicates) = partition_added(returned, &pre_existing);
     let to_cognify: Vec<Data> = newly_added
@@ -753,5 +766,33 @@ pub(crate) fn branch_option(opts: &serde_json::Value) -> Result<Option<String>, 
         Some(_) => Err(SdkError::Validation(
             "`branch` must be a string".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod add_error_tests {
+    use super::*;
+
+    /// An add refused for a dataset whose re-embed has not finished is a
+    /// validation error worded as Python's `str()` of
+    /// `DatasetReembedIncompleteError`; any other add failure is a runtime one.
+    #[test]
+    fn an_unfinished_reembed_is_a_validation_error() {
+        let refusal = cognee::api::DatasetReembedIncomplete {
+            dataset_id: uuid::Uuid::from_u128(7),
+            target_model: "next-model".to_string(),
+        };
+        let error: Box<dyn std::error::Error> = Box::new(
+            cognee::add::IngestionError::DatasetReembedIncomplete(refusal.clone()),
+        );
+        match add_error(error) {
+            SdkError::Validation(message) => assert_eq!(message, refusal.python_str()),
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        let other: Box<dyn std::error::Error> = "disk full".into();
+        match add_error(other) {
+            SdkError::Runtime(message) => assert_eq!(message, "add failed: disk full"),
+            other => panic!("expected Runtime, got {other:?}"),
+        }
     }
 }

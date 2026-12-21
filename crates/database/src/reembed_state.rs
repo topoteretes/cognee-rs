@@ -3,6 +3,10 @@
 //! `ensure_embedding_model_matches.REEMBED_KEY` and
 //! `DatasetReembedIncompleteError`; SDK-2172).
 //!
+//! It lives here, below the component layer, so that an entry point that
+//! writes to a dataset without opening its stores (`add`) can refuse it from
+//! the row alone ([`unfinished_reembed`]).
+//!
 //! While `cognee::api::reembed_dataset` runs, and after one that was
 //! interrupted or failed, the row's `vector_database_connection_info` holds
 //! [`EMBEDDING_REEMBED_KEY`]: the model and width the dataset is moving to and,
@@ -10,8 +14,12 @@
 //! holds vectors of two models, so every other bind of it is refused with
 //! [`DatasetReembedIncomplete`] until the re-embed finishes.
 
+use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::traits::{DatasetDatabaseDb, DatasetDatabaseRecord};
+use crate::types::DatabaseError;
 
 /// The connection-info key of an unfinished re-embed (Python `REEMBED_KEY`).
 pub const EMBEDDING_REEMBED_KEY: &str = "embedding_reembed";
@@ -68,6 +76,22 @@ impl DatasetReembedIncomplete {
         )
     }
 
+    /// The refusal `row` records: `Some` when its vector connection info
+    /// holds [`EMBEDDING_REEMBED_KEY`], whatever model is configured.
+    pub fn recorded_in(row: &DatasetDatabaseRecord) -> Option<Self> {
+        let reembed = row
+            .vector_database_connection_info
+            .get(EMBEDDING_REEMBED_KEY)?;
+        Some(Self {
+            dataset_id: row.dataset_id,
+            target_model: reembed
+                .get("embedding_model")
+                .and_then(Value::as_str)
+                .unwrap_or("None")
+                .to_string(),
+        })
+    }
+
     /// The refusal a message carries, if it carries one. A per-dataset bind
     /// failure reaches most callers as the message of a graph or vector
     /// error, so the bindings and the HTTP server find it in the text, as
@@ -86,6 +110,20 @@ impl DatasetReembedIncomplete {
             target_model: message[model_start..model_start + model_len].to_string(),
         })
     }
+}
+
+/// The unfinished re-embed `dataset_id`'s `dataset_database` row records,
+/// if it has a row and the row records one. Reads the row only: no store of
+/// the dataset is opened.
+pub async fn unfinished_reembed(
+    db: &dyn DatasetDatabaseDb,
+    dataset_id: Uuid,
+) -> Result<Option<DatasetReembedIncomplete>, DatabaseError> {
+    Ok(db
+        .get_dataset_database(dataset_id)
+        .await?
+        .as_ref()
+        .and_then(DatasetReembedIncomplete::recorded_in))
 }
 
 #[cfg(test)]

@@ -34,7 +34,8 @@ pub mod dataset_storage;
 mod error;
 #[cfg(any(feature = "pgvector", feature = "pggraph"))]
 mod pg_admin;
-pub mod reembed_state;
+/// Re-exported from `cognee_database`, where the `add` path reads it too.
+pub use cognee_database::reembed_state;
 mod registry;
 pub mod sections;
 mod traits;

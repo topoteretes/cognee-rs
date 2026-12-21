@@ -7,6 +7,7 @@ pub mod migrator;
 pub mod ops;
 pub mod pipelines;
 pub mod provenance_ids;
+pub mod reembed_state;
 pub mod session_qa;
 pub mod sync;
 mod traits;
@@ -50,6 +51,9 @@ pub use pipelines::sea_orm_impl::{
 pub use pipelines::{
     NoopPipelineRunRepository, PipelineRunEntry, PipelineRunListQuery, PipelineRunRepository,
     PipelineRunVisibility, PipelineRunWithAttributionRow, StampedRun,
+};
+pub use reembed_state::{
+    DatasetReembedIncomplete, EMBEDDING_REEMBED_KEY, STAGED_COLLECTIONS_KEY, unfinished_reembed,
 };
 pub use sea_orm::DatabaseConnection;
 pub use session_qa::{
