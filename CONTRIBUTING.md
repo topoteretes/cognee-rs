@@ -161,6 +161,11 @@ allow 1.85 in principle. The aarch64 build never compiles the AVX-512 path, so a
 build on an older toolchain while CI on x86_64 will not. 1.100.1 is the declared floor
 regardless, and the `msrv` CI lane builds against it.)
 
+No workflow hard-codes either version: the `msrv` lane reads `rust-version` from the root
+`Cargo.toml`, and `ios.yml` installs its iOS targets on the `channel` it reads from
+`rust-toolchain.toml` (every other lane uses that pin as well). Bumping the MSRV or the
+pin therefore needs no workflow edit — only the manifests and `rust-toolchain.toml`.
+
 The three workspaces' `Cargo.lock` files (root, `capi/`, `bindings/`) **are committed**, so
 every clone, worktree and CI run builds the same graph. Version bumps arrive in one weekly PR
 opened by `.github/workflows/cargo-update.yml`. In a feature PR, change the lock only for what

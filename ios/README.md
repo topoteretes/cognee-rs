@@ -97,7 +97,7 @@ Test Suite 'All tests' passed at …
 
 ## CI
 
-The `ios` workflow (`.github/workflows/ios.yml`) runs on every push and PR on a `macos-15` Apple Silicon runner (default Xcode 16.4). CI **links** both iOS targets rather than only type-checking them:
+The `ios` workflow (`.github/workflows/ios.yml`) runs on pushes and PRs that touch a path in the workflow's `paths:` list (the single source for which changes trigger it; `workflow_dispatch` runs it on demand), on a `macos-15` Apple Silicon runner (default Xcode 16.4). CI **links** both iOS targets rather than only type-checking them:
 
 - `cargo rustc --crate-type cdylib --target aarch64-apple-ios` — compiles *and links* the Rust C API for the device target
 - `cargo rustc --crate-type cdylib --target aarch64-apple-ios-sim` — same for the simulator target
