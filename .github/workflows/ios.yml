@@ -38,8 +38,15 @@ on:
       - "scripts/ccache-launcher.sh"
   workflow_dispatch:
 
+# The event name is part of the group so a manual workflow_dispatch run can
+# never cancel (or be cancelled by) a push run on main: each event kind
+# supersedes only its own older runs. PR runs keep superseding each other, as
+# their ref is refs/pull/<n>/merge and only pull_request events use it. (The
+# alternative, `cancel-in-progress` only on pull_request, would make main runs
+# queue instead, and a newer queued run still replaces an older *pending* one
+# in the same group, so a dispatch could still be dropped by a push.)
 concurrency:
-  group: ios-${{ github.ref }}
+  group: ios-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -83,10 +90,25 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
 
-      - name: Install Rust toolchain (1.100.1 + iOS targets)
-        uses: dtolnay/rust-toolchain@master
+      # The iOS targets must be installed on the toolchain cargo actually uses,
+      # and rust-toolchain.toml's pin wins over any rustup default, so read the
+      # channel from there instead of hard-coding it.
+      - name: Read the rust-toolchain.toml channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "::error::could not read channel from rust-toolchain.toml"; exit 1
+          fi
+          echo "channel=$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }} + iOS targets
+        # master @ 2026-12-10
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: "1.100.1"
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
           components: rustfmt,clippy
 
@@ -198,6 +220,18 @@ jobs:
 
       # The test target stays on -parse: `@testable import CogneeSDK` requires
       # a built module, which in turn requires the xcframework (not in CI).
+      # Proves the targets landed on the toolchain cargo resolves in the
+      # checkout (the rust-toolchain.toml pin), not just on some installed one.
+      - name: Confirm iOS targets on the pinned toolchain
+        shell: bash
+        run: |
+          rustc --version
+          installed=$(rustup target list --installed)
+          echo "$installed"
+          for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+            grep -qx "$t" <<<"$installed" || { echo "::error::$t missing on $(rustup show active-toolchain)"; exit 1; }
+          done
+
       - name: Parse-check Swift tests
         run: |
           swiftc -parse \
