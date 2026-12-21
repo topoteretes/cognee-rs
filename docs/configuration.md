@@ -953,6 +953,8 @@ aliases.
 | `GRAPH_LADYBUG_ALLOW_UNSAFE_LEGACY_STORE` | section key `graph.ladybug.allow_unsafe_legacy_store` (no alias; `ladybug` builds only). Open a Ladybug store lbug 0.12–0.14 wrote (storage version 40 without the lbug 0.15+ header-format byte; cognee-rs's pre-0.23 releases) instead of refusing it before the engine reads it. lbug 0.23 cannot read every such store: it may fail, open with corrupted catalog entries, or exhaust memory. Only for stores known to be safe; rebuild the others ([Stores written by lbug 0.14](build/lbug-rebuilds.md#stores-written-by-lbug-014)). Version-40 stores from lbug 0.15/0.16 (Python cognee v1.0.4–v1.4.x) open without it | `false` |
 
 Supported providers: `ladybug`/`kuzu` (embedded), `postgres` (feature `pggraph`).
+Behind a connection pooler, `postgres` needs session or transaction pooling, not
+statement pooling (see [backends](tools/backends.md)).
 
 The default is **derived from the graph backends the binary was compiled with**,
 not hardcoded. In order:

@@ -205,6 +205,14 @@ Notes:
   borrower of that pooled connection. Only the parameterised statements: a
   generic plan can differ from a custom one only where there is a parameter to be
   costed blind, and the `count(*)`-style statements plan identically either way.
+  **Behind a connection pooler** (PgBouncer, RDS Proxy) `PgGraphAdapter` — and
+  the closed Evokoa adapter built on it — needs session or transaction pooling,
+  not statement pooling: its migration runs in a transaction under an advisory
+  lock, and its `SET LOCAL`s (`count_relations`' bounded probes, and the
+  `from_connection` statements above) are each sent in a transaction. `new`'s
+  `plan_cache_mode` startup parameter also needs a pooler that forwards it, or
+  one told to ignore it (PgBouncer's `ignore_startup_parameters`, which drops
+  the setting).
 - **Postgres node writes keep an unchanged node (SDK-1694 F1).** As in Python
   (SDK-651), `PgGraphAdapter::add_nodes_raw` rewrites a stored node only when
   its content changed: the write timestamps and `source_*` stamps are not
