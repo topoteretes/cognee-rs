@@ -1746,6 +1746,7 @@ dependencies = [
  "cognee-storage",
  "cognee-telemetry",
  "cognee-test-utils",
+ "cognee-truth-subspace",
  "cognee-utils",
  "cognee-vector",
  "cognee-visualization",

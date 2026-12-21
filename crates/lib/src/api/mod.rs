@@ -49,7 +49,7 @@ pub use recall::{
     RecallItem, RecallOptions, RecallResult, RecallScope, RecallSource, ScopeInput,
     normalize_scope, recall,
 };
-pub use reembed::ReembedError;
+pub use reembed::{ReembedError, ReembeddedDataset, reembed_dataset};
 pub use remember::{
     AutoImproveAdmission, AutoImproveContext, CODE_REPOSITORY_ITEM_KIND, RememberItemInfo,
     RememberResult, RememberStatus, SessionAutoImprove, SessionAutoImproveLaunch, SessionDataset,
