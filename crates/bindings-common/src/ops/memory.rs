@@ -366,15 +366,18 @@ pub async fn run_remember(
 
 /// A refused argument is a validation error carrying Python's message as is,
 /// a collection of another vector length one worded as Python's `str()` of
-/// it ([`crate::ops::retrieval::collection_length_mismatch_error`]); anything
-/// else failed the remember.
+/// it ([`crate::ops::retrieval::collection_length_mismatch_error`]), and so
+/// is a dataset whose re-embed has not finished
+/// ([`crate::ops::retrieval::reembed_incomplete_in`]); anything else failed
+/// the remember.
 fn remember_error(error: cognee::api::ApiError) -> SdkError {
     match error {
         cognee::api::ApiError::InvalidArgument(message) => SdkError::Validation(message),
         cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
             crate::ops::retrieval::collection_length_mismatch_error(&mismatch)
         }
-        other => SdkError::Runtime(format!("remember failed: {other}")),
+        other => crate::ops::retrieval::reembed_incomplete_in(&other)
+            .unwrap_or_else(|| SdkError::Runtime(format!("remember failed: {other}"))),
     }
 }
 

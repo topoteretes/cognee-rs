@@ -283,14 +283,17 @@ pub async fn update(
 
 /// An update whose cognify failed on a collection of another vector length
 /// is a validation error worded as Python's `str()` of it
-/// ([`crate::ops::retrieval::collection_length_mismatch_error`]); anything
-/// else failed the update.
+/// ([`crate::ops::retrieval::collection_length_mismatch_error`]), one on a
+/// dataset whose re-embed has not finished likewise
+/// ([`crate::ops::retrieval::reembed_incomplete_in`]); anything else failed
+/// the update.
 fn update_error(error: cognee::api::ApiError) -> SdkError {
     match error {
         cognee::api::ApiError::CollectionVectorLengthMismatch(mismatch) => {
             crate::ops::retrieval::collection_length_mismatch_error(&mismatch)
         }
-        other => SdkError::Runtime(format!("update failed: {other}")),
+        other => crate::ops::retrieval::reembed_incomplete_in(&other)
+            .unwrap_or_else(|| SdkError::Runtime(format!("update failed: {other}"))),
     }
 }
 

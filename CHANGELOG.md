@@ -18,6 +18,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **The collection-length 409 names `reembed_dataset` (SDK-2172).**
+  `CollectionVectorLengthMismatch::remediation()` (and so `python_str()`, the
+  bindings' validation error and the HTTP body) is now Python's text verbatim:
+  set the collection's length back in `VECTOR_COLLECTION_DIMENSIONS`, or run
+  `reembed_dataset` for the dataset. It no longer offers setting the
+  embedding model back or deleting and rebuilding the dataset. A test that
+  pins the old text needs the new one.
+- **`ComponentError` has a `DatasetReembedIncomplete` variant, and
+  `DatasetDatabaseDb` an `update_vector_connection_info` method (SDK-2172).**
+  An exhaustive `match` on `ComponentError` needs the new arm; an
+  out-of-tree `DatasetDatabaseDb` needs the method. `IngestionError` has a
+  `DatasetReembedIncomplete` variant too: `add` refuses a dataset whose
+  `dataset_database` row records an unfinished re-embed before it stores
+  anything, as Python's `add` does (the row is read; no store is opened).
+  `DatasetReembedIncomplete` and the re-embed keys moved to
+  `cognee_database::reembed_state` (`cognee_components::reembed_state`
+  re-exports it). The bindings report the refusal from `add`, `cognify`,
+  `search`, `recall`, `remember` and `update` as a `VALIDATION_ERROR` worded as
+  Python's `str()` of `DatasetReembedIncompleteError` (409, with its
+  remediation), not as a runtime error.
+
 - **The relational and Postgres stores use sea-orm 2.0 and sqlx 0.9
   (GHSA-c38w-74pg-36hr, #577).** `sea-orm` and `sea-orm-migration` move from
   1.1 to 2.0.4. The old `sqlx-mysql` 0.8 put `rsa` 0.9 (the Marvin timing side
@@ -1151,6 +1172,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     dispatched)` line at the end.
 
 ### Added
+
+- **`cognee::api::reembed_dataset` re-embeds a dataset with the configured
+  model (SDK-2172, port of Python's `reembed_dataset`).** It rebuilds every
+  collection of the dataset's own vector store from the `text` its rows hold,
+  at the lengths `VECTOR_COLLECTION_DIMENSIONS` now sets: no document is read
+  and no LLM is called. Each collection is embedded into a staging collection
+  first and replaced only once that holds every row. The progress is recorded
+  on the dataset's `dataset_database` row; while a re-embed is unfinished every
+  other use of the dataset is refused with `DatasetReembedIncomplete` (Python's
+  `DatasetReembedIncompleteError`, 409), and calling it again with the same
+  model continues where it stopped. It runs under the dataset lock and refuses,
+  with the dataset unchanged, when backend access control is off, when no
+  dataset has the id (`DatasetNotFound`, Python's `DatasetNotFoundError`), when
+  the dataset has a truth subspace, when a row has no text, and when an unfinished
+  re-embed used another model. The bindings expose it as `reembed_dataset`.
+  Run it where nothing else uses the dataset. New `VectorDB` methods
+  `list_point_ids` and `retrieve_points` (Python's `get_data_point_ids` and
+  `retrieve(include_vector=True)`) list a collection's rows; their defaults
+  refuse, and LanceDB, pgvector, BruteForce and Mock implement them. Not
+  ported yet (see Linear follow-ups): Python's
+  `reembed_local_default_embedding_model` data migration, the data-migration
+  runner it runs in, and Python's new keyless default embedding model
+  (`perplexity-ai/pplx-embed-v1-0.6b`, 1024 dimensions) that it moves
+  datasets to; Rust's keyless default stays BGE-Small (384).
 
 - **`cognee_vector::raw_batch_width` and `raw_vector_size_error` are public
   (SDK-2076, port of Python's `validate_raw_vector_points`).** An out-of-tree

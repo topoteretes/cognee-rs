@@ -96,6 +96,8 @@ public final class Native {
             CompletableFuture<String> future);
     public static native void emptyDataset(long handle, String datasetId,
             CompletableFuture<String> future);
+    public static native void reembedDataset(long handle, String datasetId,
+            CompletableFuture<String> future);
     public static native void deleteData(long handle, String datasetId, String dataId,
             String optsJson, CompletableFuture<String> future);
     public static native void deleteAllDatasets(long handle, CompletableFuture<String> future);

@@ -992,6 +992,21 @@ export type CogneeData = CogneeDataRecord;
 export type CogneeDeleteResult = CogneeDeleteResultDetail;
 
 /**
+ * Result of `datasets.reembed` (Python's `ReembeddedDataset`, snake_case
+ * fields): what a re-embed left the dataset with.
+ */
+export interface CogneeReembeddedDataset {
+  /** The model the dataset is now recorded as embedded with. */
+  embedding_model: string;
+  /** That model's width. */
+  embedding_dimensions: number;
+  /** The collections whose vectors were computed again. */
+  collections: string[];
+  /** Rows this call embedded (fewer when it continued an earlier call). */
+  rows_embedded: number;
+}
+
+/**
  * A user row. Mirrors `cognee_models::User` (Serialize, snake_case fields).
  *
  * `hashed_password` is intentionally omitted — the Rust SDK does not implement

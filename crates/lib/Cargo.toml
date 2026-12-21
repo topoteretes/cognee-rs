@@ -183,6 +183,7 @@ cognee-models = { path = "../models", version = "0.2.0" }
 cognee-observability = { path = "../observability", version = "0.2.0", optional = true }
 cognee-ontology = { path = "../ontology", version = "0.2.0" }
 cognee-search = { path = "../search", version = "0.2.0" }
+cognee-truth-subspace = { path = "../truth-subspace", version = "0.2.0" }
 cognee-session = { path = "../session", version = "0.2.0" }
 cognee-storage = { path = "../storage", version = "0.2.0" }
 cognee-telemetry = { path = "../telemetry", version = "0.2.0" }
@@ -197,6 +198,7 @@ chrono.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true

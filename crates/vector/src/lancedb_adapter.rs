@@ -32,7 +32,7 @@ use futures::TryStreamExt;
 use lancedb::{
     DistanceType, connect,
     connection::Connection,
-    query::{ExecutableQuery, QueryBase},
+    query::{ExecutableQuery, QueryBase, Select},
 };
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -989,6 +989,78 @@ impl VectorDB for LanceDbAdapter {
             })
             .collect())
     }
+
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let name = collection_name(data_type, field_name);
+        let table = match self.connection.open_table(&name).execute().await {
+            Ok(t) => t,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(vec![]),
+            Err(other) => return Err(map_lance_err(other)),
+        };
+        // The id column only: no payload or vector is read.
+        let stream = table
+            .query()
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .map_err(map_lance_err)?;
+        let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
+        let mut ids = Vec::new();
+        for batch in batches {
+            let id_col = batch
+                .column_by_name("id")
+                .ok_or_else(|| VectorDBError::StorageError("missing id column".to_string()))?
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or_else(|| {
+                    VectorDBError::StorageError("id column type mismatch".to_string())
+                })?;
+            for row in 0..batch.num_rows() {
+                ids.push(Uuid::from_slice(id_col.value(row)).map_err(|e| {
+                    VectorDBError::StorageError(format!("id is not a valid UUID: {e}"))
+                })?);
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        // No `id IN ()` predicate, which lance rejects; as `retrieve`.
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let name = collection_name(data_type, field_name);
+        let table = match self.connection.open_table(&name).execute().await {
+            Ok(t) => t,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(vec![]),
+            Err(other) => return Err(map_lance_err(other)),
+        };
+        let mut points = Vec::with_capacity(ids.len());
+        for chunk in unique_ids(ids).chunks(SCORE_ID_BATCH) {
+            let stream = table
+                .query()
+                .only_if(id_predicate(chunk))
+                .execute()
+                .await
+                .map_err(map_lance_err)?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await.map_err(map_lance_err)?;
+            points.extend(
+                stored_rows_from_batches(batches)?
+                    .into_iter()
+                    .map(|row| VectorPoint {
+                        id: row.id,
+                        vector: row.vector,
+                        metadata: row.metadata,
+                    }),
+            );
+        }
+        Ok(points)
+    }
 }
 
 #[cfg(test)]
@@ -1022,6 +1094,77 @@ mod tests {
         assert!(adapter.has_collection("Chunk", "text").await.unwrap());
         // Idempotent.
         adapter.create_collection("Chunk", "text", 4).await.unwrap();
+    }
+
+    /// `list_point_ids` lists every row of a collection, and none of a
+    /// collection that does not exist (Python's `get_data_point_ids`).
+    #[tokio::test]
+    async fn list_point_ids_lists_every_row() {
+        let (adapter, _dir) = fresh_adapter().await;
+        assert!(
+            adapter
+                .list_point_ids("Chunk", "text")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let ids: Vec<Uuid> = (0..2500).map(|_| Uuid::new_v4()).collect();
+        let points: Vec<VectorPoint> = ids
+            .iter()
+            .map(|id| point(*id, vec![1.0, 0.0, 0.0], "row"))
+            .collect();
+        adapter.create_collection("Chunk", "text", 3).await.unwrap();
+        adapter
+            .index_points("Chunk", "text", &points)
+            .await
+            .unwrap();
+
+        let mut listed = adapter.list_point_ids("Chunk", "text").await.unwrap();
+        listed.sort();
+        let mut expected = ids.clone();
+        expected.sort();
+        assert_eq!(listed, expected);
+    }
+
+    /// `retrieve_points` returns each row's stored vector with its payload.
+    #[tokio::test]
+    async fn retrieve_points_returns_vectors_and_payloads() {
+        let (adapter, _dir) = fresh_adapter().await;
+        assert!(
+            adapter
+                .retrieve_points("Chunk", "text", &[Uuid::new_v4()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        adapter.create_collection("Chunk", "text", 3).await.unwrap();
+        adapter
+            .index_points(
+                "Chunk",
+                "text",
+                &[
+                    point(a, vec![1.0, 0.0, 0.0], "a"),
+                    point(b, vec![0.0, 1.0, 0.0], "b"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .retrieve_points("Chunk", "text", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let points = adapter
+            .retrieve_points("Chunk", "text", &[a, Uuid::new_v4()])
+            .await
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].id, a);
+        assert_eq!(points[0].vector, vec![1.0, 0.0, 0.0]);
+        assert_eq!(points[0].metadata.get("kind"), Some(&json!("a")));
     }
 
     #[tokio::test]
@@ -2038,8 +2181,8 @@ mod tests {
     }
 
     /// A changed setting does not change a collection that already exists:
-    /// it is refused until the collection is re-created. Re-embedding a
-    /// dataset in place (Python's `reembed_dataset`) is SDK-2172.
+    /// it is refused until the collection is re-created, as
+    /// `cognee::api::reembed_dataset` re-creates it.
     #[tokio::test]
     async fn a_collection_keeps_its_length_once_created() {
         let dir = tempdir().unwrap();

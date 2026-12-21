@@ -34,6 +34,8 @@ pub mod dataset_storage;
 mod error;
 #[cfg(any(feature = "pgvector", feature = "pggraph"))]
 mod pg_admin;
+/// Re-exported from `cognee_database`, where the `add` path reads it too.
+pub use cognee_database::reembed_state;
 mod registry;
 pub mod sections;
 mod traits;
@@ -53,10 +55,12 @@ pub use context::{
     parse_structured_output_mode,
 };
 pub use dataset_storage::{
-    DatasetDatabaseHandler, DatasetStorage, HandlerKind, HandlerRecord, StorageProbe,
-    default_graph_handler, default_vector_handler,
+    DatasetDatabaseHandler, DatasetStorage, EMBEDDING_DIMENSIONS_KEY, EMBEDDING_MODEL_KEY,
+    HandlerKind, HandlerRecord, ReembedSession, StorageProbe, default_graph_handler,
+    default_vector_handler,
 };
 pub use error::ComponentError;
+pub use reembed_state::{DatasetReembedIncomplete, EMBEDDING_REEMBED_KEY, STAGED_COLLECTIONS_KEY};
 pub use registry::{
     AUTO_GRAPH_EXTRACTOR, ComponentRegistry, GLINER_GRAPH_EXTRACTOR, LLM_GRAPH_EXTRACTOR,
     default_graph_provider, graph_store_inputs, is_auto_graph_extractor,

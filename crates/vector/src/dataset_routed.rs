@@ -200,6 +200,25 @@ impl VectorDB for DatasetRoutedVectorDB {
         self.engine().await?.list_collections().await
     }
 
+    async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        self.engine()
+            .await?
+            .list_point_ids(data_type, field_name)
+            .await
+    }
+
+    async fn retrieve_points(
+        &self,
+        data_type: &str,
+        field_name: &str,
+        ids: &[Uuid],
+    ) -> VectorDBResult<Vec<VectorPoint>> {
+        self.engine()
+            .await?
+            .retrieve_points(data_type, field_name, ids)
+            .await
+    }
+
     /// The current dataset's collections. Dropping *every* dataset's store is
     /// per-dataset storage's prune, not this engine's.
     async fn prune(&self) -> VectorDBResult<()> {

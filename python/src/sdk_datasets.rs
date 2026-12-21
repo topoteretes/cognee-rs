@@ -158,6 +158,30 @@ impl PyCogneeDatasets {
         })
     }
 
+    /// Compute a dataset's vectors again with the configured embedding model
+    /// (Python's ``reembed_dataset``).
+    ///
+    /// .. code-block:: python
+    ///
+    ///     result = await cognee.datasets.reembed(dataset_id)
+    ///
+    /// Rebuilds every collection of the dataset's own vector store from the
+    /// text its rows hold; needs ``ENABLE_BACKEND_ACCESS_CONTROL``. Returns a
+    /// dict with ``embedding_model``, ``embedding_dimensions``,
+    /// ``collections`` and ``rows_embedded``. Raises
+    /// ``CogneeValidationError`` for an invalid UUID and for a refusal that
+    /// leaves the dataset unchanged.
+    fn reembed<'py>(&self, py: Python<'py>, dataset_id: String) -> PyResult<Bound<'py, PyAny>> {
+        validate_uuid(&dataset_id, "dataset_id")?;
+        let handle = Arc::clone(&self.inner);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let result = datasets::reembed_dataset(&handle, &dataset_id)
+                .await
+                .map_err(sdk_error_to_py)?;
+            crate::gil::attach_or_err(|py| serde_to_py(py, &result))
+        })
+    }
+
     /// Delete a single data item from a dataset.
     ///
     /// .. code-block:: python

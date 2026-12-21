@@ -1,7 +1,8 @@
 //! Phase 6 — dataset management ops:
 //! `cg_sdk_list_datasets`, `cg_sdk_list_data`, `cg_sdk_has_data`,
 //! `cg_sdk_dataset_status`, `cg_sdk_empty_dataset`,
-//! `cg_sdk_delete_data`, `cg_sdk_delete_all_datasets`.
+//! `cg_sdk_delete_data`, `cg_sdk_delete_all_datasets`,
+//! `cg_sdk_reembed_dataset`.
 //!
 //! All follow the Phase-4 canonical pattern:
 //!   `Arc::clone(&(*sdk).state)` → `spawn_sdk_op` → shared op in
@@ -191,6 +192,44 @@ pub unsafe extern "C" fn cg_sdk_empty_dataset(
     let ud = SendUserData(user_data);
     spawn_sdk_op(callback, ud, async move {
         datasets::empty_dataset(&state, &id_str).await
+    });
+}
+
+/// Compute a dataset's vectors again with the configured embedding model
+/// (Python's `reembed_dataset`; see
+/// `cognee_bindings_common::ops::datasets::reembed_dataset`).
+///
+/// `dataset_id` is a UUID string (C string).
+///
+/// On success `result_json` is a `ReembeddedDataset` JSON object:
+/// `embedding_model`, `embedding_dimensions`, `collections`, `rows_embedded`.
+///
+/// Async (D4, R1): callback fires on a tokio worker thread.
+///
+/// # Safety
+/// `sdk` and `dataset_id` must be valid non-null null-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cg_sdk_reembed_dataset(
+    sdk: *const CgSdk,
+    dataset_id: *const c_char,
+    callback: CgSdkResultCallback,
+    user_data: *mut std::ffi::c_void,
+) {
+    if sdk.is_null() {
+        crate::error::set_last_error("null pointer: sdk");
+        return;
+    }
+    let state = Arc::clone(unsafe { &(*sdk).state });
+    let ud_raw = user_data as usize;
+
+    let id_str = match parse_c_str_or_fire(dataset_id, "dataset_id", callback, ud_raw) {
+        Some(s) => s,
+        None => return,
+    };
+
+    let ud = SendUserData(user_data);
+    spawn_sdk_op(callback, ud, async move {
+        datasets::reembed_dataset(&state, &id_str).await
     });
 }
 

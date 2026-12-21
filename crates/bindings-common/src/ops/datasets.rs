@@ -1,6 +1,6 @@
 //! Shared async dataset-management operations: `list_datasets`, `list_data`,
 //! `has_data`, `dataset_status`, `empty_dataset`, `delete_data`,
-//! `delete_all_datasets`.
+//! `delete_all_datasets`, `reembed_dataset`.
 //!
 //! These functions contain the pure-Rust async logic shared between every
 //! language binding surface (C API, Neon JS, Python). Each function takes a
@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use cognee::api::{DatasetDb, DatasetManager};
+use cognee::api::{DatasetDb, DatasetManager, ReembedError};
 use cognee::delete::DeleteMode;
 
 use crate::{HandleState, SdkError};
@@ -250,6 +250,56 @@ pub async fn delete_all_datasets(state: &HandleState) -> Result<serde_json::Valu
         .map_err(|e| SdkError::Runtime(format!("failed to serialize DeleteResult[]: {e}")))
 }
 
+/// Compute a dataset's vectors again with the configured embedding model
+/// ([`cognee::api::reembed_dataset`], Python's `reembed_dataset`).
+///
+/// `dataset_id_str` is a UUID string. Returns Python's `ReembeddedDataset`
+/// as a JSON object with snake_case keys: `embedding_model`,
+/// `embedding_dimensions`, `collections` and `rows_embedded`.
+///
+/// Like Python's, it checks no permission and needs per-dataset storage
+/// (`ENABLE_BACKEND_ACCESS_CONTROL`). Run it where nothing else uses the
+/// dataset.
+///
+/// # Errors
+/// A refusal that leaves the dataset unchanged (access control off, an id
+/// that names no dataset, a truth subspace, an unfinished re-embed with
+/// another model, a row without text) is a [`SdkError::Validation`] worded as
+/// Python's `str()` of the error (`DatasetNotFoundError` at 404, the others
+/// at 422); a
+/// failure to reach the dataset's storage is a [`SdkError::Component`];
+/// anything else (the embedding provider, the store) is a
+/// [`SdkError::Runtime`].
+pub async fn reembed_dataset(
+    state: &HandleState,
+    dataset_id_str: &str,
+) -> Result<serde_json::Value, SdkError> {
+    let dataset_id = Uuid::parse_str(dataset_id_str)
+        .map_err(|e| SdkError::Validation(format!("invalid dataset id UUID: {e}")))?;
+    let result = cognee::api::reembed_dataset(&state.cm, dataset_id)
+        .await
+        .map_err(reembed_error)?;
+    serde_json::to_value(&result)
+        .map_err(|e| SdkError::Runtime(format!("failed to serialize ReembeddedDataset: {e}")))
+}
+
+/// A re-embed failure as a binding error: see [`reembed_dataset`].
+pub fn reembed_error(error: ReembedError) -> SdkError {
+    match error {
+        ReembedError::Storage(error) => SdkError::Component(error),
+        refused @ (ReembedError::AccessControlOff
+        | ReembedError::DatasetNotFound { .. }
+        | ReembedError::TruthSubspace { .. }
+        | ReembedError::UnfinishedWithAnotherModel { .. }
+        | ReembedError::CollectionNotReembeddable { .. }) => SdkError::Validation(format!(
+            "{}: {refused} (Status code: {})",
+            refused.python_name(),
+            refused.status_code()
+        )),
+        other => SdkError::Runtime(format!("reembed_dataset failed: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +332,45 @@ mod tests {
         assert!(matches!(
             delete_mode(&json!({"softDelete": 0})),
             DeleteMode::Soft
+        ));
+    }
+
+    /// A refusal that leaves the dataset unchanged is the caller's, worded
+    /// as Python's `str()` of a `CogneeValidationError`; a store failure is
+    /// a runtime error.
+    #[test]
+    fn a_refused_reembed_is_a_validation_error() {
+        match reembed_error(ReembedError::AccessControlOff) {
+            SdkError::Validation(message) => assert_eq!(
+                message,
+                "CogneeValidationError: A single dataset cannot be re-embedded with backend \
+                 access control off: every dataset shares one vector store. (Status code: 422)"
+            ),
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        let row = ReembedError::CollectionNotReembeddable {
+            collection: "Entity_name".to_string(),
+            data_point_id: Uuid::nil(),
+        };
+        assert!(matches!(
+            reembed_error(row),
+            SdkError::Validation(message) if message.starts_with("CollectionNotReembeddableError: ")
+        ));
+        let unknown = Uuid::nil();
+        match reembed_error(ReembedError::DatasetNotFound {
+            dataset_id: unknown,
+        }) {
+            SdkError::Validation(message) => assert_eq!(
+                message,
+                format!(
+                    "DatasetNotFoundError: Dataset {unknown} does not exist. (Status code: 404)"
+                )
+            ),
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        assert!(matches!(
+            reembed_error(ReembedError::Embedding("down".to_string())),
+            SdkError::Runtime(_)
         ));
     }
 }

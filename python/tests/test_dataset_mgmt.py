@@ -1,7 +1,7 @@
 """Tests for PyCogneeDatasets — cognee.datasets sub-object (T6).
 
 Operations covered:
-  list, list_data, has, status, empty, delete_data, delete_all.
+  list, list_data, has, status, empty, delete_data, delete_all, reembed.
 
 Environment requirements:
 - ``MOCK_EMBEDDING=true`` — avoids downloading an ONNX model.
@@ -12,6 +12,7 @@ Environment requirements:
 Tests skip gracefully when required env vars are absent.
 """
 
+import json
 import os
 import uuid
 
@@ -40,24 +41,25 @@ SKIP_IF_NO_ADD = pytest.mark.skipif(
 # Helper — build a fresh, warm Cognee handle in a tmp dir.
 # ---------------------------------------------------------------------------
 
-async def _make_cognee(tmp_path) -> cp.Cognee:
-    """Create and warm a Cognee handle backed by an isolated tmp database."""
-    db = str(tmp_path / "cognee.db")
-    data_dir = str(tmp_path / "data")
-    system_dir = str(tmp_path / "system")
-    settings = (
-        f'{{"relational_db_url": "sqlite://{db}?mode=rwc",'
-        f' "data_root_directory": "{data_dir}",'
-        f' "system_root_directory": "{system_dir}"}}'
-    )
-    c = cp.Cognee(settings)
+async def _make_cognee(tmp_path, access_control: bool = False) -> cp.Cognee:
+    """Create and warm a Cognee handle backed by an isolated tmp database;
+    ``access_control`` gives every dataset its own stores
+    (``ENABLE_BACKEND_ACCESS_CONTROL``)."""
+    settings = {
+        "relational_db_url": f"sqlite://{tmp_path / 'cognee.db'}?mode=rwc",
+        "data_root_directory": str(tmp_path / "data"),
+        "system_root_directory": str(tmp_path / "system"),
+    }
+    if access_control:
+        settings["enable_access_control"] = True
+    c = cp.Cognee(json.dumps(settings))
     await c.warm()
     return c
 
 
-async def _cognee_with_data(tmp_path) -> tuple:
+async def _cognee_with_data(tmp_path, access_control: bool = False) -> tuple:
     """Warm handle with one text item added. Returns (cognee, dataset_id, data_id)."""
-    c = await _make_cognee(tmp_path)
+    c = await _make_cognee(tmp_path, access_control)
     result = await c.add({"type": "text", "text": "The quick brown fox."}, "test_ds")
     # result["added"][0] has an "id" field (camelCase from Data serialisation).
     data_id = result["added"][0]["id"]
@@ -229,6 +231,63 @@ async def test_list_data_invalid_uuid_raises(tmp_path):
     c = await _make_cognee(tmp_path)
     with pytest.raises(cp.CogneeValidationError):
         await c.datasets.list_data("not-a-uuid")
+
+
+# ---------------------------------------------------------------------------
+# reembed() — Python's reembed_dataset
+# ---------------------------------------------------------------------------
+
+@SKIP_IF_NO_ADD
+@pytest.mark.asyncio
+async def test_reembed_invalid_uuid_raises(tmp_path):
+    """datasets.reembed() raises CogneeValidationError for an invalid UUID."""
+    c = await _make_cognee(tmp_path)
+    with pytest.raises(cp.CogneeValidationError):
+        await c.datasets.reembed("not-a-uuid")
+
+
+@SKIP_IF_NO_ADD
+@pytest.mark.asyncio
+async def test_reembed_is_refused_when_datasets_share_a_store(tmp_path):
+    """With backend access control off every dataset shares one vector store,
+    so datasets.reembed() raises Python's CogneeValidationError (422)."""
+    c, ds_id, _ = await _cognee_with_data(tmp_path)
+    with pytest.raises(cp.CogneeValidationError) as error:
+        await c.datasets.reembed(ds_id)
+    assert "backend access control off" in str(error.value)
+    assert "(Status code: 422)" in str(error.value)
+
+
+@SKIP_IF_NO_ADD
+@pytest.mark.asyncio
+async def test_reembed_returns_the_reembedded_dataset(tmp_path):
+    """With access control on, datasets.reembed() returns Python's
+    ReembeddedDataset as a dict with snake_case keys."""
+    c, ds_id, _ = await _cognee_with_data(tmp_path, access_control=True)
+    result = await c.datasets.reembed(ds_id)
+    assert set(result) == {
+        "embedding_model",
+        "embedding_dimensions",
+        "collections",
+        "rows_embedded",
+    }
+    assert isinstance(result["embedding_model"], str) and result["embedding_model"]
+    assert isinstance(result["embedding_dimensions"], int)
+    assert result["embedding_dimensions"] > 0
+    assert isinstance(result["collections"], list)
+    assert isinstance(result["rows_embedded"], int)
+
+
+@SKIP_IF_NO_ADD
+@pytest.mark.asyncio
+async def test_reembed_unknown_dataset_raises(tmp_path):
+    """An id that names no dataset raises Python's DatasetNotFoundError (404),
+    a CogneeValidationError."""
+    c = await _make_cognee(tmp_path, access_control=True)
+    missing = str(uuid.uuid4())
+    with pytest.raises(cp.CogneeValidationError) as error:
+        await c.datasets.reembed(missing)
+    assert f"DatasetNotFoundError: Dataset {missing} does not exist." in str(error.value)
 
 
 # ---------------------------------------------------------------------------

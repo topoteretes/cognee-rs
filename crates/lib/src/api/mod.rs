@@ -12,6 +12,7 @@
 //! - [`remember`] -- One-call add + cognify + optional improve
 //! - [`remember_code`] -- `remember(content_type="code")`: keyless code graph of local repositories
 //! - [`improve`] -- Staged self-improvement orchestrator
+//! - [`reembed`] -- Re-embed a dataset's stored vectors with the configured model
 
 pub mod auto_improve_debounce;
 pub mod cleanup;
@@ -22,6 +23,7 @@ pub mod forget;
 pub mod improve;
 pub mod prune;
 pub mod recall;
+pub mod reembed;
 pub mod remember;
 pub mod remember_code;
 pub mod update;
@@ -31,6 +33,9 @@ pub use cleanup::{
     CleanupDeletedCount, CleanupError, CleanupParams, CleanupPreview, CleanupResult, CleanupStatus,
     REASON_NOTHING_TRACKED, REASON_TRACKING_DISABLED, cleanup_unused_data,
 };
+/// The refusal of a dataset whose re-embed has not finished, for callers that
+/// map it (Python's `DatasetReembedIncompleteError`).
+pub use cognee_components::DatasetReembedIncomplete;
 pub use datasets::{DatasetDb, DatasetManager};
 pub use error::{ApiError, DatasetError};
 pub use forget::{DatasetRef, ForgetResult, ForgetTarget, forget};
@@ -47,6 +52,7 @@ pub use recall::{
     RecallItem, RecallOptions, RecallResult, RecallScope, RecallSource, ScopeInput,
     normalize_scope, recall,
 };
+pub use reembed::{ReembedError, ReembeddedDataset, reembed_dataset};
 pub use remember::{
     AutoImproveAdmission, AutoImproveContext, CODE_REPOSITORY_ITEM_KIND, RememberItemInfo,
     RememberResult, RememberStatus, SessionAutoImprove, SessionAutoImproveLaunch, SessionDataset,

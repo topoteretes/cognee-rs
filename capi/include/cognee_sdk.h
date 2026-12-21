@@ -983,6 +983,22 @@ void cg_sdk_empty_dataset(const CgSdk*        sdk,
                            void*               user_data);
 
 /**
+ * Compute a dataset's vectors again with the configured embedding model
+ * (Python's reembed_dataset). Needs ENABLE_BACKEND_ACCESS_CONTROL; run it
+ * where nothing else uses the dataset.
+ *
+ * dataset_id — UUID string (C string).
+ *
+ * result_json on success: ReembeddedDataset JSON object with
+ * "embedding_model", "embedding_dimensions", "collections",
+ * "rows_embedded".
+ */
+void cg_sdk_reembed_dataset(const CgSdk*        sdk,
+                             const char*         dataset_id,
+                             CgSdkResultCallback callback,
+                             void*               user_data);
+
+/**
  * Delete a specific data item from a dataset.
  *
  * dataset_id — UUID string (C string).
