@@ -85,3 +85,5 @@ getrandom = { version = "0.2", features = ["js"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # store_claim tests.
 tempfile = { workspace = true }
+# store_claim's refusal-logging test (a thread-local subscriber).
+tracing-subscriber = { workspace = true }
