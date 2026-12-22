@@ -629,6 +629,11 @@ jobs:
       # Cassettes are re-recorded on demand via the record-cassettes workflow.
       # See docs/build/ci-test-parallelism.md / Approach E.
       COGNEE_TEST_REPLAY: "1"
+      # Network isolation for product analytics: no test may send events to the
+      # live proxy. Tests that exercise telemetry (mockito / local servers)
+      # enable it programmatically, which wins over this variable. Moved here
+      # from the dropped telemetry-feature step of `telemetry-lanes`.
+      TELEMETRY_DISABLED: "1"
 
     steps:
       - name: Checkout
@@ -783,15 +788,16 @@ jobs:
   # length, split along target dirs so no two jobs build the same tree:
   #   - `feature-lanes`   PDF pure-rust lane (target/, test-cache restore)
   #   - `docs`            `cargo doc` + config-key golden lane (target/, ditto)
-  #   - `telemetry-lanes` telemetry / no-default lanes + telemetry docs
-  #                       (target/telemetry, target/no-default: nothing cached)
+  #   - `telemetry-lanes` no-default (noop fallback) lane + the ORT cache
+  #                       writer (target/no-default, target/ort-fill: nothing
+  #                       cached)
   # A `-p <crate> --features ...` step resolves features for that package alone,
   # so every dependency whose features differ from the workspace build re-hashes
   # and recompiles -- for anything reaching arrow/datafusion/lance that is 10+
   # minutes against seconds of tests. Steps therefore run as
   # `cargo test --workspace --test <target>` wherever the workspace build already
   # has the features, which reuses the cached `test` build unit for unit; only
-  # the PDF lane (it needs pdfium *off*) and the telemetry lanes cannot. The
+  # the PDF lane (it needs pdfium *off*) and the noop-fallback lane cannot. The
   # `lint` job's feature-unification contracts keep that true. None of these
   # need OpenAI credentials. All restore-only: no new cache key, since the repo
   # is already at its 10 GB Actions-cache quota (docs/build/ci-test-parallelism.md).
@@ -969,6 +975,13 @@ jobs:
       # attribute) precisely because a crate-level `#![warn(missing_docs)]`
       # would be promoted to an error by `-D warnings` and break the build,
       # whereas `cargo doc` runs without `-D warnings` and only warns.
+      #
+      # This is also the telemetry-feature rustdoc (cfg(feature = "telemetry")
+      # doc links): the workspace resolution turns `telemetry` on in every crate
+      # that has it, so `cargo doc --no-deps --features telemetry` -- which
+      # `telemetry-lanes` used to run cold -- documents exactly these units
+      # (measured: zero units rebuilt after this command). The `lint` job's
+      # feature-unification check fails if the workspace stops enabling it.
       - name: Build docs
         env:
           # `--cfg docsrs` activates the `#[cfg(docsrs)]` doc-attribute paths
@@ -987,11 +1000,17 @@ jobs:
           df -h /
           du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
 
-  # Everything here builds in its own CARGO_TARGET_DIR, which no cache holds,
-  # so this job skips the workspace-test-v7 restore (~1 min and ~2 GB of
-  # target/ it would never read; crates download from the registry instead).
+  # Only what no other job covers. The telemetry-feature tests of
+  # cognee-observability / cognee-telemetry and the telemetry-feature rustdoc
+  # used to run here too, cold (~2.5 + ~5.5 min): the workspace resolution
+  # enables `telemetry` in every crate that has it, so the `test` job already
+  # runs every one of those tests and doctests, and `docs` documents exactly the
+  # same units (the `lint` job's feature-unification check guards both). What is
+  # left builds in its own CARGO_TARGET_DIRs, which no cache holds, so this job
+  # skips the workspace-test-v7 restore (~1 min and ~2 GB of target/ it would
+  # never read).
   telemetry-lanes:
-    name: Telemetry lanes + telemetry docs
+    name: Telemetry noop lane + ORT cache writer
     needs: lint
     runs-on: ubuntu-24.04
 
@@ -1007,21 +1026,8 @@ jobs:
         with:
           make-default: true
 
-      # cmake / protoc: see the same step in `feature-lanes`.
-      - name: Install build deps
-        run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler
-
-      - name: Free disk space
-        uses: ./.github/actions/free-disk-space
-        with:
-          min-free-gb: 40
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false
-          swap-storage: false
-          docker-images: true
+      # No `Install build deps` / `Free disk space`: neither build here needs
+      # cmake or protoc, and together they compile ~130 small units.
 
       # `id` for the main-only save at the end of this job.
       - name: Restore ORT binary
@@ -1035,24 +1041,6 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # Telemetry-feature test lane. The integration test from task 01-10
-      # spawns an in-process tonic gRPC server on 127.0.0.1:0; no external
-      # OTLP collector is needed. Covers both the OTEL crate
-      # (cognee-observability) and the product-analytics crate
-      # (cognee-telemetry, gap 02). TELEMETRY_DISABLED=1 is set globally
-      # for belt-and-braces network isolation: the mockito-driven
-      # integration tests (byte_parity, dispatch_with_mockito) explicitly
-      # opt back in via COGNEE_TELEMETRY_INTEGRATION_TEST and inject the
-      # mockito URL, while every other code path stays disabled so no
-      # accidental egress to the live test.prometh.ai proxy can occur.
-      - name: Test (telemetry feature, observability + telemetry crates)
-        env:
-          CARGO_TARGET_DIR: target/telemetry
-          TELEMETRY_DISABLED: "1"
-        run: |
-          cargo test -p cognee-observability --features telemetry -- --nocapture
-          cargo test -p cognee-telemetry --features telemetry -- --nocapture
-
       # Noop-fallback test lane for the cognee-telemetry crate. Exercises
       # crates/telemetry/tests/noop_fallback.rs (task 02-08) so we catch
       # cfg(not(feature = "telemetry")) drift at *runtime*, not just at
@@ -1062,26 +1050,27 @@ jobs:
           CARGO_TARGET_DIR: target/no-default
         run: cargo test -p cognee-telemetry --no-default-features -- --nocapture
 
-      # Optional: rustdoc with the telemetry feature on, to catch
-      # cfg(feature = "telemetry") doc-link breakage from task 01-11.
-      # RUSTDOCFLAGS: see `Build docs` in the `docs` job.
-      - name: Build docs (telemetry feature)
+      # Runs ort-sys's build script, which on an ORT miss downloads ONNX Runtime
+      # into ORT_CACHE_DIR -- the workflow-wide target/ort-cache, whatever
+      # CARGO_TARGET_DIR says -- for the save below. target/ort-fill is never
+      # restored, so the script always runs (~40 units, ~15 s; on a hit it finds
+      # the library and downloads nothing). `-p ort-sys` names a dependency, not
+      # a member, so cargo keeps the workspace's feature resolution for it: same
+      # unit hash and same download as the workspace build (measured). Not gated
+      # on the miss, so every PR exercises the step the save depends on.
+      - name: Build ort-sys (fills the ORT cache on a miss)
         env:
-          CARGO_TARGET_DIR: target/telemetry
-          RUSTDOCFLAGS: -W missing_docs --cfg docsrs
-        run: cargo doc --no-deps --features telemetry
+          CARGO_TARGET_DIR: target/ort-fill
+        run: cargo check -p ort-sys
 
-      # The one writer of the shared ORT entry (ort-…-cpu-linux-x86_64). This
-      # job is the one that can always fill it: it restores no target cache and
-      # builds in target/telemetry + target/no-default, so ort-sys's build
-      # script runs cold on every run and, on an ORT miss, downloads into
-      # ORT_CACHE_DIR -- the workflow-wide target/ort-cache, whatever
-      # CARGO_TARGET_DIR says. (A job with a warm rust-cache, e.g. clippy, does
-      # not rebuild ort-sys, so it would have nothing to save.) The path must
-      # stay exactly `target/ort-cache`: actions/cache folds it into the entry
-      # version every restore step computes. Main only (a PR-scoped copy is
-      # readable by nobody else), only on a miss, only after a successful run,
-      # and only when the library is really there.
+      # The one writer of the shared ORT entry (ort-…-cpu-linux-x86_64): the
+      # step above fills it on every run that missed. (A job with a warm
+      # rust-cache, e.g. clippy, does not rebuild ort-sys, so it would have
+      # nothing to save.) The path must stay exactly `target/ort-cache`:
+      # actions/cache folds it into the entry version every restore step
+      # computes. Main only (a PR-scoped copy is readable by nobody else), only
+      # on a miss, only after a successful run, and only when the library is
+      # really there.
       - name: Save ORT binary (main only)
         if: >-
           github.ref == 'refs/heads/main'
