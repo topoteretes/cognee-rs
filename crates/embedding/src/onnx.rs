@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use ort::session::{Session, builder::GraphOptimizationLevel};
-use ort::value::Tensor;
+use ort::value::{Tensor, ValueType};
 use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 use tracing::info;
@@ -22,6 +22,34 @@ pub struct OnnxEmbeddingEngine {
     session: Arc<Mutex<Session>>,
     tokenizer: Arc<Mutex<Tokenizer>>,
     config: OnnxEmbeddingConfig,
+    /// The sequence length the model was exported with, when it accepts no
+    /// other; `None` for the usual dynamic axis.
+    fixed_seq_len: Option<usize>,
+}
+
+/// A limit of 0 would truncate every text to nothing and give all of them the
+/// same vector, without any error.
+fn check_max_sequence_length(config: &OnnxEmbeddingConfig) -> EmbeddingResult<()> {
+    if config.max_sequence_length == 0 {
+        return Err(EmbeddingError::ConfigError(
+            "the embedding max_sequence_length (EMBEDDING_MAX_SEQUENCE_LENGTH) must be at least 1"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The fixed length of the `input_ids` sequence axis, if the model has one.
+fn fixed_sequence_length(session: &Session) -> Option<usize> {
+    let input = session.inputs().iter().find(|i| i.name() == "input_ids")?;
+    let ValueType::Tensor { shape, .. } = input.dtype() else {
+        return None;
+    };
+    // [batch, sequence]; a dynamic dimension is -1.
+    shape
+        .get(1)
+        .and_then(|&d| usize::try_from(d).ok())
+        .filter(|&d| d > 0)
 }
 
 impl OnnxEmbeddingEngine {
@@ -36,7 +64,7 @@ impl OnnxEmbeddingEngine {
     /// * Initialized engine or error
     ///
     /// # Errors
-    /// * Returns error if model file not found, ONNX Runtime init fails, or tokenizer download fails
+    /// * Returns error if `max_sequence_length` is 0, model file not found, ONNX Runtime init fails, or tokenizer download fails
     ///
     /// # Example
     /// ```ignore
@@ -44,6 +72,8 @@ impl OnnxEmbeddingEngine {
     /// let engine = OnnxEmbeddingEngine::new(config)?;
     /// ```
     pub fn new(config: OnnxEmbeddingConfig) -> EmbeddingResult<Self> {
+        check_max_sequence_length(&config)?;
+
         // The one environment `ort` allows per process, shared with any other
         // `ort` consumer in the binary (see `cognee-ort-env`).
         let environment = cognee_ort_env::ort_environment().map_err(|e| {
@@ -60,12 +90,16 @@ impl OnnxEmbeddingEngine {
         }
 
         info!("Loading tokenizer: {:?}", config.tokenizer_path);
-        let tokenizer = Tokenizer::from_file(&config.tokenizer_path).map_err(|e| {
+        let mut tokenizer = Tokenizer::from_file(&config.tokenizer_path).map_err(|e| {
             EmbeddingError::TokenizerError(format!(
                 "Failed to load tokenizer from {:?}: {}. Please ensure tokenizer.json file exists.",
                 config.tokenizer_path, e
             ))
         })?;
+
+        // tokenizer.json may carry its own padding (all-MiniLM-L6-v2 pads every
+        // text to 128). `tokenize_batch` pads, to the length the batch needs.
+        tokenizer.with_padding(None);
 
         info!("Loading ONNX model: {:?}", config.model_path);
         let session = Session::builder(&environment)
@@ -74,6 +108,7 @@ impl OnnxEmbeddingEngine {
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
             .commit_from_file(&config.model_path)
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?;
+        let fixed_seq_len = fixed_sequence_length(&session);
 
         // The pooling is in this line on purpose: it is the one setting that
         // silently invalidates an index built with the other value, so a log
@@ -95,6 +130,7 @@ impl OnnxEmbeddingEngine {
             session: Arc::new(Mutex::new(session)),
             tokenizer: Arc::new(Mutex::new(tokenizer)),
             config,
+            fixed_seq_len,
         })
     }
 
@@ -118,6 +154,9 @@ impl OnnxEmbeddingEngine {
     /// let engine = OnnxEmbeddingEngine::with_auto_download(config).await?;
     /// ```
     pub async fn with_auto_download(config: OnnxEmbeddingConfig) -> EmbeddingResult<Self> {
+        // Before downloading anything for a config `new` will refuse.
+        check_max_sequence_length(&config)?;
+
         let (model_url, tokenizer_url) = match config.model_name.to_lowercase().as_str() {
             "bge-small-en-v1.5" | "bge-small-v1.5" => (
                 ModelUrls::BGE_SMALL.model_url,
@@ -158,11 +197,13 @@ impl OnnxEmbeddingEngine {
     ///
     /// # Returns
     /// * Tuple of (input_ids, attention_mask) tensors, both with shape
-    ///   [batch_size, longest text in the batch (capped at max_seq_len)]
+    ///   [batch_size, longest text in the batch (capped at max_seq_len)], or
+    ///   [batch_size, the model's length] for a model with a fixed one
     fn tokenize_batch(&self, texts: &[&str]) -> EmbeddingResult<TokenizationBatch> {
         #[allow(clippy::unwrap_used, reason = "lock poison is unrecoverable")]
         let tokenizer = self.tokenizer.lock().unwrap(); // lock poison is unrecoverable
-        let max_len = self.config.max_sequence_length;
+        let limit = self.config.max_sequence_length;
+        let max_len = self.fixed_seq_len.map_or(limit, |fixed| fixed.min(limit));
 
         let mut input_ids_batch = Vec::new();
         let mut attention_mask_batch = Vec::new();
@@ -192,7 +233,11 @@ impl OnnxEmbeddingEngine {
             attention_mask_batch.push(mask);
         }
 
-        pad_to_longest(&mut input_ids_batch, &mut attention_mask_batch);
+        pad_batch(
+            &mut input_ids_batch,
+            &mut attention_mask_batch,
+            self.fixed_seq_len,
+        );
 
         Ok((input_ids_batch, attention_mask_batch))
     }
@@ -234,21 +279,22 @@ impl OnnxEmbeddingEngine {
 }
 
 /// Pad every row of a tokenized batch to the longest one in THIS batch, not to
-/// the model's `max_sequence_length`.
+/// the model's `max_sequence_length`; or to `fixed`, for a model exported with a
+/// fixed sequence length, which accepts nothing else.
 ///
 /// Attention memory and time scale with `batch × heads × seq_len²`, so padding
 /// a batch of short texts (entity names are a few tokens) to 512 tokens made it
 /// cost as much as a batch of full chunks, enough to get an Android app killed
-/// by the low-memory killer. The model's sequence axis is dynamic and the
-/// attention mask hides the padding. With a quantized model the padded length
+/// by the low-memory killer. The attention mask hides the padding. With a quantized model the padded length
 /// still moves a vector slightly, as batch size does; see
 /// `padding_length_barely_moves_an_embedding`.
-fn pad_to_longest(input_ids: &mut [Vec<i64>], attention_mask: &mut [Vec<i64>]) {
-    // At least 1: ONNX Runtime rejects a zero-length axis.
+fn pad_batch(input_ids: &mut [Vec<i64>], attention_mask: &mut [Vec<i64>], fixed: Option<usize>) {
+    // At least 1: a tokenizer without special tokens encodes "" as no tokens.
     let longest = input_ids.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let len = fixed.unwrap_or(longest);
     for (ids, mask) in input_ids.iter_mut().zip(attention_mask) {
-        ids.resize(longest, 0); // [PAD] token
-        mask.resize(longest, 0); // padding mask
+        ids.resize(len, 0); // [PAD] token
+        mask.resize(len, 0); // padding mask
     }
 }
 
@@ -267,7 +313,7 @@ impl OnnxEmbeddingEngine {
 
         let batch_size = texts.len();
         let (input_ids_batch, attention_mask_batch) = self.tokenize_batch(texts)?;
-        // Every row is padded to the batch's longest text (see tokenize_batch).
+        // Every row has the same length (see tokenize_batch).
         let seq_len = input_ids_batch.first().map_or(1, Vec::len);
 
         let input_ids_flat: Vec<i64> = input_ids_batch.iter().flatten().copied().collect();
@@ -436,14 +482,96 @@ mod tests {
     fn rows_are_padded_to_the_longest_in_the_batch() {
         let mut ids = vec![vec![101, 7, 102], vec![101, 102]];
         let mut mask = vec![vec![1, 1, 1], vec![1, 1]];
-        pad_to_longest(&mut ids, &mut mask);
+        pad_batch(&mut ids, &mut mask, None);
         assert_eq!(ids, vec![vec![101, 7, 102], vec![101, 102, 0]]);
         assert_eq!(mask, vec![vec![1, 1, 1], vec![1, 1, 0]]);
 
         // A tokenizer that yields nothing still gives a non-empty axis.
         let (mut ids, mut mask) = (vec![vec![]], vec![vec![]]);
-        pad_to_longest(&mut ids, &mut mask);
+        pad_batch(&mut ids, &mut mask, None);
         assert_eq!((ids, mask), (vec![vec![0]], vec![vec![0]]));
+    }
+
+    /// A word-level tokenizer that pads every text to `padding`, as
+    /// all-MiniLM-L6-v2's tokenizer.json does.
+    fn write_padding_tokenizer(dir: &std::path::Path, padding: usize) -> std::path::PathBuf {
+        let path = dir.join("tokenizer.json");
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": {
+                "strategy": {"Fixed": padding}, "direction": "Right",
+                "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]"
+            },
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"[PAD]": 0, "[UNK]": 1, "alice": 2, "hatter": 3},
+                "unk_token": "[UNK]"
+            }
+        });
+        std::fs::write(&path, json.to_string()).expect("write tokenizer");
+        path
+    }
+
+    /// An engine on one of the tiny models in tests/fixtures/onnx, so these
+    /// tests run without the downloaded artifacts.
+    fn fixture_engine(model: &str, padding: usize, max: usize) -> OnnxEmbeddingEngine {
+        let dir = tempfile::tempdir().expect("tempdir");
+        OnnxEmbeddingEngine::new(OnnxEmbeddingConfig {
+            model_path: format!("tests/fixtures/onnx/{model}.onnx").into(),
+            tokenizer_path: write_padding_tokenizer(dir.path(), padding),
+            dimensions: 2,
+            max_sequence_length: max,
+            pooling: OnnxPooling::Cls,
+            ..Default::default()
+        })
+        .expect("engine creation")
+    }
+
+    #[tokio::test]
+    async fn the_tokenizers_own_padding_is_ignored() {
+        let engine = fixture_engine("echo_dynamic", 128, 512);
+        let (ids, mask) = engine
+            .tokenize_batch(&["alice hatter", "alice"])
+            .expect("tokenize");
+        assert_eq!(ids, vec![vec![2, 3], vec![2, 0]]);
+        assert_eq!(mask, vec![vec![1, 1], vec![1, 0]]);
+        assert_eq!(engine.embed(&["alice"]).await.expect("embed").len(), 1);
+    }
+
+    /// A static-shape export accepts one sequence length only.
+    #[tokio::test]
+    async fn a_fixed_length_model_gets_its_own_length() {
+        for max in [4, 8, 512] {
+            let engine = fixture_engine("echo_fixed8", 128, max);
+            let long = "alice ".repeat(20);
+            let texts = ["alice", long.as_str()];
+            let (ids, mask) = engine.tokenize_batch(&texts).expect("tokenize");
+            assert!(ids.iter().chain(&mask).all(|row| row.len() == 8), "{max}");
+            // the configured limit still caps the real tokens
+            assert_eq!(mask[1].iter().sum::<i64>(), max.min(8) as i64);
+            assert_eq!(engine.embed(&texts).await.expect("embed").len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zero_sequence_limit_is_refused() {
+        let config = OnnxEmbeddingConfig {
+            max_sequence_length: 0,
+            ..Default::default()
+        };
+        for result in [
+            OnnxEmbeddingEngine::new(config.clone()),
+            OnnxEmbeddingEngine::with_auto_download(config).await,
+        ] {
+            let error = result.err().expect("refused").to_string();
+            assert!(error.contains("EMBEDDING_MAX_SEQUENCE_LENGTH"), "{error}");
+        }
     }
 
     /// Stores written before batches were padded to their longest text hold
