@@ -21,7 +21,17 @@ pub struct Document {
     pub document_type: String,
     pub name: String,
     pub raw_data_location: String,
+    /// The stored text's mime type (`Data.mime_type`): `text/plain` for every
+    /// text upload.
     pub mime_type: String,
+    /// The uploaded file's mime type (`Data.original_mime_type`), Python's
+    /// `Document.source_mime_type` (`Document.py`, e9942d7bc, Python SDK-2015).
+    /// Stored on the document node as Python stores it, `null` when the row
+    /// has none. A document node written before the field existed reads back
+    /// with `None`: serde already reads a missing `Option` key as `None`, and
+    /// `#[serde(default)]` only makes that explicit.
+    #[serde(default)]
+    pub source_mime_type: Option<String>,
     pub extension: String,
     /// Reference back to the source Data record.
     pub data_id: Uuid,
@@ -247,6 +257,9 @@ pub fn classify_documents(data_items: &[Data]) -> Vec<Document> {
                 name: data.name.clone(),
                 raw_data_location: data.raw_data_location.clone(),
                 mime_type: data.mime_type.clone(),
+                // Python: `source_mime_type=data_item.original_mime_type`
+                // (`classify_documents.py:171`).
+                source_mime_type: data.original_mime_type.clone(),
                 extension: data.extension.clone(),
                 data_id: data.id,
                 external_metadata: formatted_metadata.or_else(|| data.external_metadata.clone()),
@@ -622,6 +635,32 @@ mod tests {
         assert_eq!(docs[0].base.data_type, "TextDocument");
         assert_eq!(docs[0].extension, "txt");
         assert_eq!(docs[0].mime_type, "text/plain");
+    }
+
+    /// Python's `test_a_document_keeps_its_uploaded_files_mime_type`
+    /// (e9942d7bc): a `.md` upload is stored as `text/plain` text, and the
+    /// document keeps the uploaded file's type as `source_mime_type`.
+    #[test]
+    fn a_document_keeps_its_uploaded_files_mime_type() {
+        let markdown = Data::builder(
+            Uuid::new_v4(),
+            "notes",
+            "file:///storage/notes.txt",
+            "file:///storage/notes.md",
+            "txt",
+            "text/plain",
+            "hash123",
+            Uuid::new_v4(),
+        )
+        .original_mime_type("text/markdown")
+        .build();
+        let legacy = make_data("text/plain", "txt");
+
+        let docs = classify_documents(&[markdown, legacy]);
+
+        assert_eq!(docs[0].mime_type, "text/plain");
+        assert_eq!(docs[0].source_mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(docs[1].source_mime_type, None, "a row without one");
     }
 
     #[test]

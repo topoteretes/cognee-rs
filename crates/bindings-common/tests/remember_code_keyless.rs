@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use cognee::config::Settings;
-use cognee_bindings_common::ops::{memory, pipeline};
+use cognee_bindings_common::ops::{datasets, memory, pipeline};
 use cognee_bindings_common::{HandleState, SdkError};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -67,7 +67,8 @@ async fn a_keyless_handle_remembers_a_code_repository() {
         &state,
         json!({ "type": "file", "path": repo.to_string_lossy() }),
         "code",
-        // nodeSet is accepted and ignored, as in Python.
+        // nodeSet is forwarded: it tags the code nodes, as in Python (checked
+        // on the stored row below).
         &json!({ "contentType": "code", "nodeSet": ["team"] }),
     )
     .await
@@ -81,6 +82,24 @@ async fn a_keyless_handle_remembers_a_code_repository() {
     assert_eq!(items[0]["path"], repo.to_string_lossy().as_ref());
     assert_eq!(items[0]["pipeline_run_id"], result["pipeline_run_id"]);
     assert!(items[0]["id"].is_string());
+
+    // The node set reached the repository's row, where the code graph run
+    // reads the tag from: its node_set column and external_metadata.
+    let dataset_id = datasets::list_datasets(&state).await.unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rows = datasets::list_data(&state, &dataset_id).await.unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == items[0]["id"])
+        .expect("the repository's row");
+    let node_set: Value = serde_json::from_str(row["node_set"].as_str().unwrap()).unwrap();
+    assert_eq!(node_set, json!(["team"]), "{row}");
+    let metadata: Value = serde_json::from_str(row["external_metadata"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["node_set"], json!(["team"]), "{row}");
 
     // The row is stamped cognified: a cognify of the dataset has nothing to
     // do (the README was never stored, or it would need an extractor).
@@ -160,7 +179,8 @@ async fn content_type_options_are_validated_before_anything_runs() {
         (json!({ "branch": 7 }), "`branch` must be a string"),
         (
             json!({ "contentType": "code" }),
-            "content_type='code' expects a repository path or git URL",
+            "codegraph_config treat_as_repository (content_type='code') expects a repository \
+             path or git URL",
         ),
     ] {
         let data = if opts.get("contentType") == Some(&json!("code"))

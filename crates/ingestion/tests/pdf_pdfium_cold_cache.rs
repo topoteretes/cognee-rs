@@ -77,6 +77,7 @@ async fn cold_pdfium_cache_errors_instead_of_aborting() {
         name: "cold-cache.pdf".to_string(),
         raw_data_location: "file:///cold-cache.pdf".to_string(),
         mime_type: "application/pdf".to_string(),
+        source_mime_type: None,
         extension: "pdf".to_string(),
         data_id: Uuid::new_v4(),
         external_metadata: None,

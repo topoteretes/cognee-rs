@@ -391,6 +391,7 @@ fn extract_helpers_cover_all_known_datapoint_types() {
         name: "name".into(),
         raw_data_location: "loc".into(),
         mime_type: "text/plain".into(),
+        source_mime_type: None,
         extension: "txt".into(),
         data_id: Uuid::new_v4(),
         external_metadata: None,

@@ -39,8 +39,8 @@
 //! https remotes, handed to git through its environment only (an empty one
 //! is none). `indexVectors: true` also embeds the code graph's nodes through
 //! the configured embedding engine (Python `index_vectors`; off by default,
-//! so the default run makes no embedding call). `nodeSet` is ignored, as in
-//! Python. `sessionId` and `branch` are refused with it, as is `indexVectors`
+//! so the default run makes no embedding call). `nodeSet` tags every code
+//! node (one `NodeSet` node per name), as in Python. `sessionId` and `branch` are refused with it, as is `indexVectors`
 //! or `repoCredentials` without it. `branch` without `contentType` is
 //! forwarded to the `add` step, as Python does: the branch to clone for each
 //! GitHub/GitLab repository URL among the inputs. It is refused with
@@ -401,7 +401,7 @@ fn opt_bool(opts: &serde_json::Value, key: &str) -> Result<Option<bool>, SdkErro
 
 /// `remember` with `contentType: "code"`: index local repositories as a code
 /// graph ([`remember_code`]). Keyless: no LLM or graph extractor is resolved.
-/// `nodeSet` is accepted and ignored, as in Python; `raiseOnError` (default
+/// `nodeSet` tags every code node, as in Python; `raiseOnError` (default
 /// `true`, Python's default) set to `false` records a failed repository on
 /// its item instead of failing the call. `indexVectors: true` also embeds the
 /// code nodes through the handle's embedding engine (the default makes no
@@ -429,7 +429,16 @@ async fn run_remember_code(
         owner_id,
         tenant_id,
         dataset_id: None,
-        node_set: None,
+        // Read as `add` reads it (`ops::data`): the array's strings.
+        node_set: opts
+            .get("nodeSet")
+            .and_then(serde_json::Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            }),
         repo_credentials: opt_str(opts, "repoCredentials")?.map(str::to_string),
         index_vectors,
         embedding_engine: index_vectors.then(|| svc.embedding_engine.clone()),

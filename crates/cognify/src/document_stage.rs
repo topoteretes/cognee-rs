@@ -1744,6 +1744,7 @@ mod tests {
             name: format!("doc-{id}"),
             raw_data_location: format!("file:///tmp/{id}.txt"),
             mime_type: "text/plain".to_string(),
+            source_mime_type: None,
             extension: "txt".to_string(),
             data_id: Uuid::from_u128(id),
             external_metadata: None,

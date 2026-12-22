@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **[BREAKING] Document nodes carry `source_mime_type` (SDK-2204, port of
+  Python SDK-2015).** Public API break: `cognee_models::Document` has a new
+  public field, `source_mime_type: Option<String>`, and the struct is not
+  `#[non_exhaustive]`, so every downstream struct literal of `Document` stops
+  compiling until it sets the field (`source_mime_type: None` keeps the old
+  behaviour). `classify_documents` fills it from the data row's
+  `original_mime_type` (the uploaded file's type; `mime_type` stays the stored
+  text's, `text/plain` for every text upload), and every document node cognify
+  writes stores it, `null` when the row has none, as Python's `Document` does
+  at 18d8d4c96 (e9942d7bc). Document nodes written before this read back with
+  the field `None`. Only the property is ported: Python's per-type chunker
+  selection, which reads it, is not.
 - **The collection-length 409 names `reembed_dataset` (SDK-2172).**
   `CollectionVectorLengthMismatch::remediation()` (and so `python_str()`, the
   bindings' validation error and the HTTP body) is now Python's text verbatim:
@@ -1758,6 +1770,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remember's automatic improve — and report `{finished, pending}`.
 
 ### Changed
+
+- **`remember(content_type="code")` tags code nodes with `node_set`, labels
+  repository rows, and names a spec that is not a repository as Python does
+  (SDK-2202, port of Python SDK-793).** `RememberCodeParams::node_set` (the
+  bindings' `nodeSet`) was accepted and ignored; it now tags every code node
+  of the call's repositories, the repository node included, with one
+  `NodeSet` node per name and a `belongs_to_set` edge, as Python's
+  `remember(content_type="code", node_set=...)` does at 18d8d4c96. The names
+  are recorded on each repository's code-repo row (`node_set` column and
+  `external_metadata["node_set"]`, as `add` records a node set), so a later
+  rebuild of the repository keeps the tag; on a repository already stored,
+  `node_set: None` keeps the row's tag and `Some(vec![])` clears it (`add`'s
+  PATCH rule, as Python's `add(node_set=[])` clears). A `data` entry may now be a
+  repository spec wrapped in a `DataInput::DataItem`, whose `label` (in place
+  of `code_repo:<directory name>`) and `external_metadata` go on that
+  repository's row (Python's `split_repository_spec`; an empty label and an
+  `external_metadata` of `""`, `null` or `{}` count as absent); a wrapper that sets
+  `system_metadata` is refused with Python's `refuse_repository_identity`
+  text. A local spec that names no directory (missing, or a file) now fails
+  as an `ApiError::InvalidArgument` with Python's text, `codegraph_config
+  treat_as_repository: '<spec>' is not a repository path or git URL. Drop
+  treat_as_repository to ingest it normally.`, and an errored item carries
+  that bare message (Python's `str(ValueError)`) instead of `CodeRepositoryError:
+  Repository path '<spec>' is not a directory. … (Status code: 500)`. With
+  `raise_on_error = true` every local spec is checked before anything is
+  cloned or stored (Python's `check_declared_repositories`): a path outside
+  the allowed local roots is refused first, then a missing one raises, so a
+  bad entry later in the batch no longer lets the remote specs before it
+  clone. `data` that names no repository now says Python's
+  `codegraph_config treat_as_repository (content_type='code') expects a
+  repository path or git URL (or a list of them, each plain or in a
+  DataItem) as data.` Only
+  this path changes: `add` of a repository keeps its message. New
+  `AddPipeline::add_code_repository_with_attributes` and
+  `cognee_ingestion::code_repo::CodeRepositoryAttributes` store a repository
+  row with those attributes; `add_code_repository` is unchanged.
 
 - **The `onnx` embedding backend uses `ort` 2.0.0-rc.15 and ONNX Runtime
   1.31.0.** `ort` moves from 2.0.0-rc.13 (ONNX Runtime 1.28.0). rc.15 fixes

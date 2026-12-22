@@ -30,8 +30,8 @@ use crate::sdk_ops::parse_c_str_or_fire;
 /// `opts_json` may be `NULL` or a JSON object with optional fields:
 ///   `"sessionId"` (string), `"selfImprovement"` (boolean, default `true`),
 ///   `"tenant"` (UUID string), `"contentType"` (`"code"`: index local
-///   repository paths as a code graph, no LLM), `"nodeSet"` (ignored with
-///   code), `"raiseOnError"` (boolean, code only, default `true`).
+///   repository paths as a code graph, no LLM), `"nodeSet"` (with code, tags
+///   every code node), `"raiseOnError"` (boolean, code only, default `true`).
 ///
 /// Async (D4, R1): the callback fires on a tokio worker thread, never
 /// synchronously from this call.

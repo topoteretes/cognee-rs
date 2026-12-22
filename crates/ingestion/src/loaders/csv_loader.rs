@@ -105,6 +105,7 @@ mod tests {
             name: "test.csv".to_string(),
             raw_data_location: "file:///tmp/test.csv".to_string(),
             mime_type: "text/csv".to_string(),
+            source_mime_type: None,
             extension: "csv".to_string(),
             data_id: uuid::Uuid::new_v4(),
             external_metadata: None,
