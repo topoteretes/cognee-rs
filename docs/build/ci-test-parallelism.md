@@ -355,6 +355,23 @@ dropped, and `check_feature_unification.sh` fails if the workspace build
 (resolved without dev-dependencies, as `cargo doc` is) stops enabling the
 feature in either crate.
 
+Two things the dropped step did that the `test` job does differently, both
+deliberate:
+
+- **One process per binary.** `cargo test` ran each telemetry test binary's
+  cases in one process; the `test` job runs nextest, which isolates every case,
+  so a leak between telemetry tests (process env such as `TELEMETRY_DISABLED`,
+  the process-wide telemetry config) is no longer caught in CI. That is the same
+  coverage every other crate has in CI — only a local `cargo test` (or
+  `scripts/check_all.sh`) catches such a leak, as `.claude/CLAUDE.md` says.
+  Re-running them in one process would mean a per-package build again (lib unit
+  tests cannot be narrowed to one crate with `--workspace`), which is the cost
+  this change removed.
+- **`TELEMETRY_DISABLED=1`.** The dropped step set it so nothing could reach the
+  live analytics proxy; the `test` job now sets it job-wide for the same reason
+  (it also covers the CLI tests, which ran without it before). Tests that need
+  telemetry on configure it programmatically, which wins over the variable.
+
 What remains per-package: the PDF pure-rust lane (it needs pdfium *off*, which
 no workspace build has; ~2 min), the telemetry noop-fallback lane
 (`--no-default-features`, own target dir; ~100 small units, under a minute), the
