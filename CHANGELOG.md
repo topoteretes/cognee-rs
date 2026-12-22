@@ -1771,6 +1771,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Every embedded store refuses a second open, in this process and from
+  another process (SDK-1514).** `cognee_utils::StoreClaim`, the guard Ladybug
+  already took, now also takes an exclusive OS lock (`File::try_lock`) on a
+  lock file next to the store, `<store>.cognee-lock`, held exactly as long as
+  the in-process claim; another process opening the store fails with
+  `STORE_IN_USE` ("held by another process", naming its pid) before any store
+  file is touched, instead of reaching lbug's own lock error or, for LanceDB,
+  nothing at all. The refusal is logged at `warn` by the claim itself, and
+  `StoreInUse::reason()` (`InUseReason`) says which case it was.
+  - **LanceDB claims its directory.** A second `LanceDbAdapter` on one local
+    directory (two handles, two `DatasetStorage`s, direct use) now fails with
+    `VectorDBError::StoreInUse` / `STORE_IN_USE` (it used to open next to the
+    first, whose dataset-membership unions it could then overwrite); the
+    factory keeps the typed error. `memory://` and object-store URIs are not
+    claimed. `LanceDbAdapter::close()` is no longer a no-op: it stops the
+    adapter serving (later calls fail "closed") and lets go of the directory
+    once in-flight calls finish; `store_paths()` reports the directory.
+  - **Close, then reopen, needs no retry.** `close()` (Ladybug, LanceDB)
+    marks the claim releasing; an open of a store whose claim is releasing
+    waits for its in-flight operations (`StoreClaim::acquire_async`, at most
+    `RELEASE_WAIT`, 30 s) instead of failing at once. A live claim is still
+    refused immediately, so a handle's own same-path rebuild still goes
+    pending. Deleting a per-dataset Ladybug or LanceDB store
+    (`delete_dataset_storage`, `prune`) claims it first, so files are never
+    removed under an engine that has them open, and removes the lock file
+    with the store.
+  - **Narrower store fingerprints.** The Ladybug factory's fingerprint is now
+    its resolved, canonical file plus the `graph.ladybug.*` options, and
+    LanceDB's its canonical directory, the embedding width and
+    `vector.collection_dimensions`; `ladybug` and `kuzu` on one file are one
+    store. Another `graph.*` / `vector.*` key, or a new system root next to
+    explicit store paths, keeps the open engine instead of rebuilding it; an
+    option change on the same store applies when the store is next opened.
+    `ComponentRegistry::{graph,vector}_store_fingerprint` no longer prefix
+    the provider id (the built-in fingerprints, and the default one, name
+    it). New helpers: `cognee_components::{embedded_store_inputs,
+    own_section_values, store_location, lancedb_path}` and
+    `cognee_utils::store_claim::{store_key, lock_file_path}`.
+
 - **`remember(content_type="code")` tags code nodes with `node_set`, labels
   repository rows, and names a spec that is not a repository as Python does
   (SDK-2202, port of Python SDK-793).** `RememberCodeParams::node_set` (the
