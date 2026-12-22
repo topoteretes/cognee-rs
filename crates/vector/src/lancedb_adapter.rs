@@ -45,6 +45,7 @@ use crate::models::{
 };
 use crate::vector_db_trait::VectorDB;
 use crate::zero_norm::{warn_zero_norm_points, warn_zero_norm_query, warn_zero_norm_query_batch};
+use cognee_utils::store_claim::StoreClaim;
 
 /// Ids per `id IN (...)` predicate in [`VectorDB::score_by_ids`] and
 /// [`VectorDB::score_by_ids_batch`] (Python's
@@ -425,8 +426,19 @@ fn search_results_from_batches(batches: Vec<RecordBatch>) -> VectorDBResult<Vec<
 }
 
 /// LanceDB-backed vector store.
+///
+/// One live adapter per store directory: [`LanceDbAdapter::new`] claims the
+/// directory ([`StoreClaim`]) before it connects, so a second adapter on it —
+/// in this process or another — fails with [`VectorDBError::StoreInUse`]
+/// instead of writing next to the first (two LanceDB writers on one directory
+/// keep separate write paths, and a dataset-membership union one makes can be
+/// lost to the other's).
 pub struct LanceDbAdapter {
-    connection: Connection,
+    /// The connection and its claim, `None` once [`VectorDB::close`] took it.
+    /// Every operation clones the `Arc` out for its whole duration, so the
+    /// claim outlives a close until the last in-flight operation finishes (the
+    /// Ladybug adapter's `OpenDatabase` pattern).
+    store: std::sync::RwLock<Option<Arc<OpenStore>>>,
     /// Cached per-collection dimensions so we can rebuild Arrow schemas without
     /// re-opening each table on every write/search call.
     dimensions: Arc<RwLock<HashMap<String, usize>>>,
@@ -435,22 +447,69 @@ pub struct LanceDbAdapter {
     collection_dimensions: CollectionDimensions,
 }
 
+/// The LanceDB connection together with this process's claim on its
+/// directory. Field order is load-bearing: the connection drops before the
+/// claim lets a new open in.
+struct OpenStore {
+    connection: Connection,
+    /// `None` for a store that is not a local directory (`memory://`, an
+    /// object-store URI), which this process cannot share by path.
+    claim: Option<StoreClaim>,
+}
+
+/// Whether `uri` names a LanceDB store that is not a local directory: an
+/// object store (`s3://`, `gs://`, `az://`, ...) or `memory://`.
+fn is_remote_uri(uri: &str) -> bool {
+    uri.contains("://")
+}
+
 impl LanceDbAdapter {
     /// Open (or create) a LanceDB store at the given filesystem path.
+    ///
+    /// A local directory is claimed first ([`StoreClaim::acquire_async`]):
+    /// nothing is created or opened when this process already has it open
+    /// (a live adapter, or a closed one whose in-flight operations have not
+    /// finished within [`cognee_utils::store_claim::RELEASE_WAIT`]), or
+    /// another process holds its lock file (`<path>.cognee-lock`).
+    ///
+    /// # Errors
+    /// [`VectorDBError::StoreInUse`] as above; a storage error when the
+    /// directory cannot be created or LanceDB cannot connect.
     pub async fn new(path: PathBuf) -> VectorDBResult<Self> {
-        if let Some(parent) = path.parent()
+        let uri = path.to_str().ok_or_else(|| {
+            VectorDBError::StorageError(format!("lancedb path is not valid UTF-8: {path:?}"))
+        })?;
+        let claim = if is_remote_uri(uri) {
+            None
+        } else {
+            // Waits (bounded) for a claim a closed adapter is still releasing;
+            // a live one is refused at once, before anything is created.
+            Some(StoreClaim::acquire_async(&path, "lancedb vector").await?)
+        };
+        if claim.is_some()
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let uri = path.to_str().ok_or_else(|| {
-            VectorDBError::StorageError(format!("lancedb path is not valid UTF-8: {path:?}"))
-        })?;
         let connection = connect(uri).execute().await.map_err(map_lance_err)?;
         Ok(Self {
-            connection,
+            store: std::sync::RwLock::new(Some(Arc::new(OpenStore { connection, claim }))),
             dimensions: Arc::new(RwLock::new(HashMap::new())),
             collection_dimensions: CollectionDimensions::default(),
+        })
+    }
+
+    /// The open store, for one operation to hold while it runs; an error once
+    /// the adapter is closed.
+    fn store(&self) -> VectorDBResult<Arc<OpenStore>> {
+        // lock poison is unrecoverable for this adapter; report it like a close.
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| VectorDBError::StorageError("lancedb store lock poisoned".to_string()))?;
+        guard.as_ref().map(Arc::clone).ok_or_else(|| {
+            VectorDBError::StorageError("lancedb vector database is closed".to_string())
         })
     }
 
@@ -480,13 +539,14 @@ impl LanceDbAdapter {
         points: &[VectorPoint],
         rows_per_batch: Option<usize>,
     ) -> VectorDBResult<()> {
+        let store = self.store()?;
         if points.is_empty() {
             return Ok(());
         }
         let name = collection_name(data_type, field_name);
         let dimension = self.resolved_dimension(&name).await?;
         let schema = build_schema(dimension);
-        let table = self
+        let table = store
             .connection
             .open_table(&name)
             .execute()
@@ -566,10 +626,11 @@ impl LanceDbAdapter {
     }
 
     async fn resolved_dimension(&self, table_name: &str) -> VectorDBResult<usize> {
+        let store = self.store()?;
         if let Some(dim) = self.cached_dimension(table_name).await {
             return Ok(dim);
         }
-        let table = self
+        let table = store
             .connection
             .open_table(table_name)
             .execute()
@@ -630,12 +691,47 @@ impl LanceDbAdapter {
 
 #[async_trait]
 impl VectorDB for LanceDbAdapter {
+    /// Stop serving operations and let go of the directory: the connection is
+    /// taken out, so every clone of this adapter fails its next call with
+    /// "closed" instead of writing on. An operation already running keeps the
+    /// store until it finishes; the claim is marked releasing, so a reopen of
+    /// the directory in that window waits for it (bounded) instead of failing.
+    /// Idempotent.
+    async fn close(&self) -> VectorDBResult<()> {
+        let taken = {
+            let mut guard = self.store.write().map_err(|_| {
+                VectorDBError::StorageError("lancedb store lock poisoned".to_string())
+            })?;
+            guard.take()
+        };
+        if let Some(store) = taken
+            && let Some(claim) = &store.claim
+        {
+            claim.mark_releasing();
+        }
+        Ok(())
+    }
+
+    fn store_paths(&self) -> Vec<std::path::PathBuf> {
+        // Poisoned or closed: nothing this adapter can still be asked about.
+        let Ok(guard) = self.store.read() else {
+            return Vec::new();
+        };
+        guard
+            .as_ref()
+            .and_then(|store| store.claim.as_ref())
+            .map(|claim| claim.path().to_path_buf())
+            .into_iter()
+            .collect()
+    }
+
     async fn create_collection(
         &self,
         data_type: &str,
         field_name: &str,
         dimension: usize,
     ) -> VectorDBResult<()> {
+        let store = self.store()?;
         let name = collection_name(data_type, field_name);
         if self.has_collection(data_type, field_name).await? {
             // Idempotent: matches BruteForceVectorDB.create_collection semantics.
@@ -644,7 +740,8 @@ impl VectorDB for LanceDbAdapter {
         // A collection the setting names is created at its length.
         let dimension = self.collection_dimensions.length_for(&name, dimension);
         let schema = build_schema(dimension);
-        self.connection
+        store
+            .connection
             .create_empty_table(&name, schema)
             .execute()
             .await
@@ -654,8 +751,9 @@ impl VectorDB for LanceDbAdapter {
     }
 
     async fn has_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<bool> {
+        let store = self.store()?;
         let target = collection_name(data_type, field_name);
-        let names = self
+        let names = store
             .connection
             .table_names()
             .execute()
@@ -680,6 +778,7 @@ impl VectorDB for LanceDbAdapter {
         field_name: &str,
         points: &[VectorPoint],
     ) -> VectorDBResult<()> {
+        let store = self.store()?;
         // Empty input is a no-op — must not touch `points[0]`.
         if points.is_empty() {
             return Ok(());
@@ -701,7 +800,7 @@ impl VectorDB for LanceDbAdapter {
         }
         let dimension = self.resolved_dimension(&name).await?;
         let schema = build_schema(dimension);
-        let table = self
+        let table = store
             .connection
             .open_table(&name)
             .execute()
@@ -742,9 +841,10 @@ impl VectorDB for LanceDbAdapter {
         query_vector: &[f32],
         top_k: usize,
     ) -> VectorDBResult<Vec<SearchResult>> {
+        let store = self.store()?;
         let name = collection_name(data_type, field_name);
         warn_zero_norm_query("lancedb", &name, query_vector);
-        let table = self
+        let table = store
             .connection
             .open_table(&name)
             .execute()
@@ -775,13 +875,14 @@ impl VectorDB for LanceDbAdapter {
         field_name: &str,
         ids: &[Uuid],
     ) -> VectorDBResult<Vec<SearchResult>> {
+        let store = self.store()?;
         // Avoid building an `id IN ()` predicate, which lance rejects as a
         // parse error; a missing collection returns `[]` below.
         if ids.is_empty() {
             return Ok(vec![]);
         }
         let name = collection_name(data_type, field_name);
-        let table = match self.connection.open_table(&name).execute().await {
+        let table = match store.connection.open_table(&name).execute().await {
             Ok(t) => t,
             // Deliberate divergence from search_similar/collection_size: a
             // missing collection yields an empty result (Python-parity — see
@@ -821,12 +922,13 @@ impl VectorDB for LanceDbAdapter {
         ids: &[Uuid],
         query_vector: &[f32],
     ) -> VectorDBResult<Option<Vec<SearchResult>>> {
+        let store = self.store()?;
         if ids.is_empty() {
             return Ok(Some(vec![]));
         }
         let name = collection_name(data_type, field_name);
         warn_zero_norm_query("lancedb", &name, query_vector);
-        let table = match self.connection.open_table(&name).execute().await {
+        let table = match store.connection.open_table(&name).execute().await {
             Ok(t) => t,
             Err(lancedb::Error::TableNotFound { .. }) => return Ok(Some(vec![])),
             Err(other) => return Err(map_lance_err(other)),
@@ -885,12 +987,13 @@ impl VectorDB for LanceDbAdapter {
         ids: &[Uuid],
         query_vectors: &[Vec<f32>],
     ) -> VectorDBResult<Option<Vec<Vec<SearchResult>>>> {
+        let store = self.store()?;
         if ids.is_empty() || query_vectors.is_empty() {
             return Ok(Some(vec![Vec::new(); query_vectors.len()]));
         }
         let name = collection_name(data_type, field_name);
         warn_zero_norm_query_batch("lancedb", &name, query_vectors);
-        let table = match self.connection.open_table(&name).execute().await {
+        let table = match store.connection.open_table(&name).execute().await {
             Ok(t) => t,
             Err(lancedb::Error::TableNotFound { .. }) => {
                 return Ok(Some(vec![Vec::new(); query_vectors.len()]));
@@ -918,8 +1021,9 @@ impl VectorDB for LanceDbAdapter {
     }
 
     async fn delete_collection(&self, data_type: &str, field_name: &str) -> VectorDBResult<()> {
+        let store = self.store()?;
         let name = collection_name(data_type, field_name);
-        match self.connection.drop_table(&name, &[]).await {
+        match store.connection.drop_table(&name, &[]).await {
             Ok(()) => {
                 self.dimensions.write().await.remove(&name);
                 Ok(())
@@ -935,11 +1039,12 @@ impl VectorDB for LanceDbAdapter {
         field_name: &str,
         point_ids: &[Uuid],
     ) -> VectorDBResult<()> {
+        let store = self.store()?;
         if point_ids.is_empty() {
             return Ok(());
         }
         let name = collection_name(data_type, field_name);
-        let table = self
+        let table = store
             .connection
             .open_table(&name)
             .execute()
@@ -959,8 +1064,9 @@ impl VectorDB for LanceDbAdapter {
     }
 
     async fn collection_size(&self, data_type: &str, field_name: &str) -> VectorDBResult<usize> {
+        let store = self.store()?;
         let name = collection_name(data_type, field_name);
-        let table = self
+        let table = store
             .connection
             .open_table(&name)
             .execute()
@@ -975,7 +1081,8 @@ impl VectorDB for LanceDbAdapter {
     }
 
     async fn list_collections(&self) -> VectorDBResult<Vec<(String, String)>> {
-        let names = self
+        let store = self.store()?;
+        let names = store
             .connection
             .table_names()
             .execute()
@@ -991,8 +1098,9 @@ impl VectorDB for LanceDbAdapter {
     }
 
     async fn list_point_ids(&self, data_type: &str, field_name: &str) -> VectorDBResult<Vec<Uuid>> {
+        let store = self.store()?;
         let name = collection_name(data_type, field_name);
-        let table = match self.connection.open_table(&name).execute().await {
+        let table = match store.connection.open_table(&name).execute().await {
             Ok(t) => t,
             Err(lancedb::Error::TableNotFound { .. }) => return Ok(vec![]),
             Err(other) => return Err(map_lance_err(other)),
@@ -1030,12 +1138,13 @@ impl VectorDB for LanceDbAdapter {
         field_name: &str,
         ids: &[Uuid],
     ) -> VectorDBResult<Vec<VectorPoint>> {
+        let store = self.store()?;
         // No `id IN ()` predicate, which lance rejects; as `retrieve`.
         if ids.is_empty() {
             return Ok(vec![]);
         }
         let name = collection_name(data_type, field_name);
-        let table = match self.connection.open_table(&name).execute().await {
+        let table = match store.connection.open_table(&name).execute().await {
             Ok(t) => t,
             Err(lancedb::Error::TableNotFound { .. }) => return Ok(vec![]),
             Err(other) => return Err(map_lance_err(other)),
@@ -1674,6 +1783,8 @@ mod tests {
         // Nearest first for the query [1, 0]: repeated (0.0), its second row
         // (1.0), other (1.6) — a two-id limit would keep `repeated` twice.
         let table = adapter
+            .store()
+            .unwrap()
             .connection
             .open_table("Chunk_text")
             .execute()
@@ -1990,6 +2101,8 @@ mod tests {
     /// The width of the table's `vector` column, read from its schema.
     async fn width(adapter: &LanceDbAdapter, table_name: &str) -> usize {
         let table = adapter
+            .store()
+            .unwrap()
             .connection
             .open_table(table_name)
             .execute()
@@ -2001,6 +2114,8 @@ mod tests {
     /// The vector stored for `id`.
     async fn stored_vector(adapter: &LanceDbAdapter, table_name: &str, id: Uuid) -> Vec<f32> {
         let table = adapter
+            .store()
+            .unwrap()
             .connection
             .open_table(table_name)
             .execute()
@@ -2198,7 +2313,9 @@ mod tests {
             .await
             .unwrap();
 
-        // The setting now names the collection: a restart with it set.
+        // The setting now names the collection: a restart with it set (one
+        // live adapter per directory, so the first goes first).
+        drop(before);
         let after = LanceDbAdapter::new(path)
             .await
             .unwrap()

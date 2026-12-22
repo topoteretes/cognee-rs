@@ -118,11 +118,18 @@ async fn lancedb_dimension_validation() {
 }
 
 /// LanceDB judges a query by the width the open table stores now, not by its
-/// cached width: a table dropped and re-created at another width by a second
-/// adapter on the same directory must not turn a valid query into a refusal.
+/// cached width: a table dropped and re-created at another width by a writer
+/// outside the adapter must not turn a valid query into a refusal.
+///
+/// The writer is a bare LanceDB connection: a second `LanceDbAdapter` on the
+/// directory is refused (one live adapter per store, `StoreClaim`), so this is
+/// the only way left for a table to change under the adapter's cache.
 #[cfg(all(feature = "lancedb", not(target_os = "android")))]
 #[tokio::test]
 async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
+    use std::sync::Arc as StdArc;
+
+    use arrow_schema::{DataType, Field, Schema};
     use cognee_vector::{VectorDBError, VectorPoint};
 
     let dir = tempfile::tempdir().unwrap();
@@ -130,9 +137,12 @@ async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
     let reader = cognee_vector::LanceDbAdapter::new(path.clone())
         .await
         .unwrap();
-    let writer = cognee_vector::LanceDbAdapter::new(path.clone())
-        .await
-        .unwrap();
+    assert!(
+        cognee_vector::LanceDbAdapter::new(path.clone())
+            .await
+            .is_err(),
+        "a second adapter on the directory is refused"
+    );
     let id = Uuid::new_v4();
 
     reader.create_collection("Width", "f", 3).await.unwrap();
@@ -145,14 +155,21 @@ async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
         .await
         .unwrap();
 
-    writer.delete_collection("Width", "f").await.unwrap();
-    writer.create_collection("Width", "f", 4).await.unwrap();
+    // The table re-created at width 4, behind the adapter's back.
+    let writer = lancedb::connect(path.to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    writer.drop_table("Width_f", &[]).await.unwrap();
+    let item = StdArc::new(Field::new("item", DataType::Float32, true));
+    let schema = StdArc::new(Schema::new(vec![
+        Field::new("id", DataType::FixedSizeBinary(16), false),
+        Field::new("vector", DataType::FixedSizeList(item, 4), false),
+        Field::new("metadata", DataType::Utf8, false),
+    ]));
     writer
-        .index_points(
-            "Width",
-            "f",
-            &[VectorPoint::new(id, vec![0.0, 0.0, 0.0, 1.0])],
-        )
+        .create_empty_table("Width_f", schema)
+        .execute()
         .await
         .unwrap();
 
@@ -160,7 +177,7 @@ async fn lancedb_query_width_follows_a_table_recreated_elsewhere() {
         .search_similar("Width", "f", &[0.0, 0.0, 0.0, 1.0], 5)
         .await
         .expect("the re-created table's width answers, not the cached one");
-    assert_eq!(hits[0].id, id);
+    assert!(hits.is_empty(), "the re-created table is empty");
     match reader
         .search_similar("Width", "f", &[1.0, 0.0, 0.0], 5)
         .await

@@ -83,6 +83,13 @@ path = "tests/it.rs"
 # the requirement makes cargo omit the target instead, and naming it explicitly
 # then fails with the feature to pass rather than reporting a green zero.
 
+# The process-wide store-claim registry, and it re-execs itself (a second
+# process against the store's lock file).
+[[test]]
+name = "lancedb_store_claim"
+path = "tests/lancedb_store_claim.rs"
+required-features = ["lancedb"]
+
 [[test]]
 name = "pgvector_close"
 path = "tests/pgvector_close.rs"
@@ -116,6 +123,8 @@ cognee-test-utils = { path = "../test-utils" }
 cognee-database = { path = "../database", features = ["postgres"] }
 cognee-models = { path = "../models" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Log capture (a thread-local subscriber) in lancedb_store_claim.rs.
+tracing-subscriber = { workspace = true }
 
 # LanceDB adapter (durable embedded vector store) — behind the `lancedb` feature,
 # and only on targets where the Arrow / lance native stack builds cleanly. Android
