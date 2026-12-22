@@ -90,7 +90,10 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 /// record lock, and POSIX drops every lock a process holds on a file as soon
 /// as the process closes *any* descriptor to it:
 /// 1. Claim the path ([`StoreClaim`]). If this process holds the store (a live
-///    adapter), return `Ok(false)` without opening the file at all.
+///    adapter), return `Ok(false)` without opening the file at all; if another
+///    process holds its lock file, fail with "in use by another process". (A
+///    path with no file at all returns `Ok(false)` before this, so no lock
+///    file is created for a store that does not exist.)
 /// 2. Open the file read-write and take a non-blocking whole-file write lock,
 ///    the lock lbug itself takes (lbug 0.23.0
 ///    `src/common/file_system/local_file_system.cpp`: `F_WRLCK`, `l_start` 0,
@@ -105,7 +108,8 @@ pub fn resolve_store_path(db_path: &str) -> GraphDBResult<String> {
 ///    `.wal`, and the next open would create a fresh file in place of the
 ///    link. Delete the target by hand.
 /// 5. Still holding the lock: remove every sidecar, then truncate the store
-///    to 0 bytes through the locked descriptor, then remove the store.
+///    to 0 bytes through the locked descriptor, then remove the store, and
+///    then (still under the claim) its `.cognee-lock` lock file.
 ///
 /// The truncation is for a late locker: a process (an old lbug 0.14 app, or
 /// 0.23 with the override) that opened the file before the unlink and locks
@@ -155,12 +159,33 @@ pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
         return Ok(false);
     }
     let path = std::path::Path::new(&resolved);
+    if std::fs::symlink_metadata(path).is_err() {
+        // Nothing there to remove (step 2 would find no file either).
+        return Ok(false);
+    }
     // 1. Before anything touches the file: a store this process has open must
     //    not see a descriptor opened and closed on it.
-    let Ok(_claim) = StoreClaim::acquire(path, "ladybug graph") else {
-        return Ok(false);
+    let claim = match StoreClaim::acquire(path, "ladybug graph") {
+        Ok(claim) => claim,
+        Err(in_use) if in_use.reason() == cognee_utils::InUseReason::HeldByAnotherProcess => {
+            return Err(GraphDBError::DatabaseError(format!(
+                "the graph store at {resolved} is in use by another process; close it there \
+                 before removing the store ({in_use})"
+            )));
+        }
+        Err(_) => return Ok(false),
     };
-    remove_unclaimed_legacy_store(&resolved)
+    let removed = remove_unclaimed_legacy_store(&resolved)?;
+    if removed {
+        // The store is gone; its lock file goes with it, still under the claim.
+        claim.remove_lock_file().map_err(|e| {
+            GraphDBError::DatabaseError(format!(
+                "could not remove the graph store's lock file {}: {e}",
+                claim.lock_path().display()
+            ))
+        })?;
+    }
+    Ok(removed)
 }
 
 /// Steps 2-5 of [`remove_legacy_store`], for a path this process has claimed.
@@ -852,13 +877,14 @@ fn sanitize_json_control_chars(s: &str) -> Cow<'_, str> {
 /// owning process for SQLite/Ladybug/LanceDB access (for example via the
 /// API server `--api-url` mode and single-worker session locks), while also
 /// supporting an opt-in Redis-backed shared Ladybug lock for multi-process
-/// coordination. Rust currently matches the default single-process model:
-/// overlapping writes are serialized in-process, and cross-process locking is
-/// intentionally out of scope.
+/// coordination. Rust matches the default single-process model: overlapping
+/// writes are serialized in-process, and a store has one owning process.
 ///
-/// Within one process there is exactly one live adapter per database file: a
-/// second open of a path this process already holds fails with
-/// [`GraphDBError::StoreInUse`] (see `OpenDatabase`). Python reaches the same
+/// There is exactly one live adapter per database file: a second open of a
+/// path this process already holds, or one another process holds (through
+/// the store's `<path>.cognee-lock` lock file), fails with
+/// [`GraphDBError::StoreInUse`] before anything is opened (see
+/// `OpenDatabase` and [`cognee_utils::store_claim`]). Python reaches the same
 /// end differently — its process-wide engine cache hands every caller with the
 /// same config one shared adapter — whereas each Rust engine handle builds its
 /// own, so a second one is refused rather than shared.
@@ -1050,7 +1076,9 @@ impl LadybugAdapter {
     /// # Errors
     /// [`GraphDBError::StoreInUse`] if this process already has `db_path` open
     /// (an earlier adapter that is not closed yet, or a closed one whose last
-    /// in-flight query has not finished); see [`OpenDatabase`].
+    /// in-flight query has not finished within
+    /// [`cognee_utils::store_claim::RELEASE_WAIT`]), or another process holds
+    /// its lock file; see [`OpenDatabase`]. Nothing is opened then.
     /// [`GraphDBError::InitializationError`] if the store is a refused legacy
     /// store, or if database creation fails.
     pub async fn with_options(db_path: &str, options: LadybugOpenOptions) -> GraphDBResult<Self> {
@@ -1065,10 +1093,9 @@ impl LadybugAdapter {
         let claim = if is_in_memory(db_path) {
             None
         } else {
-            Some(StoreClaim::acquire(
-                std::path::Path::new(db_path),
-                "ladybug graph",
-            )?)
+            // Waits (bounded) for a claim a closed engine is still
+            // releasing; a live one is refused at once.
+            Some(StoreClaim::acquire_async(std::path::Path::new(db_path), "ladybug graph").await?)
         };
         // After the claim (so a second live open is still `StoreInUse`) and
         // before the engine touches the file.
@@ -1142,10 +1169,12 @@ impl LadybugAdapter {
     /// rather than the last one, and the descriptor closes when that query
     /// finishes. `Ok(())` therefore means "closed to new work and checkpointed",
     /// not "the file is free"; a caller that needs the file free (to reopen it,
-    /// or to delete its directory) must first stop issuing queries. A reopen of
-    /// the same path in that window is refused with [`GraphDBError::StoreInUse`]
-    /// rather than opening a second instance next to the first; the path is
-    /// claimable again the moment the last query lets go.
+    /// or to delete its directory) must first stop issuing queries. The claim is
+    /// marked releasing here, so a reopen of the same path in that window waits
+    /// for the last query to let go (up to
+    /// [`cognee_utils::store_claim::RELEASE_WAIT`]) rather than opening a second
+    /// instance next to the first, and fails with [`GraphDBError::StoreInUse`]
+    /// only if it does not.
     ///
     /// Idempotent.
     pub async fn close(&self) -> GraphDBResult<()> {
@@ -1162,6 +1191,11 @@ impl LadybugAdapter {
             // Already closed — idempotent no-op.
             return Ok(());
         };
+        // A reopen of this path now waits for the claim (bounded) instead of
+        // failing at once, while an in-flight query still holds the database.
+        if let Some(claim) = &db.claim {
+            claim.mark_releasing();
+        }
 
         let path = self.db_path.clone();
         let checkpoint_path = path.clone();
@@ -4353,7 +4387,8 @@ mod tests {
         );
         assert!(message.contains("newer Ladybug"), "{message}");
         assert!(message.contains("Upgrade cognee"), "{message}");
-        assert!(!message.contains("older"), "{message}");
+        // Not bare "older": macOS temp paths run through `/var/folders`.
+        assert!(!message.contains("older Ladybug"), "{message}");
         assert!(!message.contains("delete"), "{message}");
     }
 

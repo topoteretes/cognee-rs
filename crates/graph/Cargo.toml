@@ -99,6 +99,8 @@ name = "ladybug_stale_instance"
 path = "tests/ladybug_stale_instance.rs"
 required-features = ["ladybug"]
 
+# The process-wide store-claim registry, and it re-execs itself (a second
+# process against the store's lock file).
 [[test]]
 name = "ladybug_store_in_use"
 path = "tests/ladybug_store_in_use.rs"
@@ -136,6 +138,8 @@ libc = { version = "0.2", optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 serial_test.workspace = true
+# Log capture (a thread-local subscriber) in ladybug_store_in_use.rs.
+tracing-subscriber.workspace = true
 cognee-test-utils = { path = "../test-utils" }
 # `create_temp_postgres_db` (used by the Postgres graph suites for their per-test
 # databases) opens its maintenance connection through `cognee_database::connect`,

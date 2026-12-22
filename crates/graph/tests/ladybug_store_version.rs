@@ -226,9 +226,10 @@ async fn every_lbug_014_store_is_refused_before_the_engine_opens_it() {
             before,
             "{name}: store modified"
         );
+        // The claim's lock file is the adapter's, taken before the check.
         assert_eq!(
             dir_entries(dir.path()),
-            vec!["graph".to_string()],
+            vec!["graph".to_string(), "graph.cognee-lock".to_string()],
             "{name}: the engine must not have created a .wal, .lock or other sidecar"
         );
     }
@@ -431,11 +432,18 @@ async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
         Ok(_) => panic!("a store another process holds must not open"),
         Err(e) => e,
     };
-    let GraphDBError::InitializationError(message) = &err else {
-        panic!("expected InitializationError, got {err:?}");
+    // The store's lock file refuses it before the engine (and its version
+    // check) is reached.
+    let GraphDBError::StoreInUse(in_use) = &err else {
+        panic!("expected StoreInUse, got {err:?}");
     };
+    assert_eq!(
+        in_use.reason(),
+        cognee_utils::InUseReason::HeldByAnotherProcess
+    );
+    let message = err.to_string();
     eprintln!("open error: {message}");
-    assert!(message.contains("Could not set lock"), "{message}");
+    assert!(message.contains("held by another process"), "{message}");
     for wrong in ["delete", "cognify", "lbug 0.14", "storage version"] {
         assert!(
             !message.contains(wrong),
@@ -468,7 +476,8 @@ async fn a_store_from_a_newer_engine_is_named_as_such_without_delete_advice() {
     eprintln!("open error: {message}");
     assert!(message.contains("newer Ladybug"), "{message}");
     assert!(message.contains("Upgrade cognee"), "{message}");
-    for wrong in ["older", "delete", "lbug 0.14"] {
+    // Not bare "older": macOS temp paths run through `/var/folders`.
+    for wrong in ["older Ladybug", "delete", "lbug 0.14"] {
         assert!(
             !message.contains(wrong),
             "must not say {wrong:?}: {message}"
@@ -559,14 +568,27 @@ async fn lock_probe_child() {
             println!("PROBE:OPENED");
             adapter.close().await.unwrap();
         }
-        Err(e) if e.to_string().contains("Could not set lock") => println!("PROBE:LOCKED_OUT"),
+        Err(e) if is_locked_out(&e) => println!("PROBE:LOCKED_OUT"),
         Err(e) => println!("PROBE:OTHER {e}"),
     }
 }
 
 #[cfg(unix)]
+/// Another process holds the store: its `.cognee-lock` (the claim, which
+/// refuses first) or lbug's own file lock.
+fn is_locked_out(error: &GraphDBError) -> bool {
+    match error {
+        GraphDBError::StoreInUse(in_use) => {
+            in_use.reason() == cognee_utils::InUseReason::HeldByAnotherProcess
+        }
+        other => other.to_string().contains("Could not set lock"),
+    }
+}
+
+#[cfg(unix)]
 /// Whether another process can open the store at `path`: `PROBE:OPENED`,
-/// `PROBE:LOCKED_OUT` (lbug's file lock is held), or `PROBE:OTHER …`.
+/// `PROBE:LOCKED_OUT` (its lock file or lbug's file lock is held), or
+/// `PROBE:OTHER …`.
 fn probe_from_another_process(path: &Path) -> String {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "lock_probe_child", "--ignored", "--nocapture"])
@@ -810,5 +832,9 @@ async fn an_empty_symlinked_store_with_sidecars_is_refused() {
     std::fs::write(format!("{}.wal", link.display()), b"x").unwrap();
     let err = remove_legacy_store(link.to_str().unwrap()).expect_err("a link is refused");
     assert!(err.to_string().contains("symbolic link"), "{err}");
-    assert_eq!(dir_entries(dir.path()), ["link", "link.wal", "target"]);
+    // The claim resolved the link, so its lock file sits next to the target.
+    assert_eq!(
+        dir_entries(dir.path()),
+        ["link", "link.wal", "target", "target.cognee-lock"]
+    );
 }
