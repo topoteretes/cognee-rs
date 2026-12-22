@@ -1109,8 +1109,7 @@ jobs:
   # the feature in is the fix -- `--workspace`, whose build turns on
   # `pgvector,testing` by feature unification (and reuses the `test` job's
   # cached units, where `-p cognee-vector --features ...` recompiled the
-  # dependencies it resolved differently), or `--features pgvector,testing` on
-  # the `--lib` step, which `--workspace` cannot narrow to one crate. The guard
+  # dependencies it resolved differently). The guard
   # step at the end is what stops it silently regressing: a test-count floor
   # catches the zero-test case that no skip marker would reveal (and the targets'
   # `required-features` make a build without the feature fail outright).
@@ -1129,16 +1128,31 @@ jobs:
   # Both variables point at the same database. `DB_*` drives
   # `cognee_test_utils::pg_test_url()` (the span tests); `PGVECTOR_TEST_URL` is
   # read directly (integration + inline). Nothing in this lane provisions its own
-  # database except some inline `--lib` cases (each makes a throwaway one), so
-  # the steps below run sequentially and share one.
+  # database except the inline cases of the two `--lib` steps (each makes a
+  # throwaway one), so the steps below run sequentially and share one.
   #
-  # `cargo test`, not `cargo nextest`, and that is load-bearing: the 31
-  # integration cases share one database and coordinate through `#[serial]`,
-  # which only serializes within a single process. nextest gives each test its own
-  # process, where the attribute cannot help — exactly the failure that made #136
-  # give the pggraph suites per-test databases before its lane could move to
-  # nextest. `--nocapture` is equally load-bearing: a skipped case still prints
-  # `ok`, so the skip line is the only runtime signal, and the guard needs it.
+  # The `--test` steps use `cargo test`, not `cargo nextest`, and that is
+  # load-bearing: the 31 integration cases share one database and coordinate
+  # through `#[serial]`, which only serializes within a single process. nextest
+  # gives each test its own process, where the attribute cannot help — exactly
+  # the failure that made #136 give the pggraph suites per-test databases before
+  # its lane could move to nextest. `--nocapture` is equally load-bearing: a
+  # skipped case still prints `ok`, so the skip line is the only runtime signal,
+  # and the guard needs it.
+  #
+  # The two inline (`--lib`) steps are the exception and run on nextest, for
+  # speed: `--workspace` cannot narrow `cargo test --lib` to one crate (it would
+  # run every crate's unit tests, and it cannot link cognee-python's
+  # `test = false` PyO3 library), while `-p <crate>` resolves features for that
+  # package alone and recompiled ~150 + ~280 units: 15 of this lane's 32 minutes
+  # on the first main run after #610. `cargo nextest run --workspace -E 'package(..) & kind(lib)'`
+  # builds exactly the `test` job's units and runs one crate's library tests.
+  # Per-test processes are safe there: no case in either library uses
+  # `#[serial]`, and every case that touches Postgres creates its own throwaway
+  # database (`create_temp_postgres_db`) and drops it again -- they already ran
+  # concurrently on libtest's threads. `--success-output immediate` replaces
+  # `--nocapture` (nextest captures a passing test's output by default, which
+  # would swallow the skip line).
   pgvector-postgres:
     name: Test (Postgres pgvector lane)
     needs: lint
@@ -1188,6 +1202,22 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # This lane's nextest steps build every workspace test binary (the `test`
+      # job's whole build, ~17 GB of target/), so it gets the same guard as
+      # `test`. A no-op while the runner already has min-free-gb free.
+      # docker-images: false -- the Postgres service container is running.
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          min-free-gb: 40
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+          docker-images: false
+
       # Restore-only: this lane runs `cognee-vector`'s pgvector targets and the
       # cognee lib's re-embed cases, fully covered by the `test` job's debug build of
       # the same key. Saving here only added a divergent version of
@@ -1197,6 +1227,9 @@ jobs:
         with:
           shared-key: workspace-test-v7
           save-if: "false"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
@@ -1209,9 +1242,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       - name: Run PgVectorAdapter integration tests
         run: |
@@ -1220,12 +1262,15 @@ jobs:
             --test pgvector_integration -- --nocapture 2>&1 | tee pgvector-integration.log
 
       # The shared-DB migration and legacy-purge cases live inline in the crate,
-      # not in the integration file, so they need their own invocation.
+      # not in the integration file, so they need their own invocation. nextest,
+      # not `cargo test -p`, so it reuses the workspace build -- see the lane
+      # comment above. This builds every workspace test target (the `test` job's
+      # build), which the later steps then reuse.
       - name: Run PgVectorAdapter inline (lib) tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
-            --lib -- --nocapture 2>&1 | tee pgvector-lib.log
+          cargo nextest run --workspace -E 'package(cognee-vector) & kind(lib)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-lib.log
 
       - name: Run pgvector span instrumentation tests
         run: |
@@ -1247,8 +1292,8 @@ jobs:
       # case, which is the floor's actual job — because every case that matters
       # in them IS named below, and a floor tight enough to notice one
       # disappearing would fire on unrelated churn instead. That is not
-      # hypothetical for the `--lib` target: most of its 141 tests (the 81
-      # outside `pgvector_adapter` alone) are brute-force/mock/node-filter and
+      # hypothetical for the `--lib` target: most of its ~170 tests (in the
+      # workspace build, which turns on `lancedb` too) are brute-force/mock/node-filter and
       # other unit tests with no connection to Postgres, so a floor near the
       # total would fail this lane for someone relocating a mock test, and blame
       # "the feature flags have probably stopped applying". The deleted
@@ -1260,11 +1305,15 @@ jobs:
       # SDK-2172) run on LanceDB and then, with PGVECTOR_TEST_URL, on pgvector:
       # `__reembed_*` staging tables, stage/replace/drop on Postgres. This is the
       # only lane that sets the URL; without it the pgvector half prints a skip
-      # line, which the assert step below fails on.
+      # line, which the assert step below fails on. Each case provisions its own
+      # throwaway database, so nextest's per-test processes are safe; the
+      # `test()` matcher is a substring match, like the libtest filter it replaced.
       - name: Run re-embed collection tests on pgvector
         run: |
           set -o pipefail
-          cargo test -p cognee --lib api::reembed::collections -- --nocapture 2>&1 | tee pgvector-reembed.log
+          cargo nextest run --workspace \
+            -E 'package(cognee) & kind(lib) & test(api::reembed::collections)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-reembed.log
 
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
@@ -1300,6 +1349,16 @@ jobs:
             --require-test test_write_width_mismatch_is_refused \
             --require-test a_collection_set_shorter_is_stored_and_searched_at_its_length \
             --require-test a_collection_keeps_its_length_once_created
+
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
 
   # ── Stage 2.5: single-database Postgres stack (depends on lint, parallel with `test`) ──
   # The `TEST_POSTGRES_URL` suites, which no CI job ever supplied that variable
@@ -1400,9 +1459,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       # Every step of this lane runs `cargo test --workspace --test <target>`
       # rather than `-p <crate> --features ...`: resolved across the workspace,

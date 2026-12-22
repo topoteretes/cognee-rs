@@ -424,11 +424,13 @@ jobs:
   # for the full rationale.
   #
   # See the ci.yml twin for why this needs the `pgvector,testing` features
-  # (supplied by the `--workspace` build, or `--features` on the `--lib` step;
-  # without them the targets would not build and the lane once reported green
-  # having run nothing), why it stays on `cargo test` rather than nextest (the 31 integration
-  # cases share one database and coordinate through `#[serial]`, which nextest's
-  # per-test processes defeat), and why the image must be pgvector/pgvector.
+  # (supplied by the `--workspace` build; without them the targets would not
+  # build and the lane once reported green having run nothing), why the `--test`
+  # steps stay on `cargo test` rather than nextest (the 31 integration cases share
+  # one database and coordinate through `#[serial]`, which nextest's per-test
+  # processes defeat), why the two `--lib` steps run on nextest anyway (to reuse
+  # the workspace build; their Postgres cases each make a throwaway database),
+  # and why the image must be pgvector/pgvector.
   pgvector-postgres:
     name: Test (Postgres pgvector lane)
     runs-on: ubuntu-24.04
@@ -473,11 +475,30 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # This lane's nextest steps build every workspace test binary (the `test`
+      # job's whole build, ~17 GB of target/), so it gets the same guard as
+      # `test`. A no-op while the runner already has min-free-gb free.
+      # docker-images: false -- the Postgres service container is running.
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          min-free-gb: 40
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+          docker-images: false
+
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: workspace-test-v7
           save-if: "false"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Restore ORT binary
         uses: actions/cache/restore@v4
@@ -490,9 +511,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       - name: Run PgVectorAdapter integration tests
         run: |
@@ -503,8 +533,8 @@ jobs:
       - name: Run PgVectorAdapter inline (lib) tests
         run: |
           set -o pipefail
-          cargo test -p cognee-vector --features pgvector,testing \
-            --lib -- --nocapture 2>&1 | tee pgvector-lib.log
+          cargo nextest run --workspace -E 'package(cognee-vector) & kind(lib)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-lib.log
 
       - name: Run pgvector span instrumentation tests
         run: |
@@ -516,7 +546,7 @@ jobs:
       # cases, 30 of them macro-generated and mostly not named below). The lib and
       # span logs get `--min-tests 1` — enough to catch compiles-to-zero — because
       # every case that matters in them is named below, and most of the `--lib`
-      # target's 141 tests are unrelated unit tests. See the ci.yml twin for the
+      # target's ~170 tests are unrelated unit tests. See the ci.yml twin for the
       # full reasoning.
       # The re-embed staging/replace cases (`cognee::api::reembed::collections`,
       # SDK-2172) run on LanceDB and then, with PGVECTOR_TEST_URL, on pgvector:
@@ -526,7 +556,9 @@ jobs:
       - name: Run re-embed collection tests on pgvector
         run: |
           set -o pipefail
-          cargo test -p cognee --lib api::reembed::collections -- --nocapture 2>&1 | tee pgvector-reembed.log
+          cargo nextest run --workspace \
+            -E 'package(cognee) & kind(lib) & test(api::reembed::collections)' \
+            --success-output immediate --color never 2>&1 | tee pgvector-reembed.log
 
       # Pool-teardown regression tests (topoteretes/cognee-rs#132) — see the
       # PgGraph lane for why a named `--test` invocation is required.
@@ -562,6 +594,16 @@ jobs:
             --require-test test_write_width_mismatch_is_refused \
             --require-test a_collection_set_shorter_is_stored_and_searched_at_its_length \
             --require-test a_collection_keeps_its_length_once_created
+
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
 
   # ── Single-database Postgres stack (mirror of ci.yml's `pg-single-db-postgres`) ──
   # Two of the three suites in the keyed twin; `pg_full_stack_e2e` is deliberately
@@ -627,9 +669,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       # `--workspace`, not `-p cognee-database --features sqlite,postgres` — see
       # the ci.yml twin: the workspace build has both drivers on (the
