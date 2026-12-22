@@ -51,6 +51,24 @@ async fn probe_databases_dir(base: &BackendBuildContext) -> Result<String, Compo
     Ok(format!("directory {shown}"))
 }
 
+/// Claim the store at `path` for deleting it: never while an engine has it
+/// open. A store whose engine was just closed (evicted) is waited for while
+/// its in-flight operations finish (bounded,
+/// [`cognee_utils::store_claim::RELEASE_WAIT`]); a live engine, here or in
+/// another process, refuses the delete with `StoreInUse` and nothing is
+/// removed. The store itself is never opened.
+async fn claim_for_delete(
+    path: &Path,
+    store: &'static str,
+) -> Result<cognee_utils::StoreClaim, ComponentError> {
+    Ok(cognee_utils::StoreClaim::acquire_async(path, store).await?)
+}
+
+/// Remove the lock file of a store just deleted under `claim`.
+fn remove_lock_file(claim: &cognee_utils::StoreClaim) -> Result<(), ComponentError> {
+    claim.remove_lock_file().map_err(ComponentError::from)
+}
+
 async fn remove_path(path: &Path) -> Result<(), ComponentError> {
     match tokio::fs::metadata(path).await {
         Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
@@ -128,6 +146,10 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
     /// puts its new store at the same path, and lbug 0.23 refuses to open a
     /// store next to a `.wal` another database wrote. The sidecars go first:
     /// if one cannot be removed, the store is still there for a retry.
+    ///
+    /// All of it under the store's claim, taken first: an engine that still
+    /// has the store open (in this process or another) refuses the delete,
+    /// and the store's `.cognee-lock` goes last, with the store.
     async fn delete_dataset(
         &self,
         base: &BackendBuildContext,
@@ -135,6 +157,7 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
         owner_id: Uuid,
     ) -> Result<(), ComponentError> {
         let path = owner_databases_dir(base, owner_id).join(&record.database_name);
+        let claim = claim_for_delete(&path, "ladybug graph").await?;
         for suffix in cognee_graph::LADYBUG_SIDECAR_SUFFIXES
             .iter()
             .chain(std::iter::once(&".lock"))
@@ -143,7 +166,8 @@ impl DatasetDatabaseHandler for LadybugDatasetHandler {
             companion.push(suffix);
             remove_path(Path::new(&companion)).await?;
         }
-        remove_path(&path).await
+        remove_path(&path).await?;
+        remove_lock_file(&claim)
     }
 
     async fn probe(
@@ -215,7 +239,14 @@ impl DatasetDatabaseHandler for LanceDbDatasetHandler {
         owner_id: Uuid,
     ) -> Result<(), ComponentError> {
         let ctx = self.dataset_context(base, record, owner_id)?;
-        remove_path(Path::new(&ctx.vector_db_url)).await
+        let path = Path::new(&ctx.vector_db_url);
+        if ctx.vector_db_url.contains("://") {
+            return remove_path(path).await;
+        }
+        // As the Ladybug handler: under the store's claim, lock file last.
+        let claim = claim_for_delete(path, "lancedb vector").await?;
+        remove_path(path).await?;
+        remove_lock_file(&claim)
     }
 
     async fn probe(
@@ -383,6 +414,48 @@ mod tests {
         let (nodes, _edges) = fresh.get_graph_data().await.unwrap();
         assert!(nodes.is_empty());
         fresh.close().await.unwrap();
+    }
+
+    /// The delete never removes a store an engine still has open: it is
+    /// refused STORE_IN_USE with every file in place. Once the engine is
+    /// closed, the delete removes the store and its `.cognee-lock`.
+    #[tokio::test]
+    async fn a_delete_waits_for_no_open_engine_and_removes_the_lock_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut base = test_ctx();
+        base.system_root_directory = root.path().join("system");
+        let handler = LadybugDatasetHandler::new("ladybug");
+        let (owner, dataset) = (Uuid::new_v4(), Uuid::new_v4());
+        let owner_dir = owner_databases_dir(&base, owner);
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let record = handler.create_dataset(&base, dataset, owner).await.unwrap();
+        let path = handler
+            .dataset_context(&base, &record, owner)
+            .unwrap()
+            .graph_file_path;
+        let store = LadybugAdapter::new(&path).await.unwrap();
+        store.initialize().await.unwrap();
+        let lock_file = cognee_utils::store_claim::lock_file_path(Path::new(&path));
+        assert!(lock_file.exists());
+
+        let Err(ComponentError::StoreInUse(in_use)) =
+            handler.delete_dataset(&base, &record, owner).await
+        else {
+            panic!("a store an engine has open must not be deleted");
+        };
+        assert_eq!(
+            in_use.reason(),
+            cognee_utils::InUseReason::OpenInThisProcess
+        );
+        assert!(Path::new(&path).exists(), "the open store was left alone");
+        store.is_empty().await.expect("and it still serves");
+
+        store.close().await.unwrap();
+        drop(store);
+        handler.delete_dataset(&base, &record, owner).await.unwrap();
+        assert!(!Path::new(&path).exists());
+        assert!(!lock_file.exists(), "the lock file goes with the store");
+        assert_eq!(std::fs::read_dir(&owner_dir).unwrap().count(), 0);
     }
 
     /// A sidecar that cannot be removed fails the delete before the store

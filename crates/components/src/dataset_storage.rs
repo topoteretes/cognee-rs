@@ -1351,7 +1351,9 @@ mod tests {
         assert_eq!(hits.len(), 1, "a model-length query is cut the same way");
 
         // The dataset's own LanceDB file, opened without the setting, holds
-        // 8-number vectors.
+        // 8-number vectors. Its engine is let go of first: a second live open
+        // of the directory is refused.
+        drop((vectors, storage));
         let plain = LanceDbAdapter::new(
             fx.ctx
                 .system_root_directory

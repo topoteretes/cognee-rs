@@ -48,6 +48,8 @@ pub use builtins::embedding::{OnnxAssetDefaults, onnx_asset_defaults};
 pub use builtins::graph::ladybug_graph_path;
 #[cfg(any(feature = "pgvector", feature = "pggraph"))]
 pub use builtins::pg_dataset_handlers::PostgresDatasetHandler;
+#[cfg(feature = "lancedb")]
+pub use builtins::vector::lancedb_path;
 pub use builtins::{build_database, build_embedding_config, build_storage};
 pub use cognee_code_graph::CodeGraphConfig;
 pub use context::{
@@ -63,8 +65,9 @@ pub use error::ComponentError;
 pub use reembed_state::{DatasetReembedIncomplete, EMBEDDING_REEMBED_KEY, STAGED_COLLECTIONS_KEY};
 pub use registry::{
     AUTO_GRAPH_EXTRACTOR, ComponentRegistry, GLINER_GRAPH_EXTRACTOR, LLM_GRAPH_EXTRACTOR,
-    default_graph_provider, graph_store_inputs, is_auto_graph_extractor,
-    keyless_extractor_unavailable, resolve_graph_extractor_kind, vector_store_inputs,
+    default_graph_provider, embedded_store_inputs, graph_store_inputs, is_auto_graph_extractor,
+    keyless_extractor_unavailable, own_section_values, resolve_graph_extractor_kind,
+    store_location, vector_store_inputs,
 };
 pub use sections::{
     AnthropicConfig, AwsConfig, CognifySettings, CollectionDimensionsSetting, EmbeddingConfig,

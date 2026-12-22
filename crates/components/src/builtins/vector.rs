@@ -91,8 +91,29 @@ impl VectorDbFactory for LanceDbFactory {
         "lancedb"
     }
 
+    /// Only what [`build`](VectorDbFactory::build) reads: the store
+    /// directory (`vector.url`, or the system root's
+    /// `databases/cognee.lancedb` when that is empty, canonicalized), the
+    /// embedding width and `vector.collection_dimensions`. Any other
+    /// `vector.*` key, or the system root next to an explicit path, keeps the
+    /// engine. `:memory:` (and Android) build brute-force: those keep the
+    /// broad inputs, as the brute-force factory does.
     fn store_fingerprint(&self, ctx: &BackendBuildContext) -> String {
-        crate::vector_store_inputs(ctx, &self.config_sections())
+        if ctx.vector_db_url == ":memory:" || cfg!(target_os = "android") {
+            return crate::vector_store_inputs(ctx, &self.config_sections());
+        }
+        let path = lancedb_path(ctx);
+        let config = ctx.section::<crate::sections::VectorConfig>();
+        let dimensions = config.collection_dimensions.raw();
+        let width = serde_json::json!(ctx.embedding_dimensions);
+        crate::embedded_store_inputs(
+            "lancedb",
+            &crate::store_location(&path.to_string_lossy()),
+            &[
+                ("embedding_dimensions", &width),
+                ("vector.collection_dimensions", &dimensions),
+            ],
+        )
     }
 
     /// Only when [`build`](VectorDbFactory::build) really opens LanceDB: not
@@ -108,17 +129,11 @@ impl VectorDbFactory for LanceDbFactory {
 
         #[cfg(not(target_os = "android"))]
         {
-            let path = if ctx.vector_db_url.is_empty() {
-                ctx.system_root_directory
-                    .join("databases")
-                    .join("cognee.lancedb")
-            } else {
-                std::path::PathBuf::from(&ctx.vector_db_url)
-            };
+            let path = lancedb_path(ctx);
             let collection_dimensions = collection_dimensions(ctx)?;
             let adapter = cognee_vector::LanceDbAdapter::new(path)
                 .await
-                .map_err(|e| ComponentError::VectorDb(format!("lancedb init failed: {e}")))?
+                .map_err(|e| ComponentError::from_vector_db("lancedb init failed", e))?
                 .with_collection_dimensions(collection_dimensions);
             Ok(Arc::new(adapter))
         }
@@ -131,6 +146,19 @@ impl VectorDbFactory for LanceDbFactory {
             );
             Ok(Arc::new(BruteForceVectorDB::new()))
         }
+    }
+}
+
+/// The LanceDB store the `lancedb` factory opens for `ctx`: `vector.url`, or
+/// `<system root>/databases/cognee.lancedb` when that is empty.
+#[cfg(feature = "lancedb")]
+pub fn lancedb_path(ctx: &BackendBuildContext) -> std::path::PathBuf {
+    if ctx.vector_db_url.is_empty() {
+        ctx.system_root_directory
+            .join("databases")
+            .join("cognee.lancedb")
+    } else {
+        std::path::PathBuf::from(&ctx.vector_db_url)
     }
 }
 
