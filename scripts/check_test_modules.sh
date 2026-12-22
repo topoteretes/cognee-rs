@@ -59,10 +59,56 @@ MOD_FEATURE_GATE = re.compile(r"#\[cfg\([^\]]*\bfeature\b")
 PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
 
 
+CHAR_LIT = re.compile(r"'(?:\\u\{[0-9A-Fa-f_]+\}|\\.|[^\\'\n])'")
+RAW_STR = re.compile(r'b?r(#*)"')
+
+
 def strip_comments(src):
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    return "\n".join(line.split("//", 1)[0] if not line.lstrip().startswith("#[") else line
-                     for line in src.split("\n"))
+    """`src` with every comment replaced by spaces (newlines kept), leaving
+    string, raw-string and char literals intact, so a `"*/*"` or `"//"` inside
+    a literal cannot swallow the code after it (`mod` lines included)."""
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        two = src[i:i + 2]
+        if two == "//":
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            out.append(" " * (j - i))
+            i = j
+        elif two == "/*":  # Rust block comments nest
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            out.append(re.sub(r"[^\n]", " ", src[i:j]))
+            i = j
+        elif c in "rb" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")) \
+                and RAW_STR.match(src, i):
+            m = RAW_STR.match(src, i)
+            end = src.find('"' + m.group(1), m.end())
+            end = n if end == -1 else end + 1 + len(m.group(1))
+            out.append(src[i:end])
+            i = end
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            out.append(src[i:j + 1])
+            i = j + 1
+        elif c == "'" and CHAR_LIT.match(src, i):  # a char literal, not a lifetime
+            m = CHAR_LIT.match(src, i)
+            out.append(m.group(0))
+            i = m.end()
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def children(path, is_dir_owner):
@@ -138,11 +184,18 @@ for manifest in sorted(glob.glob("crates/*/Cargo.toml")):
     candidates += glob.glob(os.path.join(tests, "*", "mod.rs"))
     for f in sorted(os.path.normpath(c) for c in candidates):
         if f not in reached:
-            failures.append(
-                f"{f}: not compiled by any test target of {crate} — add `mod "
-                f"{os.path.splitext(os.path.basename(f))[0] if not f.endswith(('/mod.rs', '/main.rs')) else os.path.basename(os.path.dirname(f))};` "
-                f"to {tests}/it.rs, or declare it as its own [[test]] in {manifest}"
-            )
+            if f.endswith(os.sep + "main.rs"):
+                # A `tests/<dir>/main.rs` is a crate root, not a module: a plain
+                # `mod <dir>;` in it.rs would look for `<dir>/mod.rs` and fail
+                # to compile.
+                d = os.path.basename(os.path.dirname(f))
+                hint = (f"declare it as its own [[test]] (name = \"{d}\") in {manifest}, or add "
+                        f"`#[path = \"{d}/main.rs\"] mod {d};` to {tests}/it.rs")
+            else:
+                name = (os.path.basename(os.path.dirname(f)) if f.endswith(os.sep + "mod.rs")
+                        else os.path.splitext(os.path.basename(f))[0])
+                hint = f"add `mod {name};` to {tests}/it.rs, or declare it as its own [[test]] in {manifest}"
+            failures.append(f"{f}: not compiled by any test target of {crate} — {hint}")
 
 if failures:
     print("check_test_modules: integration-test files not compiled as they must be:", file=sys.stderr)
