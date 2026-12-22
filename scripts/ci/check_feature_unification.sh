@@ -22,6 +22,14 @@
 #    workspace from enabling it, those tests would stop running in CI without
 #    anything failing -- so fail here instead, and restore the lane.
 #
+#    Likewise `telemetry` in cognee-telemetry and cognee-observability: the
+#    `telemetry-lanes` job dropped its `cargo test -p <crate> --features
+#    telemetry` steps because the workspace `test` run executes all those tests
+#    (and doctests) with it on, and its `cargo doc --features telemetry` because
+#    the `docs` job's plain `cargo doc --no-deps` documents the same units. The
+#    check resolves without dev-dependencies, as `cargo doc` does, so it covers
+#    both.
+#
 # 2. Some lane steps add features to the workspace build: the `docs` job's
 #    config-key golden step (`cognee/session-fs,cognee/session-redis`) and the
 #    pggraph lane's cognify step (`cognee-cognify/pggraph`). Each may add
@@ -55,6 +63,15 @@ if ! grep -qF 'cognee-vector feature "lancedb"' <<<"$vector_tree"; then
   exit 1
 fi
 echo "ok: the workspace build enables cognee-vector/lancedb"
+
+for pkg in cognee-telemetry cognee-observability; do
+  tel_tree=$(cargo tree --workspace --locked -e features,normal,build -i "$pkg" --depth 1)
+  if ! grep -qF "$pkg feature \"telemetry\"" <<<"$tel_tree"; then
+    echo "::error::The workspace build (without dev-dependencies) no longer enables $pkg's 'telemetry' feature. Its telemetry-feature tests and rustdoc only run in CI because the workspace 'test' and 'docs' jobs build it with that feature; restore the 'cargo test -p $pkg --features telemetry' and 'cargo doc --no-deps --features telemetry' steps in ci.yml's 'telemetry-lanes' job (and update scripts/ci/check_feature_unification.sh), or turn the feature back on."
+    exit 1
+  fi
+  echo "ok: the workspace build enables $pkg/telemetry"
+done
 
 # ── 2. extra lane features add packages but re-hash none ───────────────────
 # One line per (package, feature set), with cargo tree's `(*)` de-dup marker

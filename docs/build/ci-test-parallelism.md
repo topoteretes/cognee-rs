@@ -227,10 +227,13 @@ is gated on `github.ref == 'refs/heads/main'` (the pattern `ios.yml` started).
 Never a plain `actions/cache@v4` or a `setup-java` / `setup-node` `cache:`
 input: both save from whatever ref the run is on and take no save-if. The
 shared ORT entry (`ort-…-cpu-linux-x86_64`, path `target/ort-cache`) has one
-writer, the end of `telemetry-lanes`: that job restores no target cache, so
-ort-sys's build script runs cold there on every run and, on an ORT miss,
-downloads into the shared dir (a job with a warm target cache never rebuilds
-ort-sys and would have nothing to save). It saves only on main, on a miss, after
+writer, the end of `telemetry-lanes`: that job restores no target cache, and
+its `cargo check -p ort-sys` step (into a never-restored `target/ort-fill`,
+~15 s) runs ort-sys's build script on every run, which on an ORT miss downloads
+into the shared dir (a job with a warm target cache never rebuilds ort-sys and
+would have nothing to save). `-p ort-sys` names a dependency, so cargo keeps the
+workspace's feature resolution for it: the unit hash and the downloaded library
+are the workspace build's. It saves only on main, on a miss, after
 a successful run, and when `libonnxruntime.a` is really there; every other job
 and workflow restores it. The release / prebuild workflows (`capi-release`,
 `ts-prebuild`, `java-prebuild`) save their ORT and rust-cache entries only from
@@ -281,12 +284,15 @@ real-API tests still dominate it. The `test` job's larger costs are compilation
 and `cargo doc`, addressed by separate workflow restructuring: `cargo doc` and
 the feature-variant test lanes run beside `test`, split into `feature-lanes`
 (the PDF pure-rust lane), `docs` (`cargo doc` + the config-key golden lane) and
-`telemetry-lanes` (telemetry / no-default lanes + the telemetry-feature rustdoc).
+`telemetry-lanes` (originally telemetry / no-default lanes + the
+telemetry-feature rustdoc; now the no-default lane and the ORT writer, see
+*Restore-only jobs reuse the `test` build*).
 They were one `docs-and-extras` job that ran 32–40 min and set the PR wall
 clock; the split follows target dirs, so no tree is built twice, and keeps each
-job near `test`'s length. None saves a cache (the first two restore
+job near `test`'s length. None saves a rust-cache entry (the first two restore
 `workspace-test-v7` read-only, `telemetry-lanes` builds only in target dirs no
-cache holds), so the split adds nothing to the 10 GB budget above.
+cache holds; its one save is the existing ORT entry, on a main miss), so the
+split adds nothing to the 10 GB budget above.
 
 ### Restore-only jobs reuse the `test` build
 
@@ -338,8 +344,20 @@ in 81 s, and the lane's later steps reuse it. That needs every case that runs
 there to tolerate nextest's per-test processes: neither library uses
 `#[serial]`, and their Postgres cases each create a throwaway database.
 
+The telemetry lanes went the same way as the lancedb one. The workspace
+resolution enables `telemetry` in every crate that has it, so the `test` job
+already ran every test and doctest of `cargo test -p cognee-observability` /
+`-p cognee-telemetry --features telemetry` (same counts in both logs), and
+`cargo doc --no-deps --features telemetry` rebuilds zero units after the `docs`
+job's `cargo doc --no-deps` (same `RUSTDOCFLAGS`). Run cold in `telemetry-lanes`
+they took ~2.5 + ~5.5 min of a ~9 min job (Dec 2026 main runs); they were
+dropped, and `check_feature_unification.sh` fails if the workspace build
+(resolved without dev-dependencies, as `cargo doc` is) stops enabling the
+feature in either crate.
+
 What remains per-package: the PDF pure-rust lane (it needs pdfium *off*, which
-no workspace build has; ~2 min), the telemetry lanes (own target dirs), the
+no workspace build has; ~2 min), the telemetry noop-fallback lane
+(`--no-default-features`, own target dir; ~100 small units, under a minute), the
 `pggraph-postgres` lane's `--lib` step (`-p cognee-graph --features
 postgres,testing` compiles 147 units in 69 s on the same setup, the
 workspace build 72 s — no gain), and the `redis-session` lane (it needs
