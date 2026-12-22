@@ -475,6 +475,22 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # This lane's nextest steps build every workspace test binary (the `test`
+      # job's whole build, ~17 GB of target/), so it gets the same guard as
+      # `test`. A no-op while the runner already has min-free-gb free.
+      # docker-images: false -- the Postgres service container is running.
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+        with:
+          min-free-gb: 40
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+          docker-images: false
+
       - name: Cache cargo/target (test, restore-only)
         uses: Swatinem/rust-cache@v2
         with:
@@ -495,9 +511,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       - name: Run PgVectorAdapter integration tests
         run: |
@@ -570,6 +595,16 @@ jobs:
             --require-test a_collection_set_shorter_is_stored_and_searched_at_its_length \
             --require-test a_collection_keeps_its_length_once_created
 
+      # Diagnostics only: the job's end-of-run disk usage (close to its peak),
+      # so the min-free-gb threshold on Free disk space can be checked against
+      # real numbers. Never fails the job.
+      - name: Report disk usage
+        if: always()
+        continue-on-error: true
+        run: |
+          df -h /
+          du -sh target "$HOME/.cargo/registry" 2>/dev/null || true
+
   # ── Single-database Postgres stack (mirror of ci.yml's `pg-single-db-postgres`) ──
   # Two of the three suites in the keyed twin; `pg_full_stack_e2e` is deliberately
   # absent because it needs an LLM. Letting it run and skip here is not an option:
@@ -634,9 +669,18 @@ jobs:
       # empty dist dir so ort-sys re-downloads -- and so no save
       # can persist the empty skeleton under the ORT key. Full write-up in
       # ci/ort/ensure-cache-usable.sh.
+      # On a miss that is not enough: the restored ort-sys build-script output
+      # is still fresh to cargo, so the script would not rerun and download --
+      # hence `cargo clean -p ort-sys` when no ORT library is present (same
+      # fallback as the pggraph lane; nothing here saves under the ORT key).
       - name: Ensure the restored ORT cache is usable
         shell: bash
-        run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
+        run: |
+          bash ci/ort/ensure-cache-usable.sh target/ort-cache
+          if [ -z "$(find target/ort-cache -type f -name 'libonnxruntime*' -print -quit 2>/dev/null)" ]; then
+            echo "No ONNX Runtime library in target/ort-cache: rebuilding ort-sys so it downloads one."
+            cargo clean -p ort-sys
+          fi
 
       # `--workspace`, not `-p cognee-database --features sqlite,postgres` — see
       # the ci.yml twin: the workspace build has both drivers on (the
