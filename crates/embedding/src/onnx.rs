@@ -157,7 +157,8 @@ impl OnnxEmbeddingEngine {
     /// * `texts` - Texts to tokenize
     ///
     /// # Returns
-    /// * Tuple of (input_ids, attention_mask) tensors, both with shape [batch_size, max_seq_len]
+    /// * Tuple of (input_ids, attention_mask) tensors, both with shape
+    ///   [batch_size, longest text in the batch (capped at max_seq_len)]
     fn tokenize_batch(&self, texts: &[&str]) -> EmbeddingResult<TokenizationBatch> {
         #[allow(clippy::unwrap_used, reason = "lock poison is unrecoverable")]
         let tokenizer = self.tokenizer.lock().unwrap(); // lock poison is unrecoverable
@@ -187,14 +188,11 @@ impl OnnxEmbeddingEngine {
                 mask.truncate(max_len);
             }
 
-            while ids.len() < max_len {
-                ids.push(0); // [PAD] token
-                mask.push(0); // Padding mask
-            }
-
             input_ids_batch.push(ids);
             attention_mask_batch.push(mask);
         }
+
+        pad_to_longest(&mut input_ids_batch, &mut attention_mask_batch);
 
         Ok((input_ids_batch, attention_mask_batch))
     }
@@ -235,6 +233,25 @@ impl OnnxEmbeddingEngine {
     }
 }
 
+/// Pad every row of a tokenized batch to the longest one in THIS batch, not to
+/// the model's `max_sequence_length`.
+///
+/// Attention memory and time scale with `batch × heads × seq_len²`, so padding
+/// a batch of short texts (entity names are a few tokens) to 512 tokens made it
+/// cost as much as a batch of full chunks, enough to get an Android app killed
+/// by the low-memory killer. The model's sequence axis is dynamic and the
+/// attention mask hides the padding. With a quantized model the padded length
+/// still moves a vector slightly, as batch size does; see
+/// `padding_length_barely_moves_an_embedding`.
+fn pad_to_longest(input_ids: &mut [Vec<i64>], attention_mask: &mut [Vec<i64>]) {
+    // At least 1: ONNX Runtime rejects a zero-length axis.
+    let longest = input_ids.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    for (ids, mask) in input_ids.iter_mut().zip(attention_mask) {
+        ids.resize(longest, 0); // [PAD] token
+        mask.resize(longest, 0); // padding mask
+    }
+}
+
 impl OnnxEmbeddingEngine {
     /// Run ONNX inference over a SINGLE bounded batch of `texts`.
     ///
@@ -249,9 +266,9 @@ impl OnnxEmbeddingEngine {
         }
 
         let batch_size = texts.len();
-        let seq_len = self.config.max_sequence_length;
-
         let (input_ids_batch, attention_mask_batch) = self.tokenize_batch(texts)?;
+        // Every row is padded to the batch's longest text (see tokenize_batch).
+        let seq_len = input_ids_batch.first().map_or(1, Vec::len);
 
         let input_ids_flat: Vec<i64> = input_ids_batch.iter().flatten().copied().collect();
         let attention_mask_flat: Vec<i64> =
@@ -412,6 +429,63 @@ mod tests {
 
             assert!(!ids.is_empty());
             assert_eq!(ids[0], 101); // [CLS] for BERT-based models
+        }
+    }
+
+    #[test]
+    fn rows_are_padded_to_the_longest_in_the_batch() {
+        let mut ids = vec![vec![101, 7, 102], vec![101, 102]];
+        let mut mask = vec![vec![1, 1, 1], vec![1, 1]];
+        pad_to_longest(&mut ids, &mut mask);
+        assert_eq!(ids, vec![vec![101, 7, 102], vec![101, 102, 0]]);
+        assert_eq!(mask, vec![vec![1, 1, 1], vec![1, 1, 0]]);
+
+        // A tokenizer that yields nothing still gives a non-empty axis.
+        let (mut ids, mut mask) = (vec![vec![]], vec![vec![]]);
+        pad_to_longest(&mut ids, &mut mask);
+        assert_eq!((ids, mask), (vec![vec![0]], vec![vec![0]]));
+    }
+
+    /// Stores written before batches were padded to their longest text hold
+    /// vectors computed at the full `max_sequence_length`. Those must stay
+    /// comparable with new ones: the cosine is 0.995-0.997 on x86-64 Linux, the
+    /// int8 noise the other bounds here allow for. A companion text longer than
+    /// the maximum forces the old padding. Skips when the model artifacts have
+    /// not been downloaded.
+    #[tokio::test]
+    async fn padding_length_barely_moves_an_embedding() {
+        let model = "../../target/models/BGE-Small-v1.5-model_quantized.onnx";
+        let tok = "../../target/models/bge-small-tokenizer.json";
+        if !std::path::Path::new(model).exists() || !std::path::Path::new(tok).exists() {
+            return; // model not available in this environment — skip
+        }
+        let engine = OnnxEmbeddingEngine::new(OnnxEmbeddingConfig {
+            model_path: model.into(),
+            tokenizer_path: tok.into(),
+            batch_size: 32,
+            ..Default::default()
+        })
+        .expect("engine creation");
+
+        let long = "word ".repeat(600);
+        let texts = [
+            "alice",
+            "mock turtle",
+            "kestrel bay harbour festival",
+            "The festival takes place on the second weekend of June.",
+        ];
+        let (rows, _) = engine.tokenize_batch(&texts).expect("tokenize");
+        assert!(rows.iter().all(|r| r.len() < 32), "short texts stay short");
+
+        let short = engine.embed(&texts).await.expect("embed");
+        let mut with_long = texts.to_vec();
+        with_long.push(&long);
+        let full = engine.embed(&with_long).await.expect("embed");
+        let cos = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        for (i, text) in texts.iter().enumerate() {
+            let same = cos(&short[i], &full[i]);
+            println!("{text}: {same}");
+            assert!(same > 0.99, "{text}: cos={same}");
         }
     }
 
