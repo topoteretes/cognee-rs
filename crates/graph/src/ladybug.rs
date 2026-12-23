@@ -164,10 +164,13 @@ pub fn remove_legacy_store(db_path: &str) -> GraphDBResult<bool> {
         return Ok(false);
     }
     // 1. Before anything touches the file: a store this process has open must
-    //    not see a descriptor opened and closed on it.
-    let claim = match StoreClaim::acquire(path, "ladybug graph") {
+    //    not see a descriptor opened and closed on it. Unlogged: a store open
+    //    here is the normal case (a prune on a warm handle), not a refusal
+    //    to report; only another process's hold is an error, logged below.
+    let claim = match StoreClaim::acquire_unlogged(path, "ladybug graph") {
         Ok(claim) => claim,
         Err(in_use) if in_use.reason() == cognee_utils::InUseReason::HeldByAnotherProcess => {
+            in_use.log_refusal();
             return Err(GraphDBError::DatabaseError(format!(
                 "the graph store at {resolved} is in use by another process; close it there \
                  before removing the store ({in_use})"

@@ -457,16 +457,13 @@ struct OpenStore {
     claim: Option<StoreClaim>,
 }
 
-/// Whether `uri` names a LanceDB store that is not a local directory: an
-/// object store (`s3://`, `gs://`, `az://`, ...) or `memory://`.
-fn is_remote_uri(uri: &str) -> bool {
-    uri.contains("://")
-}
-
 impl LanceDbAdapter {
-    /// Open (or create) a LanceDB store at the given filesystem path.
+    /// Open (or create) a LanceDB store at the given filesystem path, or
+    /// URI.
     ///
-    /// A local directory is claimed first ([`StoreClaim::acquire_async`]):
+    /// A local directory (a path, or a `file://` URI, which opens the path
+    /// it names: [`cognee_utils::store_claim::local_store_path`]) is claimed
+    /// first ([`StoreClaim::acquire_async`]):
     /// nothing is created or opened when this process already has it open
     /// (a live adapter, or a closed one whose in-flight operations have not
     /// finished within [`cognee_utils::store_claim::RELEASE_WAIT`]), or
@@ -479,20 +476,29 @@ impl LanceDbAdapter {
         let uri = path.to_str().ok_or_else(|| {
             VectorDBError::StorageError(format!("lancedb path is not valid UTF-8: {path:?}"))
         })?;
-        let claim = if is_remote_uri(uri) {
-            None
-        } else {
-            // Waits (bounded) for a claim a closed adapter is still releasing;
-            // a live one is refused at once, before anything is created.
-            Some(StoreClaim::acquire_async(&path, "lancedb vector").await?)
+        let (claim, uri) = match cognee_utils::store_claim::local_store_path(uri) {
+            // `memory://`, an object store: nothing on this machine's disk
+            // to share by path.
+            None => (None, uri.to_string()),
+            Some(local) => {
+                // Waits (bounded) for a claim a closed adapter is still
+                // releasing; a live one is refused at once, before anything
+                // is created.
+                let claim = StoreClaim::acquire_async(&local, "lancedb vector").await?;
+                if let Some(parent) = local.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let uri = local.to_str().ok_or_else(|| {
+                    VectorDBError::StorageError(format!(
+                        "lancedb path is not valid UTF-8: {local:?}"
+                    ))
+                })?;
+                (Some(claim), uri.to_string())
+            }
         };
-        if claim.is_some()
-            && let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let connection = connect(uri).execute().await.map_err(map_lance_err)?;
+        let connection = connect(&uri).execute().await.map_err(map_lance_err)?;
         Ok(Self {
             store: std::sync::RwLock::new(Some(Arc::new(OpenStore { connection, claim }))),
             dimensions: Arc::new(RwLock::new(HashMap::new())),
@@ -692,7 +698,7 @@ impl LanceDbAdapter {
 #[async_trait]
 impl VectorDB for LanceDbAdapter {
     /// Stop serving operations and let go of the directory: the connection is
-    /// taken out, so every clone of this adapter fails its next call with
+    /// taken out, so every holder of this adapter fails its next call with
     /// "closed" instead of writing on. An operation already running keeps the
     /// store until it finishes; the claim is marked releasing, so a reopen of
     /// the directory in that window waits for it (bounded) instead of failing.
@@ -1981,6 +1987,76 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, id);
+    }
+
+    /// An operation still holds the store when the adapter is closed (as
+    /// [`LanceDbAdapter::store`] hands it out): a reopen of the directory
+    /// waits until that operation lets go, neither failing with STORE_IN_USE
+    /// (close() stopped marking the claim releasing) nor opening next to it
+    /// (close() let the claim go while the operation still held the store).
+    /// A live (not closed) adapter's directory is refused at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_waits_for_an_operation_the_closed_adapter_still_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.lance");
+        let first = LanceDbAdapter::new(path.clone()).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let Err(VectorDBError::StoreInUse(_)) = LanceDbAdapter::new(path.clone()).await else {
+            panic!("a second live open must be refused");
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a live adapter is refused at once, not waited for"
+        );
+
+        let in_flight = first.store().unwrap();
+        first.close().await.unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let operation = {
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                released.store(true, Ordering::SeqCst);
+                drop(in_flight);
+            })
+        };
+        let second = LanceDbAdapter::new(path)
+            .await
+            .expect("the reopen waits for the in-flight operation to let go");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the reopen got the directory while the closed adapter's operation still held it"
+        );
+        operation.join().unwrap();
+        second.close().await.unwrap();
+    }
+
+    /// A `file://` URI is the local directory it names: claimed like the
+    /// path (so the path and the URI are one store), opened there. (Unix:
+    /// the test spells the URI from a Unix path.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_uri_is_claimed_as_the_directory_it_names() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.lance");
+        let uri = format!("file://{}", path.display());
+        let first = LanceDbAdapter::new(uri.clone().into()).await.unwrap();
+        assert_eq!(
+            first.store_paths(),
+            vec![cognee_utils::store_claim::store_key(&path)]
+        );
+        let Err(VectorDBError::StoreInUse(_)) = LanceDbAdapter::new(path.clone()).await else {
+            panic!("the plain path of an open file:// store must be refused");
+        };
+        first.create_collection("Chunk", "text", 2).await.unwrap();
+        first.close().await.unwrap();
+        drop(first);
+        assert!(path.is_dir(), "the store lives at the path the URI names");
+        let second = LanceDbAdapter::new(path).await.unwrap();
+        assert!(second.has_collection("Chunk", "text").await.unwrap());
     }
 
     fn membership(row: &SearchResult) -> Vec<String> {

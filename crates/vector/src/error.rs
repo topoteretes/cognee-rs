@@ -39,8 +39,9 @@ pub enum VectorDBError {
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
-    /// The embedded store is already open in this process (a second live
-    /// open of the same path); see [`cognee_utils::store_claim`].
+    /// The embedded store is already open: by another live engine in this
+    /// process, or by another process (its lock file is held). Refused
+    /// before anything is opened; see [`cognee_utils::store_claim`].
     #[error(transparent)]
     StoreInUse(#[from] cognee_utils::StoreInUse),
 }

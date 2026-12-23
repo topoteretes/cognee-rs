@@ -14,6 +14,7 @@
 #![cfg(feature = "ladybug")]
 
 use cognee_graph::{GraphDBError, GraphDBTrait, LadybugAdapter};
+use cognee_test_utils::child_process;
 use cognee_utils::STORE_IN_USE_CODE;
 
 #[tokio::test]
@@ -165,11 +166,7 @@ async fn cross_process_open_child() {
         return;
     };
     // This process's own subscriber: the refusals below must be logged.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stdout)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .init();
+    child_process::init_child_log();
     match LadybugAdapter::new(&path).await {
         Ok(adapter) => {
             println!("CHILD:OPENED");
@@ -189,6 +186,9 @@ async fn cross_process_open_child() {
         LadybugAdapter::new(&local).await,
         Err(GraphDBError::StoreInUse(_))
     ));
+    // A legacy-store removal probing the open store leaves it alone, and
+    // logs no refusal: the store being open here is the normal case.
+    assert!(!cognee_graph::remove_legacy_store(&local).unwrap());
     first.close().await.unwrap();
 }
 
@@ -197,24 +197,10 @@ const CHILD_STORE_PATH: &str = "COGNEE_TEST_LADYBUG_CHILD_STORE";
 /// Run [`cross_process_open_child`] in a child process on `path`: its
 /// `CHILD:` line and everything it printed (its log included).
 fn open_from_another_process(path: &std::path::Path) -> (String, String) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "cross_process_open_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(CHILD_STORE_PATH, path)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "the child failed: {stdout}");
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("CHILD:"))
-        .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"))
-        .to_string();
-    (line, stdout)
+    child_process::run_ignored_test(
+        "cross_process_open_child",
+        (CHILD_STORE_PATH, path.as_os_str()),
+    )
 }
 
 /// Another process cannot open a store this one holds: the lock file refuses
@@ -229,14 +215,11 @@ async fn a_second_process_is_refused_by_the_lock_file() {
 
     let (refused, output) = open_from_another_process(&db);
     assert!(refused.starts_with("CHILD:REFUSED"), "{refused}");
-    // Both refusals were logged at warn where they were raised.
+    // Both refusals were logged at warn where they were raised, each once;
+    // the legacy-store probe of the open store logged nothing.
     for reason in ["held by another process", "already open in this process"] {
-        assert!(
-            output
-                .lines()
-                .any(|l| l.contains("WARN") && l.contains("ladybug graph") && l.contains(reason)),
-            "no warning for {reason:?}: {output}"
-        );
+        let lines = child_process::warn_lines(&output, &["ladybug graph", reason]);
+        assert_eq!(lines.len(), 1, "one warning for {reason:?}: {output}");
     }
     assert!(refused.contains("held by another process"), "{refused}");
     // (Unix: a Windows lock hides the pid the lock file names.)

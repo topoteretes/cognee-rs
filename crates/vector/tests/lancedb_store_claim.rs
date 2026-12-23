@@ -13,8 +13,8 @@
 #![cfg(all(feature = "lancedb", not(target_os = "android")))]
 
 use std::path::Path;
-use std::sync::Arc;
 
+use cognee_test_utils::child_process;
 use cognee_utils::InUseReason;
 use cognee_vector::{LanceDbAdapter, VectorDB, VectorDBError, VectorPoint};
 use uuid::Uuid;
@@ -30,9 +30,9 @@ async fn seeded(path: &Path) -> (LanceDbAdapter, Uuid) {
     (adapter, id)
 }
 
-#[tokio::test]
 /// (That the refusal is logged is checked in a child process, which has a log
 /// subscriber of its own: `a_second_process_is_refused_by_the_lock_file`.)
+#[tokio::test]
 async fn a_second_adapter_on_one_directory_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.lance");
@@ -116,42 +116,11 @@ async fn a_dropped_store_can_be_opened_again() {
     LanceDbAdapter::new(path).await.unwrap();
 }
 
-/// Close, then open again at once, while other tasks keep searching the old
-/// adapter: the reopen waits for their in-flight calls instead of failing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reopen_right_after_close_waits_for_in_flight_calls() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("store.lance");
-    for _ in 0..3 {
-        let (first, _) = seeded(&path).await;
-        let first = Arc::new(first);
-        let readers: Vec<_> = (0..2)
-            .map(|_| {
-                let adapter = Arc::clone(&first);
-                tokio::spawn(async move {
-                    while adapter
-                        .search_similar("Chunk", "text", &[1.0, 0.0], 1)
-                        .await
-                        .is_ok()
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-            })
-            .collect();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        first.close().await.unwrap();
-        let second = LanceDbAdapter::new(path.clone())
-            .await
-            .expect("the reopen waits for the closed adapter's in-flight calls");
-        drop(second);
-        for reader in readers {
-            reader.await.unwrap();
-        }
-    }
-}
+// That a reopen right after close() waits for the closed adapter's
+// in-flight calls is pinned deterministically by the adapter's unit test
+// `a_reopen_waits_for_an_operation_the_closed_adapter_still_runs`.
 
-/// An object-store URI is not a local directory: nothing to claim.
+/// `memory://` is not a local directory: nothing to claim.
 #[tokio::test]
 async fn a_memory_uri_is_never_claimed() {
     let a = LanceDbAdapter::new("memory://claims".into()).await.unwrap();
@@ -175,11 +144,7 @@ async fn cross_process_open_child() {
         return;
     };
     // This process's own subscriber: the refusals below must be logged.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stdout)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .init();
+    child_process::init_child_log();
     match LanceDbAdapter::new(path.clone().into()).await {
         Ok(adapter) => {
             let rows = adapter.collection_size("Chunk", "text").await.unwrap();
@@ -204,24 +169,10 @@ async fn cross_process_open_child() {
 /// Run [`cross_process_open_child`] in a child process on `path`: its
 /// `CHILD:` line and everything it printed (its log included).
 fn open_from_another_process(path: &Path) -> (String, String) {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "cross_process_open_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(CHILD_STORE_PATH, path)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "the child failed: {stdout}");
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with("CHILD:"))
-        .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"))
-        .to_string();
-    (line, stdout)
+    child_process::run_ignored_test(
+        "cross_process_open_child",
+        (CHILD_STORE_PATH, path.as_os_str()),
+    )
 }
 
 /// Another process cannot open a directory this one holds: the lock file
@@ -235,14 +186,10 @@ async fn a_second_process_is_refused_by_the_lock_file() {
 
     let (refused, output) = open_from_another_process(&path);
     assert!(refused.starts_with("CHILD:REFUSED"), "{refused}");
-    // Both refusals were logged at warn where they were raised.
+    // Both refusals were logged at warn where they were raised, once each.
     for reason in ["held by another process", "already open in this process"] {
-        assert!(
-            output
-                .lines()
-                .any(|l| l.contains("WARN") && l.contains("lancedb vector") && l.contains(reason)),
-            "no warning for {reason:?}: {output}"
-        );
+        let lines = child_process::warn_lines(&output, &["lancedb vector", reason]);
+        assert_eq!(lines.len(), 1, "one warning for {reason:?}: {output}");
     }
     assert!(refused.contains("held by another process"), "{refused}");
     // (Unix: a Windows lock hides the pid the lock file names.)

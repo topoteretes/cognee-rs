@@ -417,7 +417,9 @@ async fn a_store_locked_by_another_process_gets_no_rebuild_advice() {
         "the store must still carry version 40 while the child holds it"
     );
 
-    // With the override, so the open reaches the engine and its lock.
+    // With the override, so the legacy-store check cannot be what refuses
+    // it: the store's lock file, which the child holds through its adapter,
+    // refuses the open before the engine is reached.
     let result = LadybugAdapter::with_options(path_str, UNSAFE).await;
     drop(child.stdin.take());
     // Keep reading, so the child's closing output never hits a closed pipe.
