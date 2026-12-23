@@ -58,8 +58,22 @@ impl GraphDbFactory for LadybugGraphFactory {
         self.provider
     }
 
+    /// Only what the adapter reads: the store file (`graph.file_path`, or
+    /// the system root's `graph` when that is empty, canonicalized) and the
+    /// `graph.ladybug.*` options. One family for `ladybug` and `kuzu`, which
+    /// open the same file the same way. Any other `graph.*` key, the Postgres
+    /// URL, or the system root next to an explicit path keeps the engine.
     fn store_fingerprint(&self, ctx: &BackendBuildContext) -> String {
-        crate::graph_store_inputs(ctx, &self.config_sections())
+        let location = match cognee_graph::resolve_store_path(&ladybug_graph_path(ctx)) {
+            Ok(path) => crate::store_location(&path),
+            // The build fails the same way; any stable value does.
+            Err(error) => format!("unresolved: {error}"),
+        };
+        crate::embedded_store_inputs(
+            "ladybug",
+            &location,
+            &crate::own_section_values(ctx, &self.config_sections()),
+        )
     }
 
     fn config_sections(&self) -> Vec<&'static cognee_config_core::SectionSchema> {
@@ -229,9 +243,10 @@ mod tests {
         let Err(ComponentError::StoreInUse(in_use)) = factory.build(&ctx).await else {
             panic!("a second live engine on the same graph file must be refused");
         };
+        // The canonical key (case-folded on a case-insensitive filesystem).
         assert_eq!(
             in_use.path(),
-            root.path().canonicalize().unwrap().join("graph")
+            cognee_utils::store_claim::store_key(&root.path().join("graph"))
         );
 
         first.close().await.unwrap();

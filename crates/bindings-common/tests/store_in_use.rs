@@ -10,7 +10,8 @@
 //! instances on one file destroy each other's writes. So the adapter claims
 //! the path, and the second handle's first operation must fail with the
 //! binding code `STORE_IN_USE`, naming the path, instead of opening next to
-//! the first. Closing the first handle frees the path.
+//! the first. Closing the first handle frees the path. The same holds for a
+//! LanceDB directory, which takes no lock of its own at all.
 #![cfg(feature = "ladybug")]
 
 use std::path::Path;
@@ -21,7 +22,15 @@ use cognee_bindings_common::HandleState;
 
 /// A hermetic handle with every store under `dir` (see `handle_close.rs`).
 fn handle_under(dir: &Path) -> Arc<HandleState> {
-    let settings = Settings {
+    handle_with(dir, [])
+}
+
+/// [`handle_under`] with `extra` settings on top.
+fn handle_with<const N: usize>(
+    dir: &Path,
+    extra: [(&str, serde_json::Value); N],
+) -> Arc<HandleState> {
+    let mut settings = Settings {
         sections: [
             (
                 "relational.url".to_string(),
@@ -44,6 +53,9 @@ fn handle_under(dir: &Path) -> Arc<HandleState> {
         system_root_directory: dir.join("sys").to_string_lossy().into_owned(),
         ..Settings::default()
     };
+    settings
+        .sections
+        .extend(extra.map(|(key, value)| (key.to_string(), value)));
     Arc::new(HandleState::from_settings(settings))
 }
 
@@ -67,6 +79,52 @@ async fn a_second_live_handle_on_one_store_fails_with_store_in_use() {
     );
 
     // Closing the first handle releases the store; the second warms.
+    first.close().await;
+    second
+        .services()
+        .await
+        .expect("the store is free once the first handle is closed");
+    second.close().await;
+}
+
+/// Two handles on one LanceDB store (each with a graph of its own, so only
+/// the vector store is shared): the second is refused with the binding code
+/// `STORE_IN_USE`, naming the LanceDB directory, and gets it once the first
+/// is closed.
+#[cfg(feature = "lancedb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_handle_on_one_lancedb_store_fails_with_store_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let vectors = dir.path().join("vectors.lance");
+    let handle = |graph: &str| {
+        handle_with(
+            dir.path(),
+            [
+                ("vector.provider", serde_json::json!("lancedb")),
+                ("vector.url", serde_json::json!(vectors.to_string_lossy())),
+                (
+                    "graph.file_path",
+                    serde_json::json!(dir.path().join(graph).to_string_lossy()),
+                ),
+            ],
+        )
+    };
+    let first = handle("graph-a");
+    first.services().await.expect("the first handle warms");
+
+    let second = handle("graph-b");
+    let err = match second.services().await {
+        Ok(_) => panic!("a second live handle on the same LanceDB store must be refused"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), "STORE_IN_USE", "{err}");
+    let message = err.detailed_message();
+    assert!(message.contains("lancedb vector"), "{message}");
+    assert!(
+        message.contains("vectors.lance"),
+        "names the store: {message}"
+    );
+
     first.close().await;
     second
         .services()
@@ -187,8 +245,10 @@ async fn a_store_change_applies_through_services_after_the_op_lets_go() {
 #[test]
 fn an_op_time_store_in_use_keeps_its_code() {
     let dir = tempfile::tempdir().unwrap();
-    let _held = cognee_utils::StoreClaim::acquire(dir.path(), "ladybug graph").unwrap();
-    let in_use = cognee_utils::StoreClaim::acquire(dir.path(), "ladybug graph").unwrap_err();
+    // A child of the tempdir: the lock file, its sibling, goes with it.
+    let store = dir.path().join("graph");
+    let _held = cognee_utils::StoreClaim::acquire(&store, "ladybug graph").unwrap();
+    let in_use = cognee_utils::StoreClaim::acquire(&store, "ladybug graph").unwrap_err();
     let err = cognee_bindings_common::SdkError::Runtime(format!("cognify failed: {in_use}"));
     assert_eq!(err.code(), "STORE_IN_USE");
     assert_eq!(
@@ -202,8 +262,10 @@ fn an_op_time_store_in_use_keeps_its_code() {
 #[test]
 fn an_aborted_improve_keeps_its_own_code() {
     let dir = tempfile::tempdir().unwrap();
-    let _held = cognee_utils::StoreClaim::acquire(dir.path(), "ladybug graph").unwrap();
-    let in_use = cognee_utils::StoreClaim::acquire(dir.path(), "ladybug graph").unwrap_err();
+    // A child of the tempdir: the lock file, its sibling, goes with it.
+    let store = dir.path().join("graph");
+    let _held = cognee_utils::StoreClaim::acquire(&store, "ladybug graph").unwrap();
+    let in_use = cognee_utils::StoreClaim::acquire(&store, "ladybug graph").unwrap_err();
     let err = cognee_bindings_common::SdkError::ImproveAborted {
         message: format!("persist_session_qa: {in_use}"),
         improve_result: Box::new(serde_json::json!({"stages": []})),

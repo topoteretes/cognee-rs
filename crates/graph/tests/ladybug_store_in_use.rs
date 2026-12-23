@@ -14,6 +14,7 @@
 #![cfg(feature = "ladybug")]
 
 use cognee_graph::{GraphDBError, GraphDBTrait, LadybugAdapter};
+use cognee_test_utils::child_process;
 use cognee_utils::STORE_IN_USE_CODE;
 
 #[tokio::test]
@@ -27,10 +28,8 @@ async fn a_second_live_open_of_one_graph_is_refused_naming_the_path() {
     else {
         panic!("a second live open of the same graph must be refused");
     };
-    assert_eq!(
-        in_use.path(),
-        dir.path().canonicalize().unwrap().join("graph")
-    );
+    // The canonical key (case-folded on a case-insensitive filesystem).
+    assert_eq!(in_use.path(), cognee_utils::store_claim::store_key(&db));
     let message = GraphDBError::StoreInUse(in_use).to_string();
     assert!(message.starts_with(STORE_IN_USE_CODE), "{message}");
 
@@ -89,4 +88,150 @@ async fn in_memory_graphs_are_never_claimed() {
     let b = LadybugAdapter::new(":memory:").await.unwrap();
     a.initialize().await.unwrap();
     b.initialize().await.unwrap();
+}
+
+/// A refused open creates no file: the store a claim holds before it exists
+/// stays absent. (That it is logged is checked in a child process, which has
+/// a log subscriber of its own: `a_second_process_is_refused_by_the_lock_file`.)
+#[tokio::test]
+async fn a_refused_open_touches_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph");
+    let _held = cognee_utils::StoreClaim::acquire(&db, "ladybug graph").unwrap();
+
+    let Err(GraphDBError::StoreInUse(in_use)) = LadybugAdapter::new(db.to_str().unwrap()).await
+    else {
+        panic!("a held store must be refused");
+    };
+    assert_eq!(
+        in_use.reason(),
+        cognee_utils::InUseReason::OpenInThisProcess
+    );
+    assert!(
+        in_use.to_string().contains("already open in this process"),
+        "{in_use}"
+    );
+    assert!(!db.exists(), "the refused open created the store");
+    for suffix in cognee_graph::LADYBUG_SIDECAR_SUFFIXES {
+        assert!(!dir.path().join(format!("graph{suffix}")).exists());
+    }
+}
+
+/// Close, then open again at once, while other tasks keep querying the old
+/// adapter: the reopen never fails for a query still finishing on the closed
+/// engine (it waits for the claim's release instead), and needs no retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_right_after_close_waits_for_in_flight_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph");
+    for _ in 0..5 {
+        let first = std::sync::Arc::new(LadybugAdapter::new(db.to_str().unwrap()).await.unwrap());
+        first.initialize().await.unwrap();
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let adapter = std::sync::Arc::clone(&first);
+                tokio::spawn(async move {
+                    // Until the close reaches this clone. Queries run inline
+                    // on the worker, so yield between them: the test's own
+                    // task needs a worker too.
+                    while adapter.get_graph_data().await.is_ok() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        first.close().await.unwrap();
+        let second = LadybugAdapter::new(db.to_str().unwrap())
+            .await
+            .expect("the reopen waits for the closed engine's in-flight queries");
+        second.initialize().await.unwrap();
+        second.close().await.unwrap();
+        for reader in readers {
+            reader.await.unwrap();
+        }
+    }
+}
+
+/// The child half of [`a_second_process_is_refused_by_the_lock_file`]: opens
+/// the store the parent names and prints how that went.
+#[tokio::test]
+#[ignore = "run by a_second_process_is_refused_by_the_lock_file in a child process"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test passes the store path to its child process"
+)]
+async fn cross_process_open_child() {
+    let Ok(path) = std::env::var(CHILD_STORE_PATH) else {
+        return;
+    };
+    // This process's own subscriber: the refusals below must be logged.
+    child_process::init_child_log();
+    match LadybugAdapter::new(&path).await {
+        Ok(adapter) => {
+            println!("CHILD:OPENED");
+            adapter.close().await.unwrap();
+        }
+        Err(GraphDBError::StoreInUse(in_use))
+            if in_use.reason() == cognee_utils::InUseReason::HeldByAnotherProcess =>
+        {
+            println!("CHILD:REFUSED {in_use}");
+        }
+        Err(other) => println!("CHILD:OTHER {other}"),
+    }
+    // And a second open within this process, refused and logged too.
+    let local = format!("{path}-child-local");
+    let first = LadybugAdapter::new(&local).await.unwrap();
+    assert!(matches!(
+        LadybugAdapter::new(&local).await,
+        Err(GraphDBError::StoreInUse(_))
+    ));
+    // A legacy-store removal probing the open store leaves it alone, and
+    // logs no refusal: the store being open here is the normal case.
+    assert!(!cognee_graph::remove_legacy_store(&local).unwrap());
+    first.close().await.unwrap();
+}
+
+const CHILD_STORE_PATH: &str = "COGNEE_TEST_LADYBUG_CHILD_STORE";
+
+/// Run [`cross_process_open_child`] in a child process on `path`: its
+/// `CHILD:` line and everything it printed (its log included).
+fn open_from_another_process(path: &std::path::Path) -> (String, String) {
+    child_process::run_ignored_test(
+        "cross_process_open_child",
+        (CHILD_STORE_PATH, path.as_os_str()),
+    )
+}
+
+/// Another process cannot open a store this one holds: the lock file refuses
+/// it with STORE_IN_USE (not lbug's own lock error), naming this process;
+/// once closed here, it opens there.
+#[tokio::test]
+async fn a_second_process_is_refused_by_the_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graph");
+    let first = LadybugAdapter::new(db.to_str().unwrap()).await.unwrap();
+    first.initialize().await.unwrap();
+
+    let (refused, output) = open_from_another_process(&db);
+    assert!(refused.starts_with("CHILD:REFUSED"), "{refused}");
+    // Both refusals were logged at warn where they were raised, each once;
+    // the legacy-store probe of the open store logged nothing.
+    for reason in ["held by another process", "already open in this process"] {
+        let lines = child_process::warn_lines(&output, &["ladybug graph", reason]);
+        assert_eq!(lines.len(), 1, "one warning for {reason:?}: {output}");
+    }
+    assert!(refused.contains("held by another process"), "{refused}");
+    // (Unix: a Windows lock hides the pid the lock file names.)
+    if cfg!(unix) {
+        assert!(
+            refused.contains(&format!("pid {}", std::process::id())),
+            "{refused}"
+        );
+    }
+    first.get_graph_data().await.expect("ours still serves");
+
+    first.close().await.unwrap();
+    drop(first);
+    assert_eq!(open_from_another_process(&db).0, "CHILD:OPENED");
 }

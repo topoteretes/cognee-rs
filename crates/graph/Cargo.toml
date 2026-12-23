@@ -99,6 +99,8 @@ name = "ladybug_stale_instance"
 path = "tests/ladybug_stale_instance.rs"
 required-features = ["ladybug"]
 
+# The process-wide store-claim registry, and it re-execs itself (a second
+# process against the store's lock file).
 [[test]]
 name = "ladybug_store_in_use"
 path = "tests/ladybug_store_in_use.rs"

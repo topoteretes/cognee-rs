@@ -17,6 +17,7 @@
     reason = "test infrastructure: drives configuration through the process env for the tests that use it"
 )]
 
+pub mod child_process;
 pub mod failing_delete_db;
 pub mod mock_acl_db;
 pub mod mock_llm;

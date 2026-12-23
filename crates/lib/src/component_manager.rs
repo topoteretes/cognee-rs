@@ -68,6 +68,16 @@ impl CloseSharedStores {
 /// change of the store's own inputs ([`ComponentRegistry::graph_store_fingerprint`]
 /// / [`ComponentRegistry::vector_store_fingerprint`], or a different
 /// per-dataset storage) does. See [`store_accessor`] for the whole policy.
+///
+/// **An option change on the same store applies when the store is next
+/// opened.** Every embedded store (Ladybug, LanceDB, and any adapter that
+/// claims its files through `cognee_utils::store_claim`) refuses a second
+/// open of its files, so a new option for the store this slot holds open
+/// (`graph.ladybug.max_db_size`, `vector.collection_dimensions`, ...) cannot
+/// be applied by opening it again next to the open engine: it is recorded as
+/// [`pending`](Self::pending) and takes effect after a `release()` /
+/// `close()` lets the store go, or in a new handle. For that the adapter
+/// reports the store it holds through `store_paths()`.
 struct StoreSlot<T: ?Sized> {
     ver: u64,
     /// What `engine` was built from.
@@ -892,6 +902,14 @@ impl ComponentManager {
     ///
     /// The one thing not covered by that rule is the drop itself: a slot whose
     /// last reference this evicts is dropped on the blocking pool as usual.
+    ///
+    /// An embedded store left open this way is also not marked *releasing*
+    /// (`cognee_utils::StoreClaim::mark_releasing`, which only an engine's
+    /// `close()` does): until the in-flight operation drops it, its claim is
+    /// live, so a new handle opening the same store is refused
+    /// `STORE_IN_USE` at once instead of waiting for it, and this manager
+    /// can still take the engine back on its next access. Use `close()` to
+    /// hand a store over to another handle without the caller retrying.
     pub async fn release(&self) {
         self.teardown(CloseSharedStores::No).await;
     }
@@ -1184,7 +1202,10 @@ macro_rules! store_accessor {
             }
             return Ok(engine);
         }
-        match $self.$build(storage.as_ref(), &ctx).await {
+        // Unlogged: a refusal by the store this slot itself holds is parked
+        // as pending below, not a misconfiguration to warn about. A refusal
+        // passed on to the caller is logged here instead, once.
+        match cognee_utils::store_claim::unlogged($self.$build(storage.as_ref(), &ctx)).await {
             Ok(new) => {
                 let old = guard.replace(StoreSlot {
                     ver: current_ver,
@@ -1239,9 +1260,17 @@ macro_rules! store_accessor {
                     }
                     return Ok(engine);
                 }
+                in_use.log_refusal();
                 Err(ComponentError::StoreInUse(in_use))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // A factory that flattened a refusal into another error's
+                // message: still logged, as the unlogged open did not.
+                if cognee_utils::mentions_store_in_use(&error.to_string()) {
+                    tracing::warn!("refused a second open of an embedded store: {error}");
+                }
+                Err(error)
+            }
         }
     }};
 }
@@ -2416,6 +2445,266 @@ mod tests {
             .await
             .expect("an empty setting builds the store");
         cm.close().await;
+    }
+
+    /// [`store_manager`] with a LanceDB vector store, the system root at
+    /// `root/sys`, and both stores at explicit paths outside it (so the
+    /// system root is not part of their location, and a new system root
+    /// does not move them).
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    fn lance_manager(root: &std::path::Path, access_control: bool) -> ComponentManager {
+        let cm = store_manager(root, access_control);
+        cm.config()
+            .set_system_root_directory(&root.join("sys").to_string_lossy());
+        let stores = root.join("stores");
+        for (key, value) in [
+            ("vector_db_provider", serde_json::json!("lancedb")),
+            (
+                "graph_file_path",
+                serde_json::json!(stores.join("graph").display().to_string()),
+            ),
+            (
+                "vector_db_url",
+                serde_json::json!(stores.join("vectors.lance").display().to_string()),
+            ),
+        ] {
+            cm.config().set(key, value).unwrap();
+        }
+        cm
+    }
+
+    /// Neither store slot holds a pending change: the last change kept the
+    /// engine because its fingerprint is unchanged, not because a rebuild was
+    /// refused STORE_IN_USE and parked as pending (which also keeps serving
+    /// the same engine, so `Arc::ptr_eq` alone cannot tell the two apart).
+    #[cfg(feature = "ladybug")]
+    async fn assert_no_pending(cm: &ComponentManager, after: &str) {
+        let graph = cm.graph_db.read().await;
+        assert_eq!(
+            graph.as_ref().map(|slot| slot.pending.clone()),
+            Some(None),
+            "graph slot after {after}"
+        );
+        if let Some(vector) = &*cm.vector_db.read().await {
+            assert_eq!(vector.pending, None, "vector slot after {after}");
+        }
+    }
+
+    /// A key the adapters do not read — another `graph.*` / `vector.*` key,
+    /// or the system root next to explicit store paths — keeps both open
+    /// engines: no rebuild, so no second open of their files.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keys_the_embedded_stores_do_not_read_keep_them() {
+        let root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        let cm = lance_manager(root.path(), false);
+        let graph = cm.graph_db().await.unwrap();
+        let vector = cm.vector_db().await.unwrap();
+        for (key, value) in [
+            ("graph_database_name", serde_json::json!("unused")),
+            ("graph_database_url", serde_json::json!("bolt://unused")),
+            ("vector_db_name", serde_json::json!("unused")),
+            ("vector_db_port", serde_json::json!(4321)),
+        ] {
+            cm.config().set(key, value).unwrap();
+            assert!(Arc::ptr_eq(&graph, &cm.graph_db().await.unwrap()), "{key}");
+            assert!(
+                Arc::ptr_eq(&vector, &cm.vector_db().await.unwrap()),
+                "{key}"
+            );
+            assert_no_pending(&cm, key).await;
+        }
+        cm.config()
+            .set_system_root_directory(&other_root.path().to_string_lossy());
+        assert!(Arc::ptr_eq(&graph, &cm.graph_db().await.unwrap()));
+        assert!(Arc::ptr_eq(&vector, &cm.vector_db().await.unwrap()));
+        assert_no_pending(&cm, "system_root_directory").await;
+        drop((graph, vector));
+        cm.close().await;
+    }
+
+    /// `ladybug` and `kuzu` open one file the same way: switching between
+    /// them on one path is the same store, not a second open of it.
+    #[cfg(feature = "ladybug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ladybug_and_kuzu_ids_are_one_store() {
+        let root = tempfile::tempdir().unwrap();
+        let cm = store_manager(root.path(), false);
+        let graph = cm.graph_db().await.unwrap();
+        cm.config()
+            .set("graph_database_provider", serde_json::json!("kuzu"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&graph, &cm.graph_db().await.unwrap()));
+        assert_no_pending(&cm, "graph_database_provider").await;
+        drop(graph);
+        cm.close().await;
+    }
+
+    /// A LanceDB option (`vector.collection_dimensions`) changes on the same
+    /// directory while an operation holds the store: served on, the change
+    /// pending (no STORE_IN_USE against itself), and applied once the store
+    /// is let go of.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_same_path_lancedb_option_change_applies_when_next_opened() {
+        let root = tempfile::tempdir().unwrap();
+        let cm = lance_manager(root.path(), false);
+        let in_flight = cm.vector_db().await.unwrap();
+        cm.config()
+            .set(
+                "vector_collection_dimensions",
+                serde_json::json!({"Entity_name": 8}),
+            )
+            .unwrap();
+        let served = cm.vector_db().await.expect("no STORE_IN_USE");
+        assert!(Arc::ptr_eq(&in_flight, &served), "no second instance");
+        assert!(
+            cm.vector_db
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|slot| slot.pending.is_some()),
+            "the change is recorded as pending"
+        );
+        let weak = Arc::downgrade(&in_flight);
+        drop((in_flight, served));
+
+        cm.release().await;
+        let reopened = cm.vector_db().await.unwrap();
+        assert!(weak.upgrade().is_none(), "the old engine was let go of");
+        reopened.list_collections().await.unwrap();
+        drop(reopened);
+        cm.close().await;
+    }
+
+    /// Two handles on one LanceDB directory: the second is refused
+    /// STORE_IN_USE, and gets it once the first is closed.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_handle_on_one_lancedb_store_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let first = lance_manager(root.path(), false);
+        let second = lance_manager(root.path(), false);
+        let held = first.vector_db().await.unwrap();
+        match second.vector_db().await {
+            Err(ComponentError::StoreInUse(in_use)) => {
+                assert_eq!(in_use.store(), "lancedb vector");
+                assert!(in_use.path().ends_with("vectors.lance"), "{in_use}");
+            }
+            Err(e) => panic!("expected STORE_IN_USE, got {e}"),
+            Ok(_) => panic!("a second handle must not open the store"),
+        }
+        drop(held);
+        first.close().await;
+        second
+            .vector_db()
+            .await
+            .expect("free once the first handle is closed");
+        second.close().await;
+    }
+
+    const LOG_CHILD_ROOT: &str = "COGNEE_TEST_STORE_REFUSAL_LOG_ROOT";
+
+    /// The child half of [`a_parked_option_change_logs_no_refusal`], run in
+    /// a process of its own for its global log subscriber.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run by a_parked_option_change_logs_no_refusal in a child process"]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only: the parent test passes the root to its child process"
+    )]
+    async fn store_refusal_log_child() {
+        let Ok(root) = std::env::var(LOG_CHILD_ROOT) else {
+            return;
+        };
+        cognee_test_utils::child_process::init_child_log();
+        let root = std::path::PathBuf::from(root);
+        // A same-path option change on a warm handle: parked as pending.
+        let cm = lance_manager(&root, false);
+        let held = cm.vector_db().await.unwrap();
+        cm.config()
+            .set(
+                "vector_collection_dimensions",
+                serde_json::json!({"Entity_name": 8}),
+            )
+            .unwrap();
+        cm.vector_db().await.expect("parked, not refused");
+        // A second handle on the store: a genuine refusal.
+        let other = lance_manager(&root, false);
+        let refused = matches!(other.vector_db().await, Err(ComponentError::StoreInUse(_)));
+        println!("CHILD:REFUSED {refused}");
+        drop(held);
+        cm.close().await;
+        other.close().await;
+    }
+
+    /// The rebuild a same-path option change parks as pending is refused
+    /// by the slot's own store, and that refusal is not logged as a
+    /// misconfiguration ("use one handle per store"); a second handle's
+    /// genuine refusal is logged, exactly once.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[test]
+    fn a_parked_option_change_logs_no_refusal() {
+        use cognee_test_utils::child_process;
+        let root = tempfile::tempdir().unwrap();
+        let (line, output) = child_process::run_ignored_test(
+            "component_manager::tests::store_refusal_log_child",
+            (LOG_CHILD_ROOT, root.path().as_os_str()),
+        );
+        assert_eq!(line, "CHILD:REFUSED true", "{output}");
+        let refusals = child_process::warn_lines(&output, &["refused a second open"]);
+        assert_eq!(refusals.len(), 1, "{output}");
+        assert!(refusals[0].contains("lancedb vector"), "{output}");
+        let parked = child_process::warn_lines(&output, &["applies when the store is next opened"]);
+        assert_eq!(parked.len(), 1, "{output}");
+    }
+
+    /// Per-dataset storage from two handles on one dataset: the second
+    /// handle's open of the dataset's store is refused, not opened twice.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn per_dataset_storage_from_two_handles_on_one_dataset_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let first = lance_manager(root.path(), true);
+        let second = lance_manager(root.path(), true);
+        let owner = uuid::Uuid::new_v4();
+        let dataset = cognee_models::Dataset::new("ds".into(), owner, None, uuid::Uuid::new_v4());
+        let id = dataset.id;
+        let db = first.database().await.unwrap();
+        cognee_database::IngestDb::create_dataset(&*db, dataset)
+            .await
+            .unwrap();
+
+        let graph = first.graph_db().await.unwrap();
+        let vector = first.vector_db().await.unwrap();
+        cognee_models::dataset_scope::with_dataset(id, graph.is_empty())
+            .await
+            .unwrap();
+        cognee_models::dataset_scope::with_dataset(id, vector.list_collections())
+            .await
+            .unwrap();
+
+        let their_graph = second.graph_db().await.unwrap();
+        let error = cognee_models::dataset_scope::with_dataset(id, their_graph.is_empty())
+            .await
+            .expect_err("the dataset's graph is open in the first handle");
+        assert!(
+            matches!(error, cognee_graph::GraphDBError::StoreInUse(_)),
+            "{error}"
+        );
+        let their_vector = second.vector_db().await.unwrap();
+        let error = cognee_models::dataset_scope::with_dataset(id, their_vector.list_collections())
+            .await
+            .expect_err("the dataset's vectors are open in the first handle");
+        assert!(
+            matches!(error, cognee_vector::VectorDBError::StoreInUse(_)),
+            "{error}"
+        );
+        drop((graph, vector, their_graph, their_vector));
+        first.close().await;
+        second.close().await;
     }
 
     /// The store's own location changes: the new store is built first, and

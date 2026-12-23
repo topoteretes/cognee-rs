@@ -655,14 +655,18 @@ impl ComponentRegistry {
     /// The fingerprint of the graph store `ctx` selects
     /// ([`GraphDbFactory::store_fingerprint`], under the same factory lookup
     /// as [`Self::build_graph`]).
+    ///
+    /// The factory's own fingerprint is the whole identity, not prefixed with
+    /// the provider id, so two ids of one store (`ladybug` / `kuzu` on one
+    /// file) can fingerprint alike; every built-in fingerprint names its
+    /// store family, and the default ([`BackendBuildContext::fingerprint`])
+    /// includes the provider.
     pub fn graph_store_fingerprint(&self, ctx: &BackendBuildContext) -> String {
         let key = ctx.graph_provider.to_lowercase();
-        let own = self
-            .graph
-            .get(&key)
-            .map(|factory| factory.store_fingerprint(ctx))
-            .unwrap_or_default();
-        format!("{key}|{own}")
+        match self.graph.get(&key) {
+            Some(factory) => factory.store_fingerprint(ctx),
+            None => format!("unresolved|{key}"),
+        }
     }
 
     /// The fingerprint of the vector store `ctx` selects
@@ -670,14 +674,11 @@ impl ComponentRegistry {
     /// resolution as [`Self::build_vector`], Android fallback included).
     pub fn vector_store_fingerprint(&self, ctx: &BackendBuildContext) -> String {
         match self.lookup_vector_key(&ctx.vector_provider, ANDROID_LANCEDB_FALLBACK) {
-            Ok((key, _)) => {
-                let own = self
-                    .vector
-                    .get(&key)
-                    .map(|factory| factory.store_fingerprint(ctx))
-                    .unwrap_or_default();
-                format!("{key}|{own}")
-            }
+            Ok((key, _)) => match self.vector.get(&key) {
+                // As for the graph: the factory's fingerprint names the store.
+                Some(factory) => factory.store_fingerprint(ctx),
+                None => format!("unresolved|{key}"),
+            },
             // Unresolvable: the build fails the same way; any stable value does.
             Err(_) => format!("unresolved|{}", ctx.vector_provider.to_lowercase()),
         }
@@ -1183,14 +1184,16 @@ fn store_sections<'a>(
     kind: &str,
     own: &[&'static cognee_config_core::SectionSchema],
 ) -> Vec<(&'a String, &'a serde_json::Value)> {
-    let in_section = |key: &str, name: &str| {
-        key.strip_prefix(name)
-            .is_some_and(|rest| rest.starts_with('.'))
-    };
     ctx.sections
         .iter()
         .filter(|(key, _)| in_section(key, kind) || own.iter().any(|s| in_section(key, s.name)))
         .collect()
+}
+
+/// Whether the settings key `key` lies in section `name` or a subsection.
+fn in_section(key: &str, name: &str) -> bool {
+    key.strip_prefix(name)
+        .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// What a graph store at `ctx`'s graph location is built from: the provider,
@@ -1213,6 +1216,54 @@ pub fn graph_store_inputs(
             store_sections(ctx, "graph", own),
         )
     )
+}
+
+/// What an embedded store is built from, for the factories that open one
+/// file or directory: the store `family` (one for every provider id of one
+/// adapter: `ladybug` and `kuzu` are one), its resolved `location` (a
+/// canonical path, [`cognee_utils::store_claim::store_key`], so two spellings
+/// of one path are one store), and `options`, the values of exactly the
+/// settings the adapter reads. Not the rest of the `graph.*` / `vector.*`
+/// sections, and not the system root when the location does not derive from
+/// it: an unrelated setting then keeps the open engine instead of rebuilding
+/// it.
+///
+/// A change of `options` alone names the store already open: the manager
+/// keeps serving the open engine and the change applies when the store is
+/// next opened (see `ComponentManager`'s store slots).
+pub fn embedded_store_inputs(
+    family: &str,
+    location: &str,
+    options: &[(&str, &serde_json::Value)],
+) -> String {
+    format!("{:?}", ("embedded", family, location, options))
+}
+
+/// The values of `ctx` in exactly the sections `own` names (and their
+/// subsections), in key order: the options of an [`embedded_store_inputs`].
+pub fn own_section_values<'a>(
+    ctx: &'a BackendBuildContext,
+    own: &[&'static cognee_config_core::SectionSchema],
+) -> Vec<(&'a str, &'a serde_json::Value)> {
+    ctx.sections
+        .iter()
+        .filter(|(key, _)| own.iter().any(|section| in_section(key, section.name)))
+        .map(|(key, value)| (key.as_str(), value))
+        .collect()
+}
+
+/// The canonical form of a local store location for a fingerprint (a path,
+/// or the path a `file://` URI names: two spellings of one store are one
+/// location), or the location as given when it is not on local disk (empty,
+/// `:memory:`, `memory://`, an object store). "Local" is decided by
+/// [`cognee_utils::store_claim::local_store_path`], as for the claim.
+pub fn store_location(location: &str) -> String {
+    match cognee_utils::store_claim::local_store_path(location) {
+        Some(path) => cognee_utils::store_claim::store_key(&path)
+            .display()
+            .to_string(),
+        None => location.to_string(),
+    }
 }
 
 /// The vector twin of [`graph_store_inputs`]; the embedding width is part of
@@ -2655,7 +2706,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut ctx = with_collection_dimensions(test_ctx(), serde_json::json!({"Entity_name": 8}));
         ctx.vector_provider = "lancedb".to_string();
-        ctx.vector_db_url = dir.path().to_string_lossy().into_owned();
+        ctx.vector_db_url = dir.path().join("store").to_string_lossy().into_owned();
         let store = reg.build_vector(&ctx).await.expect("lancedb applies it");
         let mut vector = vec![0.0_f32; 384];
         vector[0] = 1.0;
@@ -2678,6 +2729,9 @@ pub(crate) mod tests {
             .expect("a query of the model's length is cut");
         assert_eq!(hits[0].id, id);
 
+        // One live engine per directory: the first lets go before the next.
+        store.close().await.expect("close");
+        drop(store);
         let mut plain = test_ctx();
         plain.vector_provider = "lancedb".to_string();
         plain.vector_db_url = ctx.vector_db_url.clone();
@@ -2791,6 +2845,27 @@ pub(crate) mod tests {
             reg.vector_store_fingerprint(&plain),
             reg.vector_store_fingerprint(&set)
         );
+    }
+
+    /// A `file://` URI is the local path it names (one location, keyed as
+    /// the claim keys it); a store not on local disk keeps its spelling.
+    #[test]
+    fn store_locations_agree_with_the_claims_local_test() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.lance");
+        let plain = store_location(&path.to_string_lossy());
+        assert_eq!(
+            plain,
+            cognee_utils::store_claim::store_key(&path)
+                .display()
+                .to_string()
+        );
+        if cfg!(unix) {
+            assert_eq!(store_location(&format!("file://{}", path.display())), plain);
+        }
+        for remote in ["", ":memory:", "memory://x", "s3://bucket/x"] {
+            assert_eq!(store_location(remote), remote);
+        }
     }
 
     pub(crate) fn test_ctx() -> BackendBuildContext {

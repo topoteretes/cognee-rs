@@ -159,7 +159,13 @@ async fn lock_probe_child() {
             println!("PROBE:OPENED");
             cognee::graph::GraphDBTrait::close(&adapter).await.unwrap();
         }
-        Err(e) if e.to_string().contains("Could not set lock") => println!("PROBE:LOCKED_OUT"),
+        // The store's `.cognee-lock` (which refuses first) or lbug's lock.
+        Err(e)
+            if e.to_string().contains("Could not set lock")
+                || e.to_string().contains("held by another process") =>
+        {
+            println!("PROBE:LOCKED_OUT")
+        }
         Err(e) => println!("PROBE:OTHER {e}"),
     }
 }
