@@ -1030,6 +1030,16 @@ nothing to turn on.
   so a second `cognify` of a dataset **waits** for the first and then proceeds.
   Different datasets run in parallel. Like Python's `get_dataset_lock`, the lock
   is per process: two processes on one database are not serialized by it.
+- **A store lock keeps deletes from racing other datasets' writes (SDK-1567).**
+  In a shared store a delete removes only the graph nodes and edges no other
+  dataset claims. So that no other dataset can claim one between that check
+  and the removal, a shared-store delete's graph/vector cleanup and every
+  failed run's sweep hold the exclusive side of one process-wide read/write
+  lock (`cognee_core::store_lock`), and writers hold its shared side for each
+  document they write (not for the whole run). A delete therefore waits for
+  the documents being written at that moment, and new document writes wait
+  for it. It is taken after the dataset lock. Under per-dataset storage
+  deletes do not take it. It is per process, like the dataset lock.
 - **A killed run is recovered at startup.** A `cognify`, `indexing_pipeline` or `add` run records
   `{"recovery_lock": "<token>"}` in its `STARTED` row and holds an OS file lock
   on `<system_root>/pipeline_run_locks/<token>/owner.lock`. The OS drops the lock

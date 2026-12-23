@@ -324,11 +324,20 @@ impl RunSweeper {
 
     /// The sweep, in the run's dataset scope: under per-dataset storage the
     /// run's artifacts live in that dataset's own databases.
+    ///
+    /// Under the exclusive side of the [store lock](cognee_core::store_lock),
+    /// from the claimant check through the last graph and vector delete, so a
+    /// cognify of another dataset cannot claim an artifact between the check
+    /// that found it unclaimed and its removal (SDK-1567). The sweeper cannot
+    /// tell a shared store from per-dataset storage, so it always takes it;
+    /// under per-dataset storage that only holds other datasets' writes off for
+    /// the sweep's duration. Taken inside the failed run's dataset lock, the
+    /// order every destructive phase uses.
     async fn run(&self, scope: &SweepScope, outcome: &mut SweepOutcome) -> Result<(), DeleteError> {
-        cognee_models::dataset_scope::with_dataset(
+        cognee_core::store_lock::exclusive(cognee_models::dataset_scope::with_dataset(
             scope.dataset_id,
             self.run_in_scope(scope, outcome),
-        )
+        ))
         .await
     }
 

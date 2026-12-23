@@ -24,6 +24,7 @@ pub mod rate_limiter;
 pub mod run_ownership;
 pub mod runtime;
 pub mod sentinels;
+pub mod store_lock;
 pub mod task;
 pub mod task_context;
 pub mod thread_pool;

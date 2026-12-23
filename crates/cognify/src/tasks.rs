@@ -2829,6 +2829,37 @@ pub async fn extract_dlt_fk_edges(
     // every other group is written with).
     config: &CognifyConfig,
 ) -> Result<(), CognifyError> {
+    // One write unit under the shared side of the store lock (SDK-1567): the
+    // `has_node` check that keeps a foreign key to a row another dataset
+    // stored, through the write that claims it.
+    cognee_core::store_lock::shared(extract_dlt_fk_edges_unlocked(
+        documents,
+        chunks,
+        graph_db,
+        vector_db,
+        embedding_engine,
+        db,
+        id,
+        config,
+    ))
+    .await
+}
+
+/// [`extract_dlt_fk_edges`], inside its write unit.
+#[allow(clippy::too_many_arguments)]
+async fn extract_dlt_fk_edges_unlocked(
+    documents: &[Document],
+    chunks: &[DocumentChunk],
+    graph_db: Arc<dyn GraphDBTrait>,
+    vector_db: Arc<dyn VectorDB>,
+    embedding_engine: Arc<dyn EmbeddingEngine>,
+    db: &dyn RelationalDb,
+    id: LedgerIdentity,
+    // The run's config, for the persistence layer (it reads none of the
+    // settings a DLT group could use today, but a run's own config is what
+    // every other group is written with).
+    config: &CognifyConfig,
+) -> Result<(), CognifyError> {
     // Collect DLT documents
     let dlt_docs: Vec<&Document> = documents
         .iter()

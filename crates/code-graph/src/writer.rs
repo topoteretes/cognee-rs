@@ -575,7 +575,16 @@ pub async fn add_code_graph_data_points(
     if data_points.is_empty() {
         return Ok(CodeGraphLoadState::default());
     }
-    let outcome = write_code_graph_data_points(graph, ledger, data_points, vectors).await;
+    // One write unit under the shared side of the store lock (SDK-1567): the
+    // `get_nodes` / `has_edges` checks that decide what is written, through
+    // the ledger, graph and vector writes.
+    let outcome = cognee_core::store_lock::shared(write_code_graph_data_points(
+        graph,
+        ledger,
+        data_points,
+        vectors,
+    ))
+    .await;
     // Storage can fail after a partial graph write: invalidate on an error
     // too, so no pre-write snapshot survives that ambiguous outcome (Python's
     // `finally: _invalidate_code_graph_snapshot(ctx)`).
@@ -1352,9 +1361,11 @@ pub(crate) async fn write_code_graph_edges(
     if state.data_points.is_empty() {
         return Ok(None);
     }
-    let outcome = write_edges_sweep_and_stamp(
+    // One write unit under the shared side of the store lock (SDK-1567): the
+    // `has_edges` check through the edge and ledger writes.
+    let outcome = cognee_core::store_lock::shared(write_edges_sweep_and_stamp(
         graph, ledger, state, snapshot, repo_path, repo_scope, node_set,
-    )
+    ))
     .await;
     // Direct edge writes, sweeps and ledger writes may partially succeed:
     // invalidate whatever the outcome, as Python's `finally` does.

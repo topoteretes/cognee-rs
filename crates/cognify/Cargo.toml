@@ -82,6 +82,14 @@ name = "it_testing"
 path = "tests/it_testing.rs"
 required-features = ["testing"]
 
+# Needs a process of its own (SDK-1567): its cases hold the process-wide store
+# lock's exclusive side across a pause, which would stall every write unit of
+# the files sharing `it`, and they read the lock's waiter count, which those
+# files' writers would inflate.
+[[test]]
+name = "store_lock_interleaving"
+path = "tests/store_lock_interleaving.rs"
+
 # Run by e2e-cross-sdk/failure-parity/run_rust.sh as `--test failure_parity_probe`.
 [[test]]
 name = "failure_parity_probe"

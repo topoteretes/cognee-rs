@@ -3909,6 +3909,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A shared-store delete or run sweep no longer removes what a concurrent
+  cognify of another dataset just claimed (SDK-1567).** A delete checks which
+  graph nodes and edges no other dataset claims, then deletes them, holding
+  only the locks of the datasets it deletes. A cognify of another dataset
+  could write its claim and its nodes between the two steps, and the delete
+  then removed them, leaving that dataset's ledger naming nodes and vectors
+  that were gone. A failed run's sweep had the same race. A process-wide
+  store lock (`cognee_core::store_lock`) now makes the two steps atomic:
+  writers take its shared side for each write unit (one document's ledger,
+  graph and vector writes, from the existence checks they rest on), and a
+  shared-store delete's graph/vector cleanup and every run sweep take its
+  exclusive side. Under per-dataset storage deletes do not take it. Like the
+  dataset locks it is per process; several writer processes on one store are
+  not covered yet. Python has the same gap.
+
 - **`score_by_ids` answers a repeated id once (SDK-2143).** An id passed
   twice whose copies fell in different `IN (...)` / `= ANY(...)` chunks
   (LanceDB's 1 000 ids, pgvector's 20 000) came back twice; LanceDB and
