@@ -143,6 +143,13 @@ jobs:
       - name: Self-test the glibc floor assertion
         run: bash ci/assert-glibc-floor.test.sh
 
+      # actionlint + its ShellCheck pass over every workflow's `run:` scripts.
+      # Most release/publish workflows never run on a PR, so a slip in one would
+      # otherwise first show up on a tag. Pinned, checksum-verified downloads of
+      # both tools; a few seconds. Mirrored in community.yml.
+      - name: actionlint (workflows + run scripts)
+        run: bash ci/actionlint.sh
+
       # Config-boundary ratchet: direct process-env reads in production code may only
       # decrease (docs/configuration.md § "Configuration model").
       - name: config-boundary ratchet

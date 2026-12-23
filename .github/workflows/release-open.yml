@@ -51,9 +51,11 @@ jobs:
             echo "::error::label '$LABEL' does not encode a bare X.Y.Z version"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          echo "branch=release/$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "branch=release/$version"
+          } >> "$GITHUB_OUTPUT"
           echo "Preparing release v$version"
 
       - name: Checkout main

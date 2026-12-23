@@ -149,7 +149,7 @@ jobs:
             rm -f "$cassette"
             if cargo test -p "$crate" --test it "$test::" -- --test-threads=1 \
               && [ -s "$cassette" ] && jq empty "$cassette" 2>/dev/null \
-              && COGNEE_RECORD_LLM= COGNEE_TEST_REPLAY=1 \
+              && COGNEE_RECORD_LLM='' COGNEE_TEST_REPLAY=1 \
                 cargo test -p "$crate" --test it "$test::" -- --test-threads=1; then
               echo "::endgroup::"
             else

@@ -177,10 +177,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          echo "CMAKE_C_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
-          echo "CMAKE_CXX_COMPILER_LAUNCHER=" >> "$GITHUB_ENV"
-          echo "CFLAGS_x86_64_pc_windows_msvc=/MD" >> "$GITHUB_ENV"
-          echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD /DNOMINMAX /EHsc" >> "$GITHUB_ENV"
+          {
+            echo "CMAKE_C_COMPILER_LAUNCHER="
+            echo "CMAKE_CXX_COMPILER_LAUNCHER="
+            echo "CFLAGS_x86_64_pc_windows_msvc=/MD"
+            echo "CXXFLAGS_x86_64_pc_windows_msvc=/MD /DNOMINMAX /EHsc"
+          } >> "$GITHUB_ENV"
 
       - name: Cache cargo (capi workspace)
         uses: Swatinem/rust-cache@v2

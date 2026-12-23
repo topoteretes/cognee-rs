@@ -129,6 +129,7 @@ jobs:
               # found") to a SKIP; every other failure (missing readme/license,
               # excluded files, version-bump mistakes, a genuinely missing
               # external dep) is still a hard failure.
+              # shellcheck disable=SC2016  # the backticks are literal: cargo quotes crate/feature names in them
               missing="$(grep -oE 'no matching package named `[^`]+` found' "$crate_log" \
                 | head -1 | sed -E 's/^no matching package named `([^`]+)` found$/\1/' || true)"
               # Same root cause, different wording: a workspace sibling that IS on
@@ -152,9 +153,12 @@ jobs:
               # to SKIP ONLY when B is a workspace member AND B really does declare F
               # here — a typo'd or removed feature name has no in-tree declaration, so
               # it still FAILs (and also reds `cargo check`, which resolves by path).
+              # shellcheck disable=SC2016  # the backticks are literal: cargo quotes crate/feature names in them
               feat_line="$(grep -oE 'depends on `[^`]+` with feature `[^`]+` but `[^`]+` does not have that feature' "$crate_log" \
                 | head -1 || true)"
+              # shellcheck disable=SC2016  # the backticks are literal: cargo quotes crate/feature names in them
               feat_crate="$(printf '%s' "$feat_line" | sed -nE 's/^depends on `([^`]+)` with feature .*/\1/p')"
+              # shellcheck disable=SC2016  # the backticks are literal: cargo quotes crate/feature names in them
               feat_name="$(printf '%s' "$feat_line" | sed -nE 's/.*with feature `([^`]+)` but.*/\1/p')"
               if [ -n "$missing" ] && is_ws_member "$missing"; then
                 echo "SKIP (depends on not-yet-published workspace crate '$missing')"

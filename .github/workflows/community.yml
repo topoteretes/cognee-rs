@@ -125,6 +125,10 @@ jobs:
       - name: Self-test the glibc floor assertion
         run: bash ci/assert-glibc-floor.test.sh
 
+      # Mirrors ci.yml's lint step of the same name (see the comment there).
+      - name: actionlint (workflows + run scripts)
+        run: bash ci/actionlint.sh
+
       # No separate `cargo check --all-targets`: clippy below compiles the same
       # targets and fails on errors, as in ci.yml.
       - name: clippy
