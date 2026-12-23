@@ -1284,7 +1284,11 @@ impl DeleteService {
                 let sweep = self.sweep_orphan_nodes(scope);
                 let (oe, oet, oedt, sweep_warnings) = match scope {
                     Some(dataset_id) => with_dataset(dataset_id, sweep).await?,
-                    None => sweep.await?,
+                    // The shared store's whole-store sweep checks the ledger's
+                    // claims, then deletes: under the store lock's exclusive
+                    // side, like phase 1, so a cognify of another dataset
+                    // cannot claim a node between the two (SDK-1567).
+                    None => cognee_core::store_lock::exclusive(sweep).await?,
                 };
                 deleted_orphan_entities += oe;
                 deleted_orphan_entity_types += oet;

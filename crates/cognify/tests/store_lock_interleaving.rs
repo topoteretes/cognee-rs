@@ -18,7 +18,8 @@
 //! Its own test binary: the store lock is process-wide, and these cases hold
 //! its exclusive side across a pause, which would stall every write unit of
 //! the tests sharing the `it` process, and they read the lock's waiter count,
-//! which other tests' writers would inflate.
+//! which other tests' writers would inflate. Within the binary the cases run
+//! one at a time ([`SERIAL`]) for the same reason.
 //!
 //! Offline: a scripted LLM, mock embeddings, the mock graph and vector stores,
 //! in-memory SQLite.
@@ -49,6 +50,11 @@ use cognee_test_utils::{MockGraphDB, MockVectorDB};
 use cognee_vector::VectorDB;
 use token_graph_llm::TypesLlm;
 use uuid::Uuid;
+
+/// Held for each case's whole length: one case's paused exclusive phase would
+/// hold another's setup cognify off, and that writer would then count as this
+/// case's writer reaching its unit.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Both datasets' documents name the same two entities.
 const TEXT: &str = "Alice:Person Acme:Company Alice~works_at~Acme";
@@ -134,6 +140,11 @@ impl Store {
     }
 
     async fn cognify(&self, dataset_id: Uuid, data: Data) {
+        self.cognify_all(dataset_id, vec![data]).await;
+    }
+
+    /// Cognify `data` of dataset `dataset_id` in one run.
+    async fn cognify_all(&self, dataset_id: Uuid, data: Vec<Data>) {
         let config = CognifyConfig::default()
             .with_chunk_size(1500)
             .with_max_parallel_extractions(1)
@@ -144,7 +155,7 @@ impl Store {
             cognee_core::RayonThreadPool::with_default_threads().expect("RayonThreadPool"),
         );
         cognify(
-            vec![data],
+            data,
             dataset_id,
             Some(self.owner_id),
             None,
@@ -184,9 +195,13 @@ impl Store {
     }
 
     async fn delete(&self, scope: DeleteScope) {
+        self.delete_in(scope, DeleteMode::Soft).await;
+    }
+
+    async fn delete_in(&self, scope: DeleteScope, mode: DeleteMode) {
         let request = DeleteRequest {
             scope,
-            mode: DeleteMode::Soft,
+            mode,
             memory_only: false,
         };
         self.deletes()
@@ -247,17 +262,21 @@ impl Store {
     }
 }
 
-/// Run `destructive` until it pauses after its claimant check, cognify `b`
-/// into that window, then let the phase finish, and check B's artifacts.
+/// Run `destructive` until it reaches the `delete_nodes` call `pause` holds
+/// (right after its claimant check), cognify `b` into that window, then let
+/// the phase finish, and check B's artifacts.
 ///
 /// The cognify is given until it either finishes (the race, unfixed) or waits
 /// on the store lock (the fix) before the phase is released, so the outcome
 /// does not depend on timing.
-async fn interleave<F>(store: &Store, destructive: F, case: &str)
-where
+async fn interleave<F>(
+    store: &Store,
+    pause: Arc<cognee_graph::DeleteNodesPause>,
+    destructive: F,
+    case: &str,
+) where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let pause = store.graph.pause_next_delete_nodes();
     let phase = tokio::spawn(destructive);
     tokio::time::timeout(Duration::from_secs(60), pause.entered())
         .await
@@ -296,11 +315,13 @@ where
 /// Verification: B's ledger rows, graph nodes and vectors after both finish.
 #[tokio::test]
 async fn a_dataset_delete_does_not_remove_what_a_concurrent_cognify_claims() {
+    let _serial = SERIAL.lock().await;
     let store = Store::new().await;
     let a = store.cognified("a").await;
     let deleting = store.clone();
     interleave(
         &store,
+        store.graph.pause_next_delete_nodes(),
         async move {
             deleting
                 .delete(DeleteScope::DatasetById { dataset_id: a.id })
@@ -315,11 +336,13 @@ async fn a_dataset_delete_does_not_remove_what_a_concurrent_cognify_claims() {
 /// Expected and verification: as for the dataset delete.
 #[tokio::test]
 async fn a_data_delete_does_not_remove_what_a_concurrent_cognify_claims() {
+    let _serial = SERIAL.lock().await;
     let store = Store::new().await;
     let a = store.cognified("a").await;
     let deleting = store.clone();
     interleave(
         &store,
+        store.graph.pause_next_delete_nodes(),
         async move {
             deleting
                 .delete(DeleteScope::DataInDataset {
@@ -339,6 +362,7 @@ async fn a_data_delete_does_not_remove_what_a_concurrent_cognify_claims() {
 /// Expected and verification: as for the deletes.
 #[tokio::test]
 async fn a_run_sweep_does_not_remove_what_a_concurrent_cognify_claims() {
+    let _serial = SERIAL.lock().await;
     let store = Store::new().await;
     let a = store.cognified("a").await;
     let run = store.run_of(a).await;
@@ -349,6 +373,7 @@ async fn a_run_sweep_does_not_remove_what_a_concurrent_cognify_claims() {
     );
     interleave(
         &store,
+        store.graph.pause_next_delete_nodes(),
         async move {
             sweeper
                 .sweep(&SweepScope::whole_run(run, a.id))
@@ -369,6 +394,7 @@ async fn a_run_sweep_does_not_remove_what_a_concurrent_cognify_claims() {
 /// left in the store are intact.
 #[tokio::test]
 async fn concurrent_deletes_and_cognifies_do_not_deadlock() {
+    let _serial = SERIAL.lock().await;
     let store = Store::new().await;
     let doomed = store.cognified("doomed").await;
     let trimmed = store.cognified("trimmed").await;
@@ -401,4 +427,94 @@ async fn concurrent_deletes_and_cognifies_do_not_deadlock() {
 
     store.assert_intact(fresh, "fresh dataset").await;
     store.assert_intact(shared, "same-dataset cognify").await;
+}
+
+/// Scenario: a failed run that keeps its completed documents
+/// (`sweep_run_keeping`, the rollback's `WholeRunKeeping` decision and startup
+/// recovery's path) sweeps the rest while B's cognify claims its entities.
+/// Expected and verification: as for the plain sweep — the set-aside, the
+/// sweep and the move-back hold the store lock together.
+#[tokio::test]
+async fn a_run_sweep_keeping_items_does_not_remove_what_a_concurrent_cognify_claims() {
+    let _serial = SERIAL.lock().await;
+    let store = Store::new().await;
+    let (a, swept) = store.dataset("a", TEXT).await;
+    let kept = store.document(a.id, "a-kept", "Zed:Person").await;
+    let kept_id = kept.id;
+    store.cognify_all(a.id, vec![swept, kept]).await;
+    let run = store.run_of(a).await;
+    let sweeper = RunSweeper::new(
+        store.db.clone() as Arc<dyn RelationalDb>,
+        store.graph_db(),
+        Arc::clone(&store.vector_db) as Arc<dyn VectorDB>,
+    );
+    interleave(
+        &store,
+        store.graph.pause_next_delete_nodes(),
+        async move {
+            sweeper
+                .sweep_run_keeping(run, a.id, &[kept_id])
+                .await
+                .expect("the sweep succeeds");
+        },
+        "run sweep keeping items",
+    )
+    .await;
+    assert!(
+        store
+            .graph
+            .has_node(&Entity::id_for("Zed").to_string())
+            .await
+            .expect("has_node"),
+        "the kept document's entity stays"
+    );
+}
+
+/// Scenario: a hard delete's orphan sweep in a shared store finds Alice — a
+/// degree-one Entity no ledger row names (an import, a legacy graph) —
+/// unclaimed, and B's cognify claims her before the sweep deletes her.
+/// Expected: B's write waits for the sweep; Alice survives with B's claim.
+/// Verification: B's ledger rows, graph nodes and vectors after both finish.
+#[tokio::test]
+async fn a_hard_delete_orphan_sweep_does_not_remove_what_a_concurrent_cognify_claims() {
+    let _serial = SERIAL.lock().await;
+    let store = Store::new().await;
+    let alice = Entity::id_for("Alice").to_string();
+    store
+        .graph
+        .add_node_raw(serde_json::json!({"id": alice, "type": "Entity", "name": "Alice"}))
+        .await
+        .expect("seed the orphan");
+    store
+        .graph
+        .add_node_raw(serde_json::json!({"id": "neighbour", "type": "Untracked"}))
+        .await
+        .expect("seed its neighbour");
+    store
+        .graph
+        .add_edge(&alice, "neighbour", "mentions", None)
+        .await
+        .expect("give it degree one");
+    let other = store
+        .dataset("other", "Zed:Person Yan:Person Zed~knows~Yan")
+        .await;
+    store.cognify(other.0.id, other.1).await;
+
+    let deleting = store.clone();
+    interleave(
+        &store,
+        store.graph.pause_delete_nodes_of(&alice),
+        async move {
+            deleting
+                .delete_in(
+                    DeleteScope::DatasetById {
+                        dataset_id: other.0.id,
+                    },
+                    DeleteMode::Hard,
+                )
+                .await;
+        },
+        "hard-delete orphan sweep",
+    )
+    .await;
 }

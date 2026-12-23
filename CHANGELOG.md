@@ -3919,8 +3919,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   store lock (`cognee_core::store_lock`) now makes the two steps atomic:
   writers take its shared side for each write unit (one document's ledger,
   graph and vector writes, from the existence checks they rest on), and a
-  shared-store delete's graph/vector cleanup and every run sweep take its
-  exclusive side. Under per-dataset storage deletes do not take it. Like the
+  shared-store delete's graph/vector cleanup, its hard-mode orphan sweep and
+  every run sweep (including one that keeps a failed run's completed items)
+  take its exclusive side. Under per-dataset storage deletes do not take it. Like the
   dataset locks it is per process; several writer processes on one store are
   not covered yet. Python has the same gap.
 

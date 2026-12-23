@@ -26,9 +26,10 @@
 //!   unit's ledger rows have landed, every later delete sees its claims, so
 //!   only the inside of a unit is racy and the lock is held for one unit
 //!   (one document), never for a whole run.
-//! - A **destructive phase** — a shared-store delete's graph/vector cleanup,
-//!   a run sweep — takes the exclusive side ([`exclusive`]) from its claimant
-//!   check through its last graph and vector delete.
+//! - A **destructive phase** — a shared-store delete's graph/vector cleanup
+//!   and its hard-mode orphan sweep, a run sweep (whole, per item, or keeping
+//!   completed items) — takes the exclusive side ([`exclusive`]) from its
+//!   claimant check through its last graph and vector delete.
 //!
 //! Under per-dataset storage nothing is shared between datasets, so deletes
 //! do not take the exclusive side there; writers still take the shared side,
@@ -43,9 +44,10 @@
 //! # Re-entrancy
 //!
 //! tokio's `RwLock` is fair: once a writer queues, new readers wait behind it.
-//! A task that took the shared side and asked for it again would then wait on
-//! itself. Both entry points therefore record the side the current task holds
-//! in a task-local, and a nested call inside it runs without acquiring again:
+//! Code that took the shared side and asked for it again would then wait on
+//! itself. Both entry points therefore record the side held in a task-local
+//! scoped to the future they run, and a call nested inside that future runs
+//! without acquiring again:
 //!
 //! - [`shared`] inside [`shared`] or [`exclusive`] — free;
 //! - [`exclusive`] inside [`exclusive`] — free;
@@ -53,9 +55,18 @@
 //!   bug: debug builds panic; release builds log an error and run unlocked
 //!   rather than hang.
 //!
-//! As with [`DatasetLocks::hold`](crate::DatasetLocks::hold), `tokio::spawn`
-//! does not inherit the task-local, so a unit must not hand nested write units
-//! to spawned tasks it then awaits.
+//! The scope covers the wrapped future only, not the whole task: a `join!`
+//! sibling outside it, or a `tokio::spawn`ed task (as with
+//! [`DatasetLocks::hold`](crate::DatasetLocks::hold)), does not see it. So a
+//! unit must not hand nested write units to spawned tasks it then awaits.
+//!
+//! # Cost
+//!
+//! A write unit holds the shared side across its embedding calls, and the lock
+//! is fair: once a delete or sweep queues, every new write unit of every
+//! dataset waits until the units in flight finish (embedding retries included)
+//! and the destructive phase completes. A stall, not a deadlock, bounded by
+//! one document's write plus one destructive phase.
 //!
 //! # Scope: one process
 //!
@@ -95,9 +106,12 @@ pub async fn shared<F: Future>(fut: F) -> F::Output {
     if HELD.try_with(|_| ()).is_ok() {
         return fut.await;
     }
-    SHARED_WAITERS.fetch_add(1, Ordering::SeqCst);
-    let guard = STORE.read().await;
-    SHARED_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    let guard = {
+        // Counted while waiting, and uncounted on drop too, so a writer
+        // cancelled while it waits does not leave the count behind.
+        let _waiting = Waiting::enter();
+        STORE.read().await
+    };
     let output = HELD.scope(Held::Shared, fut).await;
     drop(guard);
     output
@@ -131,6 +145,22 @@ pub async fn exclusive<F: Future>(fut: F) -> F::Output {
     let output = HELD.scope(Held::Exclusive, fut).await;
     drop(guard);
     output
+}
+
+/// One waiter in [`SHARED_WAITERS`], for as long as it lives.
+struct Waiting;
+
+impl Waiting {
+    fn enter() -> Self {
+        SHARED_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        SHARED_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// How many tasks are waiting for the shared side at this moment.

@@ -243,7 +243,11 @@ impl RunSweeper {
             self.run(&scope, &mut outcome).await?;
             return Ok(outcome);
         }
-        cognee_models::dataset_scope::with_dataset(dataset_id, async {
+        // The set-aside, the sweep and the move-back under one exclusive hold
+        // of the store lock, as [`Self::run`] takes it for a plain sweep
+        // (SDK-1567): the claimant check runs inside, and so do the retags
+        // whose rows it reads as claimants.
+        let keeping = cognee_models::dataset_scope::with_dataset(dataset_id, async {
             let holding = holding_run_id(pipeline_run_id);
             let db = &*self.database;
             let moved = async {
@@ -291,8 +295,8 @@ impl RunSweeper {
             swept?;
             restored?;
             Ok(outcome)
-        })
-        .await
+        });
+        cognee_core::store_lock::exclusive(keeping).await
     }
 
     /// [`RunSweeper::sweep_run_keeping`], reporting its own failure instead of

@@ -45,7 +45,8 @@ pub struct MockGraphDB {
     delete_nodes_error: Arc<Mutex<Option<String>>>,
     /// One-shot pause of the next `delete_nodes` call, before any node is
     /// removed ([`MockGraphDB::pause_next_delete_nodes`]).
-    delete_nodes_pause: Arc<Mutex<Option<Arc<DeleteNodesPause>>>>,
+    /// With the node id the paused call must name, if any.
+    delete_nodes_pause: Arc<Mutex<Option<ArmedPause>>>,
     /// Optional injected error returned from `get_node`. Lets a test make a
     /// single-node read fail (a lookup the caller treats as optional) while
     /// every other read and write still works.
@@ -62,6 +63,10 @@ pub struct MockGraphDB {
     /// test stands in for a backend without feedback-weight support.
     supports_feedback_weights: Arc<AtomicBool>,
 }
+
+/// An armed `delete_nodes` pause: the node id the paused call must name, if
+/// any, and the handle the test holds.
+type ArmedPause = (Option<String>, Arc<DeleteNodesPause>);
 
 /// A paused `delete_nodes` call ([`MockGraphDB::pause_next_delete_nodes`]).
 #[derive(Debug, Default)]
@@ -166,8 +171,18 @@ impl MockGraphDB {
     /// check, so this holds one between the check and the removal — the
     /// window a test interleaves a concurrent write into (SDK-1567).
     pub fn pause_next_delete_nodes(&self) -> Arc<DeleteNodesPause> {
+        self.arm_delete_nodes_pause(None)
+    }
+
+    /// [`MockGraphDB::pause_next_delete_nodes`], for the next `delete_nodes`
+    /// call that names `node_id`; calls that do not run straight through.
+    pub fn pause_delete_nodes_of(&self, node_id: &str) -> Arc<DeleteNodesPause> {
+        self.arm_delete_nodes_pause(Some(node_id.to_string()))
+    }
+
+    fn arm_delete_nodes_pause(&self, node_id: Option<String>) -> Arc<DeleteNodesPause> {
         let pause = Arc::new(DeleteNodesPause::default());
-        *self.delete_nodes_pause.lock().unwrap() = Some(Arc::clone(&pause)); // lock poison is unrecoverable
+        *self.delete_nodes_pause.lock().unwrap() = Some((node_id, Arc::clone(&pause))); // lock poison is unrecoverable
         pause
     }
 
@@ -348,8 +363,16 @@ impl GraphDBTrait for MockGraphDB {
 
     async fn delete_nodes(&self, node_ids: &[String]) -> GraphDBResult<()> {
         // Pause hook for tests: hold here, before any node is removed.
-        let pause = self.delete_nodes_pause.lock().unwrap().take(); // lock poison is unrecoverable
-        if let Some(pause) = pause {
+        let pause = {
+            let mut slot = self.delete_nodes_pause.lock().unwrap(); // lock poison is unrecoverable
+            let matches = slot.as_ref().is_some_and(|(wanted, _)| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|wanted| node_ids.iter().any(|id| id == wanted))
+            });
+            if matches { slot.take() } else { None }
+        };
+        if let Some((_, pause)) = pause {
             pause.entered.notify_one();
             pause.release.notified().await;
         }
