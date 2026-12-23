@@ -86,9 +86,10 @@ env:
   # `python3.12` — it names an interpreter that only some images have, which
   # is exactly the coupling to the image that broke main on 2026-10-22. The
   # crate is never linked against libpython or executed by cargo (python/
-  # Cargo.toml disables every harness target), so the interpreter only feeds
-  # `Py_3_x` cfgs into `cargo check`/`clippy`; maturin-driven jobs set their
-  # own PYO3_PYTHON.
+  # Cargo.toml disables every harness target), and it builds against the
+  # stable ABI (`pyo3/abi3-py39`), whose `Py_3_x` cfgs are capped at 3.9 —
+  # so the image's interpreter version no longer changes what `cargo check`/
+  # `clippy` compile. Maturin-driven jobs set their own PYO3_PYTHON.
 
 jobs:
   # Every Linux job pins ubuntu-24.04 rather than ubuntu-latest. On 2026-10-22
@@ -2048,24 +2049,24 @@ jobs:
         run: bash ci/prune-first-party-artifacts.sh capi/Cargo.toml capi/target
 
   python-check:
-    name: Python Bindings Check (${{ matrix.python-version }})
+    name: Python Bindings Check (3.9 + 3.11 + 3.14)
     needs: lint
     runs-on: ubuntu-24.04
-    # The oldest Python CI covers and the newest pyproject.toml advertises
-    # (classifiers list 3.9-3.14). The legs run in parallel and share the
-    # restore-only cache below; only pyo3 and the extension crate rebuild per
-    # interpreter, so the second leg adds runner time, not wall time.
-    # `needs.python-check.result` in `notify` is the matrix aggregate: any
-    # failing leg makes it `failure`.
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: [ "3.11", "3.14" ]
+    # One build, three interpreters. The extension is an abi3 module
+    # (`pyo3/abi3-py39` in python/Cargo.toml), so the single
+    # `cognee_py/_native.abi3.so` that check.sh builds under 3.14 is loaded
+    # unchanged by the 3.9 and 3.11 pytest runs that follow
+    # (COGNEE_PY_CHECK_EXTRA_PYTHONS). 3.9 is pyproject's `requires-python`
+    # floor and the abi3 floor; 3.14 the newest classifier. This used to be a
+    # 3.11/3.14 matrix that compiled the extension once per leg: the 3.11 leg
+    # rebuilt the pyo3 chain against the 3.14-saved cache, ~6 min against
+    # ~2 min — and never proved that one artifact runs on both.
     # Build against the venv's interpreter (setup-python below), not the
     # image's `python3`. maturin overrides PYO3_PYTHON anyway; this makes
-    # any direct cargo call in check.sh agree with the interpreter pytest uses.
+    # any direct cargo call in check.sh agree with the interpreter maturin uses.
     env:
       PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
+      COGNEE_PY_CHECK_EXTRA_PYTHONS: python3.9 python3.11
 
     steps:
       - uses: actions/checkout@v4
@@ -2090,10 +2091,9 @@ jobs:
           large-packages: false
           swap-storage: false
           docker-images: true
-      # Own key, saved by the 3.14 leg only (the legs differ in nothing but the
-      # pyo3 chain, which PYO3_PYTHON rebuilds per interpreter anyway). This job
-      # used to restore workspace-test-v7 read-only on the theory that the debug
-      # dep rlibs carry over, but they mostly do not: `maturin develop` builds
+      # Own key. This job used to restore workspace-test-v7 read-only on the
+      # theory that the debug dep rlibs carry over, but they mostly do not:
+      # `maturin develop` builds
       # the one cognee-python package, whose feature resolution differs from the
       # whole-workspace test build, so 278 crates (arrow, aws-*, lance, syn, …)
       # recompiled on every run, ~11 min per leg. An earlier dedicated key
@@ -2102,7 +2102,7 @@ jobs:
         with:
           shared-key: python-v1
           # main-only save — see the note in the clippy job.
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.python-version == '3.14' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Before any cargo command: see ci/cache-sweep.sh.
       - name: Mark the restored build units
         # Cache hygiene, not a check: a failure here must not fail the job.
@@ -2122,9 +2122,14 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
+      # Every listed version lands on PATH as `python3.X`; the last one is also
+      # the default `python`, which the build venv below is created from.
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: |
+            3.9
+            3.11
+            3.14
       # Only maturin: python/scripts/check.sh runs `maturin develop --extras
       # test`, which builds the extension and installs the test extra itself.
       # Pre-installing the project here with `pip install -e ".[test]"` would

@@ -159,7 +159,7 @@ before its next save:
 | `capi-check-v5` | ~1.08 GB | ≈ 1.05 GB | `capi-check` | itself |
 | `bindings-dev-v1` | 0.97 GB | ≈ 0.95 GB | `bindings-check` | itself |
 | `http-parity-release-v4` | 0.95 GB | ≈ 0.9 GB | `http-parity.yml` | itself |
-| `python-v1` | 0.83 GB | ≈ 0.8 GB | `python-check` (3.14 leg) | both legs |
+| `python-v1` | 0.83 GB | ≈ 0.8 GB | `python-check` (one abi3 build, tested on 3.9/3.11/3.14) | itself |
 | `wasm-v2`, `publish-dry-run-v2` | 0.29 + 0.21 GB | ≈ unchanged | their jobs | themselves |
 | npm, ios registry, maven, ORT, bindings pkgs | 0.14 + 0.10 + 0.04 + 0.03 + 0.17 GB | unchanged | | |
 | **total** | **≈ 9.2 GB** | **≈ 6.6 GB** | | |
