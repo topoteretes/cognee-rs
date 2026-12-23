@@ -73,6 +73,17 @@ impl IndexStore<'_> {
         &self,
         summaries: &[GlobalContextSummary],
     ) -> Result<(), CognifyError> {
+        // One write unit under the shared side of the store lock (SDK-1567):
+        // a delete of another dataset cannot find a summary unclaimed before
+        // its ownership row lands and remove it after its node is written.
+        cognee_core::store_lock::shared(self.persist_summaries_unlocked(summaries)).await
+    }
+
+    /// [`Self::persist_summaries`], inside its write unit.
+    async fn persist_summaries_unlocked(
+        &self,
+        summaries: &[GlobalContextSummary],
+    ) -> Result<(), CognifyError> {
         if summaries.is_empty() {
             return Ok(());
         }

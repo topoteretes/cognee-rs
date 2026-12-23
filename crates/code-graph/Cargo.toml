@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 cognee-config-core = { path = "../config-core", version = "0.2.0" }
+cognee-core = { path = "../core", version = "0.2.0" }
 cognee-database = { path = "../database", version = "0.2.0" }
 # `index_vectors`: the opt-in vector index of a load (`vectors`).
 cognee-embedding = { path = "../embedding", version = "0.2.0" }

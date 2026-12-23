@@ -485,6 +485,18 @@ pub(crate) async fn persist_group(
     state: &mut PersistState,
     context: &PersistContext<'_>,
 ) -> Result<(), CognifyError> {
+    // One write unit under the shared side of the store lock (SDK-1567);
+    // re-entrant inside an enclosing one ([`crate::document_stage`]'s
+    // document write).
+    cognee_core::store_lock::shared(persist_group_unlocked(group, state, context)).await
+}
+
+/// [`persist_group`], inside its write unit.
+async fn persist_group_unlocked(
+    group: PersistGroup<'_>,
+    state: &mut PersistState,
+    context: &PersistContext<'_>,
+) -> Result<(), CognifyError> {
     // Split the borrow: the tracker reads what earlier groups wrote while the
     // rewrite bookkeeping is updated as this group writes.
     let PersistState {
@@ -895,6 +907,19 @@ pub(crate) async fn persist_extraction(
     ledger: LedgerIdentity,
     graph: &ExtractedGraphData,
 ) -> Result<(), CognifyError> {
+    // One write unit under the shared side of the store lock (SDK-1567);
+    // re-entrant inside an enclosing one ([`crate::document_stage`]'s
+    // document write).
+    cognee_core::store_lock::shared(persist_extraction_unlocked(db, graph_db, ledger, graph)).await
+}
+
+/// [`persist_extraction`], inside its write unit.
+async fn persist_extraction_unlocked(
+    db: &dyn RelationalDb,
+    graph_db: &dyn GraphDBTrait,
+    ledger: LedgerIdentity,
+    graph: &ExtractedGraphData,
+) -> Result<(), CognifyError> {
     let earlier = Written::default();
     let mut tracker = Tracker::new(&earlier);
     let edge_updated_at = cognee_graph::edge_updated_at_now();
@@ -993,6 +1018,23 @@ pub(crate) async fn persist_extraction(
 /// returned chunks carry, so upserting them again would silently strip what
 /// an earlier write stored.
 pub(crate) async fn persist_web_pages(
+    db: &dyn RelationalDb,
+    graph_db: &dyn GraphDBTrait,
+    ledger: LedgerIdentity,
+    pages: &[WebPage],
+    chunks: &[DocumentChunk],
+) -> Result<(), CognifyError> {
+    // One write unit under the shared side of the store lock (SDK-1567);
+    // re-entrant inside an enclosing one ([`crate::document_stage`]'s
+    // document write).
+    cognee_core::store_lock::shared(persist_web_pages_unlocked(
+        db, graph_db, ledger, pages, chunks,
+    ))
+    .await
+}
+
+/// [`persist_web_pages`], inside its write unit.
+async fn persist_web_pages_unlocked(
     db: &dyn RelationalDb,
     graph_db: &dyn GraphDBTrait,
     ledger: LedgerIdentity,

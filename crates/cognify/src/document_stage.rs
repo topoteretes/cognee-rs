@@ -1279,6 +1279,26 @@ async fn write_document(
     written: &mut Written,
     document: ReadyDocument,
 ) -> Result<(), CognifyError> {
+    // One write unit under the shared side of the store lock (SDK-1567): from
+    // the existing-edge lookup the document's writes are based on through its
+    // last ledger, graph and vector write, so no delete or run sweep of
+    // another dataset can remove what the lookup found, or what this document
+    // claims, between its claimant check and its delete.
+    cognee_core::store_lock::shared(write_document_unlocked(
+        input, stores, config, stamp, written, document,
+    ))
+    .await
+}
+
+/// [`write_document`], inside its write unit.
+async fn write_document_unlocked(
+    input: &ExtractedChunks,
+    stores: &StageStores,
+    config: &CognifyConfig,
+    stamp: &StageStamp,
+    written: &mut Written,
+    document: ReadyDocument,
+) -> Result<(), CognifyError> {
     let ReadyDocument {
         document: doc,
         mut chunks,

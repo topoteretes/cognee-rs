@@ -93,4 +93,4 @@ pub use ladybug::{
 pub use pg_graph_adapter::PgGraphAdapter;
 
 #[cfg(any(test, feature = "testing"))]
-pub use mock::MockGraphDB;
+pub use mock::{DeleteNodesPause, MockGraphDB};

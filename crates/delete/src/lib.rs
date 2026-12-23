@@ -1284,7 +1284,11 @@ impl DeleteService {
                 let sweep = self.sweep_orphan_nodes(scope);
                 let (oe, oet, oedt, sweep_warnings) = match scope {
                     Some(dataset_id) => with_dataset(dataset_id, sweep).await?,
-                    None => sweep.await?,
+                    // The shared store's whole-store sweep checks the ledger's
+                    // claims, then deletes: under the store lock's exclusive
+                    // side, like phase 1, so a cognify of another dataset
+                    // cannot claim a node between the two (SDK-1567).
+                    None => cognee_core::store_lock::exclusive(sweep).await?,
                 };
                 deleted_orphan_entities += oe;
                 deleted_orphan_entity_types += oet;
@@ -1558,7 +1562,29 @@ impl DeleteService {
     /// run: the graph/vector cleanup of the resolved `targets` — the whole
     /// store for `All`, else each deleted dataset, then (for a data-item
     /// scope) each deletable item in each dataset it is detached from.
+    ///
+    /// In a shared store (no [`Self::with_dataset_storage`]) the phase runs
+    /// under the exclusive side of the [store lock](cognee_core::store_lock),
+    /// from its claimant checks through its last graph and vector delete, so a
+    /// cognify of another dataset cannot claim an artifact between the check
+    /// that found it unclaimed and its removal (SDK-1567). Taken after the
+    /// dataset locks [`Self::execute`] holds. Under per-dataset storage no
+    /// artifact is shared, and the lock is not taken.
     async fn cleanup_graph_vector(
+        &self,
+        request: &DeleteRequest,
+        targets: &ResolvedDeleteTargets,
+    ) -> Result<(ArtifactCounts, Vec<String>), DeleteError> {
+        let cleanup = self.cleanup_graph_vector_unlocked(request, targets);
+        if self.dataset_storage.is_some() {
+            cleanup.await
+        } else {
+            cognee_core::store_lock::exclusive(cleanup).await
+        }
+    }
+
+    /// [`Self::cleanup_graph_vector`] without the store lock.
+    async fn cleanup_graph_vector_unlocked(
         &self,
         request: &DeleteRequest,
         targets: &ResolvedDeleteTargets,

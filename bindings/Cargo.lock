@@ -1633,6 +1633,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "cognee-config-core",
+ "cognee-core",
  "cognee-database",
  "cognee-embedding",
  "cognee-graph",

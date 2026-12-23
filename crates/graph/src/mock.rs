@@ -43,6 +43,10 @@ pub struct MockGraphDB {
     /// was supposed to survive it — ownership rows, completion markers — is
     /// still there to assert on.
     delete_nodes_error: Arc<Mutex<Option<String>>>,
+    /// One-shot pause of the next `delete_nodes` call, before any node is
+    /// removed ([`MockGraphDB::pause_next_delete_nodes`]).
+    /// With the node id the paused call must name, if any.
+    delete_nodes_pause: Arc<Mutex<Option<ArmedPause>>>,
     /// Optional injected error returned from `get_node`. Lets a test make a
     /// single-node read fail (a lookup the caller treats as optional) while
     /// every other read and write still works.
@@ -60,6 +64,30 @@ pub struct MockGraphDB {
     supports_feedback_weights: Arc<AtomicBool>,
 }
 
+/// An armed `delete_nodes` pause: the node id the paused call must name, if
+/// any, and the handle the test holds.
+type ArmedPause = (Option<String>, Arc<DeleteNodesPause>);
+
+/// A paused `delete_nodes` call ([`MockGraphDB::pause_next_delete_nodes`]).
+#[derive(Debug, Default)]
+pub struct DeleteNodesPause {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl DeleteNodesPause {
+    /// Resolves once the paused call has been reached (at once if it already
+    /// has).
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Let the paused call go on (or the next one, if it is not there yet).
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
 impl MockGraphDB {
     /// Create a new empty mock graph database.
     pub fn new() -> Self {
@@ -72,6 +100,7 @@ impl MockGraphDB {
             add_nodes_error: Arc::new(Mutex::new(None)),
             add_edges_error: Arc::new(Mutex::new(None)),
             delete_nodes_error: Arc::new(Mutex::new(None)),
+            delete_nodes_pause: Arc::new(Mutex::new(None)),
             get_node_error: Arc::new(Mutex::new(None)),
             hang_on_close: false,
             supports_truth_state: Arc::new(AtomicBool::new(true)),
@@ -132,6 +161,29 @@ impl MockGraphDB {
     pub fn clear_add_edges_error(&self) {
         let mut slot = self.add_edges_error.lock().unwrap(); // lock poison is unrecoverable
         *slot = None;
+    }
+
+    /// Pause the next `delete_nodes` call before it removes anything, until the
+    /// returned handle is released. One-shot: later calls run straight
+    /// through.
+    ///
+    /// A delete or a run sweep calls `delete_nodes` right after its claimant
+    /// check, so this holds one between the check and the removal — the
+    /// window a test interleaves a concurrent write into (SDK-1567).
+    pub fn pause_next_delete_nodes(&self) -> Arc<DeleteNodesPause> {
+        self.arm_delete_nodes_pause(None)
+    }
+
+    /// [`MockGraphDB::pause_next_delete_nodes`], for the next `delete_nodes`
+    /// call that names `node_id`; calls that do not run straight through.
+    pub fn pause_delete_nodes_of(&self, node_id: &str) -> Arc<DeleteNodesPause> {
+        self.arm_delete_nodes_pause(Some(node_id.to_string()))
+    }
+
+    fn arm_delete_nodes_pause(&self, node_id: Option<String>) -> Arc<DeleteNodesPause> {
+        let pause = Arc::new(DeleteNodesPause::default());
+        *self.delete_nodes_pause.lock().unwrap() = Some((node_id, Arc::clone(&pause))); // lock poison is unrecoverable
+        pause
     }
 
     /// Inject an error returned from every subsequent `delete_nodes` call as
@@ -310,6 +362,20 @@ impl GraphDBTrait for MockGraphDB {
     }
 
     async fn delete_nodes(&self, node_ids: &[String]) -> GraphDBResult<()> {
+        // Pause hook for tests: hold here, before any node is removed.
+        let pause = {
+            let mut slot = self.delete_nodes_pause.lock().unwrap(); // lock poison is unrecoverable
+            let matches = slot.as_ref().is_some_and(|(wanted, _)| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|wanted| node_ids.iter().any(|id| id == wanted))
+            });
+            if matches { slot.take() } else { None }
+        };
+        if let Some((_, pause)) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         // Error-injection hook for tests: fail before any node is removed.
         {
             let slot = self.delete_nodes_error.lock().unwrap(); // lock poison is unrecoverable
