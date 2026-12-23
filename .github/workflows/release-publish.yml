@@ -242,10 +242,8 @@ jobs:
             echo "::error::publish-order.sh produced no crates to publish"; exit 1
           fi
           echo "Publishing $(printf '%s\n' "$crates" | wc -l) crate(s):"
-          # One crate name per line, and names never contain whitespace or glob
-          # characters, so the word-splitting here is the intended one-per-line list.
-          # shellcheck disable=SC2086
-          printf '  %s\n' $crates
+          mapfile -t crate_list <<<"$crates"
+          printf '  %s\n' "${crate_list[@]}"
           fails=0
           while IFS= read -r c; do
             [ -z "$c" ] && continue

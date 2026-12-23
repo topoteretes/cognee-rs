@@ -126,7 +126,15 @@ jobs:
         run: bash ci/assert-glibc-floor.test.sh
 
       # Mirrors ci.yml's lint step of the same name (see the comment there).
+      # Restore-only: fork PRs never save caches.
+      - name: Restore actionlint tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/cognee-actionlint
+          key: actionlint-tools-${{ hashFiles('ci/actionlint.sh') }}
       - name: actionlint (workflows + run scripts)
+        env:
+          ACTIONLINT_CACHE_DIR: ~/.cache/cognee-actionlint
         run: bash ci/actionlint.sh
 
       # No separate `cargo check --all-targets`: clippy below compiles the same

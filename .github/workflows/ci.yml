@@ -143,12 +143,33 @@ jobs:
       - name: Self-test the glibc floor assertion
         run: bash ci/assert-glibc-floor.test.sh
 
-      # actionlint + its ShellCheck pass over every workflow's `run:` scripts.
+      # actionlint + its ShellCheck pass over every workflow's `run:` scripts
+      # (not composite actions under .github/actions/ -- see ci/actionlint.sh).
       # Most release/publish workflows never run on a PR, so a slip in one would
-      # otherwise first show up on a tag. Pinned, checksum-verified downloads of
-      # both tools; a few seconds. Mirrored in community.yml.
+      # otherwise first show up on a tag. Pinned, checksum-verified tools; a few
+      # seconds. The two tarballs (~5 MB) are cached so this gate, which every
+      # job needs, does not hang on a github.com download each run; the script
+      # re-verifies their checksums on every use. Key = the script's hash (it
+      # holds the pinned versions). Saved on main only, like every cache here.
+      # Mirrored (restore-only) in community.yml.
+      - name: Restore actionlint tools
+        id: actionlint-tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/cognee-actionlint
+          key: actionlint-tools-${{ hashFiles('ci/actionlint.sh') }}
       - name: actionlint (workflows + run scripts)
+        env:
+          ACTIONLINT_CACHE_DIR: ~/.cache/cognee-actionlint
         run: bash ci/actionlint.sh
+      - name: Save actionlint tools (main only)
+        if: >-
+          github.ref == 'refs/heads/main'
+          && steps.actionlint-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/cognee-actionlint
+          key: ${{ steps.actionlint-tools.outputs.cache-primary-key }}
 
       # Config-boundary ratchet: direct process-env reads in production code may only
       # decrease (docs/configuration.md § "Configuration model").
