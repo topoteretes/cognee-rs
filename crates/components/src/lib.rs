@@ -48,8 +48,6 @@ pub use builtins::embedding::{OnnxAssetDefaults, onnx_asset_defaults};
 pub use builtins::graph::ladybug_graph_path;
 #[cfg(any(feature = "pgvector", feature = "pggraph"))]
 pub use builtins::pg_dataset_handlers::PostgresDatasetHandler;
-#[cfg(feature = "lancedb")]
-pub use builtins::vector::lancedb_path;
 pub use builtins::{build_database, build_embedding_config, build_storage};
 pub use cognee_code_graph::CodeGraphConfig;
 pub use context::{

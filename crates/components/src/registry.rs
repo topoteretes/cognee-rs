@@ -1184,14 +1184,16 @@ fn store_sections<'a>(
     kind: &str,
     own: &[&'static cognee_config_core::SectionSchema],
 ) -> Vec<(&'a String, &'a serde_json::Value)> {
-    let in_section = |key: &str, name: &str| {
-        key.strip_prefix(name)
-            .is_some_and(|rest| rest.starts_with('.'))
-    };
     ctx.sections
         .iter()
         .filter(|(key, _)| in_section(key, kind) || own.iter().any(|s| in_section(key, s.name)))
         .collect()
+}
+
+/// Whether the settings key `key` lies in section `name` or a subsection.
+fn in_section(key: &str, name: &str) -> bool {
+    key.strip_prefix(name)
+        .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// What a graph store at `ctx`'s graph location is built from: the provider,
@@ -1245,25 +1247,22 @@ pub fn own_section_values<'a>(
 ) -> Vec<(&'a str, &'a serde_json::Value)> {
     ctx.sections
         .iter()
-        .filter(|(key, _)| {
-            own.iter().any(|section| {
-                key.strip_prefix(section.name)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            })
-        })
+        .filter(|(key, _)| own.iter().any(|section| in_section(key, section.name)))
         .map(|(key, value)| (key.as_str(), value))
         .collect()
 }
 
-/// The canonical form of a local store path for a fingerprint, or the path as
-/// given when it names no file (empty, `:memory:`, a URI).
-pub fn store_location(path: &str) -> String {
-    if path.is_empty() || path == ":memory:" || path.contains("://") {
-        path.to_string()
-    } else {
-        cognee_utils::store_claim::store_key(std::path::Path::new(path))
+/// The canonical form of a local store location for a fingerprint (a path,
+/// or the path a `file://` URI names: two spellings of one store are one
+/// location), or the location as given when it is not on local disk (empty,
+/// `:memory:`, `memory://`, an object store). "Local" is decided by
+/// [`cognee_utils::store_claim::local_store_path`], as for the claim.
+pub fn store_location(location: &str) -> String {
+    match cognee_utils::store_claim::local_store_path(location) {
+        Some(path) => cognee_utils::store_claim::store_key(&path)
             .display()
-            .to_string()
+            .to_string(),
+        None => location.to_string(),
     }
 }
 
@@ -2846,6 +2845,27 @@ pub(crate) mod tests {
             reg.vector_store_fingerprint(&plain),
             reg.vector_store_fingerprint(&set)
         );
+    }
+
+    /// A `file://` URI is the local path it names (one location, keyed as
+    /// the claim keys it); a store not on local disk keeps its spelling.
+    #[test]
+    fn store_locations_agree_with_the_claims_local_test() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.lance");
+        let plain = store_location(&path.to_string_lossy());
+        assert_eq!(
+            plain,
+            cognee_utils::store_claim::store_key(&path)
+                .display()
+                .to_string()
+        );
+        if cfg!(unix) {
+            assert_eq!(store_location(&format!("file://{}", path.display())), plain);
+        }
+        for remote in ["", ":memory:", "memory://x", "s3://bucket/x"] {
+            assert_eq!(store_location(remote), remote);
+        }
     }
 
     pub(crate) fn test_ctx() -> BackendBuildContext {

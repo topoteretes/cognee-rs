@@ -41,10 +41,11 @@ pub enum ComponentError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// An embedded graph or vector store is already open in this process: a
-    /// second live engine on the same path was refused rather than opened
-    /// next to the first (see [`cognee_utils::store_claim`]). The bindings
-    /// report it as `STORE_IN_USE`.
+    /// An embedded graph or vector store is already open, by another live
+    /// engine in this process or by another process (its lock file is
+    /// held): the open was refused rather than made next to the first (see
+    /// [`cognee_utils::store_claim`]). The bindings report it as
+    /// `STORE_IN_USE`.
     #[error(transparent)]
     StoreInUse(#[from] cognee_utils::StoreInUse),
 
@@ -96,16 +97,18 @@ mod tests {
     #[test]
     fn the_factory_helpers_keep_store_in_use_typed() {
         let dir = tempfile::tempdir().unwrap();
-        let _held = cognee_utils::StoreClaim::acquire(dir.path(), "test").unwrap();
+        // A child of the tempdir: the lock file, its sibling, goes with it.
+        let store = dir.path().join("store");
+        let _held = cognee_utils::StoreClaim::acquire(&store, "test").unwrap();
 
         let graph = ComponentError::from_graph_db(
             "init",
-            cognee_graph::GraphDBError::StoreInUse(in_use(dir.path())),
+            cognee_graph::GraphDBError::StoreInUse(in_use(&store)),
         );
         assert!(matches!(graph, ComponentError::StoreInUse(_)));
         let vector = ComponentError::from_vector_db(
             "init",
-            cognee_vector::VectorDBError::StoreInUse(in_use(dir.path())),
+            cognee_vector::VectorDBError::StoreInUse(in_use(&store)),
         );
         assert!(matches!(vector, ComponentError::StoreInUse(_)));
 

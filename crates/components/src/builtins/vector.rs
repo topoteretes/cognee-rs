@@ -152,7 +152,7 @@ impl VectorDbFactory for LanceDbFactory {
 /// The LanceDB store the `lancedb` factory opens for `ctx`: `vector.url`, or
 /// `<system root>/databases/cognee.lancedb` when that is empty.
 #[cfg(feature = "lancedb")]
-pub fn lancedb_path(ctx: &BackendBuildContext) -> std::path::PathBuf {
+pub(crate) fn lancedb_path(ctx: &BackendBuildContext) -> std::path::PathBuf {
     if ctx.vector_db_url.is_empty() {
         ctx.system_root_directory
             .join("databases")

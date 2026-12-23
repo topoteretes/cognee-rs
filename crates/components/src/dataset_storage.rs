@@ -870,6 +870,13 @@ impl ReembedSession {
 /// model and width it records and checks per dataset. In memory only: it
 /// carries resolved URLs.
 ///
+/// The locations are only what the handlers read: the system root (the
+/// embedded handlers' `databases/<owner>` directory) and the Postgres URLs
+/// (the Postgres handlers'). Not the shared stores' own `graph_file_path` /
+/// `vector_db_url`, which no per-dataset store is derived from: a change of
+/// either would otherwise build a second storage that opens every dataset's
+/// stores again, refused `StoreInUse` by the first storage's engines.
+///
 /// Deliberately *not* the store-tuning options (`graph.ladybug.max_db_size`
 /// and the rest of the `graph.*` / `vector.*` sections). A new storage opens
 /// every dataset's stores again, and while an operation still holds the old
@@ -885,8 +892,6 @@ fn storage_fingerprint(ctx: &BackendBuildContext) -> String {
         (
             ctx.graph_provider.to_lowercase(),
             ctx.vector_provider.to_lowercase(),
-            &ctx.graph_file_path,
-            &ctx.vector_db_url,
             &ctx.graph_postgres_url,
             &ctx.vector_postgres_url,
             &ctx.relational_db_url,
@@ -1144,13 +1149,76 @@ mod tests {
         assert_eq!(fx.database.list_dataset_databases().await.unwrap().len(), 1);
     }
 
+    /// Per-dataset storage from two handles on one dataset (two storages
+    /// over one system root and one relational database): the second
+    /// storage's open of the dataset's graph and vectors is refused
+    /// STORE_IN_USE, not opened next to the first, and succeeds once the
+    /// first lets go.
+    #[cfg(all(feature = "lancedb", not(target_os = "android")))]
+    #[tokio::test]
+    async fn a_second_storage_on_one_dataset_is_refused() {
+        let fx = fixture("lancedb").await;
+        let id = dataset(&fx, Uuid::new_v4()).await;
+        let first = storage(&fx);
+        let second = storage(&fx);
+        assert!(!Arc::ptr_eq(&first, &second), "two storages");
+        first.graph_for(id).await.unwrap();
+        with_dataset(id, first.vector_db().list_collections())
+            .await
+            .unwrap();
+
+        match second.graph_for(id).await {
+            Err(ComponentError::StoreInUse(in_use)) => {
+                assert_eq!(in_use.store(), "ladybug graph");
+                assert_eq!(
+                    in_use.reason(),
+                    cognee_utils::InUseReason::OpenInThisProcess
+                );
+            }
+            Err(e) => panic!("expected STORE_IN_USE, got {e}"),
+            Ok(_) => panic!("the dataset's graph is open in the first storage"),
+        }
+        let error = with_dataset(id, second.vector_db().list_collections())
+            .await
+            .expect_err("the dataset's vectors are open in the first storage");
+        assert!(matches!(error, VectorDBError::StoreInUse(_)), "{error}");
+
+        first.evict(id).await;
+        second
+            .graph_for(id)
+            .await
+            .expect("free once the first let go");
+    }
+
+    /// The shared stores' own locations are not part of the storage: a
+    /// change of `graph_file_path` / `vector_db_url` (which no per-dataset
+    /// store derives from) keeps it, so its open dataset engines are not
+    /// opened a second time by a new storage; the system root, which they
+    /// do derive from, does not.
+    #[tokio::test]
+    async fn only_what_the_handlers_read_identifies_the_storage() {
+        let fx = fixture("brute-force").await;
+        let built = storage(&fx);
+        let mut ctx = fx.ctx.clone();
+        ctx.graph_file_path = "/elsewhere/graph".to_string();
+        ctx.vector_db_url = "/elsewhere/vectors.lance".to_string();
+        assert!(
+            built.serves(&ctx),
+            "the shared store paths keep the storage"
+        );
+        ctx.system_root_directory = ctx.system_root_directory.join("moved");
+        assert!(!built.serves(&ctx), "the system root moves every dataset");
+    }
+
     #[test]
     fn a_refused_second_open_keeps_its_type_through_the_routing_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let _held = cognee_utils::StoreClaim::acquire(dir.path(), "test").unwrap();
+        // A child of the tempdir: the lock file, its sibling, goes with it.
+        let store = dir.path().join("store");
+        let _held = cognee_utils::StoreClaim::acquire(&store, "test").unwrap();
         let in_use = || {
             ComponentError::StoreInUse(
-                cognee_utils::StoreClaim::acquire(dir.path(), "test").unwrap_err(),
+                cognee_utils::StoreClaim::acquire(&store, "test").unwrap_err(),
             )
         };
         assert!(matches!(graph_error(in_use()), GraphDBError::StoreInUse(_)));

@@ -239,13 +239,14 @@ impl DatasetDatabaseHandler for LanceDbDatasetHandler {
         owner_id: Uuid,
     ) -> Result<(), ComponentError> {
         let ctx = self.dataset_context(base, record, owner_id)?;
-        let path = Path::new(&ctx.vector_db_url);
-        if ctx.vector_db_url.contains("://") {
-            return remove_path(path).await;
-        }
+        // The same "is it local" test the adapter claims by: a store not on
+        // this machine's disk has no claim (and no lock file) to take.
+        let Some(path) = cognee_utils::store_claim::local_store_path(&ctx.vector_db_url) else {
+            return remove_path(Path::new(&ctx.vector_db_url)).await;
+        };
         // As the Ladybug handler: under the store's claim, lock file last.
-        let claim = claim_for_delete(path, "lancedb vector").await?;
-        remove_path(path).await?;
+        let claim = claim_for_delete(&path, "lancedb vector").await?;
+        remove_path(&path).await?;
         remove_lock_file(&claim)
     }
 

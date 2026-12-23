@@ -902,6 +902,14 @@ impl ComponentManager {
     ///
     /// The one thing not covered by that rule is the drop itself: a slot whose
     /// last reference this evicts is dropped on the blocking pool as usual.
+    ///
+    /// An embedded store left open this way is also not marked *releasing*
+    /// (`cognee_utils::StoreClaim::mark_releasing`, which only an engine's
+    /// `close()` does): until the in-flight operation drops it, its claim is
+    /// live, so a new handle opening the same store is refused
+    /// `STORE_IN_USE` at once instead of waiting for it, and this manager
+    /// can still take the engine back on its next access. Use `close()` to
+    /// hand a store over to another handle without the caller retrying.
     pub async fn release(&self) {
         self.teardown(CloseSharedStores::No).await;
     }
@@ -1194,7 +1202,10 @@ macro_rules! store_accessor {
             }
             return Ok(engine);
         }
-        match $self.$build(storage.as_ref(), &ctx).await {
+        // Unlogged: a refusal by the store this slot itself holds is parked
+        // as pending below, not a misconfiguration to warn about. A refusal
+        // passed on to the caller is logged here instead, once.
+        match cognee_utils::store_claim::unlogged($self.$build(storage.as_ref(), &ctx)).await {
             Ok(new) => {
                 let old = guard.replace(StoreSlot {
                     ver: current_ver,
@@ -1249,9 +1260,17 @@ macro_rules! store_accessor {
                     }
                     return Ok(engine);
                 }
+                in_use.log_refusal();
                 Err(ComponentError::StoreInUse(in_use))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // A factory that flattened a refusal into another error's
+                // message: still logged, as the unlogged open did not.
+                if cognee_utils::mentions_store_in_use(&error.to_string()) {
+                    tracing::warn!("refused a second open of an embedded store: {error}");
+                }
+                Err(error)
+            }
         }
     }};
 }
@@ -2583,6 +2602,63 @@ mod tests {
             .await
             .expect("free once the first handle is closed");
         second.close().await;
+    }
+
+    const LOG_CHILD_ROOT: &str = "COGNEE_TEST_STORE_REFUSAL_LOG_ROOT";
+
+    /// The child half of [`a_parked_option_change_logs_no_refusal`], run in
+    /// a process of its own for its global log subscriber.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "run by a_parked_option_change_logs_no_refusal in a child process"]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "test-only: the parent test passes the root to its child process"
+    )]
+    async fn store_refusal_log_child() {
+        let Ok(root) = std::env::var(LOG_CHILD_ROOT) else {
+            return;
+        };
+        cognee_test_utils::child_process::init_child_log();
+        let root = std::path::PathBuf::from(root);
+        // A same-path option change on a warm handle: parked as pending.
+        let cm = lance_manager(&root, false);
+        let held = cm.vector_db().await.unwrap();
+        cm.config()
+            .set(
+                "vector_collection_dimensions",
+                serde_json::json!({"Entity_name": 8}),
+            )
+            .unwrap();
+        cm.vector_db().await.expect("parked, not refused");
+        // A second handle on the store: a genuine refusal.
+        let other = lance_manager(&root, false);
+        let refused = matches!(other.vector_db().await, Err(ComponentError::StoreInUse(_)));
+        println!("CHILD:REFUSED {refused}");
+        drop(held);
+        cm.close().await;
+        other.close().await;
+    }
+
+    /// The rebuild a same-path option change parks as pending is refused
+    /// by the slot's own store, and that refusal is not logged as a
+    /// misconfiguration ("use one handle per store"); a second handle's
+    /// genuine refusal is logged, exactly once.
+    #[cfg(all(feature = "ladybug", feature = "lancedb"))]
+    #[test]
+    fn a_parked_option_change_logs_no_refusal() {
+        use cognee_test_utils::child_process;
+        let root = tempfile::tempdir().unwrap();
+        let (line, output) = child_process::run_ignored_test(
+            "component_manager::tests::store_refusal_log_child",
+            (LOG_CHILD_ROOT, root.path().as_os_str()),
+        );
+        assert_eq!(line, "CHILD:REFUSED true", "{output}");
+        let refusals = child_process::warn_lines(&output, &["refused a second open"]);
+        assert_eq!(refusals.len(), 1, "{output}");
+        assert!(refusals[0].contains("lancedb vector"), "{output}");
+        let parked = child_process::warn_lines(&output, &["applies when the store is next opened"]);
+        assert_eq!(parked.len(), 1, "{output}");
     }
 
     /// Per-dataset storage from two handles on one dataset: the second
