@@ -2049,9 +2049,19 @@ jobs:
         run: bash ci/prune-first-party-artifacts.sh capi/Cargo.toml capi/target
 
   python-check:
-    name: Python Bindings Check (3.9 + 3.11 + 3.14)
+    name: Python Bindings Check (${{ matrix.py.build }} build; ${{ matrix.py.extra }} too)
     needs: lint
     runs-on: ubuntu-24.04
+    # A one-entry matrix, not a real one: it is the single place the tested
+    # Python versions are listed, read by the job name, setup-python and
+    # COGNEE_PY_CHECK_EXTRA_PYTHONS, so the three cannot drift. `build` is the
+    # interpreter the extension is built and first tested under; `extra` are
+    # the further interpreters that load the same abi3 file.
+    strategy:
+      matrix:
+        py:
+          - build: "3.14"
+            extra: "3.9 3.11"
     # One build, three interpreters. The extension is an abi3 module
     # (`pyo3/abi3-py39` in python/Cargo.toml), so the single
     # `cognee_py/_native.abi3.so` that check.sh builds under 3.14 is loaded
@@ -2066,7 +2076,6 @@ jobs:
     # any direct cargo call in check.sh agree with the interpreter maturin uses.
     env:
       PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
-      COGNEE_PY_CHECK_EXTRA_PYTHONS: python3.9 python3.11
 
     steps:
       - uses: actions/checkout@v4
@@ -2122,14 +2131,26 @@ jobs:
         shell: bash
         run: bash ci/ort/ensure-cache-usable.sh target/ort-cache
 
-      # Every listed version lands on PATH as `python3.X`; the last one is also
-      # the default `python`, which the build venv below is created from.
+      # setup-python takes a newline-separated list; the build version goes
+      # last so it is also the default `python` the build venv is created from.
+      # Every listed version lands on PATH as `python3.X`.
+      - name: List Python versions
+        id: py
+        env:
+          BUILD: ${{ matrix.py.build }}
+          EXTRA: ${{ matrix.py.extra }}
+        run: |
+          {
+            echo 'versions<<EOF'
+            for v in $EXTRA $BUILD; do echo "$v"; done
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+          extra_pythons=""
+          for v in $EXTRA; do extra_pythons+="${extra_pythons:+ }python$v"; done
+          echo "COGNEE_PY_CHECK_EXTRA_PYTHONS=$extra_pythons" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
-          python-version: |
-            3.9
-            3.11
-            3.14
+          python-version: ${{ steps.py.outputs.versions }}
       # Only maturin: python/scripts/check.sh runs `maturin develop --extras
       # test`, which builds the extension and installs the test extra itself.
       # Pre-installing the project here with `pip install -e ".[test]"` would

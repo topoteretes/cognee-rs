@@ -46,6 +46,9 @@ pytest tests/ -v
 # Each gets a throwaway venv holding only the [test] extra; the package itself
 # comes from this directory via PYTHONPATH, exactly as the editable install
 # above serves it (incl. the `cognee` shim test_compat_api imports).
+# Each interpreter needs the stdlib `venv` with ensurepip — on Debian/Ubuntu
+# system Pythons that is the separate `python3.X-venv` package
+# (actions/setup-python interpreters ship it).
 if [[ -n "${COGNEE_PY_CHECK_EXTRA_PYTHONS:-}" ]]; then
     shopt -s nullglob
     native=(cognee_py/_native*.so)
@@ -59,11 +62,20 @@ if [[ -n "${COGNEE_PY_CHECK_EXTRA_PYTHONS:-}" ]]; then
     # pyproject.toml — read back from the installed metadata so this script
     # still needs no TOML parser.
     # A command substitution (not `< <(…)`), so a failing script fails check.sh.
-    test_reqs_text="$(python - <<'PY'
+    # The interpreter `maturin develop` installed into: the active venv's
+    # (maturin develop requires one), not whatever `python` PATH finds first.
+    build_python="${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/}python"
+    test_reqs_text="$("$build_python" - <<'PY'
 import re
-from importlib.metadata import requires
+import sys
+from importlib.metadata import PackageNotFoundError, requires
 
-for req in requires("cognee-py") or []:
+try:
+    reqs = requires("cognee-py") or []
+except PackageNotFoundError:
+    sys.exit(f"cognee-py is not installed in {sys.executable}; "
+             "run check.sh from the venv `maturin develop` installed into")
+for req in reqs:
     spec, _, marker = req.partition(";")
     if re.fullmatch(r"""\s*extra\s*==\s*["']test["']\s*""", marker):
         print(spec.strip())
@@ -78,12 +90,16 @@ PY
     fi
     venv_root="$(mktemp -d "${TMPDIR:-/tmp}/cognee-py-check.XXXXXX")"
     trap 'rm -rf "$venv_root"' EXIT
+    i=0
     for interp in $COGNEE_PY_CHECK_EXTRA_PYTHONS; do
+        i=$((i + 1))
         echo ""
         echo "================================================================"
         echo "=== Python: Running tests under $interp (same ${native[0]}) ==="
         echo "================================================================"
-        venv="$venv_root/$(basename "$interp")"
+        # Indexed, so two interpreters with the same basename
+        # (/opt/a/bin/python3, /opt/b/bin/python3) never share a venv.
+        venv="$venv_root/$i-$(basename "$interp")"
         "$interp" -m venv "$venv"
         "$venv/bin/python" -m pip install --quiet --disable-pip-version-check "${test_reqs[@]}"
         "$venv/bin/python" --version
