@@ -106,6 +106,13 @@ impl OnnxEmbeddingEngine {
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
+            // The memory pattern plans one block for a whole run from an earlier
+            // run's shapes, allocates it on top of the arena that served that
+            // run, and keeps both. On x86-64 that doubles the memory of a batch
+            // of full chunks and makes a short query ~8% faster, so only
+            // Android, which kills an app for its memory, goes without it.
+            .with_memory_pattern(!cfg!(target_os = "android"))
+            .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?
             .commit_from_file(&config.model_path)
             .map_err(|e| EmbeddingError::ModelLoadError(e.to_string()))?;
         let fixed_seq_len = fixed_sequence_length(&session);
