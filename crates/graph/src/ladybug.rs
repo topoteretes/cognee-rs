@@ -4837,6 +4837,40 @@ mod tests {
         }
     }
 
+    /// A query still holds the database when the engine is closed (as
+    /// [`LadybugAdapter::db`] hands it out): a reopen of the path waits for
+    /// that query to let go instead of failing with STORE_IN_USE, and an
+    /// open of a live (not closed) engine's path is refused at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_waits_for_a_query_the_closed_engine_still_runs() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("graph");
+        let path = path.to_str().unwrap();
+        let first = LadybugAdapter::new(path).await.unwrap();
+        first.initialize().await.unwrap();
+
+        let started = std::time::Instant::now();
+        let Err(GraphDBError::StoreInUse(_)) = LadybugAdapter::new(path).await else {
+            panic!("a second live open must be refused");
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a live engine is refused at once, not waited for"
+        );
+
+        let in_flight = first.db().unwrap();
+        first.close().await.unwrap();
+        let query = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(in_flight);
+        });
+        let second = LadybugAdapter::new(path)
+            .await
+            .expect("the reopen waits for the in-flight query to let go");
+        query.join().unwrap();
+        second.close().await.unwrap();
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_adapter_creation() {

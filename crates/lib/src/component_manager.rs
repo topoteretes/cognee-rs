@@ -2454,6 +2454,23 @@ mod tests {
         cm
     }
 
+    /// Neither store slot holds a pending change: the last change kept the
+    /// engine because its fingerprint is unchanged, not because a rebuild was
+    /// refused STORE_IN_USE and parked as pending (which also keeps serving
+    /// the same engine, so `Arc::ptr_eq` alone cannot tell the two apart).
+    #[cfg(feature = "ladybug")]
+    async fn assert_no_pending(cm: &ComponentManager, after: &str) {
+        let graph = cm.graph_db.read().await;
+        assert_eq!(
+            graph.as_ref().map(|slot| slot.pending.clone()),
+            Some(None),
+            "graph slot after {after}"
+        );
+        if let Some(vector) = &*cm.vector_db.read().await {
+            assert_eq!(vector.pending, None, "vector slot after {after}");
+        }
+    }
+
     /// A key the adapters do not read — another `graph.*` / `vector.*` key,
     /// or the system root next to explicit store paths — keeps both open
     /// engines: no rebuild, so no second open of their files.
@@ -2477,11 +2494,13 @@ mod tests {
                 Arc::ptr_eq(&vector, &cm.vector_db().await.unwrap()),
                 "{key}"
             );
+            assert_no_pending(&cm, key).await;
         }
         cm.config()
             .set_system_root_directory(&other_root.path().to_string_lossy());
         assert!(Arc::ptr_eq(&graph, &cm.graph_db().await.unwrap()));
         assert!(Arc::ptr_eq(&vector, &cm.vector_db().await.unwrap()));
+        assert_no_pending(&cm, "system_root_directory").await;
         drop((graph, vector));
         cm.close().await;
     }
@@ -2498,6 +2517,7 @@ mod tests {
             .set("graph_database_provider", serde_json::json!("kuzu"))
             .unwrap();
         assert!(Arc::ptr_eq(&graph, &cm.graph_db().await.unwrap()));
+        assert_no_pending(&cm, "graph_database_provider").await;
         drop(graph);
         cm.close().await;
     }
@@ -2520,6 +2540,14 @@ mod tests {
             .unwrap();
         let served = cm.vector_db().await.expect("no STORE_IN_USE");
         assert!(Arc::ptr_eq(&in_flight, &served), "no second instance");
+        assert!(
+            cm.vector_db
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|slot| slot.pending.is_some()),
+            "the change is recorded as pending"
+        );
         let weak = Arc::downgrade(&in_flight);
         drop((in_flight, served));
 

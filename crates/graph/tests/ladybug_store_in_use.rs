@@ -239,10 +239,13 @@ async fn a_second_process_is_refused_by_the_lock_file() {
         );
     }
     assert!(refused.contains("held by another process"), "{refused}");
-    assert!(
-        refused.contains(&format!("pid {}", std::process::id())),
-        "{refused}"
-    );
+    // (Unix: a Windows lock hides the pid the lock file names.)
+    if cfg!(unix) {
+        assert!(
+            refused.contains(&format!("pid {}", std::process::id())),
+            "{refused}"
+        );
+    }
     first.get_graph_data().await.expect("ours still serves");
 
     first.close().await.unwrap();

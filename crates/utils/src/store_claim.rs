@@ -743,10 +743,14 @@ mod tests {
         let message = err.to_string();
         assert!(message.starts_with(STORE_IN_USE_CODE), "{message}");
         assert!(message.contains("held by another process"), "{message}");
-        assert!(
-            message.contains("(pid 1)"),
-            "the holder's pid is named: {message}"
-        );
+        // Windows locks are mandatory: the holder's pid cannot be read
+        // through another handle while it holds the lock.
+        if cfg!(unix) {
+            assert!(
+                message.contains("(pid 1)"),
+                "the holder's pid is named: {message}"
+            );
+        }
         other.unlock().unwrap();
         drop(other);
 
@@ -759,6 +763,9 @@ mod tests {
     /// A lock file that still names this process, held for a moment through
     /// a descriptor of a released claim (a child forked meanwhile has it
     /// until its `exec`), is waited for, not reported as another process.
+    /// Unix only: a fork's inherited descriptor is a Unix hazard, and a
+    /// Windows lock hides the pid it names.
+    #[cfg(unix)]
     #[test]
     fn a_released_lock_a_forked_child_still_holds_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
