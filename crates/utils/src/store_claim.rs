@@ -143,7 +143,12 @@ pub enum InUseReason {
 /// An open of an embedded store that this process, or another one, already
 /// has open; see the [module docs](self).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreInUse {
+pub struct StoreInUse(Box<InUse>);
+
+/// What a [`StoreInUse`] reports; boxed, so the error enums that carry one
+/// stay small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InUse {
     /// The store's [`store_key`], for comparisons.
     path: PathBuf,
     /// The store's canonical path as spelled on disk, for messages.
@@ -162,22 +167,22 @@ impl StoreInUse {
     /// [`StoreClaim::path`] or an adapter's `store_paths()`; for showing the
     /// store, use [`on_disk_path`](Self::on_disk_path) (as `Display` does).
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.0.path
     }
 
     /// The store's canonical path as spelled on disk (not case-folded).
     pub fn on_disk_path(&self) -> &Path {
-        &self.on_disk
+        &self.0.on_disk
     }
 
     /// What kind of store it is (`"ladybug graph"`, `"qdrant vector"`, ...).
     pub fn store(&self) -> &'static str {
-        self.store
+        self.0.store
     }
 
     /// Why the store could not be claimed.
     pub fn reason(&self) -> InUseReason {
-        self.reason
+        self.0.reason
     }
 
     /// Log this refusal at `warn`, as an acquire logs every refusal it
@@ -185,9 +190,9 @@ impl StoreInUse {
     /// refusal on as final: it then appears in the log exactly once.
     pub fn log_refusal(&self) {
         tracing::warn!(
-            store = self.store,
-            path = %self.on_disk.display(),
-            reason = ?self.reason,
+            store = self.0.store,
+            path = %self.0.on_disk.display(),
+            reason = ?self.0.reason,
             "refused a second open of an embedded store: {self}"
         );
     }
@@ -198,10 +203,10 @@ impl fmt::Display for StoreInUse {
         write!(
             f,
             "{STORE_IN_USE_CODE}: the {} store at {} ",
-            self.store,
-            self.on_disk.display()
+            self.0.store,
+            self.0.on_disk.display()
         )?;
-        match self.reason {
+        match self.0.reason {
             InUseReason::OpenInThisProcess => write!(
                 f,
                 "is already open in this process; use one handle per store (close the \
@@ -214,7 +219,7 @@ impl fmt::Display for StoreInUse {
                     "is already open in this process: it was closed, but an operation still \
                      holds it"
                 )?;
-                if let Some(waited) = self.waited {
+                if let Some(waited) = self.0.waited {
                     write!(f, " after a wait of {waited:?}")?;
                 }
                 write!(
@@ -224,7 +229,7 @@ impl fmt::Display for StoreInUse {
             }
             // The lock names this process, yet no claim of it holds the
             // store (see `Refused::Inherited`).
-            InUseReason::HeldByAnotherProcess if self.holder_pid == Some(std::process::id()) => {
+            InUseReason::HeldByAnotherProcess if self.0.holder_pid == Some(std::process::id()) => {
                 write!(
                     f,
                     "is locked under this process's id (pid {}), but no handle of this \
@@ -233,18 +238,18 @@ impl fmt::Display for StoreInUse {
                      process holds it, or a process in another PID namespace (container) \
                      with the same pid does; close it there first (lock file {})",
                     std::process::id(),
-                    lock_file_path(&self.on_disk).display()
+                    lock_file_path(&self.0.on_disk).display()
                 )
             }
             InUseReason::HeldByAnotherProcess => {
                 write!(f, "is held by another process")?;
-                if let Some(pid) = self.holder_pid {
+                if let Some(pid) = self.0.holder_pid {
                     write!(f, " (pid {pid})")?;
                 }
                 write!(
                     f,
                     "; use one process per store, or close it there first (lock file {})",
-                    lock_file_path(&self.on_disk).display()
+                    lock_file_path(&self.0.on_disk).display()
                 )
             }
         }
@@ -346,7 +351,7 @@ impl StoreClaim {
                     if waited == 0 {
                         tracing::info!(
                             store,
-                            path = %in_use.on_disk.display(),
+                            path = %in_use.0.on_disk.display(),
                             "waiting for the store's previous engine to finish releasing it"
                         );
                     }
@@ -354,7 +359,7 @@ impl StoreClaim {
                     futures_timer::Delay::new(RELEASE_POLL).await;
                 }
                 Err(Refused::Releasing(mut in_use)) => {
-                    in_use.waited = (waited > 0).then_some(wait);
+                    in_use.0.waited = (waited > 0).then_some(wait);
                     return Err(Refused::Releasing(in_use).finish());
                 }
                 other => return other.map_err(Refused::finish),
@@ -366,13 +371,15 @@ impl StoreClaim {
         let (canonical, key) = canonical_and_key(path, is_case_insensitive);
         let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = claimed.get(&key) {
-            let in_use = |reason| StoreInUse {
-                path: key.clone(),
-                on_disk: canonical.clone(),
-                store,
-                reason,
-                holder_pid: None,
-                waited: None,
+            let in_use = |reason| {
+                StoreInUse(Box::new(InUse {
+                    path: key.clone(),
+                    on_disk: canonical.clone(),
+                    store,
+                    reason,
+                    holder_pid: None,
+                    waited: None,
+                }))
             };
             return Err(if entry.releasing {
                 Refused::Releasing(in_use(InUseReason::StillReleasing))
@@ -383,14 +390,14 @@ impl StoreClaim {
         let lock = match lock_exclusively(&lock_file_path(&canonical)) {
             Ok(file) => Some(file),
             Err(LockFailure::Held { holder_pid }) => {
-                let in_use = StoreInUse {
+                let in_use = StoreInUse(Box::new(InUse {
                     path: key,
                     on_disk: canonical,
                     store,
                     reason: InUseReason::HeldByAnotherProcess,
                     holder_pid,
                     waited: None,
-                };
+                }));
                 // The registry has no entry, so no claim of this process
                 // holds it: a lock naming this process is a released claim's
                 // descriptor a forked child still has (see `Inherited`).
@@ -1126,14 +1133,14 @@ mod tests {
     }
 
     fn refusal(path: &str, on_disk: &str, holder_pid: Option<u32>) -> StoreInUse {
-        StoreInUse {
+        StoreInUse(Box::new(InUse {
             path: PathBuf::from(path),
             on_disk: PathBuf::from(on_disk),
             store: "test",
             reason: InUseReason::HeldByAnotherProcess,
             holder_pid,
             waited: None,
-        }
+        }))
     }
 
     /// The message shows the store as spelled on disk, its lock file too;
