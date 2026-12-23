@@ -88,6 +88,16 @@ pub const RELEASE_WAIT: Duration = Duration::from_secs(30);
 /// How often a waiting [`StoreClaim::acquire_async`] looks again.
 const RELEASE_POLL: Duration = Duration::from_millis(10);
 
+/// How long an acquire waits for a lock file this process released but a
+/// child forked meanwhile still holds until its `exec` (a fork duplicates
+/// every descriptor, close-on-exec ones included, until then).
+const INHERITED_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// [`INHERITED_LOCK_WAIT`] in polls of [`RELEASE_POLL`].
+fn inherited_polls() -> u128 {
+    INHERITED_LOCK_WAIT.as_millis() / RELEASE_POLL.as_millis().max(1)
+}
+
 /// A claimed store, as the registry knows it.
 #[derive(Debug, Default)]
 struct Claimed {
@@ -214,7 +224,16 @@ impl StoreClaim {
     /// process, or another process holds the store's lock file. Logged at
     /// `warn`.
     pub fn acquire(path: &Path, store: &'static str) -> Result<Self, StoreInUse> {
-        Self::try_acquire(path, store).map_err(|refused| refused.logged())
+        let mut waited = 0u128;
+        loop {
+            match Self::try_acquire(path, store) {
+                Err(Refused::Inherited(_)) if waited < inherited_polls() => {
+                    waited += 1;
+                    std::thread::sleep(RELEASE_POLL);
+                }
+                other => return other.map_err(|refused| refused.logged()),
+            }
+        }
     }
 
     /// [`acquire`](Self::acquire), but a claim this process is releasing
@@ -243,8 +262,13 @@ impl StoreClaim {
         // A count of polls, not a deadline: `Instant::now` panics on wasm.
         let polls = wait.as_millis() / RELEASE_POLL.as_millis().max(1);
         let mut waited = 0u128;
+        let mut inherited = 0u128;
         loop {
             match Self::try_acquire(path, store) {
+                Err(Refused::Inherited(_)) if inherited < inherited_polls() => {
+                    inherited += 1;
+                    futures_timer::Delay::new(RELEASE_POLL).await;
+                }
                 Err(Refused::Releasing(in_use)) if waited < polls => {
                     if waited == 0 {
                         tracing::info!(
@@ -280,12 +304,20 @@ impl StoreClaim {
         let lock = match lock_exclusively(&lock_file_path(&canonical)) {
             Ok(file) => Some(file),
             Err(LockFailure::Held { holder_pid }) => {
-                return Err(Refused::Live(StoreInUse {
+                let in_use = StoreInUse {
                     path: key,
                     store,
                     reason: InUseReason::HeldByAnotherProcess,
                     holder_pid,
-                }));
+                };
+                // The registry has no entry, so no claim of this process
+                // holds it: a lock naming this process is a released claim's
+                // descriptor a forked child still has (see `Inherited`).
+                return Err(if holder_pid == Some(std::process::id()) {
+                    Refused::Inherited(in_use)
+                } else {
+                    Refused::Live(in_use)
+                });
             }
             Err(LockFailure::Unsupported) => None,
             Err(LockFailure::Io(error)) => {
@@ -362,6 +394,11 @@ impl Drop for StoreClaim {
 /// waited for, anything else cannot.
 enum Refused {
     Releasing(StoreInUse),
+    /// The lock file is locked, but it names this process: a descriptor of
+    /// a claim this process just released, still held for a moment by a
+    /// child forked in between (it closes on the child's `exec`). Waited for
+    /// briefly, [`INHERITED_LOCK_WAIT`].
+    Inherited(StoreInUse),
     Live(StoreInUse),
 }
 
@@ -369,7 +406,9 @@ impl Refused {
     /// The error, logged where the refusal is final.
     fn logged(self) -> StoreInUse {
         let in_use = match self {
-            Refused::Releasing(in_use) | Refused::Live(in_use) => in_use,
+            Refused::Releasing(in_use) | Refused::Inherited(in_use) | Refused::Live(in_use) => {
+                in_use
+            }
         };
         tracing::warn!(
             store = in_use.store,
@@ -689,20 +728,23 @@ mod tests {
         drop(claim);
         assert!(lock_path.exists(), "the lock file is kept on release");
 
-        // Another holder of the OS lock, outside the in-process registry.
-        let other = std::fs::OpenOptions::new()
+        // Another holder of the OS lock, outside the in-process registry, as
+        // another process (pid 1 here) holds it.
+        let mut other = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&lock_path)
             .unwrap();
         other.lock().unwrap();
+        other.set_len(0).unwrap();
+        std::io::Write::write_all(&mut other, b"1").unwrap();
         let err = StoreClaim::acquire(&store, "test").unwrap_err();
         assert_eq!(err.reason(), InUseReason::HeldByAnotherProcess);
         let message = err.to_string();
         assert!(message.starts_with(STORE_IN_USE_CODE), "{message}");
         assert!(message.contains("held by another process"), "{message}");
         assert!(
-            message.contains(&format!("pid {}", std::process::id())),
+            message.contains("(pid 1)"),
             "the holder's pid is named: {message}"
         );
         other.unlock().unwrap();
@@ -711,6 +753,30 @@ mod tests {
         let claim = StoreClaim::acquire(&store, "test").unwrap();
         claim.remove_lock_file().unwrap();
         assert!(!lock_path.exists());
+        drop(claim);
+    }
+
+    /// A lock file that still names this process, held for a moment through
+    /// a descriptor of a released claim (a child forked meanwhile has it
+    /// until its `exec`), is waited for, not reported as another process.
+    #[test]
+    fn a_released_lock_a_forked_child_still_holds_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        drop(StoreClaim::acquire(&store, "test").unwrap());
+        // As the child's duplicate of the released descriptor.
+        let inherited = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_file_path(&store))
+            .unwrap();
+        inherited.lock().unwrap();
+        let execs = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(inherited);
+        });
+        let claim = StoreClaim::acquire(&store, "test").expect("waited out");
+        execs.join().unwrap();
         drop(claim);
     }
 
@@ -776,43 +842,5 @@ mod tests {
         assert_eq!(err.reason(), InUseReason::StillReleasing);
         assert!(err.to_string().contains("was closed"), "{err}");
         drop(first);
-    }
-
-    /// A refusal is logged at `warn` by the claim itself, so every adapter
-    /// reports it the same way.
-    #[test]
-    fn a_refusal_is_logged_at_warn() {
-        #[derive(Clone, Default)]
-        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("store");
-        let _first = StoreClaim::acquire(&store, "test kind").unwrap();
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            StoreClaim::acquire(&store, "test kind").unwrap_err();
-        });
-        let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("WARN"), "{logged}");
-        assert!(
-            logged.contains("refused a second open of an embedded store"),
-            "{logged}"
-        );
-        assert!(logged.contains("test kind"), "{logged}");
     }
 }

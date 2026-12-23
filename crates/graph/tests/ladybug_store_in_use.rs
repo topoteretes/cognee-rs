@@ -89,47 +89,15 @@ async fn in_memory_graphs_are_never_claimed() {
     b.initialize().await.unwrap();
 }
 
-/// What this thread logs at `warn` and above, until the guard drops.
-#[derive(Clone, Default)]
-struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logged {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logged {
-    /// Capture on this thread (a current-thread runtime's tests run here).
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let logged = Self::default();
-        let writer = logged.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        (logged, tracing::subscriber::set_default(subscriber))
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-/// A refused open creates no file and is logged where it is raised: the
-/// store a claim holds before it exists stays absent.
+/// A refused open creates no file: the store a claim holds before it exists
+/// stays absent. (That it is logged is checked in a child process, which has
+/// a log subscriber of its own: `a_second_process_is_refused_by_the_lock_file`.)
 #[tokio::test]
-async fn a_refused_open_touches_no_file_and_is_logged() {
+async fn a_refused_open_touches_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("graph");
     let _held = cognee_utils::StoreClaim::acquire(&db, "ladybug graph").unwrap();
 
-    let (logged, _guard) = Logged::capture();
     let Err(GraphDBError::StoreInUse(in_use)) = LadybugAdapter::new(db.to_str().unwrap()).await
     else {
         panic!("a held store must be refused");
@@ -146,9 +114,6 @@ async fn a_refused_open_touches_no_file_and_is_logged() {
     for suffix in cognee_graph::LADYBUG_SIDECAR_SUFFIXES {
         assert!(!dir.path().join(format!("graph{suffix}")).exists());
     }
-    let text = logged.text();
-    assert!(text.contains("WARN"), "{text}");
-    assert!(text.contains("ladybug graph"), "{text}");
 }
 
 /// Close, then open again at once, while other tasks keep querying the old
@@ -199,6 +164,12 @@ async fn cross_process_open_child() {
     let Ok(path) = std::env::var(CHILD_STORE_PATH) else {
         return;
     };
+    // This process's own subscriber: the refusals below must be logged.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stdout)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .init();
     match LadybugAdapter::new(&path).await {
         Ok(adapter) => {
             println!("CHILD:OPENED");
@@ -211,12 +182,21 @@ async fn cross_process_open_child() {
         }
         Err(other) => println!("CHILD:OTHER {other}"),
     }
+    // And a second open within this process, refused and logged too.
+    let local = format!("{path}-child-local");
+    let first = LadybugAdapter::new(&local).await.unwrap();
+    assert!(matches!(
+        LadybugAdapter::new(&local).await,
+        Err(GraphDBError::StoreInUse(_))
+    ));
+    first.close().await.unwrap();
 }
 
 const CHILD_STORE_PATH: &str = "COGNEE_TEST_LADYBUG_CHILD_STORE";
 
-/// Run [`cross_process_open_child`] in a child process on `path`.
-fn open_from_another_process(path: &std::path::Path) -> String {
+/// Run [`cross_process_open_child`] in a child process on `path`: its
+/// `CHILD:` line and everything it printed (its log included).
+fn open_from_another_process(path: &std::path::Path) -> (String, String) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -227,13 +207,14 @@ fn open_from_another_process(path: &std::path::Path) -> String {
         .env(CHILD_STORE_PATH, path)
         .output()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "the child failed: {stdout}");
-    stdout
+    let line = stdout
         .lines()
         .find(|l| l.starts_with("CHILD:"))
         .unwrap_or_else(|| panic!("the child printed nothing: {stdout}"))
-        .to_string()
+        .to_string();
+    (line, stdout)
 }
 
 /// Another process cannot open a store this one holds: the lock file refuses
@@ -246,8 +227,17 @@ async fn a_second_process_is_refused_by_the_lock_file() {
     let first = LadybugAdapter::new(db.to_str().unwrap()).await.unwrap();
     first.initialize().await.unwrap();
 
-    let refused = open_from_another_process(&db);
+    let (refused, output) = open_from_another_process(&db);
     assert!(refused.starts_with("CHILD:REFUSED"), "{refused}");
+    // Both refusals were logged at warn where they were raised.
+    for reason in ["held by another process", "already open in this process"] {
+        assert!(
+            output
+                .lines()
+                .any(|l| l.contains("WARN") && l.contains("ladybug graph") && l.contains(reason)),
+            "no warning for {reason:?}: {output}"
+        );
+    }
     assert!(refused.contains("held by another process"), "{refused}");
     assert!(
         refused.contains(&format!("pid {}", std::process::id())),
@@ -257,5 +247,5 @@ async fn a_second_process_is_refused_by_the_lock_file() {
 
     first.close().await.unwrap();
     drop(first);
-    assert_eq!(open_from_another_process(&db), "CHILD:OPENED");
+    assert_eq!(open_from_another_process(&db).0, "CHILD:OPENED");
 }

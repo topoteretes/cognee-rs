@@ -505,14 +505,15 @@ pub trait VectorDB: Send + Sync {
     ///   reconnecting.
     /// - **Post-close operations fail — for backends that actually close
     ///   something.** Deliberate and user-visible. It does *not* bind an
-    ///   implementor whose `close` is the no-op default below (brute-force, mock,
-    ///   LanceDB): with nothing to release there is nothing to invalidate, so such
+    ///   implementor whose `close` is the no-op default below (brute-force,
+    ///   mock): with nothing to release there is nothing to invalidate, so such
     ///   a backend keeps serving — which is what the unit test below asserts.
     /// - The **default body is a no-op**, meaning "this backend owns nothing
-    ///   closable beyond memory". That is the *measured* truth for the in-memory
-    ///   brute-force store and for LanceDB (which holds no descriptor open
-    ///   between calls), so neither overrides it. An adapter that does own OS
-    ///   resources must override it, or it will leak invisibly.
+    ///   closable beyond memory". That is the truth for the in-memory
+    ///   brute-force store. An adapter that does own OS resources must override
+    ///   it, or it will leak invisibly; LanceDB overrides it to let go of its
+    ///   directory's claim (`cognee_utils::store_claim`), marking the claim
+    ///   releasing so a reopen waits for in-flight calls.
     async fn close(&self) -> VectorDBResult<()> {
         Ok(())
     }

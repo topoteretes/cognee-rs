@@ -111,7 +111,7 @@ impl VectorDbFactory for LanceDbFactory {
             &crate::store_location(&path.to_string_lossy()),
             &[
                 ("embedding_dimensions", &width),
-                ("vector.collection_dimensions", &dimensions),
+                ("vector.collection_dimensions", dimensions),
             ],
         )
     }
