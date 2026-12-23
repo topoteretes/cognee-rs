@@ -139,7 +139,16 @@ cognee-telemetry     = { path = "../crates/telemetry",     features = ["telemetr
 # PyO3 0.29 supports CPython 3.8-3.15. 0.29 rather than 0.30 because pyo3-log
 # 0.13.x (the newest) still declares `pyo3 >=0.26, <0.30`; the three crates
 # must agree on one pyo3, so bump them together.
-pyo3 = { version = "0.29", features = ["extension-module", "multiple-pymethods"] }
+#
+# `abi3-py39`: build against CPython's stable ABI, floor 3.9 (pyproject's
+# `requires-python`). One `_native.abi3.so` / `cp39-abi3` wheel per platform
+# then serves every CPython >= 3.9, instead of one build per interpreter, and
+# pyo3's `Py_3_x` cfgs are pinned at 3.9 whatever interpreter hosts the build.
+# CI builds once and runs pytest under 3.9, 3.11 and 3.14 against that file
+# (python/scripts/check.sh, COGNEE_PY_CHECK_EXTRA_PYTHONS). Raising the floor
+# (e.g. abi3-py310 for pyo3's zero-copy `PyString::to_str`) must move
+# `requires-python` and the CI interpreters with it.
+pyo3 = { version = "0.29", features = ["extension-module", "multiple-pymethods", "abi3-py39"] }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 tokio = { workspace = true }
 futures = { workspace = true }

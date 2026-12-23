@@ -122,7 +122,10 @@ before any npm / C-API artifact ships.
 | `python/` (`cognee-python`) | **automatic** — inherits `version.workspace`; `pyproject.toml` is `dynamic` |
 
 The Python binding is **not published to PyPI**; users build from source
-(`cd python && maturin develop`, or `maturin build --release`).
+(`cd python && maturin develop`, or `maturin build --release`) — which
+yields one `cp39-abi3` wheel per platform, since the extension targets the
+stable ABI (`pyo3/abi3-py39` in `python/Cargo.toml`). A future PyPI workflow
+therefore needs one wheel per OS/arch, not one per Python version.
 
 ## New crates must be reserved first
 

@@ -32,7 +32,10 @@ instead of using the compat-layer functions.
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict, Union
+# ``Optional[X]``, not ``X | None``, in the TypedDict fields: the package
+# supports Python 3.9 (the abi3 floor), where ``typing.get_type_hints`` on a
+# ``X | None`` annotation raises ``TypeError`` despite the __future__ import.
+from typing import Any, Literal, Optional, TypedDict, Union
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +331,7 @@ class CognifyResult(TypedDict):
     summaries: int
     embeddings: int
     already_completed: bool
-    prior_pipeline_run_id: str | None
+    prior_pipeline_run_id: Optional[str]
 
 
 class SearchResult(TypedDict):
@@ -353,7 +356,7 @@ class RecallResult(TypedDict):
     """
 
     items: list[Any]
-    search_type_used: str | None
+    search_type_used: Optional[str]
     auto_routed: bool
     search_response: Any
     # One typed entry (kind, text, score, metadata, raw, ...) per graph item.
@@ -449,14 +452,14 @@ class ImproveStageResult(TypedDict):
 
     stage: str
     status: str  # "completed" | "already_completed" | "skipped" | "errored"
-    reason: str | None
-    error: str | None
+    reason: Optional[str]
+    error: Optional[str]
     counts: dict[str, int]
     durationMs: int
     # Set by ``feedback_weights``, ``persist_session_qa``,
     # ``persist_agent_traces`` and ``global_context_index`` when they complete
     # on an existing dataset; ``None`` for every other stage and outcome.
-    run: ImproveStageRun | None
+    run: Optional[ImproveStageRun]
 
 
 class ImproveResult(TypedDict):
@@ -465,14 +468,14 @@ class ImproveResult(TypedDict):
     The native method returns the same data with camelCase keys.
     """
 
-    dataset_id: str | None
+    dataset_id: Optional[str]
     dataset_name: str
     session_ids: list[str]
     # One record per improve stage, in registry order.
     stages: list[ImproveStageResult]
     background: bool
     finished: bool
-    error: str | None
+    error: Optional[str]
     status: str  # "completed" | "errored" | "skipped" | "running"
 
 

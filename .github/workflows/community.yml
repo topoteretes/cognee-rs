@@ -40,9 +40,10 @@ env:
   # `python3.12` — it names an interpreter that only some images have, which
   # is exactly the coupling to the image that broke main on 2026-10-22. The
   # crate is never linked against libpython or executed by cargo (python/
-  # Cargo.toml disables every harness target), so the interpreter only feeds
-  # `Py_3_x` cfgs into `cargo check`/`clippy`; maturin-driven jobs set their
-  # own PYO3_PYTHON.
+  # Cargo.toml disables every harness target), and it builds against the
+  # stable ABI (`pyo3/abi3-py39`), whose `Py_3_x` cfgs are capped at 3.9 —
+  # so the image's interpreter version no longer changes what `cargo check`/
+  # `clippy` compile. Maturin-driven jobs set their own PYO3_PYTHON.
 
 jobs:
   # Every Linux job pins ubuntu-24.04 rather than ubuntu-latest. On 2026-10-22

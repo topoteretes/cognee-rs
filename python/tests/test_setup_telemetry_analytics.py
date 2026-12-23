@@ -9,6 +9,8 @@ process-wide programmatic switch that wins over the environment. The
 environment is resolved once per process, so each scenario runs in its own
 subprocess.
 """
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
