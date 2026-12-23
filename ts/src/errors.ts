@@ -34,10 +34,12 @@ export class ComponentError extends CogneeError {
 }
 
 /**
- * An embedded graph or vector store is already open in this process (another
- * live handle on the same directories). Close that handle first; the store is
- * free once its in-flight operations finish. A `ComponentError` subclass, so
- * existing `instanceof ComponentError` checks still match.
+ * An embedded graph or vector store is already open: by another live handle
+ * on the same directories in this process, or by another process (the
+ * store's `.cognee-lock` file is held; the message names its pid). Close that
+ * handle first; the store is free once its in-flight operations finish. A
+ * `ComponentError` subclass, so existing `instanceof ComponentError` checks
+ * still match.
  */
 export class StoreInUseError extends ComponentError {
   constructor(message: string) {

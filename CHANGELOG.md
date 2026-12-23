@@ -18,6 +18,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking changes
 
+- **[BREAKING] Embedded stores refuse a second open across processes;
+  LanceDB claims its directory (SDK-1514).** Caller-visible changes:
+  - Another process opening a Ladybug or LanceDB store this process holds
+    fails with `STORE_IN_USE` ("held by another process", naming its pid)
+    before any store file is touched, instead of reaching lbug's own lock
+    error or, for LanceDB, nothing at all.
+  - A second `LanceDbAdapter` on one local directory (two handles, two
+    `DatasetStorage`s, direct use) fails with `VectorDBError::StoreInUse` /
+    `STORE_IN_USE`; it used to open next to the first, whose
+    dataset-membership unions it could then overwrite. A `file://` URI is the
+    directory it names; `memory://` and object-store URIs are not claimed.
+  - `LanceDbAdapter::close()` is no longer a no-op: every holder of the
+    adapter fails its next call ("closed"), and the directory is let go once
+    in-flight calls finish. Code that kept using a vector engine after
+    `close()` must open a new one.
+  - `ComponentRegistry::{graph,vector}_store_fingerprint` no longer prefix
+    the provider id (the built-in fingerprints, and the default one, name
+    it); code comparing stored fingerprints sees new values.
+
 - **[BREAKING] Document nodes carry `source_mime_type` (SDK-2204, port of
   Python SDK-2015).** Public API break: `cognee_models::Document` has a new
   public field, `source_mime_type: Option<String>`, and the struct is not
@@ -1775,19 +1794,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another process (SDK-1514).** `cognee_utils::StoreClaim`, the guard Ladybug
   already took, now also takes an exclusive OS lock (`File::try_lock`) on a
   lock file next to the store, `<store>.cognee-lock`, held exactly as long as
-  the in-process claim; another process opening the store fails with
-  `STORE_IN_USE` ("held by another process", naming its pid) before any store
-  file is touched, instead of reaching lbug's own lock error or, for LanceDB,
-  nothing at all. The refusal is logged at `warn` by the claim itself, and
-  `StoreInUse::reason()` (`InUseReason`) says which case it was.
-  - **LanceDB claims its directory.** A second `LanceDbAdapter` on one local
-    directory (two handles, two `DatasetStorage`s, direct use) now fails with
-    `VectorDBError::StoreInUse` / `STORE_IN_USE` (it used to open next to the
-    first, whose dataset-membership unions it could then overwrite); the
-    factory keeps the typed error. `memory://` and object-store URIs are not
-    claimed. `LanceDbAdapter::close()` is no longer a no-op: it stops the
-    adapter serving (later calls fail "closed") and lets go of the directory
-    once in-flight calls finish; `store_paths()` reports the directory.
+  the in-process claim (the breaking parts are under Breaking changes). The
+  refusal is logged at `warn` once, where it is raised, and
+  `StoreInUse::reason()` (`InUseReason`) says which case it was; a caller
+  that handles a refusal as a normal outcome opens inside
+  `store_claim::unlogged` / `StoreClaim::acquire_unlogged` and logs one it
+  passes on with `StoreInUse::log_refusal` (the component manager's parked
+  same-store rebuild and `remove_legacy_store`'s probe log nothing). The
+  message shows the store as spelled on disk (`StoreInUse::on_disk_path`;
+  `path()` stays the case-folded key for comparisons). A lock file another
+  user created is locked through a read-only descriptor.
   - **Close, then reopen, needs no retry.** `close()` (Ladybug, LanceDB)
     marks the claim releasing; an open of a store whose claim is releasing
     waits for its in-flight operations (`StoreClaim::acquire_async`, at most
@@ -1804,11 +1820,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     store. Another `graph.*` / `vector.*` key, or a new system root next to
     explicit store paths, keeps the open engine instead of rebuilding it; an
     option change on the same store applies when the store is next opened.
-    `ComponentRegistry::{graph,vector}_store_fingerprint` no longer prefix
-    the provider id (the built-in fingerprints, and the default one, name
-    it). New helpers: `cognee_components::{embedded_store_inputs,
-    own_section_values, store_location, lancedb_path}` and
-    `cognee_utils::store_claim::{store_key, lock_file_path}`.
+    The per-dataset storage no longer depends on `graph_file_path` /
+    `vector_db_url`, which no dataset's store derives from. New helpers:
+    `cognee_components::{embedded_store_inputs, own_section_values,
+    store_location}` and `cognee_utils::store_claim::{store_key,
+    lock_file_path, local_store_path}`.
 
 - **`remember(content_type="code")` tags code nodes with `node_set`, labels
   repository rows, and names a spec that is not a repository as Python does
