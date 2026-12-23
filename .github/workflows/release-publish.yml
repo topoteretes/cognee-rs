@@ -242,7 +242,8 @@ jobs:
             echo "::error::publish-order.sh produced no crates to publish"; exit 1
           fi
           echo "Publishing $(printf '%s\n' "$crates" | wc -l) crate(s):"
-          printf '  %s\n' $crates
+          mapfile -t crate_list <<<"$crates"
+          printf '  %s\n' "${crate_list[@]}"
           fails=0
           while IFS= read -r c; do
             [ -z "$c" ] && continue

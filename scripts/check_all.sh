@@ -83,6 +83,15 @@ bash "$REPO_ROOT/ci/assert-bindings-layout.sh"
 
 echo ""
 echo "================================================================"
+echo "=== Workflows: actionlint + ShellCheck (as CI's lint job) ==="
+echo "================================================================"
+# Pinned, checksum-verified tools on Linux x86_64 (downloads ~5 MB each run
+# unless ACTIONLINT_CACHE_DIR is set); elsewhere it uses actionlint/shellcheck
+# from PATH or skips with a message.
+bash "$REPO_ROOT/ci/actionlint.sh"
+
+echo ""
+echo "================================================================"
 echo "=== Rust: Running Clippy (all targets) ==="
 echo "================================================================"
 # Also the compilation check: clippy type-checks the same targets and fails on
